@@ -15,8 +15,13 @@ use std::{
 
 use cagents_mobile_api as api;
 
+use super::pictures::Known;
 use cagents::{
-    agent::{ActivityState, Provider, background::Background},
+    agent::{
+        ActivityState, Provider,
+        background::Background,
+        standing::{Failure, Standing},
+    },
     agent_execution::{State, directory},
     chat::{
         self,
@@ -117,13 +122,14 @@ pub fn session(member: &directory::Member, name: &mut NameWorktree<'_>) -> api::
         activity: activity(entry.state),
         waiting_for: waiting_for(entry.state),
         background: background(entry.state, member.background.as_ref()),
+        standing: standing(member),
         request: member
             .request
             .as_ref()
             .filter(|_| entry.state.waits_on_user() && !member.exited)
             .map(request_summary),
         exited: member.exited,
-        failure: member.failure.clone(),
+        failure: member.failure.clone().filter(|_| !failure_over(member)),
         limit: member.limit.as_ref().map(|limit| api::SessionLimit {
             resets_at: limit
                 .resets_at
@@ -147,6 +153,22 @@ pub fn session(member: &directory::Member, name: &mut NameWorktree<'_>) -> api::
         }),
         watchable: entry.surface == directory::Surface::Chat && !member.exited,
         terminal_watchable: terminal_provider(member).is_some(),
+    }
+}
+
+/// Whether what went wrong is behind it: the person settled it, or a lifted
+/// limit left it there. A lost connection is no failure of the agent's. The
+/// daemon keeps no record of an automation's failures, so they stay said.
+fn failure_over(member: &directory::Member) -> bool {
+    let automation = member
+        .session
+        .delegation
+        .as_ref()
+        .is_some_and(|agent| matches!(agent.owner, directory::Owner::Automation(_)));
+    match member.standing {
+        Some(Standing::NotConnected) => true,
+        Some(Standing::Idle | Standing::Background) => !automation,
+        _ => false,
     }
 }
 
@@ -194,6 +216,63 @@ pub fn activity(state: ActivityState) -> api::Activity {
     }
 }
 
+/// What a session is doing where [`activity`] alone would mislead. What waits
+/// for the person comes first, and an exit is said by itself.
+fn standing(member: &directory::Member) -> Option<api::Standing> {
+    let state = member.session.state;
+    if state.waits_on_user() {
+        return None;
+    }
+    match member.shown()? {
+        directory::Shown::Exited => None,
+        directory::Shown::Limited => Some(api::Standing::Limited),
+        directory::Shown::Failed(failure) => Some(match failure {
+            Failure::Failed => api::Standing::Failed,
+            Failure::Crashed => api::Standing::Crashed,
+            Failure::CutOff => api::Standing::CutOff,
+        }),
+        directory::Shown::Starting => Some(api::Standing::Starting),
+        directory::Shown::Stopping => Some(api::Standing::Stopping),
+        directory::Shown::Reported(ActivityState::Unknown) => {
+            (member.standing == Some(Standing::NotConnected)).then_some(api::Standing::NotConnected)
+        }
+        directory::Shown::Reported(state) => in_background(state),
+    }
+}
+
+fn in_background(state: ActivityState) -> Option<api::Standing> {
+    match state {
+        ActivityState::Background => Some(api::Standing::Background),
+        ActivityState::LeftRunning => Some(api::Standing::LeftRunning),
+        ActivityState::Scheduled => Some(api::Standing::Scheduled),
+        ActivityState::Unknown
+        | ActivityState::Idle
+        | ActivityState::Working
+        | ActivityState::Waiting
+        | ActivityState::Approval
+        | ActivityState::Question
+        | ActivityState::Plan => None,
+    }
+}
+
+/// What a watched conversation itself shows of [`standing`].
+fn conversation_standing(snapshot: &chat::Snapshot, state: ActivityState) -> Option<api::Standing> {
+    let coming_up = !snapshot.ready
+        && !snapshot.busy
+        && !snapshot.exited
+        && snapshot.error.is_none()
+        && snapshot.read_only_reason.is_none();
+    if state.waits_on_user() {
+        None
+    } else if snapshot.stopping() {
+        Some(api::Standing::Stopping)
+    } else if coming_up {
+        Some(api::Standing::Starting)
+    } else {
+        in_background(state)
+    }
+}
+
 /// What goes on for an agent that does nothing itself, as the desktop says it:
 /// what it left running, or when it runs again.
 fn background(state: ActivityState, left: Option<&Background>) -> Option<String> {
@@ -228,18 +307,32 @@ fn run_state(state: State) -> api::RunState {
     }
 }
 
+/// Whether the daemon let the conversation's idle provider go, which the
+/// next message resumes.
+pub fn parked(snapshot: &chat::Snapshot) -> bool {
+    snapshot.exited && snapshot.provider_parked && snapshot.read_only_reason.is_none()
+}
+
 pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
-    let (state, left) = (snapshot.activity(), snapshot.background());
+    let parked = parked(snapshot);
+    // It paused because nothing was going on.
+    let state = if parked {
+        ActivityState::Idle
+    } else {
+        snapshot.activity()
+    };
+    let left = snapshot.background();
     api::ConversationState {
         // The list the phone holds says what the session is called. What its
         // provider alone calls it could only be a second name.
         title: None,
         activity: activity(state),
         background: background(state, left.as_ref()),
+        standing: conversation_standing(snapshot, state),
         busy: snapshot.busy,
-        ready: snapshot.ready,
+        ready: snapshot.ready || parked,
         can_attach_image: snapshot.capabilities.attachments,
-        exited: snapshot.exited,
+        exited: snapshot.exited && !parked,
         error: snapshot.error.clone(),
         read_only: snapshot.read_only_reason.clone(),
         has_earlier: snapshot.has_earlier,
@@ -252,21 +345,16 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
             .map(|message| api::QueuedMessage {
                 id: message.id.clone(),
                 text: message.text.clone(),
+                files: message
+                    .attachments
+                    .iter()
+                    .filter(|attachment| attachment.reference.is_none())
+                    .map(chat::Attachment::label)
+                    .collect(),
                 with_agent: message.delivery == chat::QueueDelivery::WithAgent,
             })
             .collect(),
-        plan: snapshot
-            .plan
-            .iter()
-            .map(|step| api::PlanStep {
-                text: step.text.clone(),
-                status: match step.status {
-                    chat::PlanState::Pending => api::PlanStatus::Pending,
-                    chat::PlanState::Active => api::PlanStatus::Active,
-                    chat::PlanState::Done => api::PlanStatus::Done,
-                },
-            })
-            .collect(),
+        plan: plan(snapshot),
         subagents: snapshot
             .subagents
             .iter()
@@ -293,15 +381,38 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
     }
 }
 
+/// The plan while the desktop pins it, and nothing once that puts it away.
+fn plan(snapshot: &chat::Snapshot) -> Vec<api::PlanStep> {
+    // One whose turn isn't known counts as the running turn's.
+    if snapshot.pinned_plan(snapshot.turn_generation).is_none() {
+        return Vec::new();
+    }
+    snapshot
+        .plan
+        .iter()
+        .map(|step| api::PlanStep {
+            text: step.text.clone(),
+            status: match step.status {
+                chat::PlanState::Pending => api::PlanStatus::Pending,
+                chat::PlanState::Active => api::PlanStatus::Active,
+                chat::PlanState::Done => api::PlanStatus::Done,
+            },
+        })
+        .collect()
+}
+
 /// A conversation's failure as the phone says it. A phone can't sign in to an
 /// account, so a rejected Claude login names where to, in place of the
 /// provider's terminal commands.
 fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
+    if provider == Provider::Codex {
+        return Cow::Borrowed(codex_words(message));
+    }
     let login = (provider == Provider::Claude)
         .then(|| ClaudeLogin::parse(message))
         .flatten();
     let Some(login) = login else {
-        return Cow::Borrowed(message);
+        return Cow::Borrowed(chat::failure::reported_text(message));
     };
     let action = match login {
         ClaudeLogin::Expired | ClaudeLogin::SignedOut | ClaudeLogin::Refused => {
@@ -313,12 +424,48 @@ fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
     Cow::Owned(format!("{}. {action}", login.summary()))
 }
 
+/// A Codex failure in its own words, without the code its adapter may put
+/// above them.
+fn codex_words(message: &str) -> &str {
+    chat::failure::codex_error_parts(message).map_or(message, |(_, words)| words)
+}
+
 /// The login `item` is Claude's own report of having refused.
 fn refused_login(provider: Provider, item: &chat::Item) -> Option<ClaudeLogin> {
     (provider == Provider::Claude)
         .then(|| chat::failure::provider_error_text(provider, item))
         .flatten()
         .and_then(ClaudeLogin::parse)
+}
+
+/// The login the standing `error` refuses, when `item` reports that same
+/// failure. The error carries a code the item's words lack, so it can know
+/// which login that was where they don't.
+fn login_of_error(
+    provider: Provider,
+    item: &chat::Item,
+    error: Option<&str>,
+) -> Option<ClaudeLogin> {
+    if provider != Provider::Claude {
+        return None;
+    }
+    let error = error?;
+    let words = chat::failure::provider_error_text(provider, item)?;
+    (words.trim() == chat::failure::reported_text(error).trim())
+        .then(|| ClaudeLogin::parse(error))
+        .flatten()
+}
+
+/// Has the notice `item` say that `login` was refused; whether it said
+/// otherwise.
+fn say_refused(item: &mut api::Item, login: ClaudeLogin) -> bool {
+    let api::ItemBody::Delivery { body, .. } = &mut item.body else {
+        return false;
+    };
+    let said = format!("{}.", login.summary());
+    let changed = *body != said;
+    *body = said;
+    changed
 }
 
 /// How a settled conversation's last turn ended, `outcome` as kept since
@@ -716,7 +863,20 @@ pub fn item(item: &chat::Item, place: &Place) -> api::Item {
         started_at: item.started_at,
         at: item.at,
         step: step(&item.content, place),
+        pictures: Vec::new(),
     }
+}
+
+/// Tells the phone of the pictures an item shows, and whether the one an image
+/// item is can be read. An image of which nothing is told stays as it was: one
+/// the computer stored can be read by a phone that is shown no files.
+fn show_pictures(item: &mut api::Item, pictures: Vec<api::Picture>) {
+    if let api::ItemBody::Image { available, .. } = &mut item.body
+        && !pictures.is_empty()
+    {
+        *available = pictures.iter().any(|picture| picture.unavailable.is_none());
+    }
+    item.pictures = pictures;
 }
 
 /// What a step's row on the desktop says it did, and what it counts as in
@@ -918,6 +1078,8 @@ pub struct Mirror {
     provider: Provider,
     /// Where its steps name their paths from.
     place: Place,
+    /// The files its pictures are.
+    pictures: Known,
     /// When the last turn ended and how, as kept since it did: the
     /// provider's later account of that turn may move an ordinary finish,
     /// and nothing else does.
@@ -935,10 +1097,12 @@ pub struct Mirror {
 }
 
 impl Mirror {
-    pub fn new(provider: Provider, place: Place) -> Self {
+    /// `files` is whether the phone may see the files its pictures are.
+    pub fn new(provider: Provider, place: Place, files: bool) -> Self {
         Self {
             provider,
             place,
+            pictures: Known::new(files),
             ended: None,
             state: None,
             catalog: None,
@@ -957,9 +1121,11 @@ impl Mirror {
         reset: bool,
     ) -> Option<api::ConversationUpdate> {
         let mut state = conversation_state(snapshot);
-        if let Some(message) = snapshot.error.as_deref() {
+        let error = snapshot.error.as_deref();
+        if let Some(message) = error {
             state.error = Some(failure_text(self.provider, message).into_owned());
         }
+        let held_end = self.ended;
         self.ended = snapshot.finished_at.map(|at| match self.ended {
             Some((held, outcome)) if held == at => (at, outcome.since(snapshot)),
             _ => (at, TurnOutcome::of(snapshot)),
@@ -967,6 +1133,9 @@ impl Mirror {
         state.finished = self
             .ended
             .and_then(|(_, outcome)| finished(snapshot, outcome));
+        // Pictures are files, which change without their item: each is looked
+        // at again as the phone starts following and as a turn ends.
+        let look_again = reset || self.ended != held_end;
         let catalog_changed = reset
             || !self
                 .catalog
@@ -981,17 +1150,43 @@ impl Mirror {
             if let Some((held_source, held)) = &held
                 && Arc::ptr_eq(held_source, source)
             {
-                if reset {
-                    items.push(held.clone());
+                let mut current = held.clone();
+                let mut changed = false;
+                if look_again && !held.pictures.is_empty() {
+                    let pictures = self.pictures.of(source, &self.place.directory);
+                    changed = pictures != held.pictures;
+                    show_pictures(&mut current, pictures);
                 }
-                next.insert(source.id.clone(), (source.clone(), held.clone()));
+                // The error can arrive after the item that reports it.
+                if let Some(login) = login_of_error(self.provider, source, error) {
+                    changed |= say_refused(&mut current, login);
+                }
+                if reset || changed {
+                    items.push(current.clone());
+                }
+                next.insert(source.id.clone(), (source.clone(), current));
                 continue;
             }
             let mut current = item(source, &self.place);
-            if let (Some(login), api::ItemBody::Delivery { body, .. }) =
-                (refused_login(self.provider, source), &mut current.body)
+            let known: &[api::Picture] = match &held {
+                Some((_, held)) if !look_again => &held.pictures[..],
+                _ => &[],
+            };
+            let pictures = self.pictures.with(source, &self.place.directory, known);
+            show_pictures(&mut current, pictures);
+            if let Some(login) = login_of_error(self.provider, source, error)
+                .or_else(|| refused_login(self.provider, source))
             {
-                *body = format!("{}.", login.summary());
+                say_refused(&mut current, login);
+            }
+            if self.provider == Provider::Codex
+                && chat::failure::provider_error_text(Provider::Codex, source).is_some()
+                && let api::ItemBody::Delivery { body, .. } = &mut current.body
+            {
+                let words = codex_words(body);
+                if words.len() < body.len() {
+                    *body = words.to_owned();
+                }
             }
             match held {
                 Some((_, held)) if !reset => {
@@ -1088,6 +1283,7 @@ fn appended(held: &api::Item, current: &api::Item) -> Option<api::TextAppend> {
     let suffix = text.strip_prefix(held_text.as_str())?;
     (held.role == current.role
         && held.started_at == current.started_at
+        && held.pictures == current.pictures
         && held_thinking == thinking
         && held_commentary == commentary)
         .then(|| api::TextAppend {

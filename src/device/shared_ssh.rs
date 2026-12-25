@@ -162,6 +162,15 @@ impl Route {
     }
 }
 
+/// How a connection beside the window's sessions reaches `host`: through the
+/// shared master where one listens, or on its own. It never starts one.
+#[cfg(feature = "ui")]
+pub(super) fn joining(host: &str) -> Route {
+    Destination::of(host)
+        .and_then(|destination| destination.listening())
+        .map_or(Route::Alone, Route::Join)
+}
+
 /// One generation of a destination's shared master.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Master {
@@ -241,6 +250,14 @@ impl Destination {
             .filter(|_| !(self.configured)(&self.host))
     }
 
+    /// The current generation's master, where it listens and sessions may
+    /// share it. The user's configuration is asked about only one that does.
+    fn listening(&self) -> Option<Master> {
+        self.generation_master()
+            .filter(|master| master_listening(&master.control))
+            .filter(|_| !(self.configured)(&self.host))
+    }
+
     /// The current generation's master, if SSH can bind its socket here,
     /// whether or not the user's configuration lets sessions share it.
     fn generation_master(&self) -> Option<Master> {
@@ -297,13 +314,7 @@ impl Destination {
                 dial,
             })
         };
-        // The user's configuration is asked about only a master that listens.
-        let listening = || {
-            self.generation_master()
-                .filter(|master| master_listening(&master.control))
-                .filter(|_| !(self.configured)(&self.host))
-        };
-        if let Some(master) = listening() {
+        if let Some(master) = self.listening() {
             return plan(Route::Join(master), None);
         }
         let waited = waiting_since
@@ -346,7 +357,7 @@ impl Destination {
         if let Some(down) = held_back() {
             return down;
         }
-        if let Some(master) = listening() {
+        if let Some(master) = self.listening() {
             return plan(Route::Join(master), None);
         }
         match master {

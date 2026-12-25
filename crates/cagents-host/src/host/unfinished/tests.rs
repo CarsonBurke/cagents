@@ -51,7 +51,7 @@ impl Daemon {
     }
 
     fn starts(&mut self, turn: u64) -> bool {
-        self.0.turn_started(self.1.id, turn)
+        self.0.turn_started(self.1.id, turn, NOW)
     }
 
     fn ends(&mut self, asked: bool) -> bool {
@@ -82,7 +82,7 @@ impl Daemon {
     }
 
     fn shown(&self) -> Option<(&'static str, Option<String>)> {
-        let fact = self.0.entries.get(&self.1.id)?.fact()?;
+        let fact = self.0.entries.get(&self.1.id)?.fact(self.0.booted_at)?;
         assert!(fact.unfinished);
         let words = match fact.kind.as_str() {
             CUT_OFF => "cut off",
@@ -103,6 +103,69 @@ fn a_daemon_lost_at_work_cuts_the_chat_off() {
     assert_eq!(chat.shown(), Some(("cut off", None)));
     // And so it stays until something settles it.
     assert_eq!(chat.restarts(&[]).shown(), Some(("cut off", None)));
+}
+
+/// Its provider had gone on to the end of the turn without the daemon, which
+/// brings back no command it had left running.
+#[test]
+fn a_chat_whose_turn_was_completed_after_all_was_not_cut_off() {
+    let mut chat = Daemon::new();
+    chat.works();
+    let mut chat = chat.restarts(&[]);
+    // It was opened again before that was found, in another session.
+    assert!(!chat.0.completed(&session(Some("another conversation"))));
+    assert!(chat.0.completed(&session(Some("conversation"))));
+    assert_eq!(chat.shown(), None);
+    assert!(!chat.0.completed(&chat.1));
+
+    chat.works();
+    chat.runs(&["Run the suite"]);
+    let mut chat = chat.restarts(&[]);
+    let lost = chat.shown();
+    assert!(lost.is_some());
+    assert!(!chat.0.completed(&chat.1));
+    assert_eq!(chat.shown(), lost);
+}
+
+/// Only a computer that started after the chat stopped ended all it had
+/// running there.
+#[test]
+fn a_chat_cut_off_says_when_the_computer_restarted_since() {
+    let mut chat = Daemon::new();
+    chat.works();
+    let mut chat = chat.restarts(&[]);
+    let restarted = |chat: &Daemon| {
+        let entry = &chat.0.entries[&chat.1.id];
+        entry.fact(chat.0.booted_at).unwrap().restarted_at_ms
+    };
+    let stopped = chat.0.entries[&chat.1.id].changed_at;
+    for (booted_at, expected) in [
+        (None, None),
+        (Some(stopped - 1), None),
+        (Some(stopped + 1), Some(stopped + 1)),
+    ] {
+        chat.0.booted_at = booted_at;
+        assert_eq!(restarted(&chat), expected);
+    }
+
+    // One that failed or was settled before the restart and worked again
+    // after it lost that later work, on a computer that was running.
+    for settled in [false, true] {
+        let mut chat = Daemon::new();
+        chat.works();
+        chat.fails();
+        chat.rests();
+        if settled {
+            assert!(chat.0.settle(&[chat.1.id]));
+        }
+        let mut chat = chat.restarts(&[]);
+        chat.0.observe(&chat.1, Some(true), None, NOW + 2);
+        chat.0.turn_started(chat.1.id, 1, NOW + 3);
+        let mut chat = chat.restarts(&[]);
+        chat.0.booted_at = Some(NOW + 1);
+        assert_eq!(chat.shown(), Some(("cut off", None)));
+        assert_eq!(restarted(&chat), None, "settled: {settled}");
+    }
 }
 
 #[test]
@@ -325,7 +388,7 @@ fn the_person_settles_what_was_left_but_not_what_is_at_work() {
 #[test]
 fn only_the_failure_the_person_saw_is_settled() {
     let seen = |chat: &Daemon| {
-        let fact = chat.0.entries[&chat.1.id].fact().unwrap();
+        let fact = chat.0.entries[&chat.1.id].fact(chat.0.booted_at).unwrap();
         [Seen {
             session: chat.1.id,
             kind: fact.kind,
@@ -580,6 +643,39 @@ fn the_record_outlives_the_daemon() {
     assert_eq!(handle.serve(&host, Request::Read), reply);
 }
 
+/// A disk full for a moment, and a chat that changes nothing afterwards.
+#[test]
+fn a_change_that_could_not_be_written_is_written_later() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("chats.sqlite3");
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other
+        .execute_batch(
+            "CREATE TRIGGER refused BEFORE INSERT ON unfinished
+             BEGIN SELECT RAISE(ABORT, 'no space'); END;",
+        )
+        .unwrap();
+    let _ = handle.observe(&session(Some("conversation")), Some(true), None);
+    // Long enough for the writer to be refused at least once.
+    std::thread::sleep(WRITE_AGAIN * 3);
+    let written = || -> i64 {
+        other
+            .query_row("SELECT count(*) FROM unfinished", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(written(), 0);
+    other
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    other.execute_batch("DROP TRIGGER refused;").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while written() == 0 {
+        assert!(std::time::Instant::now() < deadline, "never written again");
+        std::thread::sleep(WRITE_AGAIN);
+    }
+}
+
 #[test]
 fn what_nobody_went_back_to_is_forgotten_after_a_month() {
     let directory = tempfile::tempdir().unwrap();
@@ -630,19 +726,16 @@ fn the_latest_exchange_outlives_the_daemon() {
 }
 
 /// A chat told to stop is not set to work again by itself, whichever daemon
-/// looks, until it goes on.
+/// looks, until whoever stopped it writes to it.
 #[test]
-fn a_stop_outlives_the_daemon_until_the_chat_goes_on() {
+fn a_stop_outlives_the_daemon_until_whoever_did_it_writes() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("chats.sqlite3");
     let (chat, successor) = (session(None), session(None));
-    let none = BTreeSet::new();
     let halted = |handle: &Handle, id| handle.is_halted(&[id].into());
     {
         let (handle, writer) = Handle::at(&path).unwrap();
-        handle.halt(chat.id, Some(3));
-        // The start of the turn that was stopped can be told late.
-        let _ = handle.turn_started(chat.id, 3, &none);
+        handle.halt(chat.id, Who::Person);
         // The person's exit of cagents, and the chat's leaving it, are no
         // reason to go on.
         handle.exit_confirmed();
@@ -653,20 +746,52 @@ fn a_stop_outlives_the_daemon_until_the_chat_goes_on() {
     {
         let (handle, _writer) = Handle::at(&path).unwrap();
         assert!(halted(&handle, chat.id));
-        // Another provider counts its turns from one again.
-        let _ = handle.turn_started(chat.id, 1, &none);
-        assert!(!halted(&handle, chat.id));
-        handle.halt(chat.id, Some(1));
+        // Neither a turn something else starts there nor what its owner says
+        // or stops changes that.
+        let _ = handle.turn_started(chat.id, 1);
+        handle.not_halted(&[chat.id].into(), Who::Owner, handle.stops());
+        handle.halt(chat.id, Who::Owner);
     }
     {
         let (handle, _writer) = Handle::at(&path).unwrap();
         assert!(halted(&handle, chat.id));
-        // Its conversation goes on in the session that succeeded it.
-        let _ = handle.turn_started(successor.id, 1, &[chat.id].into());
+        // Its conversation is in the session that succeeded it.
+        handle.not_halted(&[chat.id, successor.id].into(), Who::Person, handle.stops());
         assert!(!halted(&handle, chat.id));
+        handle.halt(chat.id, Who::Owner);
+    }
+    {
+        let (handle, _writer) = Handle::at(&path).unwrap();
+        assert!(halted(&handle, chat.id));
+        handle.not_halted(&[chat.id].into(), Who::Owner, handle.stops());
     }
     let (handle, _writer) = Handle::at(&path).unwrap();
     assert!(!halted(&handle, chat.id));
+}
+
+/// A provider takes a moment to accept what someone writes. A Stop pressed
+/// meanwhile is for that too, and stands.
+#[test]
+fn what_was_written_before_a_stop_does_not_lift_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, _writer) = Handle::at(&directory.path().join("chats.sqlite3")).unwrap();
+    let chat = session(None).id;
+    let halted = || handle.is_halted(&[chat].into());
+    let wrote = |before| handle.not_halted(&[chat].into(), Who::Person, before);
+
+    let before = handle.stops();
+    handle.halt(chat, Who::Person);
+    wrote(before);
+    assert!(halted());
+
+    // Stopped once more while what would have lifted the first is on its way.
+    let between = handle.stops();
+    handle.halt(chat, Who::Person);
+    wrote(between);
+    assert!(halted());
+
+    wrote(handle.stops());
+    assert!(!halted());
 }
 
 /// An agent whose console is disconnected is told of once, by that, until it

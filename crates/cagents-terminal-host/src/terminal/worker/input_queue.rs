@@ -102,35 +102,6 @@ impl PendingInput {
             .iter()
             .any(|owner| owner.identity == Identity::key(key) && !owner.releasing)
     }
-    fn requires_release_protocol(
-        &self,
-        identity: Identity,
-        claim: Option<&Arc<admission::Cleanup>>,
-    ) -> bool {
-        self.owners.iter().any(|owner| owner.identity == identity && !owner.releasing && claim.is_none_or(|expected| owner.claim.as_ref().is_some_and(|actual| Arc::ptr_eq(expected, actual))) && owner.paired && (owner.escaped || self.frames.iter().any(|frame| matches!(frame.kind, Kind::Press(id) | Kind::Repeat(id) if id == owner.token))))
-    }
-    pub(super) fn key_release_protocol_unknown(
-        &self,
-        input: &KeyInput,
-        encoded: &[u8],
-        claim: Option<&Arc<admission::Cleanup>>,
-    ) -> bool {
-        input.action == KeyAction::Release
-            && encoded.is_empty()
-            && self.requires_release_protocol(Identity::key(input), claim)
-    }
-    pub(super) fn mouse_release_protocol_unknown(
-        &self,
-        input: &MouseInput,
-        encoded: &[u8],
-        claim: Option<&Arc<admission::Cleanup>>,
-    ) -> bool {
-        input.action == MouseAction::Release
-            && encoded.is_empty()
-            && input.button.is_some_and(|button| {
-                self.requires_release_protocol(Identity::Mouse(button), claim)
-            })
-    }
     pub(super) fn can_flush_kernel(&self) -> bool {
         !self.kernel_protected && !self.owners.iter().any(|owner| owner.escaped)
     }
@@ -330,10 +301,9 @@ impl PendingInput {
             if self.owners[index].releasing {
                 return true;
             }
+            // The child's current protocol has no release, so none is owed: it
+            // may have asked for them when the press was sent, and stopped since.
             if bytes.is_empty() {
-                if self.requires_release_protocol(identity, claim.as_ref()) {
-                    return false;
-                }
                 let token = self.owners[index].token;
                 self.owners[index].releasing = true;
                 if !self.frames.iter().any(
@@ -705,13 +675,20 @@ mod tests {
     }
 
     #[test]
-    fn empty_current_mode_up_cannot_certify_an_escaped_paired_down() {
+    fn a_release_the_current_protocol_cannot_write_ends_the_hold() {
         let mut queue = PendingInput::default();
         assert!(queue.admit_key(&key(KeyAction::Press), b"DOWN", true, None, None));
+        // Still queued: the press goes out, and nothing is owed after it.
+        let mut unsent = queue.clone();
+        assert!(unsent.admit_key(&key(KeyAction::Release), b"", false, None, None));
+        assert_eq!(drain(&mut unsent), b"DOWN");
+        assert!(!unsent.has_held_input());
+
         assert_eq!(drain(&mut queue), b"DOWN");
-        assert!(queue.key_release_protocol_unknown(&key(KeyAction::Release), b"", None));
-        assert!(!queue.admit_key(&key(KeyAction::Release), b"", false, None, None));
-        assert!(queue.has_held_input());
+        assert!(queue.owes_release());
+        assert!(queue.admit_key(&key(KeyAction::Release), b"", false, None, None));
+        assert!(!queue.has_held_input());
+        // The child may not have read the press yet.
         assert!(!queue.can_flush_kernel());
     }
     #[test]

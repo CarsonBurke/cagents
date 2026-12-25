@@ -15,6 +15,7 @@ import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.ControllerConfig
 import dev.cagents.mobile.client.RemoteController
 import dev.cagents.mobile.protocol.Call
+import dev.cagents.mobile.protocol.IntroducedComputer
 import dev.cagents.mobile.protocol.Welcome
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
@@ -26,6 +27,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapNotNull
@@ -35,14 +37,18 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** The app's connection to one computer, and its notifications' registration there. */
 class ComputerLink(
-    app: Application,
+    private val app: Application,
     appScope: CoroutineScope,
     first: ConnectionSettings,
-    hostKeys: HostKeyStore,
+    private val hostKeys: HostKeyStore,
     val pushStore: PushStore,
     private val notifications: AgentNotifications,
     /** Calls it by a name it gave itself. */
     private val onNamed: (String) -> Unit,
+    /** Keeps which of its addresses worked. */
+    private val onReached: (host: String) -> Unit,
+    /** Adds the person's other computers it tells of. */
+    private val onIntroduced: (List<IntroducedComputer>) -> Unit,
 ) : Followed {
     private val scope = CoroutineScope(SupervisorJob(appScope.coroutineContext.job) + Dispatchers.Default)
     private val _settings = MutableStateFlow(first)
@@ -53,12 +59,9 @@ class ComputerLink(
 
     val controller = RemoteController(
         scope = scope,
-        transport = SshBridgeTransport(
-            phoneKey = { PhoneKey.get(app) },
-            settings = { settings.value },
-            hostKeys = hostKeys,
-        ),
+        transport = transport { settings.value },
         config = ControllerConfig(clientVersion = BuildConfig.VERSION_NAME),
+        ages = SinceBoot,
     )
 
     /** Notifications' registration with the push distributor and the computer. */
@@ -83,6 +86,14 @@ class ComputerLink(
     /** What to call it. */
     val name: String get() = settings.value.label
 
+    /** Reaches the computer as [settings] say, for the app's connection or one of its own. */
+    fun transport(settings: () -> ConnectionSettings) = SshBridgeTransport(
+        phoneKey = { PhoneKey.get(app) },
+        settings = settings,
+        hostKeys = hostKeys,
+        onReached = onReached,
+    )
+
     override fun changed(now: ConnectionSettings) {
         val before = _settings.value
         _settings.value = now
@@ -98,6 +109,12 @@ class ComputerLink(
             controller.state.mapNotNull { it.welcome?.host?.ifBlank { null } }.distinctUntilChanged().collect {
                 if (settings.value.name.isBlank()) onNamed(it)
             }
+        }
+        // Pairing one that was itself introduced lets it introduce, by what it said already.
+        scope.launch {
+            combine(controller.state.map { it.computers }, settings.map { it.byCode }) { told, byCode ->
+                if (byCode) told else emptyList()
+            }.distinctUntilChanged().collect { if (it.isNotEmpty()) onIntroduced(it) }
         }
         // While the app shows the computer live, what no longer needs the person comes down.
         scope.launch {

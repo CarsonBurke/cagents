@@ -33,6 +33,42 @@ fn report(registry: &mut Registry, run: RunId, state: State, result: ResultSumma
         .unwrap();
 }
 
+/// A run a usage limit stopped was sent before the follow-up that interrupts,
+/// so it goes on in its place; only what waits unsent behind it moves.
+#[test]
+fn an_interrupting_follow_up_leaves_a_held_run_its_place() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, _source) = agent_in_a_turn(&mut registry, &spawn);
+    let agent = head.agent.id;
+    let second = registry
+        .submit_agent(&Origin::User, &follow_up(agent, "second"), 3)
+        .unwrap();
+    report(
+        &mut registry,
+        head.run.id,
+        State::Succeeded,
+        Default::default(),
+        4,
+    );
+    assert!(claim(&mut registry, second.run.id, 5));
+    start(&mut registry, second.run.id, 5);
+    report(&mut registry, second.run.id, State::Failed, limited(), 6);
+    assert!(registry.agent_run_is_held(second.run.id).unwrap());
+    let waiting = registry
+        .submit_agent(&Origin::User, &follow_up(agent, "waiting"), 7)
+        .unwrap();
+    let next = registry
+        .submit_agent_next(&Origin::User, &follow_up(agent, "next"), 8)
+        .unwrap();
+    let order: Vec<_> = registry
+        .unfinished_agent_runs(agent)
+        .unwrap()
+        .iter()
+        .map(|run| run.id)
+        .collect();
+    assert_eq!(order, [second.run.id, next.run.id, waiting.run.id]);
+}
+
 fn claim(registry: &mut Registry, run: RunId, now_ms: u64) -> bool {
     let run = registry.agent_run(run).unwrap();
     let accepted = Accepted {
@@ -367,6 +403,28 @@ fn a_run_given_up_fails_with_the_limit_that_stopped_it() {
     assert!(!registry.give_up_held_run(head.run.id, 7).unwrap());
 }
 
+/// One whose channel the person deleted meanwhile says that, not that its
+/// account ran out.
+#[test]
+fn a_waiting_run_whose_channel_is_deleted_says_so() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, _) = stopped_at_limit(&mut registry, &spawn, 5);
+    let channel = head.agent.channel().unwrap();
+    registry
+        .apply(&crate::workspace_model::ModelEdit::DeleteChannel { id: channel })
+        .unwrap();
+    assert!(registry.give_up_held_run(head.run.id, 6).unwrap());
+    let ended = registry.agent_run(head.run.id).unwrap();
+    assert_eq!(ended.state, State::Failed);
+    assert_eq!(
+        ended.result,
+        ResultSummary {
+            diagnostic: Some("Its channel was deleted while it waited to go on".into()),
+            ..limited()
+        }
+    );
+}
+
 /// The owner's interrupt ends the wait, before anything was sent and after.
 #[test]
 fn an_interrupt_ends_a_run_a_limit_stopped() {
@@ -537,6 +595,52 @@ fn stops_close_together_are_carried_on_only_so_often() {
     }
 }
 
+/// An agent whose requests vanish tries for many minutes before it gives up,
+/// and is still stopped by one trouble. One over its account is another.
+#[test]
+fn lost_connections_are_one_trouble_however_long_each_try_took() {
+    const MINUTE: u64 = 60 * 1000;
+    let last = |cause, stops| Stopped {
+        stopped_ms: 0,
+        stops,
+        cause: Some(cause),
+        result: ResultSummary::default(),
+        trouble: None,
+        went_on_ms: None,
+        prompt: None,
+        cut: false,
+        counted: true,
+        updated: false,
+    };
+    let lost = last(Cause::Connection, 6);
+    assert!(Cause::Connection.recurs(&lost, (30 + 59) * MINUTE));
+    assert!(!Cause::Connection.recurs(&lost, (30 + 60) * MINUTE));
+    assert!(Cause::Capacity.recurs(&lost, 39 * MINUTE));
+    assert!(!Cause::Usage.recurs(&lost, MINUTE));
+    assert!(!Cause::Connection.recurs(&last(Cause::SignIn, 1), MINUTE));
+}
+
+/// What a provider printed before it crashed may be about something else it
+/// connects to.
+#[test]
+fn a_crash_is_no_lost_connection() {
+    let of = |diagnostic: &str| {
+        let result = ResultSummary {
+            diagnostic: Some(diagnostic.into()),
+            ..Default::default()
+        };
+        Cause::of(Provider::Claude, &result)
+    };
+    let refused = "connect: connection refused";
+    assert_eq!(of(refused), Some(Cause::Connection));
+    assert_eq!(
+        of(&format!(
+            "The provider exited with status 3{LAST_ERROR_OUTPUT}{refused}"
+        )),
+        None
+    );
+}
+
 /// What was sent to carry a run on may have reached its provider, so the next
 /// daemon asks the agent to look at what it did instead of sending it again.
 #[test]
@@ -608,17 +712,92 @@ fn a_run_cut_off_with_its_daemon_goes_on_as_the_same_run() {
     }
 }
 
+/// At a logout or a shutdown a provider can end a moment before the daemon has
+/// cut its run off, and says that the turn failed. The run goes on all the
+/// same, unless someone had asked it to stop.
+#[test]
+fn a_run_whose_provider_ends_before_its_daemon_goes_on() {
+    for (state, asked) in [
+        (State::Failed, false),
+        (State::Interrupted, false),
+        (State::Cancelled, false),
+        (State::Cancelled, true),
+    ] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, queued) = at_work(&mut registry, &spawn);
+        if asked {
+            let chat = chat(&registry, run);
+            registry.ask_agent_to_stop(chat, true).unwrap();
+        }
+        TOLD_TO_END.set(true);
+        report(&mut registry, run, state, ResultSummary::default(), 5);
+        TOLD_TO_END.set(false);
+        if asked {
+            assert_eq!(registry.agent_run(run).unwrap().state, state);
+        } else {
+            assert_cut(&registry, run, queued);
+        }
+    }
+    // Its own failure, with nothing ending the daemon, stays one.
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    report(&mut registry, run, State::Failed, Default::default(), 5);
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Failed);
+}
+
 /// Cuts `run` off, and adds `turn`, which its transcript has of the turn it
 /// was in, as the next daemon does before it asks the run to go on.
 fn cut_and_read(registry: &mut Registry, run: RunId, now_ms: u64, turn: Option<ResultSummary>) {
     registry.interrupt_unproven_agent_runs(now_ms).unwrap();
     let key = registry.uncounted_cut_turn(run).unwrap().unwrap();
     if let Some(turn) = turn {
+        let agent = registry.agent_run(run).unwrap().agent;
+        assert_eq!(registry.uncounted_cut_run(agent).unwrap(), Some(run));
         assert!(registry.count_cut_turn(run, &key, turn.clone()).unwrap());
         assert_eq!(registry.uncounted_cut_turn(run).unwrap(), None);
+        assert_eq!(registry.uncounted_cut_run(agent).unwrap(), None);
         // Once, however often the run is tried.
         assert!(!registry.count_cut_turn(run, &key, turn).unwrap());
     }
+}
+
+/// The turn went on without its daemon, or ended as that went: its answer is
+/// the run's, and nothing is asked again.
+#[test]
+fn a_run_whose_cut_turn_was_completed_ends_with_its_answer() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, queued) = at_work(&mut registry, &spawn);
+    registry.interrupt_unproven_agent_runs(5).unwrap();
+    let key = registry.uncounted_cut_turn(run).unwrap().unwrap();
+    let answer = said("Done.", 0, 0);
+    let other = registry.finish_cut_turn(run, "another turn", answer.clone(), 6);
+    assert!(!other.unwrap());
+    assert!(
+        registry
+            .finish_cut_turn(run, &key, answer.clone(), 6)
+            .unwrap()
+    );
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, State::Succeeded);
+    assert_eq!(ended.result.text, "Done.");
+    assert_eq!(ended.result.diagnostic, None);
+    assert!(stopped(&registry.db, run).unwrap().is_none());
+    assert!(!registry.finish_cut_turn(run, &key, answer, 7).unwrap());
+    assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
+}
+
+/// Once it was asked to go on, only what it then reports ends the run.
+#[test]
+fn a_run_that_went_on_does_not_end_with_the_turn_before() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    registry.interrupt_unproven_agent_runs(5).unwrap();
+    let key = registry.uncounted_cut_turn(run).unwrap().unwrap();
+    assert!(claim(&mut registry, run, 6));
+    start(&mut registry, run, 7);
+    let answer = said("Done.", 0, 0);
+    assert!(!registry.finish_cut_turn(run, &key, answer, 8).unwrap());
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Running);
 }
 
 /// The owner reads one result, with the work from before each cut and limit.
@@ -652,26 +831,127 @@ fn a_run_cut_off_reports_all_of_its_work() {
     let chat = chat(&registry, run);
     assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
     assert!(claim(&mut registry, run, 11));
-    registry.interrupt_unproven_agent_runs(12).unwrap();
+    // A day later, so that the cuts before no longer count.
+    let day = CUT_AGAIN_WITHIN_MS;
+    registry.interrupt_unproven_agent_runs(day + 12).unwrap();
     assert!(registry.agent_run_was_cut_off(run).unwrap());
     assert_eq!(registry.uncounted_cut_turn(run).unwrap(), None);
 
-    assert!(claim(&mut registry, run, 13));
-    start(&mut registry, run, 14);
-    cut_and_read(&mut registry, run, 15, Some(said("Tested it.", 300, 30)));
-    assert!(claim(&mut registry, run, 16));
-    start(&mut registry, run, 17);
+    assert!(claim(&mut registry, run, day + 13));
+    start(&mut registry, run, day + 14);
+    cut_and_read(
+        &mut registry,
+        run,
+        day + 15,
+        Some(said("Tested it.", 300, 30)),
+    );
+    assert!(claim(&mut registry, run, day + 16));
+    start(&mut registry, run, day + 17);
     let last = said("Wrote the rest.", 400, 40);
-    report(&mut registry, run, State::Succeeded, last, 18);
+    report(&mut registry, run, State::Succeeded, last, day + 18);
 
     let result = registry.agent_run(run).unwrap().result;
     assert_eq!(
         result.text,
         "Read the code.\n\nWrote half.\n\nTested it.\n\nWrote the rest."
     );
-    assert_eq!(result.diagnostic, None);
+    assert_went_on_by_itself(&result);
     let usage = &result.usage;
     assert_eq!((usage.input_tokens, usage.output_tokens), (1000, 100));
+}
+
+/// `result`, of a run cut off for the second time, tells its owner that nobody
+/// asked for the rest of it.
+fn assert_went_on_by_itself(result: &ResultSummary) {
+    let said = result.diagnostic.as_deref().unwrap_or_default();
+    assert!(
+        said.starts_with("It was cut off, and cagents had it go on by itself at ")
+            && said.ends_with(" (attempt 2 of 3)."),
+        "{said}"
+    );
+}
+
+/// An update stops `run`, whose provider reports what it did as `result`, or
+/// is lost with the daemon before it can.
+fn update(registry: &mut Registry, run: RunId, now_ms: u64, result: Option<ResultSummary>) {
+    let agent = registry.agent_run(run).unwrap().agent;
+    let marked = registry.mark_update_suspension(agent, now_ms).unwrap();
+    assert_eq!(marked, Some(run));
+    match result {
+        Some(result) => report(registry, run, State::Cancelled, result, now_ms),
+        None => registry.interrupt_unproven_agent_runs(now_ms).unwrap(),
+    }
+    // It goes on as after any update, not as one a limit stopped or cut off.
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Accepted);
+    assert!(registry.agent_run_resumes_after_update(run).unwrap());
+    assert!(!registry.agent_run_is_held(run).unwrap());
+    assert!(!registry.agent_run_was_cut_off(run).unwrap());
+    assert_eq!(registry.held_run_prompt(run).unwrap(), None);
+    assert_eq!(registry.held_run_goes_on_in(run).unwrap(), None);
+    assert_eq!(registry.uncounted_cut_turn(run).unwrap(), None);
+}
+
+/// What a run did before an update is reported with what it did after, also
+/// where a limit or a cut had stopped it before, or does after.
+#[test]
+fn a_run_an_update_stopped_reports_all_of_its_work() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    cut_and_read(&mut registry, run, 5, Some(said("One.", 100, 10)));
+    assert!(claim(&mut registry, run, 6));
+    start(&mut registry, run, 7);
+    update(&mut registry, run, 8, Some(said("Two.", 200, 20)));
+
+    // The next daemon is lost as it sends the run on, which adds nothing.
+    assert!(claim(&mut registry, run, 9));
+    registry.interrupt_unproven_agent_runs(10).unwrap();
+    assert!(!registry.agent_run_was_cut_off(run).unwrap());
+    assert!(claim(&mut registry, run, 11));
+    start(&mut registry, run, 12);
+    update(&mut registry, run, 13, None);
+
+    assert!(claim(&mut registry, run, 14));
+    start(&mut registry, run, 15);
+    let limited = ResultSummary {
+        diagnostic: Some(LIMIT.into()),
+        ..said("Three.", 300, 30)
+    };
+    report(&mut registry, run, State::Failed, limited, 16);
+    assert!(registry.agent_run_is_held(run).unwrap());
+    go_on(&mut registry, run, 17);
+    update(&mut registry, run, 18, Some(said("Four.", 400, 40)));
+
+    assert!(claim(&mut registry, run, 19));
+    start(&mut registry, run, 20);
+    cut_and_read(&mut registry, run, 21, Some(said("Five.", 500, 50)));
+    assert!(claim(&mut registry, run, 22));
+    start(&mut registry, run, 23);
+    let last = said("Six.", 600, 60);
+    report(&mut registry, run, State::Succeeded, last, 24);
+
+    let result = registry.agent_run(run).unwrap().result;
+    assert_eq!(
+        result.text,
+        "One.\n\nTwo.\n\nThree.\n\nFour.\n\nFive.\n\nSix."
+    );
+    assert_went_on_by_itself(&result);
+    let usage = &result.usage;
+    assert_eq!((usage.input_tokens, usage.output_tokens), (2100, 210));
+    assert!(left(&registry.db, run).unwrap().is_none());
+}
+
+/// It ends as the update stopped it, with what it did, where it can't go on.
+#[test]
+fn a_run_that_cannot_go_on_after_an_update_reports_its_work() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    update(&mut registry, run, 5, Some(said("Half of it.", 1, 1)));
+    let agent = registry.agent_run(run).unwrap().agent;
+    registry.forgo_update_continuations(agent, 6).unwrap();
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, State::Cancelled);
+    assert_eq!(ended.result.text, "Half of it.");
+    assert!(ended.result.diagnostic.is_some());
 }
 
 /// One whose prompt its provider never saved reports what is known, as does
@@ -731,6 +1011,182 @@ fn cuts_close_together_are_carried_on_only_so_often() {
         }
         assert_eq!(goes_on, carried);
     }
+}
+
+/// Work under which the computer went down twice may be what does it, so the
+/// run is left to someone then, whatever else stopped it in between. Being cut
+/// off without that is no reason.
+#[test]
+fn a_run_the_computer_went_down_under_twice_is_left_to_someone() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Between {
+        Nothing,
+        Killed,
+        Limit,
+        Update,
+    }
+    fn went_on(registry: &Registry, run: RunId, at: u64) -> CutOff {
+        let cut = registry.agent_run_cut(run).unwrap().unwrap();
+        assert_eq!(cut.went_on_ms, Some(at));
+        cut
+    }
+    let between = [
+        Between::Nothing,
+        Between::Killed,
+        Between::Limit,
+        Between::Update,
+    ];
+    for (between, down_again) in between
+        .into_iter()
+        .flat_map(|between| [(between, true), (between, false)])
+    {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        WENT_DOWN.set(true);
+        registry.interrupt_unproven_agent_runs(5).unwrap();
+        WENT_DOWN.set(false);
+        let cut = registry.agent_run_cut(run).unwrap().unwrap();
+        assert!(cut.went_down && cut.is_pending());
+        assert!(claim(&mut registry, run, 6));
+        start(&mut registry, run, 7);
+        went_on(&registry, run, 7);
+        match between {
+            Between::Nothing => {}
+            Between::Killed => {
+                registry.interrupt_unproven_agent_runs(8).unwrap();
+                assert!(claim(&mut registry, run, 9));
+                start(&mut registry, run, 10);
+                assert!(!went_on(&registry, run, 10).went_down);
+            }
+            Between::Limit => {
+                report(&mut registry, run, State::Failed, limited(), 8);
+                go_on(&mut registry, run, 9);
+            }
+            Between::Update => {
+                update(&mut registry, run, 8, None);
+                assert!(claim(&mut registry, run, 9));
+                start(&mut registry, run, 10);
+            }
+        }
+
+        WENT_DOWN.set(down_again);
+        registry.interrupt_unproven_agent_runs(20).unwrap();
+        WENT_DOWN.set(false);
+        let after = registry.agent_run(run).unwrap();
+        if down_again {
+            assert_eq!(after.state, State::Interrupted, "{between:?}");
+            let why = after.result.diagnostic.unwrap();
+            assert!(why.contains("the computer went down twice"), "{why}");
+        } else {
+            assert_eq!(after.state, State::Accepted, "{between:?}");
+            let times = 2 + u32::from(between == Between::Killed);
+            let cut = registry.agent_run_cut(run).unwrap().unwrap();
+            assert_eq!((cut.times, cut.is_pending()), (times, true));
+        }
+    }
+}
+
+/// A computer that restarted while a run waited for its limit to end didn't go
+/// down under it.
+#[test]
+fn only_a_start_since_the_run_last_went_on_is_the_computer_going_down() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    let now = crate::chat::now_ms().unwrap();
+    let down = |registry: &Registry| {
+        went_down(&registry.db, &registry.agent_run(run).unwrap(), now).unwrap()
+    };
+    assert!(
+        down(&registry),
+        "it began long before this computer started"
+    );
+    report(&mut registry, run, State::Failed, limited(), 5);
+    go_on(&mut registry, run, now);
+    assert!(!down(&registry));
+}
+
+/// Lost again before it went on, which its work can't have done.
+#[test]
+fn a_run_that_has_yet_to_go_on_did_not_take_the_computer_down() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    WENT_DOWN.set(true);
+    registry.interrupt_unproven_agent_runs(5).unwrap();
+    assert!(claim(&mut registry, run, 6));
+    registry.interrupt_unproven_agent_runs(7).unwrap();
+    WENT_DOWN.set(false);
+    assert_eq!(
+        registry.agent_run_cut(run).unwrap(),
+        Some(CutOff {
+            times: 2,
+            went_on_ms: None,
+            went_down: true,
+        })
+    );
+}
+
+/// The process a run was cut off in is listed while the run waits to go on or
+/// does so in another, and no longer than that.
+#[test]
+fn a_cut_off_session_goes_on_until_its_run_ends_or_a_person_takes_over() {
+    for case in ["ends", "fails to go on", "taken over"] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        let (agent, cut) = {
+            let run = registry.agent_run(run).unwrap();
+            (run.agent, chat(&registry, run.id))
+        };
+        let going_on = |registry: &Registry| registry.cut_off_sessions_going_on().unwrap();
+        assert!(going_on(&registry).is_empty(), "{case}");
+        registry.interrupt_unproven_agent_runs(6).unwrap();
+        assert_eq!(going_on(&registry), BTreeSet::from([cut]), "{case}");
+        if case == "taken over" {
+            registry.claim_agent_interaction(agent, None).unwrap();
+            assert!(going_on(&registry).is_empty());
+            continue;
+        }
+
+        let source = registry.agent(agent).unwrap().session.unwrap();
+        let HostedSession::Chat(mut reopened) = source.clone() else {
+            panic!("the agent runs in a chat");
+        };
+        reopened.id = TerminalId::new();
+        registry
+            .bind_agent(agent, Some(&source), HostedSession::Chat(reopened))
+            .unwrap();
+        assert!(claim(&mut registry, run, 7));
+        assert_eq!(going_on(&registry), BTreeSet::from([cut]), "{case}");
+        if case == "ends" {
+            start(&mut registry, run, 8);
+            assert_eq!(going_on(&registry), BTreeSet::from([cut]));
+        }
+        let revision = registry.agent_run(run).unwrap().revision;
+        let state = if case == "ends" {
+            State::Succeeded
+        } else {
+            State::Failed
+        };
+        registry
+            .update_agent_run(
+                run,
+                revision,
+                Update::Finished {
+                    state,
+                    result: ResultSummary::default(),
+                },
+                9,
+            )
+            .unwrap();
+        assert!(going_on(&registry).is_empty(), "{case}");
+    }
+}
+
+/// An agent a usage limit stopped was not cut off.
+#[test]
+fn a_run_held_at_a_limit_is_no_cut_off_session() {
+    let (mut registry, _directory, spawn) = fixture();
+    stopped_at_limit(&mut registry, &spawn, 5);
+    assert!(registry.cut_off_sessions_going_on().unwrap().is_empty());
 }
 
 /// Whoever asked for it learns that nothing proves what it did, and why it
@@ -823,6 +1279,58 @@ fn a_run_asked_to_stop_does_not_go_on_after_a_cut() {
     }
 }
 
+fn stop_kept(registry: &Registry, run: RunId) -> u8 {
+    registry
+        .db
+        .query_row(
+            "SELECT stop_asked FROM agent_runs WHERE id = ?1",
+            [run.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// An older daemon kept no stop and no permission mode, so what was under way
+/// there doesn't go on by itself. What starts afterwards does.
+#[test]
+fn a_run_from_before_stops_were_kept_does_not_go_on_after_a_cut() {
+    let (mut registry, directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    crate::host::model::schema::downgrade(&path, 65).unwrap();
+    let mut registry = Registry::at(&path).unwrap();
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Running);
+    let other = Submit {
+        idempotency_key: "another".into(),
+        ..spawn
+    };
+    let (later, _source) = agent_in_a_turn(&mut registry, &other);
+    assert_eq!(stop_kept(&registry, run), STOP_NOT_KNOWN);
+    assert_eq!(stop_kept(&registry, later.run.id), 0);
+    registry.interrupt_unproven_agent_runs(6).unwrap();
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, State::Interrupted);
+    assert!(!registry.agent_run_was_cut_off(run).unwrap());
+    assert!(registry.agent_run_was_cut_off(later.run.id).unwrap());
+}
+
+/// A Stop, or a provider that refuses one, settles what wasn't known.
+#[test]
+fn a_run_from_before_stops_were_kept_can_be_asked_to_stop() {
+    for asked in [true, false] {
+        let (mut registry, directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        drop(registry);
+        let path = directory.path().join("model.sqlite3");
+        crate::host::model::schema::downgrade(&path, 65).unwrap();
+        let mut registry = Registry::at(&path).unwrap();
+        let chat = chat(&registry, run);
+        registry.ask_agent_to_stop(chat, asked).unwrap();
+        assert_eq!(stop_kept(&registry, run), u8::from(asked));
+    }
+}
+
 /// An older daemon would send a cut off run on as one a limit stopped.
 #[test]
 fn downgrading_interrupts_a_cut_off_run_and_keeps_a_held_one() {
@@ -842,6 +1350,13 @@ fn downgrading_interrupts_a_cut_off_run_and_keeps_a_held_one() {
         registry.agent_chosen_mode(held.agent.id).unwrap(),
         Some("plan".into())
     );
+    let other = Submit {
+        idempotency_key: "a third".into(),
+        ..other
+    };
+    let (updated, _source) = agent_in_a_turn(&mut registry, &other);
+    let updated = updated.run.id;
+    update(&mut registry, updated, 8, Some(said("Some.", 1, 1)));
     let before = registry.agent_run(cut).unwrap();
     drop(registry);
     let path = directory.path().join("model.sqlite3");
@@ -857,6 +1372,9 @@ fn downgrading_interrupts_a_cut_off_run_and_keeps_a_held_one() {
     assert_eq!(ended.result.text, "Half of it.");
     assert!(registry.agent_run_is_held(held.run.id).unwrap());
     assert_eq!(registry.agent_chosen_mode(held.agent.id).unwrap(), None);
+    let state = registry.agent_run(updated).unwrap().state;
+    assert_eq!(state, State::Accepted);
+    assert!(!registry.agent_run_is_held(updated).unwrap());
 }
 
 #[test]

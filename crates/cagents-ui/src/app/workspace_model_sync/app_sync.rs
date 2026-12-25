@@ -562,6 +562,13 @@ impl Cagents {
         update: ModelUpdate,
     ) -> (Task<Message>, Projection) {
         let (task, projection) = self.apply_workspace_model_update_rows(update);
+        let (deleted, deleted_projection) = self.settle_channel_deletions();
+        let task = if deleted.units() == 0 {
+            task
+        } else {
+            Task::batch([task, deleted])
+        };
+        let projection = projection.widen(deleted_projection);
         // Agent panes the update listed, or panes waiting for it to say
         // whose they are.
         let (settled, settled_projection) = self.settle_browser_agents();
@@ -585,6 +592,22 @@ impl Cagents {
         (task, projection.widen(settled_projection))
     }
 
+    /// Finishes this window's channel deletions that waited for the update
+    /// just applied.
+    fn settle_channel_deletions(&mut self) -> (Task<Message>, Projection) {
+        let settled = self.settled_channel_deletions();
+        if settled.is_empty() {
+            return (Task::none(), Projection::Unchanged);
+        }
+        let mut tasks = Vec::new();
+        self.settle_observed_run(&mut tasks);
+        for id in settled {
+            tasks.push(self.finish_settled_deletion(id));
+        }
+        self.adopt_strip_cards();
+        (Task::batch(tasks), Projection::Full)
+    }
+
     pub(super) fn apply_workspace_model_update_rows(
         &mut self,
         update: ModelUpdate,
@@ -594,7 +617,8 @@ impl Cagents {
         // this window's own. Both reads are of the
         // window's channels, which in a run hold only the edges reconciled so
         // far: a move out of the shown channel first settles what the edges
-        // before it owe, so it meets the window as it would alone.
+        // before it owe, so it meets the window as it would alone. So does a
+        // move out of the strip it shows.
         let mut tasks = Vec::new();
         let mut settled = Projection::Unchanged;
         let (registry, edit) = match &update {
@@ -602,14 +626,18 @@ impl Cagents {
             ModelUpdate::Committed { edit, receipt, .. } => (Some(receipt.identity), Some(edit)),
             _ => (None, None),
         };
-        let departure = edit
-            .filter(|_| registry.is_none_or(|registry| registry == self.workspace_model.identity))
-            .and_then(|edit| {
-                if self.moves_out_of_shown_channel(edit) {
-                    settled = self.settle_observed_run(&mut tasks);
-                }
-                self.pane_departure(edit)
-            });
+        let edit = edit
+            .filter(|_| registry.is_none_or(|registry| registry == self.workspace_model.identity));
+        let leaves_strip = edit.is_some_and(|edit| self.moves_out_of_shown_strip(edit));
+        let departure = edit.and_then(|edit| {
+            if leaves_strip || self.moves_out_of_shown_channel(edit) {
+                settled = self.settle_observed_run(&mut tasks);
+            }
+            self.pane_departure(edit)
+        });
+        // A complete model or the daemon's answer moves a strip's panes too.
+        let strip = self.strip_on_screen();
+        let strip = self.strip_after(strip, edit);
         let (task, projection) = self.project_workspace_model_update(update);
         let projection = projection.widen(settled);
         // An update that settled nothing keeps its own task as it is.
@@ -619,16 +647,32 @@ impl Cagents {
             tasks.push(task);
             Task::batch(std::mem::take(&mut tasks))
         };
-        let Some(departure) = departure else {
+        if departure.is_none() && strip.is_none() {
             return (task, projection);
-        };
+        }
         tasks.push(task);
-        // The departure reads where the edit put the pane, which only the
+        // Either reads where the edit put the pane, which only the
         // reconciliation the edge owes writes into the window's channels; in
         // a run that reconciliation would otherwise wait for the run's end.
-        let projection = projection.widen(self.settle_observed_run(&mut tasks));
+        let projection = if departure.is_some() || leaves_strip {
+            projection.widen(self.settle_observed_run(&mut tasks))
+        } else {
+            projection
+        };
         let active = self.durable.active_channel;
-        tasks.push(self.pane_departed(departure));
+        if let Some(departure) = departure {
+            tasks.push(self.pane_departed(departure));
+        }
+        let followed = self.follow_strip(strip);
+        if followed.units() > 0 {
+            tasks.push(followed);
+        }
+        // An update that moved nothing keeps its own task as it is.
+        let task = if tasks.len() == 1 {
+            tasks.remove(0)
+        } else {
+            Task::batch(tasks)
+        };
         // Following changes which channel the window shows, which only the
         // full projection carries through to the sidebar and chrome.
         let projection = if self.durable.active_channel == active {
@@ -636,7 +680,7 @@ impl Cagents {
         } else {
             Projection::Full
         };
-        (Task::batch(tasks), projection)
+        (task, projection)
     }
 
     pub(super) fn project_workspace_model_update(
@@ -712,6 +756,15 @@ impl Cagents {
         } = &update
         {
             self.note_channel_retitle_answered(*id);
+        }
+        // Nor does another answer follow for a channel this window deletes.
+        if let ModelUpdate::Committed {
+            receipt,
+            edit: ModelEdit::DeleteChannel { id },
+            ..
+        } = &update
+        {
+            self.note_channel_deletion_accepted(*id, receipt.identity, receipt.sequence);
         }
         let foreign = match &update {
             ModelUpdate::Committed { receipt, .. } => {
@@ -1212,6 +1265,7 @@ impl Cagents {
                     | ModelEdit::RetireUnnamedChannel { home, .. } => {
                         self.finish_channel_reopen(home.channel)
                     }
+                    ModelEdit::DeleteChannel { id } => self.channel_deletion_accepted(id),
                     _ => Task::none(),
                 };
                 let projected = title
@@ -1242,6 +1296,10 @@ impl Cagents {
                     &format!("Could not reopen the channel: {error}. Try reopening again."),
                 );
                 Task::none()
+            }
+            ModelUpdate::DeletionRefused { channel, error } => {
+                tracing::warn!(%channel, %error, "the registry refused to delete a channel");
+                self.channel_deletion_refused(channel, error)
             }
             ModelUpdate::RetitleRefused { channel, error } => {
                 tracing::warn!(%channel, %error, "the registry refused a change of a channel's name");
@@ -1275,6 +1333,10 @@ impl Cagents {
             }
             ModelUpdate::ChannelCreationRefused { channel, error } => {
                 self.reject_move_back_channel(channel, error);
+                Task::none()
+            }
+            ModelUpdate::StripChannelAnswered { request, channel } => {
+                self.note_strip_channel_answer(request, channel);
                 Task::none()
             }
             ModelUpdate::SavedCheckoutRefused {
@@ -1331,7 +1393,9 @@ impl Cagents {
                         matches!(change, Change::Remove { .. } | Change::RemoveSource { .. })
                             .then(|| change.pane_id());
                     let close_retry = self.capture_worktree_close_retry(&scope, operation, change);
-                    let fresh = self.is_pending_fresh_chat_edit(change.pane_id(), operation);
+                    let fresh = self
+                        .is_pending_fresh_chat_edit(change.pane_id(), operation)
+                        .then(|| change.pane_id());
                     let refused_creation = self.refuse_shared_view_edit(&scope, operation, &error);
                     // The error is the registry's own wording, or a resend's
                     // deadline; the trace keeps it, and the person is told
@@ -1340,14 +1404,24 @@ impl Cagents {
                     if refused_creation {
                         return self.reconcile_shared_views();
                     }
+                    // A new conversation was asked for in the pane, which
+                    // says there why it still shows the old one.
+                    if let Some(card) = fresh {
+                        let projected = self.reconcile_shared_views();
+                        // Any other refusal is worded for the trace.
+                        let busy = crate::workspace_model::views::PANE_EDIT_BUSY;
+                        let said = if error == busy {
+                            busy
+                        } else {
+                            "A new chat couldn't be started here. Try again."
+                        };
+                        self.say_in_chat(card, said);
+                        return projected;
+                    }
                     let Some(card) = closed else {
                         self.status = Some(TransientNotice::warning(
                             Raised::Background,
-                            if fresh {
-                                error.as_str()
-                            } else {
-                                super::shared_views::PANE_CHANGE_NOT_SAVED
-                            },
+                            super::shared_views::PANE_CHANGE_NOT_SAVED,
                         ));
                         return self.reconcile_shared_views();
                     };
@@ -1380,6 +1454,27 @@ impl Cagents {
                     Arc::make_mut(&mut self.durable).project_order.clear();
                     self.sidebar_model.apply_project_order(&[]);
                     self.persist();
+                }
+                Task::none()
+            }
+            ModelUpdate::DiskFull(full) => {
+                self.shared_views.disk_full = full;
+                if full {
+                    let disk = match crate::device::selected() {
+                        Some(device) => format!("The disk on {} is full.", device.name),
+                        None => "The disk is full.".to_owned(),
+                    };
+                    self.status = Some(
+                        TransientNotice::warning(
+                            Raised::Asked,
+                            format!(
+                                "{disk} Changes are kept while this window is open, and saved once there is space."
+                            ),
+                        )
+                        .with_key(NoticeKey::ChangesUnsaved),
+                    );
+                } else {
+                    self.resolve_notice(NoticeKey::ChangesUnsaved);
                 }
                 Task::none()
             }
@@ -2037,7 +2132,14 @@ impl Cagents {
             }
         }
         Task::batch([
-            self.retire_registry_removed_channel(id),
+            self.retire_registry_removed_channel(
+                id,
+                match edit {
+                    ModelEdit::RetireEmptyChannel { .. }
+                    | ModelEdit::RetireUnnamedChannel { .. } => Removal::Unused,
+                    _ => Removal::Elsewhere,
+                },
+            ),
             self.finish_channel_reopen(id),
         ])
     }
@@ -2362,7 +2464,8 @@ impl Cagents {
                 // them.
                 let withdrawn = self.withdrawn_channel_automation_panes(id, &model);
                 self.detach_withdrawn_channel_automation_panes(id, &withdrawn);
-                tasks.push(self.retire_peer_channel(id));
+                let outliving = self.panes_outliving_channel(id, &model, Removal::Missing);
+                tasks.push(self.retire_peer_channel(id, outliving, Removal::Missing));
                 changed = true;
             } else {
                 republished.push(id);
@@ -2659,7 +2762,9 @@ impl Cagents {
             .is_some_and(|current| current.same_process(&session))
             || agent.console.as_ref().is_some_and(|current| {
                 HostedSession::Terminal(current.clone()).same_process(&session)
-            });
+            })
+            || matches!(&session, HostedSession::Chat(reader)
+                if crate::workspace_model::views::reads_finished_run(agent, reader));
         let saved_matches = match display.pane.as_ref().map(|pane| &pane.kind) {
             Some(CardKind::Chat(current)) => {
                 HostedSession::Chat(current.clone()).same_process(&session)
@@ -2755,7 +2860,11 @@ impl Cagents {
         }
         // Includes tombstones: an explicit local close is never undone by an
         // old model read, a reconnect, or another window observing this agent.
-        if let Some(existing) = self.card_state(card_id) {
+        // A chat a save only left out is shown again like one never seen.
+        if let Some(existing) = self
+            .card_state(card_id)
+            .filter(|card| !cagents_window_store::chat_may_return(card))
+        {
             if !existing.existence.is_open() {
                 return None;
             }
@@ -2871,8 +2980,13 @@ impl Cagents {
             existence: Existence::Open,
             kind,
         };
+        let position = self.card_index(card_id);
+        self.return_detached_chat(card_id, &card.kind);
         let durable = Arc::make_mut(&mut self.durable);
-        durable.cards.push(card.clone());
+        match position {
+            Some(position) => durable.cards.replace(position, card.clone()),
+            None => durable.cards.push(card.clone()),
+        }
         let scope_path = match placement {
             Placement::Worktree { path, .. } => path.clone(),
             Placement::Channel(_) => display
@@ -2950,7 +3064,7 @@ impl Cagents {
                 if automation {
                     self.workspace.discard_widget_focus_request(card_id);
                 }
-                self.apply_viewport(update, true, DurableChange::None)
+                self.unasked(|app| app.apply_viewport(update, true, DurableChange::None))
             })
             .unwrap_or_else(|error| {
                 self.report_strip_error(StripAttempt::Restore, Some(card_id), &error);
@@ -3445,24 +3559,9 @@ impl Cagents {
         id: ChannelId,
         project_id: ProjectId,
     ) {
-        let Some(project) = self.sidebar_model.project(project_id) else {
+        let Some(repository) = self.publish_channel_project(project_id) else {
             return;
         };
-        let repository = project.repository.clone();
-        // Open the project before its first channel, including if the
-        // registry was replaced while these edits waited in the queue.
-        // Use its known name when the window still shows a fallback.
-        let name = self
-            .workspace_model
-            .project(&repository)
-            .and_then(|known| learned_project_name(project, known))
-            .unwrap_or(&project.name)
-            .to_owned();
-        self.publish_model_edit(ModelEdit::OpenProject {
-            kind: project.kind,
-            repository: repository.clone(),
-            name,
-        });
         // A new channel's title is empty; a revived one keeps the name it had.
         let (title, title_source, checkout) = self
             .durable
@@ -3484,6 +3583,60 @@ impl Cagents {
             title_source,
             checkout,
         });
+    }
+
+    /// Asks the daemon which channel takes the panes this window holds in
+    /// `checkout` outside any channel. `request` names the question in its
+    /// answer, and the channel itself if the daemon has to make one. False
+    /// when it could not be asked.
+    pub(in crate::app) fn publish_strip_channel(
+        &mut self,
+        request: ChannelId,
+        project_id: ProjectId,
+        checkout: Option<PathBuf>,
+        title: String,
+    ) -> bool {
+        let Some(repository) = self.publish_channel_project(project_id) else {
+            return false;
+        };
+        let Some(admission) = self.workspace_write_admission() else {
+            return false;
+        };
+        let edit = ModelEdit::CreateChannel {
+            id: request,
+            repository,
+            title,
+            title_source: crate::model::ChannelTitleSource::Manual,
+            checkout,
+        };
+        self.publish_model_request(
+            &admission,
+            ModelRequest {
+                strip_channel: true,
+                ..edit.into()
+            },
+        )
+    }
+
+    /// Opens a project ahead of a channel of its own, and says where it is.
+    fn publish_channel_project(&mut self, project_id: ProjectId) -> Option<PathBuf> {
+        let project = self.sidebar_model.project(project_id)?;
+        let repository = project.repository.clone();
+        // Open the project before its first channel, including if the
+        // registry was replaced while these edits waited in the queue.
+        // Use its known name when the window still shows a fallback.
+        let name = self
+            .workspace_model
+            .project(&repository)
+            .and_then(|known| learned_project_name(project, known))
+            .unwrap_or(&project.name)
+            .to_owned();
+        self.publish_model_edit(ModelEdit::OpenProject {
+            kind: project.kind,
+            repository: repository.clone(),
+            name,
+        });
+        Some(repository)
     }
 
     /// Publishes a channel this window holds and the registry has never heard
@@ -3891,8 +4044,9 @@ impl Cagents {
     pub(super) fn publish_model_request(
         &mut self,
         admission: &WorkspaceWriteAdmission,
-        request: ModelRequest,
+        mut request: ModelRequest,
     ) -> bool {
+        request.unsent = self.unsent_change(&request.edit);
         let edit = &request.edit;
         #[cfg(test)]
         super::reconcile_oracle::published();

@@ -150,7 +150,7 @@ pub(super) fn pane_in_a_new_channel(
         .unwrap();
 }
 
-fn session_of(host: &SharedHost, agent: AgentId) -> chat::Session {
+pub(super) fn session_of(host: &SharedHost, agent: AgentId) -> chat::Session {
     match registry(host)
         .unwrap()
         .lock()
@@ -437,6 +437,28 @@ fn resume_refuses_what_it_cannot_name_exactly() {
     assert!(error.contains("at least 4 characters"), "{error}");
 }
 
+/// An ID that was given out for a session since replaced, and that nothing
+/// lists any more, still names its conversation.
+#[test]
+fn resume_finds_a_conversation_by_an_earlier_sessions_id() {
+    if in_child("resume_finds_a_conversation_by_an_earlier_sessions_id") {
+        return;
+    }
+    let (host, accepted, _) = stopped_agent(crate::daemon::read_boot_id().unwrap());
+    let current = session_of(&host, accepted.agent.id).id;
+    let earlier = crate::model::TerminalId::new();
+    drop(
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .succeed(earlier, current, None, |_| false)
+            .unwrap(),
+    );
+    let resumed = resume(&host, earlier.to_string()).unwrap();
+    assert_eq!(resumed.stopped, current, "{resumed:?}");
+}
+
 /// A successor of the agent's conversation that a pane prepared but never
 /// started: prepared again on resume, as the pane does, rather than started
 /// in place.
@@ -506,6 +528,98 @@ fn resume_starts_no_second_writer_for_a_successor_that_never_started() {
         1,
         "nothing else runs the conversation"
     );
+}
+
+/// An agent whose run had succeeded, but whose command still ran when the
+/// computer stopped, is listed with what it lost, until its conversation works again.
+#[test]
+fn a_stopped_agent_says_which_command_was_cut_off() {
+    if in_child("a_stopped_agent_says_which_command_was_cut_off") {
+        return;
+    }
+    let (host, accepted, _) = run_and_stop(BootId::new("a-later-boot"), false);
+    let session = session_of(&host, accepted.agent.id);
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    let why = || {
+        let found = stopped_in(&host, Scope::Sessions(Sessions::All)).sessions;
+        assert_eq!(found.len(), 1);
+        found[0].failure.clone()
+    };
+    let _writer = records_chats(&host, &root);
+    assert_eq!(why(), None, "nothing was running");
+    crate::host::unfinished::commands(&host, &session, &["Run host tests".into()]);
+    assert_eq!(why(), None, "the command still runs");
+    crate::host::unfinished::restored(&host);
+    assert_eq!(
+        why().as_deref(),
+        Some("cut off; 1 command was still running: Run host tests")
+    );
+    let lost = |authority: &Authority| -> Vec<_> {
+        super::super::losses(&host, authority)
+            .unwrap()
+            .into_iter()
+            .map(|lost| (lost.agent, lost.why))
+            .collect()
+    };
+    let person = Authority::default();
+    let known = vec![(accepted.agent.id, why().unwrap())];
+    assert_eq!(lost(&person), known);
+    // The person reads it of an agent another one started too, as they read
+    // its status; an agent reads only that of its own.
+    let project = root.join("project");
+    let other = submit(
+        &host,
+        &person,
+        Submit {
+            name: None,
+            destination: Destination::New(Spec {
+                provider: Provider::Claude,
+                account: None,
+                target: Target {
+                    repository: project.clone(),
+                    directory: project,
+                    placement: None,
+                },
+                surface: Surface::Chat,
+                model: None,
+                permission_mode: None,
+                reasoning_effort: None,
+            }),
+            prompt: "Read the owned fixture".into(),
+            idempotency_key: "other".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, other.run.id).state, State::Succeeded);
+    let asking = session_of(&host, other.agent.id).id;
+    let agent = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(asking)
+        .unwrap();
+    assert!(lost(&agent).is_empty());
+    let origin = serde_json::to_string(&super::super::origin(&host, &agent).unwrap()).unwrap();
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .fixture_connection()
+        .execute(
+            "UPDATE agents SET origin=?1, record=json_set(record,'$.origin',json(?1)) WHERE id=?2",
+            [origin, accepted.agent.id.to_string()],
+        )
+        .unwrap();
+    assert_eq!(lost(&person), known);
+    assert_eq!(lost(&agent), known);
+    // Another session that reopened the conversation has not made it good.
+    let unfinished = host.services().unfinished().unwrap();
+    let mut reopened = session.clone();
+    reopened.id = crate::model::TerminalId::new();
+    assert_eq!(unfinished.lost(&reopened).as_ref(), Some(&known[0].1));
+    crate::host::unfinished::activity(&host, &reopened, crate::agent::ActivityState::Working);
+    assert_eq!(unfinished.lost(&reopened), None);
+    assert!(lost(&person).is_empty());
 }
 
 /// An agent no pane shows is listed in the scope it was placed in, and only
@@ -1024,21 +1138,24 @@ fn assert_boot_leaves_automation_chat_stopped(workspace_visible: bool) {
     assert_eq!(stopped_ids(&host).is_empty(), !workspace_visible);
 }
 
+/// An agent in a terminal whose computer restarted: what it ran in, its
+/// console, and the daemon of the next boot.
 #[cfg(target_os = "linux")]
-#[test]
-fn an_agent_whose_console_ended_with_the_computer_reopens_with_another() {
+struct EndedConsole {
+    root: std::path::PathBuf,
+    agent: AgentId,
+    session: crate::chat::Session,
+    console: crate::model::TerminalSession,
+    host: SharedHost,
+}
+
+#[cfg(target_os = "linux")]
+fn console_ended_with_the_computer(in_a_pane: bool) -> EndedConsole {
     use crate::{model::CardId, workspace_model::views::Pane};
 
-    if isolated_with_console_cli(
-        "host::agent_execution::tests::resume::an_agent_whose_console_ended_with_the_computer_reopens_with_another",
-    )
-    .is_some()
-    {
-        return;
-    }
     let (host, mut request, path) = fixture();
-    let root = path.parent().unwrap();
-    install_console(root);
+    let root = path.parent().unwrap().to_path_buf();
+    install_console(&root);
     let Destination::New(spec) = &mut request.destination else {
         unreachable!();
     };
@@ -1061,22 +1178,24 @@ fn an_agent_whose_console_ended_with_the_computer_reopens_with_another() {
                 HostedSession::Chat(session.clone()),
             )
             .unwrap();
-        store
-            .apply(&ModelEdit::SeedView {
-                scope: agent.placement,
-                closed: Vec::new(),
-                panes: vec![Pane {
-                    id: pane_id,
-                    title: "Saved agent console".into(),
-                    user_title: None,
-                    agent_title: None,
-                    pending_terminal_start: false,
-                    width_fraction: 1.0,
-                    kind: CardKind::Terminal(console.clone()),
-                    scope: None,
-                }],
-            })
-            .unwrap();
+        if in_a_pane {
+            store
+                .apply(&ModelEdit::SeedView {
+                    scope: agent.placement,
+                    closed: Vec::new(),
+                    panes: vec![Pane {
+                        id: pane_id,
+                        title: "Saved agent console".into(),
+                        user_title: None,
+                        agent_title: None,
+                        pending_terminal_start: false,
+                        width_fraction: 1.0,
+                        kind: CardKind::Terminal(console.clone()),
+                        scope: None,
+                    }],
+                })
+                .unwrap();
+        }
         console
     };
     let terminal = host.lock().unwrap().terminals[&console.id].handle.clone();
@@ -1085,7 +1204,33 @@ fn an_agent_whose_console_ended_with_the_computer_reopens_with_another() {
     crate::host::finish_chat_shutdown(&host).unwrap();
     drop(host);
 
-    let host = daemon_on(BootId::new("console-recovery-after-boot"));
+    EndedConsole {
+        root,
+        agent: agent_id,
+        session,
+        console,
+        host: daemon_on(BootId::new("console-recovery-after-boot")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_whose_console_ended_with_the_computer_reopens_with_another() {
+    if isolated_with_console_cli(
+        "host::agent_execution::tests::resume::an_agent_whose_console_ended_with_the_computer_reopens_with_another",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let EndedConsole {
+        root,
+        agent: agent_id,
+        session,
+        console,
+        host,
+    } = console_ended_with_the_computer(true);
+    let pane_id = crate::model::CardId::from_uuid(agent_id.as_uuid());
     opt_in(true);
     let pass = ran(after_boot(&host));
     assert!(pass.resumed.is_empty() && pass.failed.is_empty());
@@ -1145,6 +1290,144 @@ fn an_agent_whose_console_ended_with_the_computer_reopens_with_another() {
     assert_eq!(state.chats.len(), 1);
     assert_eq!(state.terminals.len(), 1);
     assert!(!state.terminals[&opened.id].handle.is_completed());
+}
+
+/// Nothing runs in a console after a restart, so the agent's pane shows its
+/// conversation instead, which can be read and resumed there (#5096).
+#[cfg(target_os = "linux")]
+#[test]
+fn after_a_reboot_the_pane_of_an_agent_in_a_terminal_shows_its_conversation() {
+    if isolated_with_console_cli(
+        "host::agent_execution::tests::resume::after_a_reboot_the_pane_of_an_agent_in_a_terminal_shows_its_conversation",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let ended = console_ended_with_the_computer(true);
+    let host = &ended.host;
+    let shown = || {
+        let store = registry(host).unwrap();
+        let store = store.lock().unwrap();
+        let pane = crate::model::CardId::from_uuid(ended.agent.as_uuid());
+        assert_eq!(store.agent(ended.agent).unwrap().console, None);
+        store.pane_view(pane).unwrap().unwrap().panes[0]
+            .kind
+            .clone()
+    };
+
+    // An automation's run keeps its terminal, which holds its saved output.
+    let store = registry(host).unwrap();
+    let path = store.lock().unwrap().path().to_owned();
+    let started_by = |origin: Origin| {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE agents SET origin=?2,
+                     record=json_set(record,'$.origin',json(?2)) WHERE id=?1",
+                rusqlite::params![
+                    ended.agent.to_string(),
+                    serde_json::to_string(&origin).unwrap()
+                ],
+            )
+            .unwrap();
+    };
+    let console = || store.lock().unwrap().agent(ended.agent).unwrap().console;
+    started_by(Origin::Automation {
+        id: uuid::Uuid::new_v4(),
+    });
+    crate::host::agent_execution::resume_after_boot(Arc::downgrade(host));
+    assert!(console().is_some_and(|kept| kept.id == ended.console.id));
+    started_by(Origin::User);
+    // As a daemon that stopped it before the computer did recorded.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE agents SET record=json_set(record,'$.process_end',session_id) WHERE id=?1",
+            [ended.agent.to_string()],
+        )
+        .unwrap();
+
+    // Twice, as a daemon restarted within the boot does it again.
+    for _ in 0..2 {
+        crate::host::agent_execution::resume_after_boot(Arc::downgrade(host));
+        let CardKind::Chat(chat) = shown() else {
+            panic!("the pane shows the conversation");
+        };
+        assert_eq!(chat.id, ended.session.id);
+        assert_eq!(chat.launch.session_id, ended.session.launch.session_id);
+        assert_eq!(chat.terminal, None);
+        assert!(host.lock().unwrap().chats.is_empty(), "nothing started");
+    }
+    let stopped = || {
+        let store = store.lock().unwrap();
+        store.agent_process_ended(ended.agent).unwrap()
+    };
+    assert!(stopped(), "its stop is still recorded");
+
+    crate::host::agent_execution::resume::resume(
+        host,
+        &Authority::default(),
+        &ended.agent.to_string(),
+    )
+    .unwrap();
+    assert!(!stopped());
+    assert_eq!(
+        std::fs::read_to_string(ended.root.join("spawns")).unwrap(),
+        "spawn\nspawn\n"
+    );
+}
+
+/// A window finds an agent in a terminal by its console until a pane shows it.
+#[cfg(target_os = "linux")]
+#[test]
+fn after_a_reboot_an_agent_no_pane_shows_keeps_its_console() {
+    if isolated_with_console_cli(
+        "host::agent_execution::tests::resume::after_a_reboot_an_agent_no_pane_shows_keeps_its_console",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let ended = console_ended_with_the_computer(false);
+    crate::host::agent_execution::resume_after_boot(Arc::downgrade(&ended.host));
+    let store = registry(&ended.host).unwrap();
+    let agent = store.lock().unwrap().agent(ended.agent).unwrap();
+    assert!(
+        agent
+            .console
+            .is_some_and(|kept| kept.id == ended.console.id)
+    );
+}
+
+/// With the setting on, a conversation whose terminal ended with the computer
+/// goes on in its pane, as one that had none does.
+#[cfg(target_os = "linux")]
+#[test]
+fn after_a_reboot_an_agent_whose_terminal_ended_resumes_when_asked_to() {
+    if isolated_with_console_cli(
+        "host::agent_execution::tests::resume::after_a_reboot_an_agent_whose_terminal_ended_resumes_when_asked_to",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let ended = console_ended_with_the_computer(true);
+    opt_in(true);
+    crate::host::agent_execution::resume_after_boot(Arc::downgrade(&ended.host));
+    let resumed = session_of(&ended.host, ended.agent);
+    assert_eq!(
+        resumed.proof.as_ref(),
+        Some(ended.host.lock().unwrap().proof())
+    );
+    assert_eq!(
+        std::fs::read_to_string(ended.root.join("spawns")).unwrap(),
+        "spawn\nspawn\n"
+    );
+    let store = registry(&ended.host).unwrap();
+    let pane = crate::model::CardId::from_uuid(ended.agent.as_uuid());
+    let view = store.lock().unwrap().pane_view(pane).unwrap().unwrap();
+    assert!(matches!(&view.panes[0].kind, CardKind::Chat(chat) if chat.id == resumed.id));
 }
 
 /// The first daemon of a boot cannot tell whether a conversation this boot

@@ -31,6 +31,19 @@ fn step(pane: &mut Pane, forward: bool) {
     );
 }
 
+/// Shows the comparison of `before` and `after` in place of the one there is,
+/// and searches it.
+fn replace(pane: &mut Pane, before: &str, after: &str) {
+    pane.runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(super::super::tests::staged_text_diff(build_diff(
+            before, after,
+        ))),
+    );
+    let task = pane.runtime.sync_diff_find(pane.card);
+    settle_find_tasks(&mut pane.runtime, task);
+}
+
 /// The match Find is on and how many there are.
 fn position(pane: &Pane) -> (usize, usize) {
     let find = &pane.runtime.diff_find;
@@ -69,6 +82,34 @@ fn both_layouts_count_the_same_matches() {
         find(&mut pane, "nowhere");
         assert_eq!(position(&pane), (0, 0));
     }
+}
+
+/// A line whose whitespace change is hidden is searched as it is now, so its
+/// old text, where the bytes are others, isn't marked.
+#[test]
+fn a_hidden_whitespace_change_is_marked_in_the_new_text_alone() {
+    let mut pane = Pane::new("a\n", "b\n").split();
+    pane.runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(super::super::tests::staged_text_diff(
+            super::super::tests::unspaced_diff(
+                "\u{e9}t\u{e9} now\nsame now\nold\n",
+                "\t\u{e9}t\u{e9}  now\nsame now\nnew\n",
+            ),
+        )),
+    );
+    find(&mut pane, "now");
+    assert_eq!(position(&pane), (0, 2));
+    let marks = |side, row| {
+        pane.runtime
+            .diff_marks(side, row)
+            .map(|marks| marks.ranges.to_vec())
+    };
+    assert_eq!(marks(OLD, 0), None);
+    let ranges = marks(NEW, 0).unwrap();
+    let text = pane.runtime.line(NEW, 0).unwrap();
+    assert_eq!(&text[ranges[0].clone()], "now");
+    assert_eq!(marks(OLD, 1), marks(NEW, 1));
 }
 
 /// Steps wrap at either end, and closing Find leaves the match selected with
@@ -223,6 +264,63 @@ fn a_rebuilt_comparison_is_searched_again_in_place() {
     assert_eq!(pane.runtime.selection(), selected);
 }
 
+/// A match above the one Find is on moves it along by one, not to another
+/// line, in either layout.
+#[test]
+fn a_match_added_above_leaves_find_on_the_same_line() {
+    for split in [false, true] {
+        let mut pane = Pane::new(BEFORE, AFTER);
+        if split {
+            pane = pane.split();
+        }
+        find(&mut pane, "let");
+        step(&mut pane, true);
+        assert_eq!(position(&pane), (1, 2));
+        replace(&mut pane, BEFORE, &format!("let first = 0;\n{AFTER}"));
+        assert_eq!(position(&pane), (2, 3));
+    }
+}
+
+/// Edits above and below it at once leave Find on the same line too.
+#[test]
+fn edits_on_both_sides_leave_find_on_the_same_line() {
+    for split in [false, true] {
+        let mut pane = Pane::new("", "let one\nlet two\nlet three\n");
+        if split {
+            pane = pane.split();
+        }
+        find(&mut pane, "let");
+        step(&mut pane, true);
+        assert_eq!(position(&pane), (1, 3));
+        replace(
+            &mut pane,
+            "",
+            "let zero\nlet one\nlet two\nlet three\nlet four\n",
+        );
+        assert_eq!(position(&pane), (2, 5));
+    }
+}
+
+/// When the line Find was on is gone, as after choosing another comparison of
+/// the file, Find is on the first match on screen.
+#[test]
+fn another_comparison_goes_on_from_what_is_on_screen() {
+    let lines = |line: &str| -> String { (0..200).map(|n| format!("{n} {line}\n")).collect() };
+    let mut pane = Pane::new("", &lines("needle"));
+    find(&mut pane, "needle");
+    step(&mut pane, false);
+    assert_eq!(position(&pane), (199, 200));
+    replace(&mut pane, "", &lines("needle needle"));
+    let runtime = &pane.runtime;
+    let find = &runtime.diff_find;
+    assert_eq!(find.total(), 400);
+    let (matched, _) = find.matches.get(find.current()).unwrap();
+    let (top, height) = runtime.extent(matched.row);
+    let shown = runtime.live_diff_viewport();
+    assert!(shown.offset > 0.0);
+    assert!(top + height > shown.offset && top < shown.offset + shown.height);
+}
+
 /// The match Find is on keeps its own ground and outline though stepping
 /// also selects it, in either theme.
 #[test]
@@ -337,4 +435,60 @@ fn opening_find_on_a_very_large_comparison() {
     settle_find_tasks(&mut pane.runtime, task);
     eprintln!("copy, before on the update thread: {copy:?}; the update now: {update:?}");
     assert_eq!(pane.runtime.diff_find.total(), 100_000);
+}
+
+/// Reading a review file by file, the search goes along: its field stays while
+/// the next file is read, the file opens where it would have, and the first
+/// step goes to the first match rather than past it.
+#[test]
+fn a_search_goes_along_to_the_next_file_of_a_review() {
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let card = pane.card;
+    let basis = DiffBasis::CommitToParent {
+        oid: super::super::tests::fixture_oid(1),
+        parent: Some(super::super::tests::fixture_oid(2)),
+    };
+    let open = |pane: &mut Pane, path: &str, before: &str, after: &str| {
+        // Its read is left unanswered, for the comparison below to stand in.
+        drop(pane.runtime.update(RepositoryAction::OpenCommittedFile {
+            card,
+            path: crate::repository::RepoPath::parse(path).unwrap(),
+            old_path: None,
+            basis: basis.clone(),
+        }));
+        let strip = find_strip(card, &pane.runtime).is_some();
+        let comparison = super::super::tests::staged_text_diff(build_diff(before, after));
+        pane.runtime
+            .set_diff_state(basis.clone(), DiffState::ready(comparison));
+        let task = pane.runtime.sync_diff_find(card);
+        settle_find_tasks(&mut pane.runtime, task);
+        strip
+    };
+    assert!(!open(&mut pane, "first.rs", BEFORE, AFTER));
+    find(&mut pane, "print");
+    step(&mut pane, true);
+    assert_eq!(position(&pane), (1, 2));
+
+    let more = format!("{AFTER}// print\n");
+    assert!(open(&mut pane, "second.rs", BEFORE, &more));
+    assert_eq!(pane.runtime.find_query(), Some("print"));
+    assert_eq!(position(&pane), (0, 3));
+    assert!(pane.runtime.selection().is_none(), "nothing jumped");
+    step(&mut pane, true);
+    assert_eq!(position(&pane), (0, 3));
+    assert!(pane.runtime.selection().is_some());
+    step(&mut pane, true);
+    assert_eq!(position(&pane), (1, 3));
+
+    // A file without text to search hides the strip and keeps the search.
+    pane.runtime.set_diff_state(
+        basis.clone(),
+        DiffState::ready(RenderedDiff::Error("binary".into())),
+    );
+    assert!(pane.runtime.find_is_open() && !pane.runtime.find_is_shown());
+    assert!(open(&mut pane, "third.rs", BEFORE, AFTER));
+    assert_eq!(position(&pane), (0, 2));
+
+    send(&mut pane, RepositoryAction::CloseFind { card });
+    assert!(!open(&mut pane, "fourth.rs", BEFORE, AFTER));
 }

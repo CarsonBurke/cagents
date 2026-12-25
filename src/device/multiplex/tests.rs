@@ -1333,6 +1333,89 @@ fn a_session_that_recovers_keeps_its_connections() {
     round_trip(&mut first, b"after the stall");
 }
 
+/// The link died without a word, and nothing else asks for the device: the
+/// open connections still end soon, so their owners connect again.
+#[test]
+fn a_silent_session_ends_its_connections_once_another_reaches_the_device() {
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stalled = held.clone();
+    let bridge = Bridge::start(move |session| {
+        let link = device(Arc::new(echo_daemon), false);
+        if session == 0 {
+            stalling(link, stalled.clone())
+        } else {
+            link
+        }
+    });
+    let mut open = bridge.connect();
+    round_trip(&mut open, b"before the link died");
+    held.store(true, Ordering::SeqCst);
+    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
+    let mut again = bridge.connect();
+    round_trip(&mut again, b"after connecting again");
+    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
+    held.store(false, Ordering::SeqCst);
+}
+
+/// An older session carries on after a stall while the newer one goes
+/// unused, and then the whole network pauses. That the device once answered on
+/// the newer one doesn't show that it does now, so nothing is given up.
+#[test]
+fn a_pause_of_the_whole_network_ends_no_connection() {
+    let first_held = Arc::new(AtomicBool::new(false));
+    let all_held = Arc::new(AtomicBool::new(false));
+    let bridge = Bridge::start({
+        let (first_held, all_held) = (first_held.clone(), all_held.clone());
+        move |session| {
+            let link = stalling(device(Arc::new(echo_daemon), false), all_held.clone());
+            if session == 0 {
+                stalling(link, first_held.clone())
+            } else {
+                link
+            }
+        }
+    });
+    let mut open = bridge.connect();
+    round_trip(&mut open, b"before the stall");
+    first_held.store(true, Ordering::SeqCst);
+    let mut passing = bridge.connect();
+    round_trip(&mut passing, b"opened on another session");
+    first_held.store(false, Ordering::SeqCst);
+    drop(passing);
+    round_trip(&mut open, b"after the stall");
+
+    all_held.store(true, Ordering::SeqCst);
+    thread::sleep(PING_INTERVAL + PING_DEADLINE + REPLACED_GRACE * 2);
+    all_held.store(false, Ordering::SeqCst);
+    round_trip(&mut open, b"after the pause");
+}
+
+/// The device can't be reached when its session falls silent, only a little
+/// later: it is tried again without anything new asking for it.
+#[test]
+fn a_silent_session_is_replaced_once_the_device_can_be_reached_again() {
+    let held = Arc::new(AtomicBool::new(false));
+    let stalled = held.clone();
+    let bridge = Bridge::with_connector(CarrierDiagnostics::Ssh, move |session| match session {
+        0 => Ok(stalling(
+            device(Arc::new(echo_daemon), false),
+            stalled.clone(),
+        )),
+        1 => Err(StartFailure {
+            carrier: CarrierDiagnostics::Ssh,
+            error: io::Error::other("no route yet"),
+        }),
+        _ => Ok(device(Arc::new(echo_daemon), false)),
+    });
+    let mut open = bridge.connect();
+    round_trip(&mut open, b"before the link died");
+    held.store(true, Ordering::SeqCst);
+    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 3);
+    held.store(false, Ordering::SeqCst);
+}
+
 /// A device speaking another version of the protocol is not spoken to in
 /// it; the window keeps a stream per connection for that device.
 #[test]

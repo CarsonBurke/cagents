@@ -18,7 +18,7 @@ use crate::{
 };
 
 pub(super) const RETRY: Duration = Duration::from_secs(5);
-const RECEIPT_POLL: Duration = Duration::from_millis(250);
+pub(super) const RECEIPT_POLL: Duration = Duration::from_millis(250);
 
 enum Receipt {
     Waiting(mpsc::Receiver<Result<(), String>>),
@@ -83,11 +83,23 @@ impl Transfer {
         event: impl FnOnce(&Registry, &Entry) -> Result<Event, String>,
     ) -> Result<Option<Duration>, String> {
         let unread = notifications.unread_automation_notices();
-        if !unread.is_empty() {
+        let failures = notifications.unread_run_failures();
+        if !unread.is_empty() || !failures.is_empty() {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             for (notice, automation, sequence) in unread {
                 if registry.automation_attention_resolved(automation, sequence)? {
                     notifications.acknowledge(notice);
+                }
+            }
+            for (notice, run) in failures {
+                // One that can't be read waits for the person, and holds up
+                // no other notice.
+                match registry.automation_failure_is_past(run) {
+                    Ok(true) => notifications.acknowledge(notice),
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::debug!(%run, %error, "cannot tell whether a failed run is past");
+                    }
                 }
             }
         }
@@ -256,6 +268,7 @@ mod tests {
                     visibility: None,
                     session_mode: SessionMode::Reuse,
                     reuse_minutes: None,
+                    account_chosen: false,
                     precheck: None,
                 },
                 100,

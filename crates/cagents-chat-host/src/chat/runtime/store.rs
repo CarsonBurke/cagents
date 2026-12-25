@@ -171,6 +171,19 @@ const EXCERPT_GAP_BYTES: usize = 64;
 const ELEMENT_BYTES: usize = 16;
 type Cursor = (i64, usize);
 
+/// The items among `items` that can tell who stopped a turn: the markers of
+/// stopped turns, and the prompts that explain one.
+fn stop_evidence(items: &[Item]) -> Vec<String> {
+    items
+        .iter()
+        .filter(|item| {
+            crate::chat::is_stopped_notice(&item.content)
+                || crate::chat::stop_explained_by(item).is_some()
+        })
+        .map(|item| item.id.clone())
+        .collect()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ItemOrigin {
     Live,
@@ -1589,6 +1602,7 @@ impl Store {
         for item in &mut append.items {
             crate::chat::recognize_internal_prompt(item);
         }
+        let stops = stop_evidence(&append.items);
         let after = if let Some(id) = append.after {
             if self.ordinal(&id)?.is_some() {
                 Some(id)
@@ -1625,8 +1639,68 @@ impl Store {
         };
         let warnings = self.merge_history(append.items, true, after.clone(), origin)?;
         self.relocate_tail_rows(after.as_deref(), order)?;
+        self.explain_stops(&stops)?;
         self.trim_wal();
         Ok(warnings)
+    }
+
+    /// Has the markers of stopped turns say so where cagents ended the turn.
+    /// `ids` are the rows just written that [`stop_evidence`] names. A marker
+    /// and the prompt after it can arrive apart and in either order: the
+    /// prompt once the turn is carried on, the marker with an earlier page.
+    fn explain_stops(&mut self, ids: &[String]) -> Result<(), StoreError> {
+        for id in ids {
+            let Some((mut marker, notice)) = self.explained_stop(id)? else {
+                continue;
+            };
+            // Only what the row says changes, so it keeps its place and time.
+            if crate::chat::explain_stop(&mut marker, notice) {
+                self.db.execute(
+                    "UPDATE items SET metadata=?2 WHERE id=?1",
+                    params![marker.id, postcard::to_stdvec(&marker)?],
+                )?;
+                self.changed(&marker.id);
+                self.dirty = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// The marker of the stopped turn that row `id` is or follows, and what
+    /// the prompt after it says of the stop.
+    fn explained_stop(&self, id: &str) -> Result<Option<(Item, &'static str)>, StoreError> {
+        let Some((ordinal, metadata)) = self
+            .db
+            .prepare_cached("SELECT ordinal,metadata FROM items WHERE id=?1")?
+            .query_row([id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let item: Item = postcard::from_bytes(&metadata)?;
+        let is_marker = crate::chat::is_stopped_notice(&item.content);
+        let mut statement = self.db.prepare_cached(if is_marker {
+            "SELECT metadata FROM items WHERE ordinal>?1 ORDER BY ordinal"
+        } else {
+            "SELECT metadata FROM items WHERE ordinal<?1 ORDER BY ordinal DESC"
+        })?;
+        let mut rows = statement.query([ordinal])?;
+        while let Some(row) = rows.next()? {
+            let beside: Item = postcard::from_bytes(&row.get::<_, Vec<u8>>(0)?)?;
+            // Notices of the provider's own can stand between the two.
+            if beside.role == Role::System && !crate::chat::is_stopped_notice(&beside.content) {
+                continue;
+            }
+            let (marker, next) = if is_marker {
+                (item, beside)
+            } else {
+                (beside, item)
+            };
+            return Ok(crate::chat::stop_explained_by(&next).map(|notice| (marker, notice)));
+        }
+        Ok(None)
     }
 
     fn relocate_tail_rows(
@@ -1945,6 +2019,13 @@ impl Store {
             }
             _ => {}
         }
+        let stops = match &event {
+            Event::Item(item) => stop_evidence(std::slice::from_ref(item)),
+            Event::History { items, .. } | Event::LatestHistory { items, .. } => {
+                stop_evidence(items)
+            }
+            _ => Vec::new(),
+        };
         if matches!(
             event,
             Event::SubagentItem { .. }
@@ -2334,6 +2415,7 @@ impl Store {
                 return Ok(out);
             }
         }
+        self.explain_stops(&stops)?;
         self.trim_wal();
         Ok(out)
     }

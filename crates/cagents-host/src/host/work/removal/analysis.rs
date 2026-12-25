@@ -2,15 +2,18 @@
 
 use crate::digest::{DigestWriter, hex};
 use crate::{
+    git_requirement::{MINIMUM_GIT, at_least},
     process::{
-        CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
+        CancellationToken, CommandSpec, DEFAULT_STDERR_LIMIT, ProcessExecutor, ProcessFailure,
+        ProcessFailureKind, ProcessOutput, SystemProcessExecutor,
     },
+    repository::{MAX_FILE_INVENTORY_OUTPUT_BYTES, git_read},
     worktree_content::{
-        Blocker, IgnoredEntry, Inspection, Operation, Request, SNAPSHOT_REFS, Snapshot, Verdict,
+        Blocker, IgnoredEntry, Inspection, OPERATIONS, Request, SNAPSHOT_REFS, Snapshot, Verdict,
     },
 };
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -36,10 +39,19 @@ pub(super) enum ContentError {
     Changed,
     #[error("the inspection was cancelled")]
     Cancelled,
+    #[error("the worktree holds too much to check what removing it would lose")]
+    TooMuchToRead,
 }
 
-/// What cagents itself needs; see `docs/installation.md`.
-const MINIMUM_GIT: (u32, u32) = (2, 36);
+impl From<ProcessFailure> for ContentError {
+    fn from(failure: ProcessFailure) -> Self {
+        match failure.kind {
+            ProcessFailureKind::OutputLimit => Self::TooMuchToRead,
+            _ => Self::Git(failure.to_string()),
+        }
+    }
+}
+
 /// `merge-tree --merge-base` and `check-attr --source` arrived in 2.40.
 /// Before it no merge proves that content landed, so only ancestry, a clean
 /// worktree and an exact merged head do; what else landed counts as unsaved.
@@ -51,40 +63,16 @@ const CONTENT_LIMIT: u64 = 1 << 30;
 const LFS_LIMIT: u64 = 16 << 30;
 /// Directory entries the nested-repository walk visits.
 const WALK_LIMIT: u64 = 5_000_000;
+/// Paths one `check-attr` answers for. It prints each path once per attribute,
+/// several times what listing the paths takes, so a large repository's answers
+/// would pass the output limit where its listing doesn't.
+/// Tests ask in small batches, so their few files take more than one.
+const ATTRIBUTE_PATHS: usize = if cfg!(test) { 2 } else { 20_000 };
 const LISTED: usize = 100;
 const TIMEOUT: Duration = Duration::from_secs(120);
 const SCRATCH_PREFIX: &str = "cagents-content-";
 /// A crashed inspection's scratch directory is removed by a later one.
 const SCRATCH_RETENTION: Duration = Duration::from_secs(60 * 60);
-const OPERATIONS: [(&str, Operation); 7] = [
-    ("MERGE_HEAD", Operation::Merge),
-    ("rebase-merge", Operation::Rebase),
-    ("rebase-apply", Operation::Rebase),
-    ("CHERRY_PICK_HEAD", Operation::CherryPick),
-    ("REVERT_HEAD", Operation::Revert),
-    ("BISECT_LOG", Operation::Bisect),
-    ("sequencer", Operation::Sequencer),
-];
-/// Inherited variables that would change what Git reads, ignores, merges or
-/// fetches. The daemon's environment is not the user's repository config.
-const SCRUBBED: [&str; 16] = [
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_NAMESPACE",
-    "GIT_CONFIG",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-    "GIT_ATTR_SOURCE",
-    "GIT_SHALLOW_FILE",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_QUARANTINE_PATH",
-    "GIT_LITERAL_PATHSPECS",
-    "GIT_GLOB_PATHSPECS",
-    "GIT_NOGLOB_PATHSPECS",
-    "GIT_ICASE_PATHSPECS",
-    "GIT_TEST_SPLIT_INDEX",
-    "GIT_LFS_SKIP_SMUDGE",
-];
 const IDENTITY: [(&str, &str); 4] = [
     ("GIT_AUTHOR_NAME", "cagents"),
     ("GIT_AUTHOR_EMAIL", "cagents@localhost"),
@@ -175,7 +163,10 @@ impl Git<'_> {
         let mut command = crate::repository::RepositoryService::system("git")
             .git_base(self.worktree, false)
             .timeout(TIMEOUT)
+            .output_limits(MAX_FILE_INVENTORY_OUTPUT_BYTES, DEFAULT_STDERR_LIMIT)
             .args([
+                "-c",
+                git_read::NO_FOUND_BARE_REPOSITORY,
                 "-c",
                 "core.splitIndex=false",
                 "-c",
@@ -196,7 +187,7 @@ impl Git<'_> {
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             // A partial clone must not fetch while it is judged.
             .env("GIT_NO_LAZY_FETCH", "1");
-        for name in SCRUBBED {
+        for name in git_read::INHERITED_OVERRIDES {
             command = command.env_remove(name);
         }
         if let Some(index) = self.index {
@@ -212,7 +203,7 @@ impl Git<'_> {
     fn output(&self, command: &CommandSpec) -> Result<ProcessOutput, ContentError> {
         SystemProcessExecutor
             .execute(command, self.cancellation)
-            .map_err(|failure| ContentError::Git(failure.to_string()))
+            .map_err(ContentError::from)
     }
 
     fn checked(&self, command: &CommandSpec) -> Result<Vec<u8>, ContentError> {
@@ -280,6 +271,7 @@ impl Git<'_> {
         filter: Option<&str>,
     ) -> Result<Vec<Vec<u8>>, ContentError> {
         let mut arguments = vec!["diff-tree", "-r", "-z", "--name-only", "--no-renames"];
+        arguments.extend(git_read::PLAIN_DIFF);
         arguments.extend(filter);
         arguments.extend([from, to]);
         let output = self.read(arguments)?;
@@ -311,25 +303,31 @@ impl Git<'_> {
         names: &[&str],
         source: Option<&str>,
     ) -> Result<Vec<Attribute>, ContentError> {
-        if paths.is_empty() {
-            return Ok(Vec::new());
+        let mut attributes = Vec::with_capacity(paths.len() * names.len());
+        for paths in paths.chunks(ATTRIBUTE_PATHS) {
+            let mut command = self.command(["check-attr", "-z", "--stdin"]);
+            if let Some(source) = source {
+                command = command.args(["--source", source]);
+            }
+            let output = self.checked(&command.args(names).stdin(nul_joined(paths)))?;
+            let fields = output
+                .strip_suffix(b"\0")
+                .unwrap_or(&output)
+                .split(|byte| *byte == 0)
+                .collect::<Vec<_>>();
+            // A path left out would be one whose filter nobody checked.
+            if fields.len() != 3 * names.len() * paths.len() {
+                return Err(ContentError::Git("unexpected check-attr output".into()));
+            }
+            attributes.extend(
+                fields
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|[path, name, value]| (path.to_vec(), name.to_vec(), value.to_vec())),
+            );
         }
-        let mut command = self.command(["check-attr", "-z", "--stdin"]);
-        if let Some(source) = source {
-            command = command.args(["--source", source]);
-        }
-        let output = self.checked(&command.args(names).stdin(nul_joined(paths)))?;
-        let fields = output
-            .strip_suffix(b"\0")
-            .unwrap_or(&output)
-            .split(|byte| *byte == 0)
-            .collect::<Vec<_>>();
-        Ok(fields
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|[path, name, value]| (path.to_vec(), name.to_vec(), value.to_vec()))
-            .collect())
+        Ok(attributes)
     }
 }
 
@@ -409,6 +407,69 @@ fn fields(output: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter(|field| !field.is_empty())
 }
 
+/// The entries of an ignored listing, less those the directory they are in,
+/// itself listed, already says enough about. Git lists what is in a directory
+/// that only ignores itself, as virtual environments and tool caches do, and
+/// each file of a `__pycache__` that is ignored only as `*.pyc`.
+fn without_generated<'a>(root: &Path, listing: &'a [u8]) -> Vec<&'a [u8]> {
+    let mut directories = fields(listing)
+        .filter(|entry| entry.ends_with(b"/"))
+        .map(|directory| (directory, None))
+        .collect::<HashMap<&[u8], Option<bool>>>();
+    fields(listing)
+        .filter(|entry| {
+            let ends = entry[..entry.len() - 1]
+                .iter()
+                .enumerate()
+                .filter(|(_, byte)| **byte == b'/');
+            !ends
+                .map(|(end, _)| entry.split_at(end + 1))
+                .any(|(directory, rest)| {
+                    let Some(ignores_itself) = directories.get_mut(directory) else {
+                        return false;
+                    };
+                    let bytecode = directory
+                        .strip_suffix(b"__pycache__/")
+                        .is_some_and(|parent| parent.is_empty() || parent.ends_with(b"/"))
+                        && rest.ends_with(b".pyc")
+                        && !rest.contains(&b'/');
+                    bytecode
+                        || *ignores_itself.get_or_insert_with(|| {
+                            ignores_all(&root.join(OsStr::from_bytes(directory)))
+                        })
+                })
+        })
+        .collect()
+}
+
+/// Whether the `.gitignore` in `directory` ignores everything there and says
+/// nothing else, as tools write it. Reads a line as Git does, which takes one
+/// carriage return and then spaces off its end, but no tab.
+fn ignores_all(directory: &Path) -> bool {
+    /// More than a comment and the one pattern.
+    const LONGEST: u64 = 4096;
+    let file = directory.join(".gitignore");
+    if !file
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= LONGEST)
+    {
+        return false;
+    }
+    std::fs::read(file).is_ok_and(|content| {
+        let mut patterns = content
+            .split(|byte| *byte == b'\n')
+            .map(|line| {
+                let mut line = line.strip_suffix(b"\r").unwrap_or(line);
+                while let Some(rest) = line.strip_suffix(b" ") {
+                    line = rest;
+                }
+                line
+            })
+            .filter(|line| !line.is_empty() && !line.starts_with(b"#"));
+        patterns.next() == Some(b"*") && patterns.next().is_none()
+    })
+}
+
 fn nul_joined(paths: &[Vec<u8>]) -> Vec<u8> {
     paths.iter().fold(Vec::new(), |mut input, path| {
         input.extend_from_slice(path);
@@ -423,18 +484,6 @@ fn display(path: &[u8]) -> String {
 
 fn oid(output: Vec<u8>) -> String {
     display(output.trim_ascii_end())
-}
-
-fn at_least(version: &str, minimum: (u32, u32)) -> bool {
-    let mut numbers = version
-        .strip_prefix("git version ")
-        .unwrap_or(version)
-        .split(|character: char| !character.is_ascii_digit())
-        .map(str::parse::<u32>);
-    match (numbers.next(), numbers.next()) {
-        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= minimum,
-        _ => false,
-    }
 }
 
 fn blocked(path: &Path, blocker: Blocker) -> Analysis {
@@ -1001,83 +1050,6 @@ pub(super) fn token(parts: &[&[u8]]) -> String {
     hex(&hasher.finalize())
 }
 
-/// What retiring the record of a worktree whose folder is gone would lose:
-/// Git keeps a worktree's index, unfinished operation, private refs and
-/// submodule repositories in `admin`, not in the folder.
-pub(super) fn record_loss(
-    admin: &Path,
-    cancellation: &CancellationToken,
-) -> Result<Option<String>, ContentError> {
-    for (name, operation) in OPERATIONS {
-        if admin.join(name).symlink_metadata().is_ok() {
-            return Ok(Some(format!("an unfinished {operation}")));
-        }
-    }
-    let git = Git {
-        worktree: admin,
-        index: None,
-        quarantine: None,
-        cancellation,
-    };
-    let mut directory = OsString::from("--git-dir=");
-    directory.push(admin);
-    let own_ref = git.read([
-        directory.as_os_str(),
-        OsStr::new("for-each-ref"),
-        OsStr::new("--count=1"),
-        OsStr::new("--format=%(refname)"),
-        OsStr::new("refs/worktree/"),
-        OsStr::new("refs/bisect/"),
-        OsStr::new("refs/rewritten/"),
-    ])?;
-    if !own_ref.is_empty() {
-        return Ok(Some(format!("the ref {}", oid(own_ref))));
-    }
-    match std::fs::read_dir(admin.join("modules")) {
-        Ok(mut modules) => {
-            if modules.next().is_some() {
-                return Ok(Some("the repositories of its submodules".into()));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    // `git worktree add --no-checkout` leaves no index, so nothing staged.
-    let index = admin.join("index").try_exists()?;
-    let has_commit = git
-        .answer([
-            directory.as_os_str(),
-            OsStr::new("rev-parse"),
-            OsStr::new("--verify"),
-            OsStr::new("--quiet"),
-            OsStr::new("HEAD"),
-        ])?
-        .is_some();
-    // Without a commit to compare with, everything in the index is staged.
-    if index && !has_commit {
-        let staged = git.read([
-            directory.as_os_str(),
-            OsStr::new("ls-files"),
-            OsStr::new("--cached"),
-        ])?;
-        return Ok((!staged.is_empty()).then(|| "staged changes".into()));
-    }
-    if index
-        && git
-            .answer([
-                directory.as_os_str(),
-                OsStr::new("diff-index"),
-                OsStr::new("--cached"),
-                OsStr::new("--quiet"),
-                OsStr::new("HEAD"),
-            ])?
-            .is_none()
-    {
-        return Ok(Some("staged changes".into()));
-    }
-    Ok(None)
-}
-
 fn analyze(
     request: &Request,
     objects: Objects,
@@ -1291,8 +1263,10 @@ fn analyze_with(
         "--exclude-standard",
         "--directory",
     ])?;
-    let ignored_total = u32::try_from(fields(&ignored_listing).count()).unwrap_or(u32::MAX);
-    let ignored = fields(&ignored_listing)
+    let shown = without_generated(path, &ignored_listing);
+    let ignored_total = u32::try_from(shown.len()).unwrap_or(u32::MAX);
+    let ignored = shown
+        .into_iter()
         .take(LISTED)
         .map(|entry| IgnoredEntry {
             path: display(entry),

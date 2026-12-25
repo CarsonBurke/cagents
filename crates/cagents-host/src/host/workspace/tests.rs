@@ -7,8 +7,8 @@ use crate::{
         state::{HostLock, HostState, Retirement},
     },
     model::{
-        BootId, CardId, CardKind, HostIncarnation, HostSessionId, HostSessionProof, LaunchRecipe,
-        TerminalContinuity, TerminalId, TerminalSession,
+        BootId, CardId, CardKind, ChannelId, HostIncarnation, HostSessionId, HostSessionProof,
+        LaunchRecipe, TerminalContinuity, TerminalId, TerminalSession,
     },
     terminal::TerminalHandle,
     terminal_ipc::{ClientRequest, ServerMessage, ServerResponse},
@@ -370,7 +370,12 @@ fn hidden_primary_chat_names_its_channel_and_follows_provider_renames() {
         title: "Release checklist".into(),
     });
     handle.command(Command::Compact).unwrap();
-    super::titles::refresh(&host, super::titles::Target::Chat(session.id)).unwrap();
+    super::titles::refresh(
+        &host,
+        super::titles::Target::Chat(session.id),
+        &mut Default::default(),
+    )
+    .unwrap();
     assert_eq!(name(), ("Release checklist".into(), Manual));
     commit(ModelEdit::RetitleChannel {
         id,
@@ -693,6 +698,103 @@ fn watching_before_snapshot_cannot_lose_a_concurrent_execution_writer_edge() {
     assert_eq!(edges, vec![(applied.model.sequence, edit)]);
 }
 
+/// `cagents terminal spawn` starts a terminal no saved pane shows. Moving it
+/// into a channel gives it one, once, and it keeps running (#5705).
+#[test]
+fn moving_a_terminal_no_pane_shows_opens_its_pane_in_the_channel() {
+    use crate::workspace_model::PaneDestination;
+    let (directory, host, _) = fixture();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    let project = root.join("project");
+    let elsewhere = root.join("elsewhere");
+    for path in [&project, &elsewhere] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let edit = |edit| {
+        process_request(&host, 1, ClientRequest::EditWorkspaceModel { edit }).unwrap();
+    };
+    edit(open_project(&project));
+    let channels = [ChannelId::new(), ChannelId::new()];
+    for id in channels {
+        edit(ModelEdit::CreateChannel {
+            id,
+            repository: project.clone(),
+            title: "Channel".into(),
+            title_source: Default::default(),
+            checkout: None,
+        });
+    }
+    let move_to = |session: TerminalId, channel| {
+        process_request(
+            &host,
+            1,
+            ClientRequest::MovePane {
+                pane: Some(CardId::from_uuid(session.as_uuid())),
+                destination: PaneDestination::Channel(channel),
+                operation: uuid::Uuid::new_v4(),
+            },
+        )
+        .map(|(response, _, _)| match response {
+            ServerResponse::PaneMoved(moved) => moved,
+            response => panic!("unexpected move reply {response:?}"),
+        })
+    };
+
+    let (session, running) = terminal(&host, &project, "cat");
+    let opened = move_to(session.id, channels[0]).unwrap();
+    assert!(opened.opened);
+    assert_eq!(opened.pane.title, "project");
+    assert_eq!(opened.pane.scope.as_deref(), Some(project.as_path()));
+    let CardKind::Terminal(shown) = &opened.pane.kind else {
+        panic!("not a terminal pane: {:?}", opened.pane)
+    };
+    assert_eq!(shown.id, session.id);
+    assert!(
+        shown.continuity.live_proof().is_some(),
+        "a window attaches it"
+    );
+    assert!(!running.0.is_completed());
+
+    // Named again, that pane moves on; there is never a second.
+    let moved = move_to(session.id, channels[1]).unwrap();
+    assert!(!moved.opened);
+    assert_eq!(moved.pane.id, opened.pane.id);
+    let model = snapshot(&host, None).unwrap();
+    let panes: Vec<_> = model
+        .views
+        .iter()
+        .flat_map(|view| view.panes.iter().map(move |pane| (&view.scope, pane.id)))
+        .collect();
+    assert_eq!(panes, [(&Scope::Channel(channels[1]), opened.pane.id)]);
+
+    // One whose conversation has a pane is that pane's; once that pane is gone
+    // it gets one of its own.
+    let (returned, _still_running) = terminal(&host, &project, "cat");
+    let handed_over = |card| {
+        let mut state = host.lock().unwrap();
+        state.terminals.get_mut(&returned.id).unwrap().chat_handoff =
+            Some((card, TerminalId::new()));
+    };
+    handed_over(opened.pane.id);
+    let refusal = move_to(returned.id, channels[0]).unwrap_err();
+    assert!(
+        refusal.message.contains("a pane of its own"),
+        "{}",
+        refusal.message
+    );
+    handed_over(CardId::new());
+    assert!(move_to(returned.id, channels[0]).unwrap().opened);
+
+    // One in no open project has no channel to go to.
+    let (outside, _running) = terminal(&host, &elsewhere, "cat");
+    let refusal = move_to(outside.id, channels[0]).unwrap_err();
+    assert!(
+        refusal.message.contains("no open project contains"),
+        "{}",
+        refusal.message
+    );
+}
+
 #[test]
 fn shared_view_publication_preserves_the_exact_worker_retirement_fence() {
     let (directory, host, _) = fixture();
@@ -928,6 +1030,35 @@ fn an_edit_rebases_only_a_typed_precondition_refusal() {
         assert_eq!(refusal.retryable, retryable);
         assert!(registry.model().unwrap().projects.is_empty());
     }
+}
+
+/// SQLite's own report of a full disk refuses nothing about the edit, which
+/// applies as it stands once there is room.
+#[test]
+fn an_edit_a_full_disk_refused_can_be_asked_again() {
+    let (directory, host, _) = fixture();
+    let writer = writer(&host).unwrap();
+    let mut registry = writer.lock().unwrap();
+    let edit = open_project(directory.path());
+    let refusal = apply_delta_guarded::<()>(&mut registry, &edit, None, None, |_, connection| {
+        let full = connection
+            .execute_batch(
+                "PRAGMA max_page_count = 1; CREATE TABLE filler AS SELECT zeroblob(1000000)",
+            )
+            .expect_err("the store has no room");
+        connection
+            .execute_batch("PRAGMA max_page_count = 1073741823")
+            .unwrap();
+        Err(EditError::Store(full.to_string()))
+    })
+    .expect_err("the edit was refused");
+    assert_eq!(refusal.code, ProtocolErrorCode::StoreBusy);
+    assert!(refusal.retryable);
+    assert!(crate::terminal_ipc::says_disk_is_full(&refusal.message));
+    assert!(registry.model().unwrap().projects.is_empty());
+
+    apply_delta(&mut registry, &edit).unwrap();
+    assert_eq!(registry.model().unwrap().projects.len(), 1);
 }
 
 #[test]

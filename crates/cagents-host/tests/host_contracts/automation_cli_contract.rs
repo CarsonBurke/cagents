@@ -527,7 +527,7 @@ fn precheck_preserves_shell_limits_and_requires_cleanup_ownership() {
                 detail["run"]["firing"]["diagnostic"]
                     .as_str()
                     .unwrap()
-                    .contains("cleanup receipt"),
+                    .contains("can't tell whether its first command has ended"),
                 "{detail}"
             );
             break;

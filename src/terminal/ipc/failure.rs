@@ -9,8 +9,40 @@ pub(super) const TERMINAL_HANDOFF_SOURCE_CLOSED: u16 = 245;
 pub(super) const MANAGED_ACCOUNT_REMOVED: u16 = 266;
 const INPUT_WORKER_CLOSED: &str = "the terminal worker has closed";
 const OUTPUT_COMPLETED: &str = "terminal output has completed";
-const SHUTDOWN_COMMITTED: &str =
-    "Daemon upgrade/shutdown is committed; no further control mutations are accepted";
+const SHUTDOWN_COMMITTED: &str = "The background service is stopping or updating, so it isn't taking requests. Try again in a moment.";
+
+/// What a person reads where the daemon had no room to store a request.
+pub const DISK_FULL: &str = "The disk is full. Free up some space, then try again.";
+
+/// How SQLite and the system end their reports that a write found no room.
+const NO_ROOM: [&str; 3] = [
+    "database or disk is full",
+    "No space left on device (os error 28)",
+    "Disk quota exceeded (os error 122)",
+];
+
+/// Whether a storage failure's `message` says that a write found no room: the
+/// same write may go through once there is some.
+pub fn says_disk_is_full(message: &str) -> bool {
+    message.ends_with(DISK_FULL) || NO_ROOM.iter().any(|report| message.ends_with(report))
+}
+
+/// Reads a refusal's message, with a stopping daemon's fixed sentence and a
+/// full disk in the words a person reads, whichever version sent it.
+pub(super) fn message_for_a_person<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let message = <String as serde::Deserialize>::deserialize(deserializer)?;
+    if let Some(advice) = message.strip_prefix(super::DAEMON_DRAINING) {
+        return Ok(format!("{}{advice}", super::DAEMON_STOPPING));
+    }
+    // What came before the report says which store it was, and stays.
+    Ok(NO_ROOM
+        .iter()
+        .find_map(|report| message.strip_suffix(report))
+        .map(|store| format!("{store}{DISK_FULL}"))
+        .unwrap_or(message))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admission {
@@ -139,6 +171,8 @@ impl ProtocolErrorCode {
 // These literals describe replies from shipped daemons. Keep them when the
 // current daemon's display text changes.
 const LEGACY_BUSY: &str = "The daemon is finishing another operation. Wait for it and retry.";
+const LEGACY_SHUTDOWN_COMMITTED: &str =
+    "Daemon upgrade/shutdown is committed; no further control mutations are accepted";
 const LEGACY_REGISTRY_HELD: &str =
     "Another window is saving the account list. Try again in a moment.";
 const LEGACY_LIFECYCLE_HELD: &str =
@@ -165,7 +199,7 @@ fn legacy_refusal(code: ProtocolErrorCode, message: &str, retryable: bool) -> Pr
         (TerminalUnavailable, _, _) if message.starts_with(LEGACY_UPDATE_STOPPED) => {
             UpdateRestartStopped
         }
-        (TerminalUnavailable, _, SHUTDOWN_COMMITTED) => DaemonShutdownCommitted,
+        (TerminalUnavailable, _, LEGACY_SHUTDOWN_COMMITTED) => DaemonShutdownCommitted,
         (TerminalUnavailable, true, INPUT_WORKER_CLOSED) => TerminalInputWorkerClosed,
         (TerminalUnavailable, false, OUTPUT_COMPLETED) => TerminalOutputCompleted,
         (InvalidRequest, false, LEGACY_CLOSE_CONFLICT) => TerminalCloseSourceConflict,
@@ -177,6 +211,32 @@ fn legacy_refusal(code: ProtocolErrorCode, message: &str, retryable: bool) -> Pr
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_disk_reads_as_one_whichever_layer_reported_it() {
+        let read = |message: &str| {
+            let sent = ProtocolError::new(ProtocolErrorCode::Internal, message, false);
+            let sent = serde_json::to_string(&sent).unwrap();
+            serde_json::from_str::<ProtocolError>(&sent)
+                .unwrap()
+                .message
+        };
+        for report in NO_ROOM {
+            assert!(says_disk_is_full(report));
+            assert_eq!(read(report), DISK_FULL);
+        }
+        let named = read("Work board store: database or disk is full");
+        assert_eq!(named, format!("Work board store: {DISK_FULL}"));
+        assert!(says_disk_is_full(&named));
+        for other in [
+            "database is locked",
+            "Image storage is full.",
+            "\"database or disk is full\" isn't a channel",
+        ] {
+            assert!(!says_disk_is_full(other));
+            assert_eq!(read(other), other);
+        }
+    }
 
     #[test]
     fn historical_refusals_keep_their_recovery_and_wire_fields() {
@@ -236,13 +296,13 @@ mod tests {
             ),
             (
                 TerminalUnavailable,
-                SHUTDOWN_COMMITTED.into(),
+                LEGACY_SHUTDOWN_COMMITTED.into(),
                 false,
                 DaemonShutdownCommitted,
             ),
             (
                 TerminalUnavailable,
-                SHUTDOWN_COMMITTED.into(),
+                LEGACY_SHUTDOWN_COMMITTED.into(),
                 true,
                 DaemonShutdownCommitted,
             ),
@@ -270,6 +330,24 @@ mod tests {
             assert_eq!(error.code, legacy);
             error.adapt_legacy_refusal(TYPED_REFUSALS - 1);
             assert_eq!(error, ProtocolError::new(typed, message, retryable));
+        }
+    }
+
+    /// Every version sends the same fixed sentence, which no client shows.
+    #[test]
+    fn a_stopping_daemons_refusal_is_read_in_a_persons_words() {
+        for (sent, read) in [
+            (super::super::DAEMON_DRAINING, super::super::DAEMON_STOPPING),
+            ("gone", "gone"),
+        ] {
+            let error = ProtocolError::new(
+                ProtocolErrorCode::TerminalUnavailable,
+                format!("{sent} Advice."),
+                true,
+            );
+            let read_back: ProtocolError =
+                serde_json::from_str(&serde_json::to_string(&error).unwrap()).unwrap();
+            assert_eq!(read_back.message, format!("{read} Advice."));
         }
     }
 

@@ -246,15 +246,9 @@ fn feedback(arguments: FeedbackArgs) -> Result<Request, AppError> {
 
 fn state(state: &State) -> &'static str {
     match state {
-        State::Open => "Open",
-        State::Queued {
-            mode: StewardMode::Soft,
-            ..
-        } => "Queued for stewarding",
-        State::Queued {
-            mode: StewardMode::Merge,
-            ..
-        } => "Queued to merge",
+        // A candidate queued before the steward queue took any branch or pull
+        // request. That queue is gone, so it is as open as any other.
+        State::Open | State::Queued { .. } => "Open",
         State::Promoted { .. } => "Promoted",
         State::Discarded => "Discarded",
     }
@@ -263,7 +257,7 @@ fn state(state: &State) -> &'static str {
 fn availability(candidate: &Candidate) -> String {
     [
         candidate.worktree_gone.then_some("Worktree gone"),
-        candidate.session_ended.then_some("Session ended"),
+        candidate.session_ended.then_some("Chat ended"),
     ]
     .into_iter()
     .flatten()
@@ -364,7 +358,7 @@ fn event_human(event: &Event) -> String {
         } => {
             let destination = match destination {
                 FeedbackDestination::Author => "author",
-                FeedbackDestination::NewSession { .. } => "new session",
+                FeedbackDestination::NewSession { .. } => "new chat",
             };
             let disposition = match delivery {
                 FeedbackDelivery::Pending => "pending",
@@ -377,7 +371,7 @@ fn event_human(event: &Event) -> String {
                 },
                 FeedbackDelivery::Started { .. } => "accepted",
                 FeedbackDelivery::Failed(_) => "delivery failed",
-                FeedbackDelivery::FailedToStart { .. } => "session failed to start",
+                FeedbackDelivery::FailedToStart { .. } => "chat failed to start",
             };
             let mut human = format!("Feedback to {destination} ({disposition})");
             match feedback {
@@ -416,10 +410,10 @@ fn event_human(event: &Event) -> String {
             };
             format!("{who} linked ({status})")
         }
-        EventKind::StewardingQueued { mode, attempt } => state(&State::Queued {
-            mode: *mode,
-            attempt: *attempt,
-        })
+        EventKind::StewardingQueued { mode, .. } => match mode {
+            StewardMode::Soft => "Queued for stewarding",
+            StewardMode::Merge => "Queued to merge",
+        }
         .into(),
         EventKind::StewardingFinished { detail, .. } => match detail {
             Some(detail) => format!("Stewarding ended\n{}", multiline(detail)),
@@ -478,7 +472,7 @@ fn feedback_human(receipt: &FeedbackReceipt, id: Option<Uuid>) -> (&'static str,
         FeedbackDelivery::FailedToStart { agent, reason } => (
             "failed",
             format!(
-                "Feedback saved. Agent {agent} could not start.\n{}\nSend the feedback again to start another session.",
+                "Feedback saved. Agent {agent} could not start.\n{}\nSend the feedback again to start another chat.",
                 format::plain(reason)
             ),
         ),
@@ -646,7 +640,7 @@ mod tests {
             candidates: vec![candidate.clone()],
             earlier: Some(2),
         });
-        assert!(list.contains("Prepared change") && list.contains("Worktree gone, Session ended"));
+        assert!(list.contains("Prepared change") && list.contains("Worktree gone, Chat ended"));
         assert!(list.ends_with("Continue with --before 2"));
         let timeline = TimelinePage {
             through_ms: None,

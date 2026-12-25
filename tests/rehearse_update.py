@@ -408,6 +408,27 @@ class Comparison(unittest.TestCase):
                 mutate(candidate)
                 self.assertIsNone(records.verified_recovery(before,candidate))
 
+    def test_a_chat_moving_to_the_new_helper_leaves_the_recovery_verified(self):
+        before, after = self.paused_replacement()
+        after['recovery']['issued']['outcome']['chats'] = 7
+        for chats, verified in ((7, True), (6, True), (8, False), (-1, False), (None, False), (True, False)):
+            with self.subTest(chats=chats):
+                candidate = copy.deepcopy(after)
+                candidate['recovery']['current']['outcome']['chats'] = chats
+                self.assertEqual(records.verified_recovery(before, candidate) is not None, verified)
+
+    def test_a_recovery_that_counts_no_chats_stays_verified(self):
+        before, after = self.paused_replacement()
+        for receipt in ('issued', 'current'):
+            after['recovery'][receipt]['outcome'].pop('chats', None)
+        self.assertIsNotNone(records.verified_recovery(before, after))
+        for receipt in ('issued', 'current'):
+            for chats in (0, None):
+                with self.subTest(only=receipt, chats=chats):
+                    candidate = copy.deepcopy(after)
+                    candidate['recovery'][receipt]['outcome']['chats'] = chats
+                    self.assertIsNone(records.verified_recovery(before, candidate))
+
     def test_verified_pause_does_not_accept_foreign_history_in_original_pane(self):
         before, after = self.paused_replacement()
         after["stores"]["windows/main/sessions.sqlite3"]["rows"]["cards"][1]["content"]["launch"]["session_id"] = "foreign-thread"
@@ -1491,6 +1512,19 @@ class QueuedWork(unittest.TestCase):
         args = parser.parse_args(['--queue-behind', '3', '--turn-seconds', '20'])
         self.assertEqual(parser.parse_args(scenario.seed_flags(args)), args)
 
+    def test_the_desktop_outlasts_the_queued_turns(self):
+        spec = importlib.util.spec_from_file_location('rehearsal_desktop', REPOSITORY/'scripts/rehearse_update_run.py')
+        scenario = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(scenario)
+        seconds = lambda **run: scenario.desktop_seconds(
+            SimpleNamespace(**{'go_back': None, 'queue_behind': 0, 'turn_seconds': 0, **run}))
+        self.assertEqual(seconds(), 900)
+        self.assertEqual(seconds(turn_seconds=240), 900)
+        self.assertEqual(seconds(queue_behind=1, turn_seconds=150), 1350)
+        self.assertEqual(seconds(go_back='converted'), 1500)
+        # A desktop may hold a native slot for no longer.
+        self.assertEqual(seconds(queue_behind=2, turn_seconds=240), 1800)
+
 
 class PermissionReviewer(unittest.TestCase):
     """--permission-reviewer: OLD's own reviewer, carried over by NEW's built-in."""
@@ -1699,7 +1733,7 @@ class ChatViews(unittest.TestCase):
             {'ref':'tooltip','text':'Codex rehearsal - 1 chat','x':40,'y':168}]}
         self.assertEqual(scenario.sidebar_channel_ref(observation,'Codex rehearsal'),'row')
         # OCR may read the provider icon as a letter (#3003): the rest names the row.
-        for icon in ('S','é','B®','@'):
+        for icon in ('S','é','B®','@','ES)'):
             with self.subTest(icon=icon):
                 observation['runs'][1]['text'] = f'{icon} Codex rehearsal'
                 self.assertEqual(scenario.sidebar_channel_ref(observation,'Codex rehearsal'),'row')
@@ -1711,6 +1745,10 @@ class ChatViews(unittest.TestCase):
         observation['runs'].append({'ref':'other','text':'Codex rehearsal','x':33,'y':200})
         with self.assertRaisesRegex(RuntimeError,'no unique sidebar reference'):
             scenario.sidebar_channel_ref(observation,'Codex rehearsal')
+        # OCR read one letter twice.
+        observation = {'runs':[{'ref':'row','text':'Seeded d console','x':40,'y':300},
+                               {'ref':'other','text':'Release Details: rollout','x':40,'y':320}]}
+        self.assertEqual(scenario.sidebar_channel_ref(observation,'Seeded console'),'row')
 
     def test_channel_navigation_reobserves_after_a_row_moves_under_the_click(self):
         scenario = self.module()
@@ -4323,11 +4361,105 @@ class UnfinishedWork(unittest.TestCase):
         _, errors = self.unfinished.verify_approvals(rehearsal, timeout=0)
         self.assertEqual(errors, [])
 
+    def test_unsent_text_must_be_whole_but_for_the_word_beside_the_caret(self):
+        import rehearse_update_run as scenario
+        for shown, kept in (("rchard ladders after breakfast", True), ("Orchard ladders after", False),
+                            ("Message Codex", False)):
+            called = []
+            rehearsal = SimpleNamespace(call=lambda *args, **_: called.append(args),
+                                        observe_window=lambda _, shown=shown: {"runs": [{"text": shown}]})
+            found, _ = self.unfinished.painted(rehearsal, {}, "Orchard ladders after breakfast",
+                                               scenario.visible_phrase, timeout=0)
+            self.assertEqual(found, kept, shown)
+            self.assertIn(("drive", "key", "Home"), called)
+
     def test_what_going_back_lost_is_named(self):
         before = {"channels": ["One", "Two"], "agents": ["chat-alpha"]}
         self.assertEqual(self.unfinished.missing(before, before), [])
         self.assertEqual(self.unfinished.missing(before, {"channels": ["One"], "agents": []}),
                          ["channels missing: Two", "agents missing: chat-alpha"])
+        before["steward queue"] = ["marked"]
+        self.assertEqual(self.unfinished.missing(before, {**before, "steward queue": []}), ["steward queue missing: marked"])
+        self.assertEqual(self.unfinished.missing(before, {**before, "steward queue": []}, without=("steward queue",)), [])
+
+
+class AutomationWork(unittest.TestCase):
+    """An automation with a waiting run, and work marked for the steward queue."""
+
+    def setUp(self):
+        import rehearse_update_automations as automations
+        self.automations = automations
+        self.saved = {"id": "a", "enabled": True, "definition": automations.definition("/alpha")}
+        self.seeded = {"settings": automations.settings(self.saved), "firing": "f"}
+
+    def rehearsal(self, *states, automation=None, requests=({"id": "r", "actions": [{"id": "allow"}]},), answer=0):
+        asked, states = [], list(states)
+
+        def cli(*args, **_):
+            asked.append(args)
+            if args[:2] == ("automation", "list"):
+                return 0, {"data": {"automations": [{"id": "a", "name": self.automations.NAME}]}}
+            if args[:2] == ("automation", "show"):
+                return 0, {"data": {"automation": automation or self.saved}}
+            if args[:2] == ("automation", "run"):
+                state = states.pop(0) if len(states) > 1 else states[0]
+                return 0, {"data": {"run": {"firing": {"state": "running"}, "agent": {"id": "agent"}, "run": {"state": state}}}}
+            if args[:2] == ("agent", "requests"):
+                return 0, {"data": {"requests": list(requests)}}
+            return answer, {"ok": not answer}
+
+        return SimpleNamespace(cli=cli), asked
+
+    def test_a_waiting_run_must_take_its_answer(self):
+        rehearsal, asked = self.rehearsal("Waiting", "Succeeded")
+        self.assertEqual(self.automations.verify(rehearsal, self.seeded, timeout=0, settled=0)[1], [])
+        self.assertIn(("agent", "answer", "agent", "r", "allow"), asked)
+        for rehearsal, problem in ((self.rehearsal("Waiting", answer=1), "took no answer"),
+                                   (self.rehearsal("Waiting", requests=()), "waits on nothing"),
+                                   (self.rehearsal("Waiting", "Failed"), "took its answer but is failed")):
+            self.assertIn(problem, self.automations.verify(rehearsal[0], self.seeded, timeout=0, settled=0)[1][0])
+
+    def test_an_ended_run_is_no_loss_but_a_changed_automation_is(self):
+        self.assertEqual(self.automations.verify(self.rehearsal("Cancelled")[0], self.seeded, timeout=0, settled=0)[1], [])
+        newer = {**self.saved, "definition": {**self.saved["definition"], "steward_queue": None}}
+        self.assertEqual(self.automations.verify(self.rehearsal("Succeeded", automation=newer)[0], self.seeded, settled=0)[1], [])
+        off = {**self.saved, "enabled": False}
+        self.assertIn("the automation changed", self.automations.verify(
+            self.rehearsal("Succeeded", automation=off)[0], self.seeded, settled=0)[1][0])
+
+    def test_an_automation_its_run_turned_off_is_a_change(self):
+        rehearsal, _ = self.rehearsal("Interrupted")
+        automations = iter([self.saved, {**self.saved, "enabled": False}])
+        with patch.object(self.automations, "listed", lambda _: next(automations)):
+            _, errors = self.automations.verify(rehearsal, self.seeded, timeout=0, settled=0)
+        self.assertIn("changed as its run ended", errors[0])
+
+    def test_going_back_compares_everything_the_person_set(self):
+        def inventory(automation, state="Succeeded"):
+            def cli(*args, **_):
+                return 0, {"data": {"history": {"firings": [{"id": "f", "state": state}]}} if args[1] == "history" else {}}
+            with patch.object(self.automations, "listed", lambda _: automation):
+                return self.automations.inventory(SimpleNamespace(cli=cli), self.seeded)
+
+        newer = {**self.saved, "definition": {**self.saved["definition"], "steward_queue": None}}
+        self.assertEqual(inventory(self.saved), inventory(newer))
+        changed = {**self.saved, "definition": {**self.saved["definition"], "prompt": "Something else"}}
+        self.assertNotEqual(inventory(self.saved)["automations"], inventory(changed)["automations"])
+        self.assertNotEqual(inventory(self.saved)["runs"], inventory(self.saved, "Interrupted")["runs"])
+
+    def test_marked_work_has_a_worktree_and_waits_for_the_board(self):
+        answers, called = iter([1, 1, 0]), []
+
+        def cli(*args, **_):
+            if args[:3] == ("work", "steward", "add"):
+                return next(answers), {}
+            return 0, {"data": {"items": [{"id": "1", "item": self.automations.MARKED}]}}
+
+        rehearsal = SimpleNamespace(root=Path("/rehearsal"), cli=cli,
+                                    call=lambda *args, **_: (called.append(args), (0, "oid"))[1])
+        with patch.object(self.automations.time, "sleep"):
+            self.assertEqual(self.automations.mark(rehearsal, "/alpha"), [])
+        self.assertTrue(any("worktree" in args for args in called))
 
 
 class CarriedWork(unittest.TestCase):

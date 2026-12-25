@@ -109,6 +109,8 @@ pub(in crate::host) enum Guardrail {
     /// The name the person gave a pane or channel, which shows over any an
     /// agent gives it.
     Names,
+    /// Approving the commands a project runs in each new worktree.
+    WorktreeSetup,
 }
 
 impl Guardrail {
@@ -165,6 +167,10 @@ impl Guardrail {
             Self::Names => (
                 "Only the person gives or changes their own name for a pane or channel",
                 "Name it with `cagents pane rename` or `cagents channel rename`, which give the agent's name; it shows unless the person names it.",
+            ),
+            Self::WorktreeSetup => (
+                "Only the person approves the setup commands of `.cagents/worktree.toml`",
+                "Ask the person to approve them from New worktree in cagents, or with `cagents work setup trust`.",
             ),
         };
         format!("{what}. This is a consent guardrail, not a security boundary. {instead}")
@@ -732,7 +738,7 @@ const PEER_REFUSAL: &str =
     "An agent session's connection may only read terminals and change its own";
 
 fn limited_refusal() -> String {
-    "This agent can't change other sessions, the shared workspace or this daemon because its approvals are limited: it reads them, and changes only its own session and the terminals and agents it started. Message another session with `cagents send`, or ask the person.".into()
+    "This agent can't change other sessions, projects, channels or this daemon because its approvals are limited: it reads them, and changes only its own session and the terminals and agents it started. Message another session with `cagents send`, or ask the person.".into()
 }
 
 #[allow(clippy::too_many_arguments)]

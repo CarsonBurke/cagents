@@ -8,7 +8,7 @@ pub mod button;
 mod checkbox;
 pub use checkbox::{CheckState, Checkbox};
 mod choice_radio;
-pub use choice_radio::{CHOICE_RADIO_WIDTH, Choice, choice_radio, radio_mark};
+pub use choice_radio::{CHOICE_RADIO_WIDTH, Choice, choice_radio};
 mod culled_column;
 mod decorative;
 pub use culled_column::{CulledColumn, culled_column, keep_in_place};
@@ -16,7 +16,9 @@ pub use decorative::decorative;
 mod display;
 mod editable;
 mod fade_text;
-pub use fade_text::{FadeEdge, FadeText, Stretch, fade_text, file_label};
+#[cfg(test)]
+pub(crate) use fade_text::SHAPED as TWO_LINE_TITLES_SHAPED;
+pub use fade_text::{FadeEdge, FadeText, MeasuredWidth, Stretch, fade_text, file_label};
 pub mod field;
 mod find_options;
 mod first_fit;
@@ -77,12 +79,12 @@ pub use gauge::{
 };
 pub use icon::{
     APPLICATION_ICON_SIZE, Icon, application_window_icon, ceditor_icon, ceditor_window_icon,
-    passive_icon, provider_artwork, provider_icon, tinted_icon,
+    passive_icon, project_icon, provider_artwork, provider_icon, tinted_icon,
 };
 pub use icon_button::{
     FOCUS_RING_REACH, IconButton, activity_button, control_style, counted, floating_control_style,
-    focus_ring, hover_fill, icon_button, outlined_control_style, pressed_fill, ring_clip,
-    segmented_controls, selected_fill, sunken_control_style, toolbar_actions,
+    focus_ring, focus_ring_within, hover_fill, icon_button, outlined_control_style, pressed_fill,
+    ring_clip, segmented_controls, selected_fill, sunken_control_style, toolbar_actions,
 };
 pub use labeled_controls::labeled_controls;
 pub use labelled::labelled;
@@ -94,16 +96,17 @@ pub use pane_toolbar::{PaneToolbar, field_toolbar, pane_toolbar};
 pub use placeholder::{Placeholder, open_folder, placeholder};
 #[cfg(test)]
 pub(crate) use popover::focuses;
+pub(crate) use popover::is_escape;
 pub(crate) use popover::popover_scope;
 pub(crate) use popover::whole_pixel_surface;
 pub use popover::{
     Close, FocusStep, InWindow, MenuItem, SCROLLING_FRAME, Steer, choice_mark, dialog_in_window,
-    enter_popover, escape_dismisses, focus_and_reveal, focus_within, focused_control,
+    enter_popover, escape_dismisses, focus_and_reveal, focus_from, focus_within, focused_control,
     keep_keyboard, menu_anchor, menu_choice, menu_divider, menu_frame, menu_frame_size, menu_item,
     menu_rows, overlay_surface, popover, popover_choice, popover_item, popover_menu,
     popover_scroll, popover_surface, return_focus, reveal_at_top, reveal_near_top,
     scrolling_popover, scrolling_popover_surface, scrolling_width, surface_overlay_anchor,
-    surface_popover,
+    surface_popover, take_left,
 };
 pub use pull_request_state::{
     CLOSED_HOLDS_FOR_MS, ChecksSummary, HeadMark, Holds, OPEN_HOLDS_FOR_MS, ReferenceKind,
@@ -121,7 +124,4 @@ pub use segmented::{
 };
 pub use select::Select;
 pub use shrinkable::shrinkable;
-pub use tabs::{
-    QUIET_TAB_UNDERLINE, QuietTab, TAB_END, TabEnd, ViewTab, nested_view_tabs, pill_tabs,
-    quiet_tab, quiet_tab_with_end, view_tab_height, view_tabs,
-};
+pub use tabs::{ViewTab, nested_view_tabs, pill_tabs, view_tab_height, view_tabs};

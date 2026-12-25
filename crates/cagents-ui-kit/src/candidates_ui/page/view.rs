@@ -11,34 +11,46 @@ use cosmic::{
 
 use super::{
     Action, BACK_ID, COMPOSER_ID, DESTINATION_CONTROL_ID, DISMISS_CONTROL_ID, DRAFT_ID,
-    Destination, FILES_ID, Line, Load, Page, PageTab, UNHEARD,
+    Destination, FILES_ID, Line, Load, Page, PageTab, STEWARD_CONTROL_ID, UNHEARD,
 };
 use crate::{
     agent::Provider,
     agent_execution::mailbox::State as MailboxState,
     candidates::{
         Candidate, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
-        SessionStatus, State as CandidateState, StewardMode,
+        SessionStatus, State as CandidateState, StewardMode, items::ItemRef, steward::Queue,
     },
     candidates_ui::{Facts, branches, git, state_look},
     design::{self, Tone, space},
     diff_view::{DiffPalette, DiffRowKind, RenderedDiff, styled_line_spans},
     repository::ChangeKind,
+    steward_ui,
     ui_controls::{
         Close, Icon, badge, icon_button, owned, placeholder, pointer_moves_focus, popover,
         popover_choice, popover_item,
     },
 };
 
+/// The key that sends what is being written.
+const SEND_CHORD: &str = if cfg!(target_os = "macos") {
+    "Cmd+Enter"
+} else {
+    "Ctrl+Enter"
+};
+
 /// What the page needs of the window to draw.
 #[derive(Clone, Copy)]
 pub(in crate::candidates_ui) struct Context<'a> {
     pub facts: &'a Facts,
+    pub unusable: &'a [Provider],
     pub modal_open: bool,
     pub now_ms: u64,
     /// Whether the candidate's repository is on this computer.
     pub local: bool,
     pub daemon_health: &'a crate::daemon_health::State,
+    /// The steward queue, where the daemon has one, and the branch or pull
+    /// request this was filed from, which it would take.
+    pub steward: Option<(&'a Queue, &'a crate::work::Item)>,
 }
 
 const TIMELINE_ESTIMATE: f32 = 48.0;
@@ -184,6 +196,7 @@ impl Page {
                     .into(),
             );
         }
+        lines.extend(self.failure(context));
         if let Some(error) = self.read.error() {
             lines.push(crate::live_read::stale_notice(
                 "this candidate",
@@ -204,6 +217,52 @@ impl Page {
             })
             .width(Length::Fill)
             .into()
+    }
+
+    /// Feedback that failed, and what can be done about it. It is in the
+    /// header as a review is sent from Files changed, where the composer
+    /// isn't shown.
+    fn failure<'a>(&'a self, context: Context<'a>) -> Option<Element<'a, Action>> {
+        let (outgoing, error) = self.failed.as_ref()?;
+        let trouble = if error == UNHEARD {
+            format!("This may have been sent: {UNHEARD}")
+        } else {
+            // The answer can be what was lost, once it had arrived.
+            format!(
+                "This may not have arrived: {}",
+                design::failure_cause(error)
+            )
+        };
+        let mut row = vec![
+            design::caption(trouble)
+                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .width(Length::Fill)
+                .into(),
+            crate::ui_controls::button::secondary("Try again")
+                .on_press_maybe(self.gated(context, Action::Retry))
+                .into(),
+        ];
+        // A stopped author cannot take it; a new session in its worktree
+        // can.
+        if matches!(outgoing.destination, FeedbackDestination::Author) {
+            row.push(
+                crate::ui_controls::button::primary("Send to a new chat")
+                    .on_press_maybe(self.gated(context, Action::SendElsewhere))
+                    .into(),
+            );
+        }
+        row.push(
+            icon_button(Icon::Close, "Dismiss this error")
+                .compact()
+                .on_press_maybe(self.gated(context, Action::DismissFailure))
+                .into(),
+        );
+        Some(
+            widget::row::with_children(row)
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into(),
+        )
     }
 
     /// Who filed the candidate, in which channel, and when, each a way
@@ -318,7 +377,10 @@ impl Page {
                 "Create a channel for the candidate and go to it; no agent starts"
             },
         ));
-        if Tab::admits_open(&candidate.state) {
+        if let Some((queue, item)) = context.steward {
+            actions.push(self.steward_menu(queue, item, context));
+        }
+        if crate::candidates_ui::rows::is_open(&candidate.state) {
             actions.push(self.dismiss_menu(candidate, context));
         }
         widget::row::with_children(actions)
@@ -326,6 +388,44 @@ impl Page {
             .align_y(Alignment::Center)
             .wrap()
             .into()
+    }
+
+    /// The work's state in the steward queue, over what can be done with it
+    /// there.
+    fn steward_menu<'a>(
+        &'a self,
+        queue: &'a Queue,
+        item: &crate::work::Item,
+        context: Context<'a>,
+    ) -> Element<'a, Action> {
+        let open = self.menu == Some(STEWARD_CONTROL_ID);
+        let merged = steward_ui::merged(item);
+        let item = &ItemRef::of(item);
+        let entry = queue.of(item);
+        let button = crate::ui_controls::button::secondary(entry.map_or_else(
+            || "Steward".to_owned(),
+            |entry| steward_ui::line(queue, entry, merged),
+        ))
+        .icon(Icon::Agent.handle())
+        .id(widget::Id::new(STEWARD_CONTROL_ID))
+        .on_press_maybe(self.gated(context, Action::StewardMenu(!open)));
+        let anchor = match entry {
+            Some(entry) => crate::interaction::tooltip(button, steward_ui::tip(entry, merged)),
+            None => button.into(),
+        };
+        let content = (open && !context.modal_open).then(|| {
+            steward_ui::popover_choices(steward_ui::choices(queue, item), Action::Steward)
+        });
+        popover(
+            anchor,
+            content,
+            widget::popover::Position::Bottom,
+            Close::new(
+                Action::StewardMenu(false),
+                widget::Id::new(STEWARD_CONTROL_ID),
+                Action::Dismiss,
+            ),
+        )
     }
 
     fn dismiss_menu<'a>(
@@ -387,7 +487,7 @@ impl Page {
 
     fn tabs<'a>(&'a self, context: Context<'a>) -> Element<'a, Action> {
         let events = self.events.len();
-        let commits = self.commits.ready().map(Vec::len);
+        let commits = self.commits.ready().map(|log| log.commits.len());
         let files = self
             .comparison
             .ready()
@@ -651,7 +751,7 @@ impl Page {
                 ];
                 if let Some(session) = session {
                     parts.push(link(
-                        "Open",
+                        "Open chat",
                         self.gated(context, Action::OpenSession(*session)),
                     ));
                 }
@@ -795,9 +895,22 @@ impl Page {
                 _ => status,
             },
         )];
+        // The answer to feedback is in the chat it went to.
+        let to_author = matches!(
+            delivery,
+            FeedbackDelivery::Sent { .. } | FeedbackDelivery::AuthorMailbox { state: Some(_), .. }
+        ) && matches!(destination, FeedbackDestination::Author);
+        let session = session.or_else(|| {
+            let filed_by = candidate.author.as_ref().filter(|_| to_author)?;
+            // An author started again since goes on in another session.
+            Some(
+                super::super::author(candidate, &self.sessions)
+                    .map_or(filed_by.session, |author| author.id),
+            )
+        });
         if let Some(session) = session {
             actions.push(link(
-                "Open",
+                "Open chat",
                 self.gated(context, Action::OpenSession(session)),
             ));
         }
@@ -908,9 +1021,9 @@ impl Page {
         }
         footer.push(crate::interaction::tooltip(
             send,
-            crate::interaction::RichTip::new("Send").shortcut("Ctrl+Enter"),
+            crate::interaction::RichTip::new("Send").shortcut(SEND_CHORD),
         ));
-        let mut rows = vec![
+        let rows = vec![
             editor.into(),
             widget::row::with_children(footer)
                 .spacing(space::S)
@@ -918,43 +1031,6 @@ impl Page {
                 .wrap()
                 .into(),
         ];
-        if let Some((outgoing, error)) = &self.failed {
-            let trouble = if error == UNHEARD {
-                format!("This may have been sent: {UNHEARD}")
-            } else {
-                format!("Not sent: {}", design::failure_cause(error))
-            };
-            let mut row = vec![
-                design::caption(trouble)
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .width(Length::Fill)
-                    .into(),
-                crate::ui_controls::button::secondary("Try again")
-                    .on_press_maybe(self.gated(context, Action::Retry))
-                    .into(),
-            ];
-            // A stopped author cannot take it; a new session in its
-            // worktree can.
-            if matches!(outgoing.destination, FeedbackDestination::Author) {
-                row.push(
-                    crate::ui_controls::button::primary("Send to a new chat")
-                        .on_press_maybe(self.gated(context, Action::SendElsewhere))
-                        .into(),
-                );
-            }
-            row.push(
-                icon_button(Icon::Close, "Dismiss this error")
-                    .compact()
-                    .on_press_maybe(self.gated(context, Action::DismissFailure))
-                    .into(),
-            );
-            rows.push(
-                widget::row::with_children(row)
-                    .spacing(space::S)
-                    .align_y(Alignment::Center)
-                    .into(),
-            );
-        }
         // The menu opens above the composer, over the timeline, as the
         // conversation's own composer menu does, rather than over the text
         // being written.
@@ -996,6 +1072,11 @@ impl Page {
     ) -> (Element<'a, Action>, Option<Element<'a, Action>>) {
         let open = self.menu == Some(DESTINATION_CONTROL_ID);
         let destination = self.destination();
+        let mut label = self.destination_label(candidate, destination);
+        if matches!(destination, Destination::New(Some(provider)) if context.unusable.contains(&provider))
+        {
+            label.push_str(" · not ready to use");
+        }
         let anchor = widget::button::custom(
             widget::row::with_children(vec![
                 widget::icon(
@@ -1007,7 +1088,7 @@ impl Page {
                 )
                 .size(design::COMPACT_ICON_SIZE)
                 .into(),
-                design::body(self.destination_label(candidate, destination))
+                design::body(label)
                     .wrapping(iced::widget::text::Wrapping::None)
                     .into(),
                 widget::icon(Icon::ChevronDown.handle())
@@ -1046,20 +1127,29 @@ impl Page {
                 popover_choice(
                     Icon::Plus.handle(),
                     "A new chat",
-                    "In its worktree and channel, on a provider chosen for you",
+                    "In its worktree and channel, with an agent chosen for you",
                     destination == Destination::New(None),
                     Action::Destination(Destination::New(None)),
                 )
                 .into(),
             );
             for provider in Provider::ALL {
+                let chosen = destination == Destination::New(Some(provider));
+                let unusable = context.unusable.contains(&provider);
+                if unusable && !chosen {
+                    continue;
+                }
                 items.push(owned(
                     provider as u8 as u64,
                     popover_choice(
                         crate::ui_controls::provider_icon(provider),
                         format!("A new {} session", provider.label()),
-                        "In its worktree and channel",
-                        destination == Destination::New(Some(provider)),
+                        if unusable {
+                            "Not ready to use; set it up in Settings"
+                        } else {
+                            "In its worktree and channel"
+                        },
+                        chosen,
                         Action::Destination(Destination::New(Some(provider))),
                     ),
                 ));
@@ -1090,7 +1180,7 @@ impl Page {
                     )
                     .into();
             }
-            Load::Ready(commits) => commits,
+            Load::Ready(log) => &log.commits,
         };
         if commits.is_empty() {
             return placeholder("No commits yet")
@@ -1515,7 +1605,7 @@ impl Page {
                                     },
                                 )
                                 .on_press_maybe(self.gated(context, Action::SaveDraft)),
-                                "Ctrl+Enter",
+                                SEND_CHORD,
                             ),
                         ])
                         .spacing(space::S)
@@ -1619,15 +1709,6 @@ enum Entry<'a> {
     Description,
     Earlier,
     Event(&'a Event),
-}
-
-/// Whether a candidate in this state can still be dismissed.
-struct Tab;
-
-impl Tab {
-    fn admits_open(state: &CandidateState) -> bool {
-        crate::candidates_ui::rows::is_open(state)
-    }
 }
 
 fn loading<'a>(label: &'a str) -> Element<'a, Action> {

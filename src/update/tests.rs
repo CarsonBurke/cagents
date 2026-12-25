@@ -79,7 +79,7 @@ fn a_drain_names_each_conversation_as_its_turn_finishes() {
     let all = named(&[(lead, "lead"), (review, "review"), (build, "build")]);
     let started = idle_wait_progress(None, &all).unwrap();
     assert!(started.starts_with(
-        "The update installs once these conversations finish their current turn:\n  lead\n  review\n  build\n"
+        "The update installs once these chats finish their current turn:\n  lead\n  review\n  build\n"
     ));
     assert!(started.contains("Ctrl-C cancels the update"));
     // An unchanged list says nothing more.
@@ -122,7 +122,7 @@ fn a_drain_says_a_terminal_waits_for_its_input_rather_than_a_turn() {
     let both = vec![lead.clone(), shell.clone()];
     assert_eq!(
         idle_wait_progress(None, &both).unwrap(),
-        "The update installs once these conversations finish their current turn:\n  lead\nNew messages to them wait and are sent after the update.\nIt also waits until input sent to this terminal reaches its program:\n  zsh\nCtrl-C cancels the update; nothing has been interrupted.\n"
+        "The update installs once these chats finish their current turn:\n  lead\nNew messages to them wait and are sent after the update.\nIt also waits until input sent to this terminal reaches its program:\n  zsh\nCtrl-C cancels the update; nothing has been interrupted.\n"
     );
     assert_eq!(
         idle_wait_progress(Some(&both), std::slice::from_ref(&lead)).unwrap(),
@@ -177,7 +177,7 @@ fn recovery_installer_shell_requires_high_descriptor_support_before_shutdown() {
     for shell in ["/bin/false", "/missing-cagents-recovery-shell"] {
         let error = preflight_recovery_shell(Path::new(shell)).unwrap_err();
         let message = error.to_string();
-        assert!(message.contains("source daemon and panes are still running"));
+        assert!(message.contains("background service and its panes are still running"));
         assert!(message.contains("nothing was changed in the installation"));
     }
 }
@@ -201,7 +201,7 @@ fn replacement_requires_retained_candidate_support_before_shutdown() {
     assert!(
         error
             .to_string()
-            .contains("source daemon and panes are still running")
+            .contains("background service and its panes are still running")
     );
     assert!(error.to_string().contains("prepared-candidate support"));
 }
@@ -1058,19 +1058,14 @@ fn installed_entry_admits_supported_sources_and_uses_the_candidate_worker() {
     const CASE: &str = "CAGENTS_TEST_INSTALLED_ENTRY_OWNER";
     const WINDOW_SLOT: &str = "CAGENTS_TEST_INSTALLED_ENTRY_WINDOW_SLOT";
     const WINDOW_READY: &str = "CAGENTS_TEST_INSTALLED_ENTRY_WINDOW_READY";
-    const WINDOW_RELEASE: &str = "CAGENTS_TEST_INSTALLED_ENTRY_WINDOW_RELEASE";
     let selector = thread::current().name().unwrap().to_owned();
     if std::env::var(CASE).as_deref() == Ok("window") {
         let slot = std::env::var(WINDOW_SLOT).unwrap();
         let ready = PathBuf::from(std::env::var_os(WINDOW_READY).unwrap());
-        let release = PathBuf::from(std::env::var_os(WINDOW_RELEASE).unwrap());
         let _lease = crate::instance::WindowLease::acquire(false, Some(&slot)).unwrap();
         fs::write(ready, b"ready").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !release.exists() {
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(5));
-        }
+        // Held until the parent closes the other end; see `Fixture`.
+        io::copy(&mut io::stdin().lock(), &mut io::sink()).unwrap();
         return;
     }
     if std::env::var_os(CASE).is_none() {
@@ -1119,19 +1114,20 @@ fn installed_entry_admits_supported_sources_and_uses_the_candidate_worker() {
         .mode(0o700)
         .create(socket.parent().unwrap())
         .unwrap();
+    /// A window or daemon that holds its lease until its standard input
+    /// closes, however long this test takes, and also once this process ends.
     struct Fixture {
         child: std::process::Child,
-        release: PathBuf,
     }
     impl Fixture {
         fn finish(&mut self) {
-            fs::write(&self.release, b"finish").unwrap();
+            drop(self.child.stdin.take());
             assert!(self.child.wait().unwrap().success());
         }
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
-            let _ = fs::write(&self.release, b"finish");
+            drop(self.child.stdin.take());
             let _ = self.child.wait();
         }
     }
@@ -1148,17 +1144,16 @@ fn installed_entry_admits_supported_sources_and_uses_the_candidate_worker() {
         let executable = layout.version_root.join("bin/cagents-ui");
         fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
         let ready = root.join(format!("window-ready-{slot}"));
-        let release = root.join(format!("window-release-{slot}"));
         let child = Command::new(executable)
             .args(["--exact", &selector, "--nocapture", "--test-threads=1"])
             .env(CASE, "window")
             .env(WINDOW_SLOT, slot)
             .env(WINDOW_READY, &ready)
-            .env(WINDOW_RELEASE, &release)
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        let mut fixture = Fixture { child, release };
+        let mut fixture = Fixture { child };
         let deadline = Instant::now() + Duration::from_secs(5);
         while !ready.exists() {
             assert!(fixture.child.try_wait().unwrap().is_none());
@@ -1244,15 +1239,16 @@ fn installed_entry_admits_supported_sources_and_uses_the_candidate_worker() {
     // must never decode this unknown source's response DTO.
     other_reply.extend_from_slice(b"opaque-unqualified-source-dto");
     let script = root.join("source.py");
-    fs::write(&script, r#"
-import concurrent.futures,fcntl,json,os,socket,struct,sys,threading,time
+    fs::write(
+        &script,
+        r#"
+import concurrent.futures,fcntl,json,os,select,socket,struct,sys,threading
 from pathlib import Path
 c=json.loads(Path(sys.argv[1]).read_text());s=Path(c['socket']);lock=s.with_name('cagentsd.lock')
-deadline=time.monotonic()+15
 f=lock.open('x+');os.chmod(lock,0o600)
 if c['held']: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
 json.dump(dict(pid=os.getpid(),proof=c['proof']),f);f.flush();os.fsync(f.fileno())
-listener=socket.socket(socket.AF_UNIX);listener.bind(str(s));listener.listen(2);listener.settimeout(.05)
+listener=socket.socket(socket.AF_UNIX);listener.bind(str(s));listener.listen(2)
 Path(c['ready']).write_text(str(os.getpid()))
 count=0;impacts=0;counts=threading.Lock()
 def serve(stream, discovery):
@@ -1287,10 +1283,10 @@ try:
  # the observer's independent fresh owner-authentication connections.
  with concurrent.futures.ThreadPoolExecutor(max_workers=8) as workers:
   pending=[]
-  while not Path(c['release']).exists():
-   assert time.monotonic()<deadline
-   try: stream,_=listener.accept()
-   except TimeoutError: continue
+  while True:
+   # The parent closes standard input once it is done with this daemon.
+   if listener not in select.select([listener,sys.stdin],[],[])[0]: break
+   stream,_=listener.accept()
    assert len(pending)<c['connections'], 'unexpected source connection'
    # Each observation probes the wire version before authenticating an admitted source.
    pending.append(workers.submit(serve,stream,len(pending)%2==0))
@@ -1299,7 +1295,9 @@ try:
   assert impacts==int(c['impact_request'] is not None)
 finally:
  listener.close();f.close();s.unlink();lock.unlink()
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let mut sequence = 0;
     let mut start = |executable: &Path,
                      current: bool,
@@ -1308,13 +1306,12 @@ finally:
                      impact: Option<(&[u8], Option<&[u8]>)>| {
         sequence += 1;
         let ready = root.join(format!("ready-{sequence}"));
-        let release = root.join(format!("release-{sequence}"));
         let config = root.join(format!("source-{sequence}.json"));
         fs::write(
             &config,
             serde_json::to_vec(&serde_json::json!({
                 "socket": socket, "proof": proof, "held": held,
-                "ready": ready, "release": release,
+                "ready": ready,
                 "discovery_connect": hex(&discovery_connect),
                 "authenticated_connect": hex(&authenticated_connect),
                 "reply": hex(if current { &current_reply } else { &other_reply }),
@@ -1327,10 +1324,10 @@ finally:
         .unwrap();
         let child = Command::new(executable)
             .args([script.as_os_str(), config.as_os_str()])
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut fixture = Fixture { child, release };
+        let mut fixture = Fixture { child };
         let deadline = Instant::now() + Duration::from_secs(5);
         while !ready.exists() {
             assert!(fixture.child.try_wait().unwrap().is_none());
@@ -1630,6 +1627,21 @@ fn local_install_updates_only_to_a_newer_stable_release() {
     assert!(is_newer("0.1.4", "0.1.3-rc.1").is_err());
     assert!(is_newer("0.1.4+local.abc", "0.1.3").is_err());
     assert!(is_newer("2.0.0-rc.1", "1.0.0").is_err());
+}
+
+#[test]
+fn the_debian_package_says_how_to_get_the_next_release() {
+    assert_eq!(
+        DebianRelease::Newer("9.8.7".into()).about(),
+        "cagents 9.8.7 is available. The Debian package doesn't update by itself. To update, \
+         download the new .deb from cagents.carsonburke.com/download and install it with apt."
+    );
+    let current = DebianRelease::Installed.about();
+    assert!(current.starts_with("cagents is up to date. "), "{current}");
+    // Without the published releases, it doesn't claim to know which is newest.
+    let unknown = DebianRelease::Unknown.about();
+    assert!(!unknown.contains("up to date"), "{unknown}");
+    assert!(!unknown.contains("is available"), "{unknown}");
 }
 
 #[test]

@@ -50,11 +50,21 @@ fn the_ordinary_merged_worktree_takes_one_line() {
         }];
     });
     assert_eq!(
-        consequences(&merged, false),
+        consequences(
+            &merged,
+            Telling::Alone {
+                branch_offered: false
+            }
+        ),
         Consequences {
-            kept: vec!["Its work is merged in #12. The branch feature is kept.".into()],
+            kept: vec!["The branch feature is kept.".into()],
             lost: Vec::new(),
         }
+    );
+    // A group's list still says which are merged.
+    assert_eq!(
+        consequences(&merged, Telling::Listed).kept,
+        ["Its work is merged in #12. The branch feature is kept."]
     );
 }
 
@@ -70,6 +80,14 @@ fn a_landed_branch_can_go_with_its_worktree() {
         merged_pull_request: Some(12),
         ..landed.clone()
     };
+    let default = |landed_in: &str| {
+        inspected(|review, inspection| {
+            review.merged_pull_request = Some(12);
+            inspection.verdict = Verdict::Landed;
+            inspection.branch = Some("main".into());
+            inspection.landed_in = Some(landed_in.into());
+        })
+    };
     let kept = inspected(|_, inspection| inspection.verdict = Verdict::CommitsKept);
     let dirty = unsaved(|_| {});
     fn choices(review: &Review) -> (Option<&str>, bool) {
@@ -79,8 +97,22 @@ fn a_landed_branch_can_go_with_its_worktree() {
     assert_eq!(choices(&landed), (Some("feature"), false));
     assert_eq!(choices(&kept), (None, false));
     assert_eq!(choices(&dirty), (None, false));
+    // The default branch is what others land on.
+    for landed_in in ["refs/remotes/upstream/main", "refs/heads/main"] {
+        assert_eq!(choices(&default(landed_in)), (None, false));
+    }
     assert_eq!(
-        consequences(&merged, true).kept,
+        choices(&default("refs/remotes/origin/team/main")),
+        (Some("main"), true)
+    );
+    assert_eq!(
+        consequences(
+            &merged,
+            Telling::Alone {
+                branch_offered: true
+            }
+        )
+        .kept,
         ["Its work is merged in #12."]
     );
 
@@ -155,12 +187,22 @@ fn unsaved_work_is_named_with_where_it_goes() {
     });
     review.unpushed = Some(1);
     assert_eq!(
-        consequences(&review, false),
+        consequences(&review, Telling::Listed).kept,
+        [
+            "The branch feature is kept, with 1 commit not pushed.",
+            "Saved in a Git snapshot first: 1 staged change, 2 changed files and 1 new file.",
+        ]
+    );
+    assert_eq!(
+        consequences(
+            &review,
+            Telling::Alone {
+                branch_offered: false
+            }
+        ),
         Consequences {
             kept: vec![
-                "The branch feature is kept, with 1 commit not pushed.".into(),
-                "Saved in a Git snapshot first: 1 staged change, 2 changed files and 1 new file."
-                    .into(),
+                "The branch feature is kept, and the changes are saved in a Git snapshot.".into(),
             ],
             lost: vec!["Ignored files will be lost: .env, a, b and 2 more.".into()],
         }
@@ -177,7 +219,7 @@ fn what_no_snapshot_keeps_is_called_lost() {
         };
         inspection.nested = vec!["vendor/tool".into()];
     });
-    let said = consequences(&review, false);
+    let said = consequences(&review, Telling::Listed);
     assert_eq!(
         said.lost,
         ["The Git repository inside it, vendor/tool, can't be saved and will be lost."]
@@ -414,8 +456,7 @@ fn a_service_from_before_reviews_is_asked_what_it_understands() {
     assert_eq!(refused.consent(false), None);
 }
 
-/// Applying the snapshot brings no commits back, and the person was promised
-/// only what the review said would be saved.
+/// The person was promised only what the review said would be saved.
 #[test]
 fn the_notice_says_how_to_get_back_what_was_saved() {
     let saved = |review: Review| Saved::from_review(&review, Some("refs/snapshot".into()));
@@ -441,17 +482,12 @@ fn the_notice_says_how_to_get_back_what_was_saved() {
             inspection.untracked = files;
         })
     };
-    let commits = details(saved(detached(0)).unwrap());
-    assert!(
-        commits.contains("feature: git branch NAME refs/snapshot^1"),
-        "{commits}"
-    );
-    assert!(!commits.contains("stash"), "{commits}");
-    let both = details(saved(detached(1)).unwrap());
-    assert!(
-        both.contains("git branch") && both.contains("git stash apply"),
-        "{both}"
-    );
+    for files in [0, 1] {
+        assert_eq!(
+            details(saved(detached(files)).unwrap()),
+            "To bring a worktree back with its work, run:\nfeature: cagents work restore snapshot"
+        );
+    }
 
     let discarded = unsaved(|inspection| {
         inspection.verdict = Verdict::Unsaved {
@@ -521,7 +557,7 @@ fn a_group_totals_what_each_member_loses() {
         ]
     );
     assert!(
-        consequences(&missing, false)
+        consequences(&missing, Telling::Listed)
             .lost
             .iter()
             .any(|said| said.contains("disk isn't connected, cancel"))
@@ -561,4 +597,107 @@ async fn a_large_selection_takes_turns() {
         done.unwrap();
     }
     assert_eq!(most.load(Ordering::SeqCst), 2);
+}
+
+/// The person can't delete a worktree while it is locked, and a creation that
+/// was interrupted leaves its own lock behind.
+#[test]
+fn only_a_lock_an_interrupted_creation_left_is_cleared_for_a_deletion() {
+    use crate::repository::{BaseRevision, ValidatedBranchName, WorktreeOperationState};
+    let root = tempfile::tempdir().unwrap();
+    let repository = root.path().canonicalize().unwrap().join("repo");
+    std::fs::create_dir(&repository).unwrap();
+    let git = |arguments: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repository)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(arguments)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    git(&["commit", "--allow-empty", "-m", "base"]);
+    let store = StateStore::open(
+        root.path().join("state.sqlite"),
+        crate::model::BootId::new("abandoned-lock-test"),
+    )
+    .unwrap();
+    let subject = Subject {
+        repository: repository.clone(),
+        path: repository.join("worktrees/feature"),
+        device_main: None,
+    };
+    let creation = crate::model::OperationId::new();
+    let (progress, _progress) = async_channel::bounded(8);
+    let report = RepositoryService::system("git").create_worktree_journaled(
+        &store,
+        &CreateWorktreeRequest {
+            resolution_warnings: Vec::new(),
+            setup_intent: None,
+            repository: repository.clone(),
+            managed_root: repository.join("worktrees"),
+            managed_ignore_root: None,
+            destination: subject.path.clone(),
+            branch: ValidatedBranchName::parse("feature").unwrap(),
+            base: BaseRevision::LocalBranch(ValidatedBranchName::parse("main").unwrap()),
+            track: false,
+            replaces_missing: false,
+            operation_id: creation,
+        },
+        1,
+        &CancellationToken::new(),
+        &progress,
+    );
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+
+    let path = subject.path.to_str().unwrap();
+    let marker = repository.join(".git/worktrees/feature/locked");
+    let review = |_: &Subject| {
+        if marker.exists() {
+            Answer::Reviewed(Arc::new(inspected(|_, inspection| {
+                inspection.verdict = Verdict::Blocked(Blocker::Locked);
+            })))
+        } else {
+            Answer::clean()
+        }
+    };
+    let ask = || {
+        review_unlocked(&subject, review, |subject| {
+            clear_abandoned_lock(subject, &store)
+        })
+    };
+
+    git(&["worktree", "lock", "--reason", "on a removable disk", path]);
+    assert!(ask().refusal().is_some());
+    assert!(marker.exists());
+    git(&["worktree", "unlock", path]);
+
+    // As the creation leaves it when it stops before unlocking.
+    let reason = format!("cagents:{creation}");
+    git(&["worktree", "lock", "--reason", &reason, path]);
+    let journaled = store
+        .journaled_worktree_operation(creation)
+        .unwrap()
+        .unwrap();
+    let mut locked = journaled.payload.clone();
+    locked["outcome"]["worktree"]["lock"] = serde_json::json!({ "locked": true, "reason": reason });
+    store
+        .update_operation(creation, &journaled.payload, &locked, journaled.status)
+        .unwrap();
+    assert_eq!(ask().refusal(), None);
+    assert!(!marker.exists());
 }

@@ -243,7 +243,7 @@ pub(super) fn end_saved_windows(
         let pid = window.pid;
         if signal(slot, window, libc::SIGTERM, "SIGTERM")? {
             eprintln!(
-                "Window {slot} (pid {pid}) saved its workspace and acknowledged closing, but is still running after {}s; sent SIGTERM.",
+                "Window {slot} (pid {pid}) saved its layout and acknowledged closing, but is still running after {}s; sent SIGTERM.",
                 waited.as_secs()
             );
             running.push((slot, window));
@@ -949,7 +949,7 @@ impl UiUpdateGuard {
         match flushed(window.pid, *requested) {
             Ok(true) => Ok(Some(window)),
             Ok(false) => Err(Unproven::closing(
-                "has not reported that its workspace was saved".into(),
+                "has not reported that its layout was saved".into(),
                 window,
                 true,
             )),
@@ -1017,7 +1017,7 @@ impl UiUpdateGuard {
                     reason,
                     closing: None,
                 }) => eprintln!(
-                    "Window {slot} is still open after {}s and {reason}; it keeps running beside the restarted terminal service.",
+                    "Window {slot} is still open after {}s and {reason}; it keeps running beside the restarted background service.",
                     timeout.as_secs()
                 ),
             }
@@ -1058,10 +1058,10 @@ impl UiUpdateGuard {
                     .iter()
                     .map(|(slot, pid)| match pid {
                         Some(pid) => format!(
-                            "Window {slot} (pid {pid}) is still closing, so the terminal service was not restarted. To continue now, end it: kill {pid}, then run: cagents daemon start"
+                            "Window {slot} (pid {pid}) is still closing, so the background service was not restarted. To continue now, end it: kill {pid}, then run: cagents daemon start"
                         ),
                         None => format!(
-                            "Window {slot} is still closing, so the terminal service was not restarted. Once it exits, run: cagents daemon start"
+                            "Window {slot} is still closing, so the background service was not restarted. Once it exits, run: cagents daemon start"
                         ),
                     })
                     .collect();
@@ -1074,10 +1074,10 @@ impl UiUpdateGuard {
                 for (slot, pid) in &waiting {
                     match pid {
                         Some(pid) => eprintln!(
-                            "Window {slot} (pid {pid}) is still closing; the terminal service restarts as soon as it exits. To continue now, end it: kill {pid}"
+                            "Window {slot} (pid {pid}) is still closing; the background service restarts as soon as it exits. To continue now, end it: kill {pid}"
                         ),
                         None => eprintln!(
-                            "Window {slot} is still closing; the terminal service restarts as soon as it exits."
+                            "Window {slot} is still closing; the background service restarts as soon as it exits."
                         ),
                     }
                 }

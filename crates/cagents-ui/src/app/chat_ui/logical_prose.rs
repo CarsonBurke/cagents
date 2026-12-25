@@ -328,13 +328,24 @@ impl State {
         }
     }
 
+    /// What `raw` was presented as, while it is the last publication
+    /// projected and no read has finished since.
+    fn projected(&self, raw: &Arc<Snapshot>) -> Option<&Arc<Snapshot>> {
+        self.last
+            .as_ref()
+            .filter(|(previous, epoch, _)| Arc::ptr_eq(previous, raw) && *epoch == self.epoch)
+            .map(|(.., projected)| projected)
+    }
+
+    /// Whether projecting `raw` again would give what it already gave.
+    pub(super) fn has_projected(&self, raw: &Arc<Snapshot>) -> bool {
+        self.projected(raw).is_some()
+    }
+
     /// Presents `raw` with each message's parts joined. Returns `raw` itself
     /// when no message in it is cut.
     pub(super) fn project(&mut self, raw: Arc<Snapshot>) -> Arc<Snapshot> {
-        if let Some((previous, epoch, projected)) = &self.last
-            && Arc::ptr_eq(previous, &raw)
-            && *epoch == self.epoch
-        {
+        if let Some(projected) = self.projected(&raw) {
             return projected.clone();
         }
         let sources = &raw.text_copy_sources.conversation;

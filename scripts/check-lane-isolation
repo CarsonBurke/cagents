@@ -9,9 +9,16 @@ first fetches what Cargo.lock names for this host and has not been downloaded
 here, which is nothing on a host that has built or analyzed the checkout; the
 builds themselves run on the build host, so this one may lack a new dependency.
 See docs/development.md#feature-boundaries.
+
+It also checks that the commands of one graph compile one shared library.
+Cargo unifies features over the packages a command selects, so two selections
+that differ in one dependency's features each compile the library, and
+everything between it and that dependency, for themselves.
 """
 
 import argparse
+import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lane_manifest
+import script_loader
 
 # The packages each lane must never resolve, with what they stand for.
 GHOSTTY = {"ghostty-vt-sys": "Ghostty"}
@@ -75,6 +83,24 @@ ROOT_UI_FORBIDDEN = {
     **GHOSTTY, **CEF, **APPLICATION, **DAEMON, **CLI,
 }
 
+# The commands that build their tests on one compile of the shared library: a
+# lane's own, by its name in mise.toml, and those `test-lib` runs for the
+# packages in its graph, by theirs. `ui-terminal` and the `-ui` halves of the
+# smaller packages stay out: they lack features that Iced and libcosmic bring,
+# which the library has no reason to name.
+SHARED_LIBRARY = {
+    "cli": (("cli",), ("cli", "terminal-client", "ui-accounts")),
+    "host": (("host",), ("host", "chat-host", "terminal-host", "source-control",
+                         "conversation-history", "storage-host")),
+    "ui": (("ui", "editor"), ("ui", "ui-composer", "ui-kit", "ui-settings", "ui-transcript")),
+}
+# The libraries each group's commands share, by crate name.
+SHARED_CRATES = {"cli": ("cagents",), "host": ("cagents",), "ui": ("cagents", "cagents_ui_kit")}
+# A crate's own tests, whose harness is its only compile.
+OWN_HARNESS = {("test:lib ui-kit", "cagents_ui_kit")}
+# The library's own tests under each graph.
+OWN_TESTS = {"cli": "shared-cli", "host": "shared-host", "ui": "shared-ui"}
+
 
 def lanes(root):
     try:
@@ -113,6 +139,82 @@ def check(cargo, root, lane, selection, forbidden=None):
     return problems
 
 
+def library_tests(root):
+    """`test-lib`'s lanes, as the arguments that select each one's packages."""
+    module = script_loader.load_repo_script(root, "scripts/test-lib", name="test_lib_lanes", register=False)
+    return {name: ["--locked", "--no-default-features", "--package", package, "--lib", *features]
+            for name, (package, _, features) in module.LANES.items()}
+
+
+def linked_libraries(cargo, root, arguments, crates):
+    """The compiles of these crates that `cargo test` with these arguments
+    links: for each, every package in it and beneath it with its features. Only
+    Cargo's unit graph separates that from what the command's own harnesses
+    use, and stable Cargo prints it when asked this way."""
+    result = subprocess.run([cargo, "test", "--no-run", "--offline", "--unit-graph", "-Zunstable-options", *arguments],
+                            cwd=root, stdout=subprocess.PIPE, text=True, env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
+    if result.returncode:
+        raise RuntimeError("cargo could not resolve it, above")
+    units = json.loads(result.stdout)["units"]
+    libraries = {}
+    for crate in crates:
+        pending = [index for index, unit in enumerate(units)
+                   if unit["mode"] == "build" and unit["target"]["name"] == crate and unit["target"]["kind"] == ["lib"]]
+        if len(pending) > 1:
+            raise RuntimeError(f"it compiles {crate} {len(pending)} times")
+        if not pending:
+            continue
+        reached = set()
+        while pending:
+            index = pending.pop()
+            if index not in reached:
+                reached.add(index)
+                pending += [dependency["index"] for dependency in units[index]["dependencies"]]
+        # Without the checkout's path: `cagents-os#0.0.0`, `...index#url@2.5.8`.
+        # A build script's dependencies are resolved apart, so a package can appear twice.
+        libraries[crate] = {(units[index]["pkg_id"].rsplit("/", 1)[-1], units[index]["target"]["kind"][0],
+                             units[index]["mode"], tuple(sorted(units[index]["features"]))) for index in reached}
+    return libraries
+
+
+def differing_libraries(cargo, root, variables, group):
+    """Describes each command of the group whose libraries aren't those of the
+    first command to link them."""
+    selections = library_tests(root)
+    lane_names, library_names = SHARED_LIBRARY[group]
+    commands = {f"test:{name}": [*variables[name], "--all-targets"] for name in lane_names}
+    commands.update({f"test:lib {name}": selections[name] for name in library_names})
+    problems, expected = [], {}
+    for name, arguments in commands.items():
+        try:
+            libraries = linked_libraries(cargo, root, arguments, SHARED_CRATES[group])
+        except RuntimeError as error:
+            problems.append(f"{name}: {error}")
+            continue
+        for crate in SHARED_CRATES[group]:
+            if crate not in libraries and (name, crate) not in OWN_HARNESS:
+                problems.append(f"{name} no longer links {crate}: update the shared libraries "
+                                "scripts/check-lane-isolation compares")
+        for crate, library in libraries.items():
+            first, wanted = expected.setdefault(crate, (name, library))
+            if library == wanted:
+                continue
+            lines = [f"  {command} has {package} ({kind}) with features: {', '.join(features) or 'none'}"
+                     for command, only in ((first, wanted - library), (name, library - wanted))
+                     for package, kind, _, features in sorted(only)]
+            problems.append(f"{first} and {name} each compile {crate}, because its dependencies' features differ. "
+                            "Name a missing dependency feature in that crate's Cargo.toml, and a missing "
+                            "`test-support` where the command's package depends on it:\n" + "\n".join(lines))
+    own = f"test:lib {OWN_TESTS[group]}"
+    try:
+        if linked_libraries(cargo, root, selections[OWN_TESTS[group]], ("cagents",)):
+            problems.append(f"{own} compiles the shared library beside its test harness, "
+                            "because a dev-dependency of the root package depends on it")
+    except RuntimeError as error:
+        problems.append(f"{own}: {error}")
+    return problems
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--cargo", default="cargo", help="Cargo to run (default: cargo on PATH)")
@@ -135,6 +237,13 @@ def main():
     for problem in check(arguments.cargo, arguments.root, "cagents/ui", ROOT_UI_SELECTION, ROOT_UI_FORBIDDEN):
         print(f"check-lane-isolation: the cagents/ui crate {problem}", file=sys.stderr)
         failed = True
+    # Builds run on Linux, and the features to align are its. A fixture
+    # checkout need not have the library's test commands.
+    if sys.platform == "linux" and (arguments.root / "scripts/test-lib").exists():
+        for group in SHARED_LIBRARY:
+            for problem in differing_libraries(arguments.cargo, arguments.root, variables, group):
+                print(f"check-lane-isolation: {problem}", file=sys.stderr)
+                failed = True
     if failed:
         return 1
     print(f"check-lane-isolation: {len(FORBIDDEN)} lanes resolve only their own graphs")

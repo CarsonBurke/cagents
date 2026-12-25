@@ -40,12 +40,12 @@ pub enum Operation {
     },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemovalPlan {
     pub conversations: usize,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Archived {
     pub revision: u64,
     pub moved: usize,
@@ -65,6 +65,10 @@ pub struct Created {
     pub key: uuid::Uuid,
     pub home: std::path::PathBuf,
     pub recipe: crate::model::LaunchRecipe,
+    /// The names of the settings the home's were copied without; see
+    /// [`left_out`](super::home::left_out).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
 }
 
 #[cfg(any(feature = "ui", feature = "host"))]

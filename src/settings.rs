@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Write as _,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
@@ -8,7 +8,11 @@ use std::{
 };
 
 pub use cagents_repository::DEFAULT_MANAGED_WORKTREE_DIRECTORY;
+mod file;
 mod shortcuts;
+pub use file::{FileProblem, FileRead, UnusedValues, adopt_file, read_file, save_if_missing};
+#[cfg(feature = "ui")]
+pub use file::{apply_changes, keep_copy, reset};
 use serde::{Deserialize, Serialize};
 #[allow(unused_imports)]
 use shortcuts::*;
@@ -212,6 +216,38 @@ impl PullRequestCopyFormat {
     }
 }
 
+/// How the Projects sidebar draws a channel's title that is longer than its
+/// row: over a second line, or on one line that fades at its end.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarTitles {
+    #[default]
+    TwoLines,
+    OneLine,
+}
+
+impl SidebarTitles {
+    pub const ALL: [Self; 2] = [Self::TwoLines, Self::OneLine];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::TwoLines => "two_lines",
+            Self::OneLine => "one_line",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TwoLines => "Two lines",
+            Self::OneLine => "One line",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|titles| titles.key() == key)
+    }
+}
+
 const fn default_ui_scale() -> f32 {
     1.0
 }
@@ -313,6 +349,10 @@ const fn default_editor_auto_save() -> bool {
     true
 }
 
+const fn default_editor_auto_close() -> bool {
+    true
+}
+
 const fn default_diff_hide_unchanged() -> bool {
     true
 }
@@ -335,6 +375,14 @@ impl EditorWrap {
     pub fn wraps(self, prose: bool) -> bool {
         self.lines || (self.prose && prose)
     }
+}
+
+const fn default_terminal_scroll_on_input() -> bool {
+    true
+}
+
+const fn default_terminal_clipboard_write() -> bool {
+    true
 }
 
 const fn default_confirm_terminal_close() -> bool {
@@ -368,6 +416,10 @@ const fn default_chat_enter_sends() -> bool {
     true
 }
 
+const fn default_usage_history_days() -> u32 {
+    3
+}
+
 const fn default_show_status_bar() -> bool {
     true
 }
@@ -393,6 +445,10 @@ const fn default_relaunch_agents_on_upgrade() -> bool {
 }
 
 const fn default_send_problems_back() -> bool {
+    true
+}
+
+const fn default_trust_projects_in_chats() -> bool {
     true
 }
 
@@ -428,6 +484,25 @@ pub fn send_problems_back(path: &Path) -> Result<bool, String> {
     boolean_preference(path, "send_problems_back", default_send_problems_back())
 }
 
+/// Where worktrees go, `managed_worktree_directory`, if the settings file at
+/// `path` says that finished ones may be deleted. They may not unless the file
+/// says so, and never while it can't be read.
+pub fn finished_worktrees_deleted_in(path: &Path) -> Result<Option<String>, String> {
+    if !boolean_preference(path, "delete_finished_worktrees", false)? {
+        return Ok(None);
+    }
+    let failed = |error: &dyn std::fmt::Display| format!("cannot read {}: {error}", path.display());
+    let document = std::fs::read_to_string(path).map_err(|error| failed(&error))?;
+    let table = toml::from_str::<toml::Table>(&document).map_err(|error| failed(&error))?;
+    match table.get("managed_worktree_directory") {
+        None => Ok(Some(default_managed_worktree_directory())),
+        Some(toml::Value::String(directory)) if !directory.trim().is_empty() => {
+            Ok(Some(directory.clone()))
+        }
+        Some(_) => Err(failed(&"`managed_worktree_directory` is not a path")),
+    }
+}
+
 /// Sets `resume_sessions_after_reboot` in the settings file at `path` and
 /// leaves every other setting as the file has it, including ones a newer
 /// build wrote that this one does not know.
@@ -455,6 +530,10 @@ const fn default_check_for_updates() -> bool {
 }
 
 const fn default_candidates_enabled() -> bool {
+    true
+}
+
+const fn default_terminal_keeps_shell_keys() -> bool {
     true
 }
 
@@ -1010,6 +1089,14 @@ pub struct AppSettings {
     pub terminal_line_height: f32,
     #[serde(default = "default_terminal_scroll_speed")]
     pub terminal_scroll_speed: f32,
+    /// Whether typing in a terminal scrolled into its history returns it to
+    /// the prompt.
+    #[serde(default = "default_terminal_scroll_on_input")]
+    pub terminal_scroll_on_input: bool,
+    /// Whether a program in the focused terminal may put text on the
+    /// clipboard. None may read it, whatever this says.
+    #[serde(default = "default_terminal_clipboard_write")]
+    pub terminal_clipboard_write: bool,
     #[serde(default = "default_terminal_padding")]
     pub terminal_padding: f32,
     #[serde(default = "default_terminal_scroll_size")]
@@ -1047,6 +1134,11 @@ pub struct AppSettings {
     /// was once saved as `auto_delete_merged_worktrees`.
     #[serde(default)]
     pub notify_merged_worktrees: bool,
+    /// Whether the daemon deletes worktrees whose work was merged and that
+    /// nobody has used since. It reads this through
+    /// [`finished_worktrees_deleted_in`].
+    #[serde(default)]
+    pub delete_finished_worktrees: bool,
     #[serde(default)]
     pub worktree_sort: WorktreeSort,
     #[serde(default = "default_sidebar_worktrees")]
@@ -1063,6 +1155,9 @@ pub struct AppSettings {
     pub default_channel_pane: DefaultPane,
     #[serde(default = "default_editor_auto_save")]
     pub editor_auto_save: bool,
+    /// Whether typing an opening bracket or quote also puts in its closer.
+    #[serde(default = "default_editor_auto_close")]
+    pub editor_auto_close: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor_font_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1080,6 +1175,10 @@ pub struct AppSettings {
     pub editor_wrap_prose: bool,
     #[serde(default = "default_diff_hide_unchanged")]
     pub diff_hide_unchanged: bool,
+    /// Whether diffs leave out changes in whitespace alone. A diff's own
+    /// button sets it for every open one.
+    #[serde(default)]
+    pub diff_ignore_whitespace: bool,
     /// Whether the sections of a pull request's description start open. Off,
     /// so a long description is read by its headings; the page's own control
     /// opens or folds them all and leaves that choice here.
@@ -1128,6 +1227,11 @@ pub struct AppSettings {
     /// What account allowance labels and gauges show throughout the app.
     #[serde(default)]
     pub account_usage_display: AccountUsageDisplay,
+    /// How many days back and ahead the Accounts pane's usage charts reach,
+    /// as last picked there. One this build doesn't offer reads as its own
+    /// default.
+    #[serde(default = "default_usage_history_days")]
+    pub usage_history_days: u32,
     /// What a conversation's context figure and gauge show: the context
     /// used, or the room left before auto-compaction (or a full window).
     #[serde(default = "default_context_usage_display")]
@@ -1136,14 +1240,17 @@ pub struct AppSettings {
     #[serde(default)]
     pub composer_status_bar: ComposerStatusBar,
     /// Preview rows by provider: `window:<provider key>` or `credits`.
-    /// An absent provider retains its automatic headline; an empty list
-    /// deliberately shows only the provider control.
+    /// The bar keeps to these for the account in front; without any, it
+    /// shows that account only while it is running low.
     #[serde(default)]
     pub usage_preview_rows: HashMap<String, Vec<String>>,
     /// Dirty-worktree badges in the Projects sidebar; hiding them leaves
     /// source-control data and agent activity indicators intact.
     #[serde(default = "default_show_worktree_changes_icons")]
     pub show_worktree_changes_icons: bool,
+    /// How many lines a long channel title takes in the Projects sidebar.
+    #[serde(default)]
+    pub sidebar_titles: SidebarTitles,
     /// Whether the inspector lists the pull requests a channel only
     /// mentioned, below those it worked on. Off, because a mention says
     /// little about what the channel did.
@@ -1192,6 +1299,18 @@ pub struct AppSettings {
     /// [`send_problems_back`].
     #[serde(default = "default_send_problems_back")]
     pub send_problems_back: bool,
+    /// Whether a native chat trusts the project it starts in, so its provider
+    /// loads what the project brings. On by default. The daemon reads it from
+    /// this file at each start; see [`crate::project_trust`].
+    #[serde(default = "default_trust_projects_in_chats")]
+    pub trust_projects_in_chats: bool,
+    /// Whether to trust a project, by the path cagents records it under,
+    /// where the person answered. An answer outlasts a change to
+    /// `trust_projects_in_chats`. Read through
+    /// [`AppSettings::trusts_project`]. A table, like `providers`, so windows
+    /// that each answer for a different project merge by key.
+    #[serde(default)]
+    pub project_trust: BTreeMap<String, bool>,
     /// Whether windows look for a new release on their own, at startup and
     /// every few hours. A check the user asks for runs either way.
     #[serde(default = "default_check_for_updates")]
@@ -1221,6 +1340,11 @@ pub struct AppSettings {
     /// chords; see [`Self::set_candidates_enabled`]. On by default.
     #[serde(default = "default_candidates_enabled")]
     pub candidates_enabled: bool,
+    /// Whether a terminal with the keyboard gets the keys shells and terminal
+    /// programs use, such as `Ctrl+W`, rather than the shortcuts cagents puts
+    /// on them by default. A shortcut someone changed acts either way.
+    #[serde(default = "default_terminal_keeps_shell_keys")]
+    pub terminal_keeps_shell_keys: bool,
     /// The revision of the built-in shortcut defaults `keyboard_shortcuts`
     /// has been brought up to; see [`SHORTCUT_DEFAULTS_REVISION`]. A file
     /// without it is read as revision 1, and loading records the revision it
@@ -1297,21 +1421,22 @@ pub struct AppSettings {
     pub experiments: BTreeMap<String, bool>,
     /// The permission mode each provider's new agents start in, by
     /// [`Provider::executable`] key: the one last chosen in a conversation of
-    /// it, or the one chosen for new agents, as [`NewAgents::start_with`]
-    /// says. Read through [`AppSettings::chat_permission_mode`]. A table, like
-    /// `providers`, so windows that each choose for a different provider
-    /// merge by key, and a newer build's providers survive an older one.
+    /// it, unless [`NewAgents`] has a default. Read through
+    /// [`AppSettings::chat_permission_mode`]. A table, like `providers`, so
+    /// windows that each choose for a different provider merge by key, and a
+    /// newer build's providers survive an older one.
     ///
     /// [`Provider::executable`]: crate::agent::Provider::executable
     #[serde(default)]
     pub chat_permission_modes: BTreeMap<String, String>,
     /// The model and effort each provider's new agents start with, by
-    /// executable name, chosen as for `chat_permission_modes`. Windows merge
-    /// this table by provider, with each model and its effort saved together.
+    /// executable name: the ones last chosen, or the default while
+    /// [`MadeDefault::models`] names the provider. Windows merge this table by
+    /// provider, with each model and its effort saved together.
     #[serde(default)]
     pub chat_model_preferences: BTreeMap<String, ChatModelPreference>,
-    /// Which harness new agents start on, and whether a choice made in a
-    /// conversation changes what they start with.
+    /// Which harness new agents start on, and which choices are defaults
+    /// that a choice made in a conversation doesn't change.
     #[serde(default)]
     pub new_agents: NewAgents,
     /// The widths chosen for inspectors where [`Self::inspector_width`] is
@@ -1380,38 +1505,52 @@ impl InspectorFit {
 /// [`AppSettings::chat_permission_modes`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewAgents {
+    /// [`StartWith::Fixed`] while there is any default.
     #[serde(default)]
     pub start_with: StartWith,
     /// The harness new agents start on, by [`Provider::executable`] key: the
-    /// one last chosen, or the one chosen for them. A key this build doesn't
-    /// know reads as none and is kept on save.
+    /// one last chosen, or the default. A key this build doesn't know reads
+    /// as none and is kept on save.
     ///
     /// [`Provider::executable`]: crate::agent::Provider::executable
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
-    /// The permission modes chosen for new agents while [`Self::start_with`]
-    /// is [`StartWith::Fixed`], by [`Provider::executable`] key. A window from
-    /// before that choice writes every mode picked in a chat to
-    /// [`AppSettings::chat_permission_modes`], which the command line and the
-    /// phone would then start in, so the modes chosen for them are kept here
-    /// too, and read from here. `None` in a file from before this table.
+    /// The default permission modes that hold wherever an agent starts, by
+    /// [`Provider::executable`] key. They have a table of their own because a
+    /// window from before defaults writes every mode picked in a chat to
+    /// [`AppSettings::chat_permission_modes`]. A default that skips approvals
+    /// is only there, and so holds only for this computer's windows, unless
+    /// it was chosen in the settings of a build that had it reach further.
     ///
     /// [`Provider::executable`]: crate::agent::Provider::executable
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_modes: Option<BTreeMap<String, String>>,
+    /// Which choices are defaults. `None` under [`StartWith::Fixed`] is every
+    /// one, as in a file from before they were made one by one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<MadeDefault>,
 }
 
-/// Whether new agents start with what was last chosen in a conversation, or
-/// with what Settings chose for them.
+/// The providers with a default, by [`Provider::executable`] key.
+///
+/// [`Provider::executable`]: crate::agent::Provider::executable
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MadeDefault {
+    /// Those whose model and effort are. With any, so is
+    /// [`NewAgents::harness`].
+    #[serde(default)]
+    pub models: BTreeSet<String>,
+    #[serde(default)]
+    pub permission_modes: BTreeSet<String>,
+}
+
+/// Whether new agents start only with what was last chosen in a
+/// conversation, or some choice is a default that stays put.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StartWith {
-    /// A choice made in any conversation becomes what new ones start with
-    /// (#6600).
     #[default]
     LastUsed,
-    /// Only Settings, or a conversation's "Make default", changes what new
-    /// agents start with.
     Fixed,
 }
 
@@ -1451,6 +1590,8 @@ impl Default for AppSettings {
             focus_follows_mouse: default_focus_follows_mouse(),
             app_theme: AppTheme::default(),
             terminal_scroll_speed: default_terminal_scroll_speed(),
+            terminal_scroll_on_input: default_terminal_scroll_on_input(),
+            terminal_clipboard_write: default_terminal_clipboard_write(),
             ui_scale: default_ui_scale(),
             terminal_line_height: default_terminal_line_height(),
             terminal_padding: default_terminal_padding(),
@@ -1470,6 +1611,7 @@ impl Default for AppSettings {
             pull_request_open_target: PullRequestOpenTarget::default(),
             managed_worktree_directory: default_managed_worktree_directory(),
             notify_merged_worktrees: false,
+            delete_finished_worktrees: false,
             worktree_sort: WorktreeSort::default(),
             sidebar_worktrees: default_sidebar_worktrees(),
             sidebar_worktree_overrides: BTreeMap::new(),
@@ -1477,6 +1619,7 @@ impl Default for AppSettings {
             default_worktree_pane: DefaultPane::default(),
             default_channel_pane: DefaultPane::default(),
             editor_auto_save: default_editor_auto_save(),
+            editor_auto_close: default_editor_auto_close(),
             editor_font_family: None,
             editor_font_size: None,
             confirm_multiline_paste: true,
@@ -1484,6 +1627,7 @@ impl Default for AppSettings {
             editor_wrap_lines: false,
             editor_wrap_prose: default_editor_wrap_prose(),
             diff_hide_unchanged: default_diff_hide_unchanged(),
+            diff_ignore_whitespace: false,
             expand_description_sections: false,
             editor_syntax_theme: EditorSyntaxTheme::default(),
             confirm_terminal_close: default_confirm_terminal_close(),
@@ -1495,10 +1639,12 @@ impl Default for AppSettings {
             panes_side_by_side: default_panes_side_by_side(),
             show_status_bar: default_show_status_bar(),
             account_usage_display: AccountUsageDisplay::default(),
+            usage_history_days: default_usage_history_days(),
             context_usage_display: default_context_usage_display(),
             composer_status_bar: ComposerStatusBar::default(),
             usage_preview_rows: HashMap::new(),
             show_worktree_changes_icons: default_show_worktree_changes_icons(),
+            sidebar_titles: SidebarTitles::default(),
             show_mentioned_pull_requests: false,
             pull_request_copy_format: PullRequestCopyFormat::default(),
             inspector_open_by_default: default_inspector_open_by_default(),
@@ -1508,6 +1654,8 @@ impl Default for AppSettings {
             resume_sessions_after_reboot: false,
             credit_cagents_in_commits: false,
             send_problems_back: default_send_problems_back(),
+            trust_projects_in_chats: default_trust_projects_in_chats(),
+            project_trust: BTreeMap::new(),
             check_for_updates: default_check_for_updates(),
             update_providers_automatically: default_check_for_updates(),
             provider_cli_storage_limit_mib: default_provider_cli_storage_limit_mib(),
@@ -1515,6 +1663,7 @@ impl Default for AppSettings {
             work_pull_request_filter: PullRequestFilter::Any,
             candidates_pull_request_filter: default_candidates_pull_request_filter(),
             candidates_enabled: default_candidates_enabled(),
+            terminal_keeps_shell_keys: default_terminal_keeps_shell_keys(),
             shortcut_defaults_revision: SHORTCUT_DEFAULTS_REVISION,
             preference_defaults_revision: PREFERENCE_DEFAULTS_REVISION,
             lsp_idle_timeout_seconds: default_lsp_idle_timeout(),
@@ -1717,7 +1866,7 @@ struct V2TomlSettings {
 /// `shortcut_defaults_revision`; one without it predates the first change of
 /// defaults and is at revision 1. Loading a file at an older revision moves
 /// every action still bound to that revision's default onto this build's.
-pub const SHORTCUT_DEFAULTS_REVISION: u32 = 10;
+pub const SHORTCUT_DEFAULTS_REVISION: u32 = 11;
 
 /// The first revision, and the one a file without a recorded revision is at.
 const FIRST_SHORTCUT_DEFAULTS_REVISION: u32 = 1;
@@ -1805,6 +1954,8 @@ struct RetiredShortcutDefault {
 /// leaves to a focused text field or editor first.
 /// Revision 10 moves the account picker to `Ctrl+E`, returning `Ctrl+A` to
 /// Select All everywhere.
+/// Revision 11 adds `Ctrl+Shift+W` to close a pane, for a focused terminal,
+/// which now keeps `Ctrl+W`.
 const LINUX_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[
     RetiredShortcutDefault {
         action: "new_terminal",
@@ -1910,6 +2061,11 @@ const LINUX_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[
         action: "chat_account",
         retired_in: 10,
         chords: &["Ctrl+A"],
+    },
+    RetiredShortcutDefault {
+        action: "close_focused_column",
+        retired_in: 11,
+        chords: &["Ctrl+W"],
     },
 ];
 
@@ -2107,7 +2263,7 @@ fn preserve_existing_shortcut(shortcuts: &mut toml::Table, action: &str) {
 
 /// The actions added after the shortcut table was introduced, each of which
 /// an older table may lack.
-const INTRODUCED_SHORTCUT_ACTIONS: [&str; 57] = [
+const INTRODUCED_SHORTCUT_ACTIONS: [&str; 64] = [
     "find_in_pane",
     "toggle_projects",
     "rename_pane",
@@ -2165,6 +2321,13 @@ const INTRODUCED_SHORTCUT_ACTIONS: [&str; 57] = [
     "next_decision",
     "end_chat",
     "previous_decision",
+    "quick_chat",
+    "go_back",
+    "go_forward",
+    "go_to_line",
+    "search_files",
+    "review_next_pull_request",
+    "review_previous_pull_request",
 ];
 
 /// Introduced actions that every build writing a table at the paired
@@ -2436,20 +2599,6 @@ impl AppSettings {
         }
     }
 
-    /// Takes the experiments another window chose, with what turning each
-    /// on does here, as [`Self::set_experiment`] says.
-    pub fn adopt_experiments(&mut self, from: &AppSettings) {
-        let turned_on: Vec<Experiment> = Experiment::ALL
-            .iter()
-            .copied()
-            .filter(|experiment| !self.experiment(*experiment) && from.experiment(*experiment))
-            .collect();
-        self.experiments = from.experiments.clone();
-        for experiment in turned_on {
-            self.restore_unbound_shortcuts_of(experiment);
-        }
-    }
-
     fn restore_unbound_shortcuts_of(&mut self, experiment: Experiment) {
         self.restore_unbound_shortcuts(|index| {
             Experiment::of_shortcut_action(index) == Some(experiment)
@@ -2497,6 +2646,16 @@ impl AppSettings {
             .unwrap_or(true)
     }
 
+    /// Whether chats trust the project recorded under `project`: as the
+    /// person answered for it, or else as trusting is automatic. `None` when
+    /// it isn't and they haven't answered.
+    pub fn trusts_project(&self, project: &Path) -> Option<bool> {
+        self.project_trust
+            .get(project.to_string_lossy().as_ref())
+            .copied()
+            .or(self.trust_projects_in_chats.then_some(true))
+    }
+
     pub fn set_uses_provider(&mut self, provider: crate::agent::Provider, used: bool) {
         if used {
             self.providers.remove(provider.executable());
@@ -2526,80 +2685,156 @@ impl AppSettings {
         }
     }
 
-    /// The permission mode each provider's new agents start in: the one last
-    /// chosen in a conversation of it, or the one chosen for new agents.
-    pub fn new_agent_permission_modes(&self) -> &BTreeMap<String, String> {
-        self.new_agents
-            .permission_modes
-            .as_ref()
-            .filter(|_| self.new_agents.start_with == StartWith::Fixed)
-            .unwrap_or(&self.chat_permission_modes)
-    }
-
-    /// The permission mode a new conversation of `provider` starts in where
-    /// the provider still offers it; see [`Self::new_agent_permission_modes`].
+    /// The permission mode a new conversation of `provider` in one of this
+    /// computer's windows starts in, where the provider still offers it: the
+    /// default, or the one last chosen.
     pub fn chat_permission_mode(&self, provider: crate::agent::Provider) -> Option<&str> {
-        self.new_agent_permission_modes()
-            .get(provider.executable())
-            .map(String::as_str)
+        self.new_agent_permission_mode(provider.executable())
     }
 
-    /// Records `mode` as chosen for `provider`; whether that changed what
-    /// was recorded.
+    pub(crate) fn new_agent_permission_mode(&self, key: &str) -> Option<&str> {
+        let new_agents = &self.new_agents;
+        self.permission_mode_everywhere(key).or_else(|| {
+            let mode = self.chat_permission_modes.get(key)?;
+            let holds = match (new_agents.start_with, &new_agents.made) {
+                (StartWith::LastUsed, _) => true,
+                (StartWith::Fixed, None) => false,
+                (StartWith::Fixed, Some(made)) => {
+                    !made.permission_modes.contains(key)
+                        || crate::chat::permission_mode::skips_approvals(mode)
+                }
+            };
+            holds.then_some(mode)
+        })
+    }
+
+    /// The default permission mode of the provider named `key` that holds
+    /// wherever an agent of it starts.
+    pub(crate) fn permission_mode_everywhere(&self, key: &str) -> Option<&str> {
+        let new_agents = &self.new_agents;
+        if new_agents.start_with != StartWith::Fixed {
+            return None;
+        }
+        let modes = match (&new_agents.permission_modes, &new_agents.made) {
+            (Some(modes), _) => modes,
+            (None, None) => &self.chat_permission_modes,
+            (None, Some(_)) => return None,
+        };
+        modes.get(key).map(String::as_str)
+    }
+
+    /// Records `mode` as last chosen for `provider`; whether that changed
+    /// what was recorded.
     pub fn set_chat_permission_mode(
         &mut self,
         provider: crate::agent::Provider,
         mode: &str,
     ) -> bool {
-        if self.chat_permission_mode(provider) == Some(mode) {
-            return false;
-        }
-        self.keep_fixed_permission_modes();
-        let key = provider.executable();
-        if let Some(fixed) = &mut self.new_agents.permission_modes {
-            fixed.insert(key.to_owned(), mode.to_owned());
-        }
         self.chat_permission_modes
-            .insert(key.to_owned(), mode.to_owned());
-        true
+            .insert(provider.executable().to_owned(), mode.to_owned())
+            .as_deref()
+            != Some(mode)
     }
 
-    /// Leaves `provider`'s new agents to its own permission mode.
-    pub fn clear_chat_permission_mode(&mut self, provider: crate::agent::Provider) {
-        self.keep_fixed_permission_modes();
+    /// Starts new agents on `provider` with `model` at `reasoning`, or its
+    /// own default, whatever a conversation chooses. There is one such
+    /// default, so it takes the place of any other.
+    pub fn make_default_model(
+        &mut self,
+        provider: crate::agent::Provider,
+        model: Option<String>,
+        reasoning: Option<String>,
+    ) {
+        self.made().models = [provider.executable().to_owned()].into();
+        self.set_new_agent_harness(Some(provider));
+        self.set_chat_model_preference(provider, model, reasoning);
+    }
+
+    /// Starts new agents of `provider` in `mode`, whatever a conversation
+    /// chooses. One that skips approvals holds only for this computer's
+    /// windows; see [`NewAgents::permission_modes`].
+    pub fn make_default_permission_mode(&mut self, provider: crate::agent::Provider, mode: &str) {
         let key = provider.executable();
-        if let Some(fixed) = &mut self.new_agents.permission_modes {
-            fixed.remove(key);
+        self.made().permission_modes.insert(key.to_owned());
+        let everywhere = self.new_agents.permission_modes.get_or_insert_default();
+        if crate::chat::permission_mode::skips_approvals(mode) {
+            everywhere.remove(key);
+        } else {
+            everywhere.insert(key.to_owned(), mode.to_owned());
         }
-        self.chat_permission_modes.remove(key);
+        self.set_chat_permission_mode(provider, mode);
     }
 
-    /// Starts new agents with what was last chosen or with fixed choices.
-    /// Either begins from the permission modes the other had.
-    pub fn set_new_agents_start_with(&mut self, start_with: StartWith) {
-        if self.new_agents.start_with == start_with {
-            return;
+    /// Starts new agents on the harness, model and effort last used again,
+    /// from the default ones on.
+    pub fn remove_default_model(&mut self) {
+        self.made().models.clear();
+        self.leave_no_empty_defaults();
+    }
+
+    /// Starts new agents of `provider` in the permission mode last used
+    /// again, from the default one on.
+    pub fn remove_default_permission_mode(&mut self, provider: crate::agent::Provider) {
+        let key = provider.executable();
+        let mode = self.chat_permission_mode(provider).map(str::to_owned);
+        self.made().permission_modes.remove(key);
+        if let Some(everywhere) = &mut self.new_agents.permission_modes {
+            everywhere.remove(key);
         }
-        self.chat_permission_modes = self.new_agent_permission_modes().clone();
-        self.new_agents.permission_modes = None;
-        self.new_agents.start_with = start_with;
+        match mode {
+            Some(mode) => {
+                self.set_chat_permission_mode(provider, &mode);
+            }
+            None => {
+                self.chat_permission_modes.remove(key);
+            }
+        }
+        self.leave_no_empty_defaults();
+    }
+
+    /// Which choices are defaults, to change one by one.
+    fn made(&mut self) -> &mut MadeDefault {
+        if self.new_agents.start_with == StartWith::LastUsed {
+            self.new_agents = NewAgents {
+                start_with: StartWith::Fixed,
+                harness: self.new_agents.harness.take(),
+                // Never absent, which a build that knows no single defaults
+                // takes for every mode last used being one.
+                permission_modes: Some(BTreeMap::new()),
+                made: Some(MadeDefault::default()),
+            };
+        }
         self.keep_fixed_permission_modes();
+        self.new_agents.made.get_or_insert_with(|| {
+            let every: BTreeSet<_> = crate::agent::Provider::ALL
+                .into_iter()
+                .map(|provider| provider.executable().to_owned())
+                .collect();
+            MadeDefault {
+                models: every.clone(),
+                permission_modes: every,
+            }
+        })
     }
 
-    /// Keeps the modes chosen for new agents where only a window that knows
-    /// they are fixed changes them.
+    fn leave_no_empty_defaults(&mut self) {
+        if self.new_agents.made == Some(MadeDefault::default()) {
+            self.new_agents = NewAgents {
+                harness: self.new_agents.harness.take(),
+                ..NewAgents::default()
+            };
+        }
+    }
+
+    /// Keeps the modes fixed before they had a table of their own where only
+    /// a window that knows they are fixed changes them.
     fn keep_fixed_permission_modes(&mut self) {
         if self.new_agents.start_with == StartWith::Fixed
+            && self.new_agents.made.is_none()
             && self.new_agents.permission_modes.is_none()
         {
             self.new_agents.permission_modes = Some(self.chat_permission_modes.clone());
         }
-    }
-
-    /// Whether a choice made in a conversation changes what new agents
-    /// start with.
-    pub fn remembers_chat_choices(&self) -> bool {
-        self.new_agents.start_with == StartWith::LastUsed
     }
 
     /// The harness new agents start on, where one is named that this build
@@ -3059,6 +3294,9 @@ pub enum ChatPreference {
     PermissionMode(crate::agent::Provider),
     /// The harness new agents start on.
     Harness,
+    /// Which choices are defaults, with the harness and the permission modes
+    /// among them.
+    NewAgents,
 }
 
 /// Applies only fields this window changed since its last successful save.
@@ -3084,7 +3322,13 @@ pub fn save_merged_with_chat_preferences(
     let path = path.as_ref();
     let _lock = settings_lock(path)?;
     let current = load_unlocked(path)?.settings;
-    let mut current = toml::Value::try_from(current)?;
+    // A file deleted since `base` says nothing about any setting, so nothing
+    // the caller still shows goes back to its default.
+    let mut current = if file::missing(path) {
+        toml::Value::try_from(base)?
+    } else {
+        toml::Value::try_from(current)?
+    };
     merge_changed_fields(
         &toml::Value::try_from(base)?,
         &toml::Value::try_from(desired)?,
@@ -3099,29 +3343,18 @@ pub fn save_merged_with_chat_preferences(
                 &desired.chat_model_preferences,
                 provider,
             ),
-            ChatPreference::PermissionMode(provider) => {
-                copy_chat_preference(
-                    &mut merged.chat_permission_modes,
-                    &desired.chat_permission_modes,
-                    provider,
-                );
-                if let Some(fixed) = &desired.new_agents.permission_modes {
-                    copy_chat_preference(
-                        merged
-                            .new_agents
-                            .permission_modes
-                            .get_or_insert_with(|| fixed.clone()),
-                        fixed,
-                        provider,
-                    );
-                }
-            }
+            ChatPreference::PermissionMode(provider) => copy_chat_preference(
+                &mut merged.chat_permission_modes,
+                &desired.chat_permission_modes,
+                provider,
+            ),
             ChatPreference::Harness => {
                 merged
                     .new_agents
                     .harness
                     .clone_from(&desired.new_agents.harness);
             }
+            ChatPreference::NewAgents => merged.new_agents.clone_from(&desired.new_agents),
         }
     }
     merged
@@ -3478,20 +3711,24 @@ impl Loaded {
         }
     }
 
-    /// One line per value in the file that this build could not use, for the
-    /// reader. A key this build does not know is expected of a newer build's
-    /// file and only logged; a value it knows but cannot use changes what the
-    /// app does, so it is said.
-    pub fn set_aside(&self) -> impl Iterator<Item = String> + '_ {
+    /// Each value in the file that this build knows but could not use, and
+    /// why. A key it does not know is expected of a newer build's file and
+    /// only logged; a value set aside changes what the app does.
+    fn unusable(&self) -> impl Iterator<Item = (&[Segment], &str)> {
         self.foreign
             .iter()
             .filter_map(|setting| match &setting.reason {
                 ForeignReason::UnknownKey => None,
-                ForeignReason::UnreadableValue(error) => Some(format!(
-                    "settings.toml: “{}” was not used ({error}), so its default is in effect. The file keeps the value until the setting is changed here.",
-                    dotted(&setting.path)
-                )),
+                ForeignReason::UnreadableValue(reason) => {
+                    Some((setting.path.as_slice(), reason.as_str()))
+                }
             })
+    }
+
+    /// Whether the file holds a value this build could not use; see
+    /// [`read_file`] for which and why.
+    pub fn is_partial(&self) -> bool {
+        self.unusable().next().is_some()
     }
 }
 
@@ -4060,6 +4297,17 @@ fn get_mut<'a>(value: &'a mut toml::Value, path: &[Segment]) -> Option<&'a mut t
 }
 
 fn migrate_legacy(path: &Path) -> Result<AppSettings, SettingsError> {
+    let Some((settings, legacy_path)) = read_legacy(path)? else {
+        return Ok(AppSettings::default());
+    };
+    save_unlocked(path, &settings)?;
+    let _ = fs::remove_file(legacy_path);
+    Ok(settings)
+}
+
+/// The settings in the file an older version kept beside `path`, and that
+/// file. `None` when there is none.
+fn read_legacy(path: &Path) -> Result<Option<(AppSettings, PathBuf)>, SettingsError> {
     let legacy_path = path.with_file_name("settings.json");
     reject_symlink_components(&legacy_path)?;
     match fs::symlink_metadata(&legacy_path) {
@@ -4070,11 +4318,9 @@ fn migrate_legacy(path: &Path) -> Result<AppSettings, SettingsError> {
                 return Err(SettingsError::UnsupportedSchema(legacy.schema_version));
             }
             let settings = AppSettings::from(legacy).validate()?;
-            save_unlocked(path, &settings)?;
-            let _ = fs::remove_file(legacy_path);
-            Ok(settings)
+            Ok(Some((settings, legacy_path)))
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(AppSettings::default()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
 }

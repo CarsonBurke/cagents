@@ -97,6 +97,9 @@ impl Notices {
                 return service::Next::Stop;
             };
             if !stop.load(Ordering::Acquire) {
+                // The steward queue is among them: work was marked for it, or
+                // a run ending left room for the next item.
+                super::merges::automations_changed(&host);
                 host.watchers()
                     .notify_window_watchers(ServerMessage::AutomationsChanged);
                 told = Some(std::time::Instant::now());

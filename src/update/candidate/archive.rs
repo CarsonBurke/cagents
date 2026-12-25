@@ -135,7 +135,7 @@ fn read_members(
         return Err(invalid("invalid candidate archive end padding"));
     }
     cli.zip(daemon)
-        .ok_or_else(|| invalid("candidate archive lacks the CLI or daemon"))
+        .ok_or_else(|| invalid("candidate archive lacks the CLI or background service"))
 }
 
 struct ArchiveInput<'a> {

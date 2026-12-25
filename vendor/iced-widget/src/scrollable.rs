@@ -1715,7 +1715,7 @@ where
             y,
             width,
             height,
-        } = window;
+        } = window - layout.virtual_offset();
 
         let my_state = state.state.downcast_ref::<State>();
         let content = layout.children().next().unwrap();
@@ -1779,17 +1779,17 @@ where
             let scrollbars = Scrollbars::new(
                 state,
                 self.direction,
-                content_bounds,
+                window,
                 content_bounds,
             );
             for (window, content, offset, scrollbar) in scrollbars
                 .x
                 .iter()
                 .map(|s| {
-                    (window.width, content_bounds.width, state.offset_x, s)
+                    (window.width, content_bounds.width, translation.x, s)
                 })
                 .chain(scrollbars.y.iter().map(|s| {
-                    (window.height, content_bounds.height, state.offset_y, s)
+                    (window.height, content_bounds.height, translation.y, s)
                 }))
             {
                 let scrollbar_bounds = scrollbar.total_bounds;
@@ -1799,7 +1799,7 @@ where
                     y,
                     width,
                     height,
-                } = scrollbar_bounds;
+                } = scrollbar_bounds - layout.virtual_offset();
                 let bounds = Rect::new(
                     x as f64,
                     y as f64,
@@ -1813,9 +1813,10 @@ where
                 // }
                 scrollbar_node
                     .set_controls(vec![A11yId::Widget(self.id.clone()).into()]);
+                scrollbar_node.set_min_numeric_value(0.0);
+                scrollbar_node.set_max_numeric_value(100.0);
                 scrollbar_node.set_numeric_value(
-                    100.0 * offset.absolute(window, content) as f64
-                        / scrollbar_bounds.height as f64,
+                    100.0 * offset as f64 / (content - window) as f64,
                 );
             }
         }

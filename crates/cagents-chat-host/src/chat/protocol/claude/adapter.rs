@@ -18,7 +18,7 @@ impl Adapter for Claude {
             return None;
         }
         let mut line = approval_line(string(asked, "tool_name"), &asked["input"])?;
-        line.whole &= unnamed_path(asked).is_none();
+        line.whole &= unnamed_path(asked).is_none() && self.shell_place.unsaid(asked).is_none();
         Some(line)
     }
 
@@ -95,6 +95,11 @@ impl Adapter for Claude {
     }
     fn control_pending(&self) -> bool {
         !self.controls.is_empty()
+    }
+    fn mode_pending(&self) -> bool {
+        self.controls
+            .values()
+            .any(|request| request["subtype"] == "set_permission_mode")
     }
     fn outcome_deadline(&self) -> Option<Instant> {
         self.deferred_attention
@@ -288,6 +293,7 @@ impl Adapter for Claude {
                 history.damaged,
                 history.oversized,
                 history.marked,
+                !matches!(history.chain.first(), Some(Link::Gap(gap)) if gap.earlier),
                 !self.history_only,
             ) {
                 step.events.push(Event::Item(history_notice(
@@ -507,7 +513,7 @@ impl Adapter for Claude {
         if self.history_only {
             self.observe_title(&mut step);
             let reason = if self.forced_history {
-                "Saved conversation history is read-only; no provider was started.".into()
+                chat::ReadOnlyReason::NOT_STARTED.into()
             } else {
                 chat::ReadOnlyReason::FolderMissing(self.cwd.clone())
             };
@@ -530,6 +536,22 @@ impl Adapter for Claude {
         } else {
             self.interrupt(StopBy::Reader)
         }
+    }
+
+    fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
+        if self.history_only {
+            return Err(READ_ONLY.into());
+        }
+        // Claude Code's stop reaches whichever turn it runs when it reads it.
+        // What the person queued starts by itself once this turn ends, so a
+        // stop that comes late could end that instead.
+        if !self.queued.is_empty() {
+            return Err(crate::chat::protocol::PERSON_QUEUED.into());
+        }
+        if !self.turn_start.is_started() {
+            return Err("Claude Code has no turn under way to stop".into());
+        }
+        self.interrupt(StopBy::Daemon)
     }
 
     fn interrupt_by_owner(
@@ -600,8 +622,11 @@ impl Adapter for Claude {
                 }
                 // A Stop is taking it out of the queue already: it leaves
                 // rather than being held.
+                let held = self.holds_for_reader();
                 if self.take_back_from_stop(&id) {
-                    return Ok(Step::default());
+                    let mut step = Step::default();
+                    self.publish_hold_change(held, &mut step);
+                    return Ok(step);
                 }
                 self.control(json!({"subtype":"cancel_async_message", "message_uuid":id}))
             }
@@ -907,7 +932,9 @@ impl Adapter for Claude {
     }
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
+        let held = self.holds_for_reader();
         let mut step = self.receive_frame(frame)?;
+        self.publish_hold_change(held, &mut step);
         step.events.retain_mut(|event| {
             if let Event::Subagent {
                 id,

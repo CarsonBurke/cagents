@@ -19,8 +19,7 @@ pub use super::value::Value;
 
 use apply::Apply;
 use iced::Limits;
-use iced::clipboard::dnd::{DndAction, DndEvent, OfferEvent, SourceEvent};
-use iced::clipboard::mime::AsMimeTypes;
+use iced::clipboard::dnd::{DndAction, DndEvent, OfferEvent};
 use iced_core::clipboard::{Kind, PendingText};
 use iced_core::event::{self, Event};
 use iced_core::input_method::{self, InputMethod, Preedit};
@@ -210,15 +209,11 @@ pub struct TextInput<'a, Message> {
     leading_icon: Option<Element<'a, Message, crate::Theme, crate::Renderer>>,
     trailing_icon: Option<Element<'a, Message, crate::Theme, crate::Renderer>>,
     style: <crate::Theme as StyleSheet>::Style,
-    on_create_dnd_source: Option<Box<dyn Fn(State) -> Message + 'a>>,
-    surface_ids: Option<(window::Id, window::Id)>,
-    dnd_icon: bool,
     line_height: text::LineHeight,
     helper_line_height: text::LineHeight,
     always_active: bool,
     /// The text input tracks and manages the input value in its state.
     manage_value: bool,
-    drag_threshold: f32,
     window_id: window::Id,
 }
 
@@ -261,15 +256,11 @@ where
             trailing_icon: None,
             error: None,
             style: crate::theme::TextInput::default(),
-            on_create_dnd_source: None,
-            surface_ids: None,
-            dnd_icon: false,
             line_height: text::LineHeight::default(),
             label: None,
             helper_text: None,
             always_active: false,
             manage_value: false,
-            drag_threshold: 20.0,
             window_id: crate::widget::text_context_menu::current_window_id(),
         }
     }
@@ -521,7 +512,6 @@ where
             self.leading_icon.as_ref(),
             self.trailing_icon.as_ref(),
             &self.style,
-            self.dnd_icon,
             self.line_height,
             self.error.as_deref(),
             self.label.as_deref(),
@@ -531,29 +521,6 @@ where
             &layout.bounds(),
             style,
         );
-    }
-
-    /// Sets the start dnd handler of the [`TextInput`].
-    #[cfg(wayland_platform)]
-    pub fn on_start_dnd(mut self, on_start_dnd: impl Fn(State) -> Message + 'a) -> Self {
-        self.on_create_dnd_source = Some(Box::new(on_start_dnd));
-        self
-    }
-
-    /// Sets the window id of the [`TextInput`] and the window id of the drag icon.
-    /// Both ids are required to be unique.
-    /// This is required for the dnd to work.
-    #[inline]
-    pub const fn surface_ids(mut self, window_id: (window::Id, window::Id)) -> Self {
-        self.surface_ids = Some(window_id);
-        self
-    }
-
-    /// Sets the mode of this [`TextInput`] to be a drag and drop icon.
-    #[inline]
-    pub const fn dnd_icon(mut self, dnd_icon: bool) -> Self {
-        self.dnd_icon = dnd_icon;
-        self
     }
 
     pub fn on_clear(self, on_clear: Message) -> Self {
@@ -570,21 +537,13 @@ where
 
     /// Get the layout node of the actual text input
     fn text_layout<'b>(&'a self, layout: Layout<'b>) -> Layout<'b> {
-        if self.dnd_icon {
-            layout
-        } else if self.label.is_some() {
+        if self.label.is_some() {
             let mut nodes = layout.children();
             nodes.next();
             nodes.next().unwrap()
         } else {
             layout.children().next().unwrap()
         }
-    }
-
-    /// Set the drag threshold.
-    pub fn drag_threshold(mut self, drag_threshold: f32) -> Self {
-        self.drag_threshold = drag_threshold;
-        self
     }
 
     fn uses_popup_context_menu(&self) -> bool {
@@ -762,78 +721,45 @@ where
         limits: &layout::Limits,
     ) -> layout::Node {
         let font = self.font.unwrap_or_else(|| renderer.default_font());
-        if self.dnd_icon {
-            let state = tree.state.downcast_mut::<State>();
-            let limits = limits.width(Length::Shrink).height(Length::Shrink);
+        let res = layout(
+            renderer,
+            limits,
+            self.width,
+            self.padding,
+            self.size,
+            self.leading_icon.as_mut(),
+            self.trailing_icon.as_mut(),
+            self.line_height,
+            self.label.as_deref(),
+            self.helper_text.as_deref(),
+            self.helper_size,
+            self.helper_line_height,
+            font,
+            tree,
+        );
 
-            let size = self.size.unwrap_or_else(|| renderer.default_size().0);
-
-            let bounds = limits.resolve(Length::Shrink, Length::Fill, Size::INFINITE);
-            let value_paragraph = &mut state.value;
-            let v = self.value.to_string();
-            value_paragraph.update(Text {
-                content: if self.value.is_empty() {
-                    self.placeholder.as_ref()
-                } else {
-                    &v
-                },
+        // XXX not ideal, but we need to update the cache when is_secure changes
+        let size = self.size.unwrap_or_else(|| renderer.default_size().0);
+        let line_height = self.line_height;
+        let state = tree.state.downcast_mut::<State>();
+        if state.dirty {
+            state.dirty = false;
+            let value = if self.is_secure {
+                &self.value.secure()
+            } else {
+                &self.value
+            };
+            replace_paragraph(
+                state,
+                Layout::new(&res),
+                value,
                 font,
-                bounds,
-                size: iced::Pixels(size),
-                align_x: text::Alignment::Left,
-                align_y: alignment::Vertical::Center,
-                line_height: text::LineHeight::default(),
-                shaping: text::Shaping::Advanced,
-                wrapping: text::Wrapping::None,
-                ellipsize: text::Ellipsize::None,
-            });
-
-            let Size { width, height } =
-                limits.resolve(Length::Shrink, Length::Shrink, value_paragraph.min_bounds());
-
-            let size = limits.resolve(width, height, Size::new(width, height));
-            layout::Node::with_children(size, vec![layout::Node::new(size)])
-        } else {
-            let res = layout(
-                renderer,
+                iced::Pixels(size),
+                line_height,
                 limits,
-                self.width,
-                self.padding,
-                self.size,
-                self.leading_icon.as_mut(),
-                self.trailing_icon.as_mut(),
-                self.line_height,
-                self.label.as_deref(),
-                self.helper_text.as_deref(),
-                self.helper_size,
-                self.helper_line_height,
-                font,
-                tree,
             );
-
-            // XXX not ideal, but we need to update the cache when is_secure changes
-            let size = self.size.unwrap_or_else(|| renderer.default_size().0);
-            let line_height = self.line_height;
-            let state = tree.state.downcast_mut::<State>();
-            if state.dirty {
-                state.dirty = false;
-                let value = if self.is_secure {
-                    &self.value.secure()
-                } else {
-                    &self.value
-                };
-                replace_paragraph(
-                    state,
-                    Layout::new(&res),
-                    value,
-                    font,
-                    iced::Pixels(size),
-                    line_height,
-                    limits,
-                );
-            }
-            res
         }
+        res
     }
 
     fn operate(
@@ -1007,9 +933,7 @@ where
         }
 
         let dnd_id = self.dnd_id();
-        let id = Widget::id(self);
         update(
-            id,
             event,
             text_layout.children().next().unwrap(),
             trailing_icon_layout,
@@ -1029,12 +953,10 @@ where
             self.on_tab.as_ref(),
             self.on_toggle_edit.as_deref(),
             || tree.state.downcast_mut::<State>(),
-            self.on_create_dnd_source.as_deref(),
             dnd_id,
             line_height,
             layout,
             self.manage_value,
-            self.drag_threshold,
             self.always_active,
         );
 
@@ -1044,12 +966,11 @@ where
             crate::app::cosmic::WINDOWING_SYSTEM.get(),
             Some(crate::app::cosmic::WindowingSystem::Wayland)
         ) {
+            use iced_core::widget::text::HasSelectableText;
+
             let state = tree.state.downcast_ref::<State>();
             if state.context_menu_position.is_some() {
-                let selected_text = state
-                    .cursor()
-                    .selection(&state.tracked_value)
-                    .map(|(start, end)| state.tracked_value.select(start, end).to_string());
+                let selected_text = self.selected_text(tree);
                 let has_selection = selected_text.is_some();
                 let click_position = state.context_menu_position.unwrap();
                 let menu_bar_state = state.menu_bar_state.clone();
@@ -1078,7 +999,6 @@ where
             if let Some(action) =
                 crate::widget::text_context_menu::take_pending_action(&pending_action)
             {
-                use iced_core::widget::text::HasSelectableText;
                 match action {
                     crate::widget::text_context_menu::TextCtxAction::Copy => {}
                     crate::widget::text_context_menu::TextCtxAction::Cut => {
@@ -1139,7 +1059,6 @@ where
             self.leading_icon.as_ref(),
             self.trailing_icon.as_ref(),
             &self.style,
-            self.dnd_icon,
             self.line_height,
             self.error.as_deref(),
             self.label.as_deref(),
@@ -1231,6 +1150,9 @@ where
         _renderer: &crate::Renderer,
         dnd_rectangles: &mut iced_core::clipboard::DndDestinationRectangles,
     ) {
+        if self.on_input.is_none() && !self.manage_value {
+            return;
+        }
         if let Some(input) = layout.children().last() {
             let Rectangle {
                 x,
@@ -1250,8 +1172,9 @@ where
                     .iter()
                     .map(|s| Cow::Borrowed(*s))
                     .collect(),
-                actions: DndAction::Move,
-                preferred: DndAction::Move,
+                // A move would have the source delete its text.
+                actions: DndAction::Copy,
+                preferred: DndAction::Copy,
             });
         }
     }
@@ -1527,7 +1450,6 @@ pub fn layout<Message>(
 #[allow(clippy::cast_lossless)]
 #[allow(clippy::cast_possible_truncation)]
 pub fn update<'a, Message: Clone + 'static>(
-    id: Option<Id>,
     event: &Event,
     text_layout: Layout<'_>,
     edit_button_layout: Option<Layout<'_>>,
@@ -1547,12 +1469,10 @@ pub fn update<'a, Message: Clone + 'static>(
     on_tab: Option<&Message>,
     on_toggle_edit: Option<&dyn Fn(bool) -> Message>,
     state: impl FnOnce() -> &'a mut State,
-    #[allow(unused_variables)] on_start_dnd_source: Option<&dyn Fn(State) -> Message>,
     #[allow(unused_variables)] dnd_id: u128,
     line_height: text::LineHeight,
     layout: Layout<'_>,
     manage_value: bool,
-    drag_threshold: f32,
     always_active: bool,
 ) {
     let update_cache = |state: &mut State, value: &Value| {
@@ -1664,6 +1584,41 @@ pub fn update<'a, Message: Clone + 'static>(
             }
         }
 
+        // A middle click puts the caret there, then the primary selection in.
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle))
+            if (on_input.is_some() || manage_value)
+                && !state.is_read_only
+                && state.dragging_state.is_none() =>
+        {
+            if let Some(position) = cursor.position_over(layout.bounds()) {
+                let text_bounds = text_layout.bounds();
+                let alignment_offset = alignment_offset(
+                    text_bounds.width,
+                    state.value.raw().min_width(),
+                    effective_alignment(state.value.raw()),
+                );
+                let target = position.x - text_bounds.x - alignment_offset;
+
+                if !state.is_focused() {
+                    if let Some(on_focus) = on_focus {
+                        shell.publish(on_focus.clone());
+                    }
+                    state.focus();
+                }
+                update_cache(state, value);
+                state.setting_selection(value, text_bounds, target);
+                state.dragging_state = None;
+
+                state.is_pasting = None;
+                state.paste_held = false;
+                state.pending_paste.request(clipboard, Kind::Primary);
+
+                shell.request_redraw();
+                shell.capture_event();
+                return;
+            }
+        }
+
         Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
         | Event::Touch(touch::Event::FingerPressed { .. }) => {
             cold();
@@ -1754,66 +1709,11 @@ pub fn update<'a, Message: Clone + 'static>(
                 let click =
                     mouse::Click::new(cursor_position, mouse::Button::Left, state.last_click);
 
-                match (
-                    &state.dragging_state,
-                    click.kind(),
-                    state.cursor().state(value),
-                ) {
-                    #[cfg(wayland_platform)]
-                    (None, click::Kind::Single, cursor::State::Selection { start, end }) => {
-                        let left = start.min(end);
-                        let right = end.max(start);
-
-                        let (left_position, _left_offset) = measure_cursor_and_scroll_offset(
-                            state.value.raw(),
-                            text_layout.bounds(),
-                            left,
-                            value,
-                            state.cursor.affinity(),
-                            state.scroll_offset,
-                        );
-
-                        let (right_position, _right_offset) = measure_cursor_and_scroll_offset(
-                            state.value.raw(),
-                            text_layout.bounds(),
-                            right,
-                            value,
-                            state.cursor.affinity(),
-                            state.scroll_offset,
-                        );
-
-                        let selection_start = left_position.min(right_position);
-                        let width = (right_position - left_position).abs();
-                        let alignment_offset = alignment_offset(
-                            text_layout.bounds().width,
-                            state.value.raw().min_width(),
-                            effective_alignment(state.value.raw()),
-                        );
-                        let selection_bounds = Rectangle {
-                            x: text_layout.bounds().x + alignment_offset + selection_start
-                                - state.scroll_offset,
-                            y: text_layout.bounds().y,
-                            width,
-                            height: text_layout.bounds().height,
-                        };
-
-                        if cursor.is_over(selection_bounds) && (on_input.is_some() || manage_value)
-                        {
-                            state.dragging_state = Some(DraggingState::PrepareDnd(cursor_position));
-                            shell.capture_event();
-                            return;
-                        }
-                        // clear selection and place cursor at click position
-                        update_cache(state, value);
-                        state.setting_selection(value, text_layout.bounds(), target);
-                        state.dragging_state = None;
-                        shell.capture_event();
-                        return;
-                    }
-                    (None, click::Kind::Single, _) => {
+                match (&state.dragging_state, click.kind()) {
+                    (None, click::Kind::Single) => {
                         state.setting_selection(value, text_layout.bounds(), target);
                     }
-                    (None | Some(DraggingState::Selection), click::Kind::Double, _) => {
+                    (None | Some(DraggingState::Selection), click::Kind::Double) => {
                         update_cache(state, value);
 
                         if is_secure {
@@ -1844,7 +1744,7 @@ pub fn update<'a, Message: Clone + 'static>(
                         }
                         state.dragging_state = Some(DraggingState::Selection);
                     }
-                    (None | Some(DraggingState::Selection), click::Kind::Triple, _) => {
+                    (None | Some(DraggingState::Selection), click::Kind::Triple) => {
                         update_cache(state, value);
                         state.cursor.select_all(value);
                         state.dragging_state = Some(DraggingState::Selection);
@@ -1855,9 +1755,7 @@ pub fn update<'a, Message: Clone + 'static>(
                 }
 
                 // Focus on click of the text input, and ensure that the input is writable.
-                if matches!(state.dragging_state, None | Some(DraggingState::Selection))
-                    && (!state.is_focused() || (is_editable_variant && state.is_read_only))
-                {
+                if !state.is_focused() || (is_editable_variant && state.is_read_only) {
                     if !state.is_focused() {
                         if let Some(on_focus) = on_focus {
                             shell.publish(on_focus.clone());
@@ -1900,24 +1798,12 @@ pub fn update<'a, Message: Clone + 'static>(
         Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
         | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => {
             cold();
-            #[cfg(wayland_platform)]
-            if matches!(state.dragging_state, Some(DraggingState::PrepareDnd(_))) {
-                // clear selection and place cursor at click position
-                update_cache(state, value);
-                if let Some(position) = cursor.position_over(layout.bounds()) {
-                    let target = {
-                        let text_bounds = text_layout.bounds();
-
-                        let alignment_offset = alignment_offset(
-                            text_bounds.width,
-                            state.value.raw().min_width(),
-                            effective_alignment(state.value.raw()),
-                        );
-
-                        position.x - text_bounds.x - alignment_offset
-                    };
-                    state.setting_selection(value, text_layout.bounds(), target);
-                }
+            // A finished selection becomes the primary selection.
+            if matches!(state.dragging_state, Some(DraggingState::Selection))
+                && !is_secure
+                && let Some((start, end)) = state.cursor.selection(value)
+            {
+                clipboard.write(Kind::Primary, value.select(start, end).to_string());
             }
             state.dragging_state = None;
             if cursor.is_over(layout.bounds()) {
@@ -1951,59 +1837,6 @@ pub fn update<'a, Message: Clone + 'static>(
                     .select_range(state.cursor.start(value), position);
 
                 shell.request_redraw();
-                shell.capture_event();
-                return;
-            }
-            #[cfg(wayland_platform)]
-            if let Some(DraggingState::PrepareDnd(start_position)) = state.dragging_state {
-                let distance = ((position.x - start_position.x).powi(2)
-                    + (position.y - start_position.y).powi(2))
-                .sqrt();
-
-                if distance >= drag_threshold {
-                    if is_secure {
-                        return;
-                    }
-
-                    let input_text = state.selected_text(&value.to_string()).unwrap_or_default();
-                    state.dragging_state =
-                        Some(DraggingState::Dnd(DndAction::empty(), input_text.clone()));
-                    let mut editor = Editor::new(unsecured_value, &mut state.cursor);
-                    editor.delete();
-
-                    let contents = editor.contents();
-                    let unsecured_value = Value::new(&contents);
-                    state.tracked_value = unsecured_value.clone();
-                    if let Some(on_input) = on_input {
-                        let message = (on_input)(contents);
-                        shell.publish(message);
-                    }
-                    if let Some(on_start_dnd) = on_start_dnd_source {
-                        shell.publish(on_start_dnd(state.clone()));
-                    }
-                    let state_clone = state.clone();
-
-                    iced_core::clipboard::start_dnd(
-                        clipboard,
-                        false,
-                        id.map(iced_core::clipboard::DndSource::Widget),
-                        Some(iced_core::clipboard::IconSurface::new(
-                            Element::from(
-                                TextInput::<'static, ()>::new("", input_text.clone())
-                                    .dnd_icon(true),
-                            ),
-                            iced_core::widget::tree::State::new(state_clone),
-                            Vector::ZERO,
-                        )),
-                        Box::new(TextInputString(input_text)),
-                        DndAction::Move,
-                    );
-
-                    update_cache(state, &unsecured_value);
-                } else {
-                    state.dragging_state = Some(DraggingState::PrepareDnd(start_position));
-                }
-
                 shell.capture_event();
                 return;
             }
@@ -2054,24 +1887,26 @@ pub fn update<'a, Message: Clone + 'static>(
                         }
                         // XXX if we want to allow cutting of secure text, we need to
                         // update the cache and decide which value to cut
-                        Some('x') => {
-                            if !is_secure {
-                                if let Some((start, end)) = state.cursor.selection(value) {
-                                    clipboard.write(
-                                        iced_core::clipboard::Kind::Standard,
-                                        value.select(start, end).to_string(),
-                                    );
-                                }
+                        Some('x') if !is_secure => {
+                            if let Some((start, end)) = state.cursor.selection(value) {
+                                clipboard.write(
+                                    iced_core::clipboard::Kind::Standard,
+                                    value.select(start, end).to_string(),
+                                );
 
-                                let mut editor = Editor::new(value, &mut state.cursor);
+                                let mut editor = Editor::new(unsecured_value, &mut state.cursor);
                                 editor.delete();
-                                let content = editor.contents();
-                                state.tracked_value = Value::new(&content);
+                                let contents = editor.contents();
+                                state.tracked_value = Value::new(&contents);
                                 if let Some(on_input) = on_input {
-                                    let message = (on_input)(content);
-                                    shell.publish(message);
+                                    shell.publish((on_input)(contents));
                                 }
+                                update_cache(state, unsecured_value);
+                                shell.request_redraw();
                             }
+                            // Delete's own edit must not follow the cut.
+                            shell.capture_event();
+                            return;
                         }
                         Some('v') => {
                             if !repeat {
@@ -2145,17 +1980,18 @@ pub fn update<'a, Message: Clone + 'static>(
                     }
                 }
 
-                match key.as_ref() {
+                match platform::line_key(key, modifiers).as_ref() {
                     keyboard::Key::Named(keyboard::key::Named::Enter) => {
                         if let Some(on_submit) = on_submit {
                             shell.publish((on_submit)(unsecured_value.to_string()));
                         }
                     }
                     keyboard::Key::Named(keyboard::key::Named::Backspace) => {
-                        if platform::is_jump_modifier_pressed(modifiers)
+                        if (platform::is_jump_modifier_pressed(modifiers)
+                            || modifiers.macos_command())
                             && state.cursor.selection(value).is_none()
                         {
-                            if is_secure {
+                            if is_secure || modifiers.macos_command() {
                                 let cursor_pos = state.cursor.end(value);
                                 state.cursor.select_range(0, cursor_pos);
                             } else {
@@ -2181,10 +2017,11 @@ pub fn update<'a, Message: Clone + 'static>(
                         update_cache(state, &value);
                     }
                     keyboard::Key::Named(keyboard::key::Named::Delete) => {
-                        if platform::is_jump_modifier_pressed(modifiers)
+                        if (platform::is_jump_modifier_pressed(modifiers)
+                            || modifiers.macos_command())
                             && state.cursor.selection(value).is_none()
                         {
-                            if is_secure {
+                            if is_secure || modifiers.macos_command() {
                                 let cursor_pos = state.cursor.end(unsecured_value);
                                 state.cursor.select_range(cursor_pos, unsecured_value.len());
                             } else {
@@ -2421,16 +2258,6 @@ pub fn update<'a, Message: Clone + 'static>(
             }
         }
         #[cfg(wayland_platform)]
-        Event::Dnd(DndEvent::Source(SourceEvent::Finished | SourceEvent::Cancelled)) => {
-            cold();
-            if matches!(state.dragging_state, Some(DraggingState::Dnd(..))) {
-                // TODO: restore value in text input
-                state.dragging_state = None;
-                shell.capture_event();
-                return;
-            }
-        }
-        #[cfg(wayland_platform)]
         Event::Dnd(DndEvent::Offer(
             rectangle,
             OfferEvent::Enter {
@@ -2557,21 +2384,18 @@ pub fn update<'a, Message: Clone + 'static>(
                     return;
                 };
 
-                let mut editor = Editor::new(unsecured_value, &mut state.cursor);
-
-                editor.paste(Value::new(content.as_str()));
-                let contents = editor.contents();
-                let unsecured_value = Value::new(&contents);
-                state.tracked_value = unsecured_value.clone();
-                if let Some(on_paste) = on_paste.as_ref() {
-                    let message = (on_paste)(contents);
-                    shell.publish(message);
-                }
-
+                let filtered: String = content.chars().filter(|c| !c.is_control()).collect();
+                apply_paste(
+                    unsecured_value,
+                    &mut state.cursor,
+                    &mut state.tracked_value,
+                    Value::new(&filtered),
+                    shell,
+                );
                 let value = if is_secure {
                     unsecured_value.secure()
                 } else {
-                    unsecured_value
+                    unsecured_value.clone()
                 };
                 update_cache(state, &value);
                 shell.capture_event();
@@ -2642,7 +2466,6 @@ pub fn draw<'a, Message>(
     icon: Option<&Element<'a, Message, crate::Theme, crate::Renderer>>,
     trailing_icon: Option<&Element<'a, Message, crate::Theme, crate::Renderer>>,
     style: &<crate::Theme as StyleSheet>::Style,
-    dnd_icon: bool,
     line_height: text::LineHeight,
     error: Option<&str>,
     label: Option<&str>,
@@ -2682,8 +2505,7 @@ pub fn draw<'a, Message>(
 
     let mut children_layout = layout.children();
     let bounds = layout.bounds();
-    // XXX Dnd widget may not have a layout with children, so we just use the text_layout
-    let text_bounds = children_layout.next().unwrap_or(text_layout).bounds();
+    let text_bounds = children_layout.next().unwrap().bounds();
 
     let is_mouse_over = cursor_position.is_over(bounds);
 
@@ -2850,7 +2672,7 @@ pub fn draw<'a, Message>(
                 let is_cursor_visible = handling_dnd_offer
                     || text::Blink::current().visible(focus.now - focus.updated_at);
 
-                if is_cursor_visible && !dnd_icon {
+                if is_cursor_visible {
                     (
                         vec![(
                             renderer::Quad {
@@ -2880,7 +2702,7 @@ pub fn draw<'a, Message>(
                 } else {
                     (
                         Vec::<(renderer::Quad, Color)>::new(),
-                        if dnd_icon { 0.0 } else { state.scroll_offset },
+                        state.scroll_offset,
                         false,
                     )
                 }
@@ -2889,48 +2711,44 @@ pub fn draw<'a, Message>(
                 let left = start.min(end);
                 let right = end.max(start);
 
-                if dnd_icon {
-                    (Vec::<(renderer::Quad, Color)>::new(), 0.0, true)
-                } else {
-                    let lo_byte = value.byte_index_at_grapheme(left);
-                    let hi_byte = value.byte_index_at_grapheme(right);
+                let lo_byte = value.byte_index_at_grapheme(left);
+                let hi_byte = value.byte_index_at_grapheme(right);
 
-                    let rects = state.value.raw().highlight(
-                        0,
-                        (lo_byte, text::Affinity::After),
-                        (hi_byte, text::Affinity::Before),
-                    );
+                let rects = state.value.raw().highlight(
+                    0,
+                    (lo_byte, text::Affinity::After),
+                    (hi_byte, text::Affinity::Before),
+                );
 
-                    let cursors: Vec<(renderer::Quad, Color)> = rects
-                        .into_iter()
-                        .map(|r| {
-                            (
-                                renderer::Quad {
-                                    bounds: Rectangle {
-                                        x: text_bounds.x + r.x,
-                                        y: text_bounds.y,
-                                        width: r.width,
-                                        height: text_bounds.height,
-                                    },
-                                    border: Border {
-                                        width: 0.0,
-                                        color: Color::TRANSPARENT,
-                                        radius: radius_0,
-                                    },
-                                    shadow: Shadow {
-                                        offset: Vector::ZERO,
-                                        color: Color::TRANSPARENT,
-                                        blur_radius: 0.0,
-                                    },
-                                    snap: true,
+                let cursors: Vec<(renderer::Quad, Color)> = rects
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            renderer::Quad {
+                                bounds: Rectangle {
+                                    x: text_bounds.x + r.x,
+                                    y: text_bounds.y,
+                                    width: r.width,
+                                    height: text_bounds.height,
                                 },
-                                appearance.selected_fill,
-                            )
-                        })
-                        .collect();
+                                border: Border {
+                                    width: 0.0,
+                                    color: Color::TRANSPARENT,
+                                    radius: radius_0,
+                                },
+                                shadow: Shadow {
+                                    offset: Vector::ZERO,
+                                    color: Color::TRANSPARENT,
+                                    blur_radius: 0.0,
+                                },
+                                snap: true,
+                            },
+                            appearance.selected_fill,
+                        )
+                    })
+                    .collect();
 
-                    (cursors, state.scroll_offset, true)
-                }
+                (cursors, state.scroll_offset, true)
             }
         }
     } else {
@@ -3070,38 +2888,9 @@ pub fn mouse_interaction(
     }
 }
 
-/// A string which can be sent to the clipboard or drag-and-dropped.
-#[derive(Debug, Clone)]
-pub struct TextInputString(pub String);
-
-#[cfg(wayland_platform)]
-impl AsMimeTypes for TextInputString {
-    fn available(&self) -> Cow<'static, [String]> {
-        Cow::Owned(
-            SUPPORTED_TEXT_MIME_TYPES
-                .iter()
-                .cloned()
-                .map(String::from)
-                .collect::<Vec<_>>(),
-        )
-    }
-
-    fn as_bytes(&self, mime_type: &str) -> Option<Cow<'static, [u8]>> {
-        if SUPPORTED_TEXT_MIME_TYPES.contains(&mime_type) {
-            Some(Cow::Owned(self.0.clone().into_bytes()))
-        } else {
-            None
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum DraggingState {
     Selection,
-    #[cfg(wayland_platform)]
-    PrepareDnd(Point),
-    #[cfg(wayland_platform)]
-    Dnd(DndAction, String),
 }
 
 #[cfg(wayland_platform)]
@@ -3202,16 +2991,6 @@ impl State {
                 let right = end.max(start);
                 Some(value.select(left, right).to_string())
             }
-        }
-    }
-
-    #[cfg(wayland_platform)]
-    /// Returns the current value of the dragged text in the [`TextInput`].
-    #[must_use]
-    pub fn dragged_text(&self) -> Option<String> {
-        match self.dragging_state.as_ref() {
-            Some(DraggingState::Dnd(_, text)) => Some(text.clone()),
-            _ => None,
         }
     }
 
@@ -3523,6 +3302,21 @@ fn replace_paragraph(
 mod platform {
     use iced_core::keyboard;
 
+    /// `key`, or on macOS the Home or End that Command and a sideways arrow
+    /// stand for there.
+    pub fn line_key(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> keyboard::Key {
+        use keyboard::key::Named;
+        match key {
+            keyboard::Key::Named(Named::ArrowLeft) if modifiers.macos_command() => {
+                keyboard::Key::Named(Named::Home)
+            }
+            keyboard::Key::Named(Named::ArrowRight) if modifiers.macos_command() => {
+                keyboard::Key::Named(Named::End)
+            }
+            key => key.clone(),
+        }
+    }
+
     #[inline]
     pub fn is_jump_modifier_pressed(modifiers: keyboard::Modifiers) -> bool {
         if cfg!(target_os = "macos") {
@@ -3594,7 +3388,12 @@ use iced_core::widget::tree::Tree as WidgetTree;
 impl<Message: Clone + 'static> iced_core::widget::text::HasSelectableText
     for TextInput<'_, Message>
 {
+    /// What the field's menu can copy or cut. A hidden value is neither, as
+    /// the keys refuse it too.
     fn selected_text(&self, tree: &WidgetTree) -> Option<String> {
+        if self.is_secure {
+            return None;
+        }
         let state = tree.state.downcast_ref::<State>();
         let (start, end) = state.cursor().selection(&state.tracked_value)?;
         Some(state.tracked_value.select(start, end).to_string())

@@ -541,3 +541,77 @@ fn recorder_reassigns_a_conflicting_optional_chord_atomically() {
     assert!(app.settings_ui.invalid.is_empty());
     assert!(app.settings.clone().validate().is_ok());
 }
+
+/// The window forwards the press that opened the recorder to it.
+#[test]
+fn the_space_that_opens_a_recording_is_not_its_shortcut() {
+    use cosmic::iced::advanced::widget::operation::focusable;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+
+    let field = SettingsField::ShortcutToggleProjects;
+    let space = |modifiers| {
+        let key = keyboard::Key::Character(" ".into());
+        keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Space),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: Some(" ".into()),
+            repeat: false,
+        }
+    };
+    let release = {
+        let key = keyboard::Key::Character(" ".into());
+        keyboard::Event::KeyReleased {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Space),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+        }
+    };
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let mut renderer = super::super::tests::headless_renderer();
+    let button = widget::Id::unique();
+    let mut ui = UserInterface::build(
+        crate::interaction::window_input(
+            widget::button::custom(crate::design::caption("Record"))
+                .id(button.clone())
+                .on_press(Message::Palette(Action::Record(field))),
+            true,
+        ),
+        cosmic::iced::Size::new(200.0, 50.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    ui.operate(&renderer, &mut focusable::focus::<()>(button));
+    let mut send = |event: &keyboard::Event| {
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[cosmic::iced::Event::Keyboard(event.clone())],
+            cosmic::iced::mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        messages
+    };
+
+    let opening = space(keyboard::Modifiers::empty());
+    let messages = send(&opening);
+    assert_eq!(messages.len(), 1, "it presses the button");
+    for message in messages {
+        drop(app.update(message));
+    }
+    drop(app.palette_key_event(&opening));
+    assert_eq!(app.palette.recording, Some(field));
+    assert_eq!(app.palette.recording_error, None);
+
+    send(&release);
+    drop(app.palette_key_event(&space(
+        keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT | keyboard::Modifiers::SHIFT,
+    )));
+    assert_eq!(app.palette.recording, None, "a later one is recorded");
+    assert_eq!(app.palette.recording_error, None);
+}

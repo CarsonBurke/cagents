@@ -44,13 +44,14 @@ class ConnectionFormTest {
 
     @Test
     fun aSavedComputersFieldsAreUnchangedUntilEdited() {
-        val saved = paired.copy(key = "workstation", hostKeys = mapOf("ssh-ed25519" to "SHA256:one"), ownPins = true)
+        val saved = paired.copy(key = "workstation", hostKeys = mapOf("ssh-ed25519" to "SHA256:one"), ownPins = true, byCode = true)
         val form = ConnectionForm.of(saved)
         assertFalse(form.changed)
         val edited = form.copy(user = "you")
         assertTrue(edited.changed)
         // A key learned meanwhile keeps the edits; another computer doesn't.
         assertEquals(edited, edited.following(saved.copy(hostKeys = saved.hostKeys + ("ecdsa" to "SHA256:two"))))
+        assertEquals(edited, edited.following(saved.copy(reachedAt = "workstation.local")))
         assertFalse(edited.following(saved.copy(key = "studio")).changed)
     }
 

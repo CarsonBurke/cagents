@@ -325,6 +325,17 @@ pub fn socket(directory: &Path, terminal: TerminalId) -> PathBuf {
     directory.join(terminal.to_string())
 }
 
+/// Where a holder leaves how its provider ended, beside its record and as
+/// private. It isn't a discovery record, and whoever retires the record
+/// removes it.
+#[cfg(feature = "host")]
+pub fn exit_note(directory: &Path, terminal: TerminalId) -> PathBuf {
+    directory.join(format!("{terminal}.{EXIT_NOTE}"))
+}
+
+#[cfg(feature = "host")]
+const EXIT_NOTE: &str = "exit";
+
 #[cfg(feature = "host")]
 pub use crate::descriptor::{socket_fits, with_socket_address};
 
@@ -468,6 +479,7 @@ impl Record {
     pub fn remove(&self, directory: &Path) {
         // A stale cleanup can never erase the evidence of a replacement.
         if read(&self.path(directory)).is_ok_and(|record| record == *self) {
+            let _ = fs::remove_file(exit_note(directory, self.terminal));
             let _ = fs::remove_file(self.path(directory));
             let _ = fs::remove_file(socket(directory, self.terminal));
         }
@@ -479,10 +491,14 @@ impl Record {
     pub fn remove_record(&self, directory: &Path) -> io::Result<()> {
         let path = self.path(directory);
         match read(&path) {
-            Ok(record) if record == *self => match fs::remove_file(path) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                result => result,
-            },
+            Ok(record) if record == *self => {
+                // First, while the record still says the note is this holder's.
+                let _ = fs::remove_file(exit_note(directory, self.terminal));
+                match fs::remove_file(path) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                    result => result,
+                }
+            }
             Ok(_) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
@@ -689,15 +705,17 @@ fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Optio
                     .iter()
                     .all(|&byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         });
-    let discovery = is_discovery_record(name.as_os_str())
-        && name
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .is_some_and(|stem| {
-                stem.parse::<TerminalId>()
-                    .is_ok_and(|id| id.to_string() == stem)
-            });
-    if !staging && !discovery {
+    let named_for_terminal = name
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            stem.parse::<TerminalId>()
+                .is_ok_and(|id| id.to_string() == stem)
+        });
+    let discovery = is_discovery_record(name.as_os_str()) && named_for_terminal;
+    // Its holder ended with that boot, and only a daemon of that boot read it.
+    let exit_note = name.extension() == Some(std::ffi::OsStr::new(EXIT_NOTE)) && named_for_terminal;
+    if !staging && !discovery && !exit_note {
         return None;
     }
 
@@ -706,7 +724,7 @@ fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Optio
     if !private_regular_file(&metadata) || metadata.nlink() != 1 {
         return None;
     }
-    if staging {
+    if staging || exit_note {
         return Some(metadata);
     }
     // Decodable records can still describe historical execution. I/O errors
@@ -1089,6 +1107,8 @@ mod tests {
             let unsafe_record = directory.join(format!("{}.json", TerminalId::new()));
             write_private(&torn, b"{");
             let staging = staged_record(&directory);
+            let note = exit_note(&directory, TerminalId::new());
+            write_private(&note, b"note");
             let receipt = directory.join("retained.closed");
             let unrelated = directory.join(".cagents-tmp-foreign");
             write_private(&receipt, b"receipt");
@@ -1110,6 +1130,7 @@ mod tests {
             let _lease = crate::daemon::HostLease::acquire(&paths, &current).unwrap();
             assert!(!torn.exists());
             assert!(!staging.exists());
+            assert!(!note.exists());
             assert_eq!(read(&old).unwrap().boot, previous.boot_id);
             assert_eq!(fs::read(&unrelated).unwrap(), b"other");
             assert!(link.is_symlink());

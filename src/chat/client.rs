@@ -48,8 +48,15 @@ use retirement::*;
 /// How long the agent's process may miss transcript reads before the reader
 /// shows that it is not responding.
 const UNANSWERED_GRACE: Duration = Duration::from_secs(15);
+/// Longer than the daemon gives a provider to open a saved conversation, so
+/// the reply says what happened; see `OPENING_SAVED` in the daemon's `chat`.
 const CHAT_ATTACH_TIMEOUT: Duration = Duration::from_secs(70);
 const CHAT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often one send asks for its account switch while what the conversation
+/// shows keeps going out of date.
+const SWITCH_ASKS: usize = 4;
+/// How long a refused switch waits for the newer state it was refused for.
+const SWITCH_NEWER_STATE: Duration = Duration::from_secs(2);
 const CHAT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub fn restore_intent(intent: Intent, policy: crate::instance::WindowRestorePolicy) -> Intent {
@@ -430,6 +437,26 @@ struct Wire {
     /// because a hide overtook it on the daemon is told apart by this count
     /// having moved since the read was sent.
     hidings: u64,
+    /// Searches asked for between the chat being shown here and the daemon
+    /// being told of it. They go out right behind the visible frame, or end
+    /// with the hidden one when the chat was hidden again before that.
+    waiting_finds: Vec<WaitingFind>,
+}
+impl Wire {
+    /// Writes one frame. An I/O error can leave part of it sent, which the
+    /// daemon would complete with the next frame's bytes, so the connection
+    /// ends there. Any other error comes before the first byte.
+    fn write_frame(&mut self, frame: &impl serde::Serialize) -> Result<(), ipc::FrameError> {
+        let written = self.codec.write(&mut self.stream, frame);
+        if matches!(written, Err(ipc::FrameError::Io(_))) {
+            let _ = self.stream.shutdown(Shutdown::Both);
+        }
+        written
+    }
+}
+struct WaitingFind {
+    frame: ipc::named::NamedEnvelope,
+    reply: FindReply,
 }
 struct PendingCommand {
     prompt: bool,
@@ -437,8 +464,25 @@ struct PendingCommand {
     /// daemon answers, rather than failed: a message, which the conversation
     /// may have all the same.
     uncertain: bool,
-    reply: crossbeam_channel::Sender<Result<Option<crate::model::TerminalSession>, StartFailure>>,
+    reply: crossbeam_channel::Sender<Result<Answer, StartFailure>>,
 }
+
+/// What the daemon answered a request it carried out.
+#[derive(Debug, Clone, PartialEq)]
+enum Answer {
+    Done,
+    /// The conversation goes on in this terminal.
+    Terminal(Box<crate::model::TerminalSession>),
+    /// The turn a Stop was for had ended, and the next one runs on.
+    StopCameLate,
+}
+
+impl From<Option<crate::model::TerminalSession>> for Answer {
+    fn from(terminal: Option<crate::model::TerminalSession>) -> Self {
+        terminal.map_or(Self::Done, |terminal| Self::Terminal(Box::new(terminal)))
+    }
+}
+
 impl PendingCommand {
     fn disconnected(self, detail: &str) {
         let error = if self.uncertain {
@@ -452,17 +496,20 @@ impl PendingCommand {
 
 const FIND_DISCONNECTED: &str = "Chat is disconnected; its earlier messages can't be searched";
 
-/// A search on the wire. Dropping it forgets the answer.
+/// A search on the wire, or waiting to go out on it. Dropping it forgets the
+/// answer, and takes back a search that is still waiting.
 struct AskedFind<'a> {
     pending: &'a FindPending,
+    /// Where it waits, when it wasn't sent at once.
+    waits_on: Option<&'a Mutex<Wire>>,
     id: u64,
     answer: crossbeam_channel::Receiver<Result<Option<super::find::Found>, String>>,
 }
 
 impl AskedFind<'_> {
-    fn wait(self) -> Result<Option<super::find::Found>, String> {
+    fn wait(self, timeout: Duration) -> Result<Option<super::find::Found>, String> {
         self.answer
-            .recv_timeout(Duration::from_secs(40))
+            .recv_timeout(timeout)
             .map_err(|_| "The search timed out".to_string())?
     }
 }
@@ -473,18 +520,24 @@ impl Drop for AskedFind<'_> {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&self.id);
+        if let Some(wire) = self.waits_on {
+            wire.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .waiting_finds
+                .retain(|find| find.frame.request_id != self.id);
+        }
     }
 }
 
 type Pending = Arc<Mutex<BTreeMap<u64, PendingCommand>>>;
 type FilePending =
     Arc<Mutex<BTreeMap<u64, crossbeam_channel::Sender<Result<super::FileChangeReply, String>>>>>;
-type FindPending = Arc<
-    Mutex<BTreeMap<u64, crossbeam_channel::Sender<Result<Option<super::find::Found>, String>>>>,
->;
+type FindReply = crossbeam_channel::Sender<Result<Option<super::find::Found>, String>>;
+type FindPending = Arc<Mutex<BTreeMap<u64, FindReply>>>;
 type TextCopyPending =
     Arc<Mutex<BTreeMap<u64, crossbeam_channel::Sender<Result<super::TextCopyPage, String>>>>>;
 const TEXT_COPY_TIMEOUT: Duration = Duration::from_secs(40);
+const FIND_TIMEOUT: Duration = Duration::from_secs(40);
 
 struct TextCopyReservation<'a>(&'a AtomicUsize);
 
@@ -534,6 +587,8 @@ struct InnerPayload {
     find_pending: FindPending,
     /// Whether the daemon finds text in a conversation.
     can_find: bool,
+    /// Whether the daemon takes a Stop that says what was on screen.
+    can_stop_seen: bool,
     text_copy_pending: TextCopyPending,
     text_copies: AtomicUsize,
     /// Wakes the worker that tells the daemon this window's visibility and
@@ -733,6 +788,8 @@ struct ReadState {
     /// a base the daemon's changes can follow.
     resync: bool,
     ahead: Ahead,
+    /// Whether the chat was hidden since the last answer taken in sight.
+    behind: bool,
 }
 /// One read made while the chat is hidden, for when it is shown. The daemon
 /// is told the chat is visible for just that long, as it answers no other
@@ -786,6 +843,21 @@ impl Reads {
             state.ahead = Ahead::No;
         }
         ended
+    }
+    fn fall_behind(&self) {
+        self.state().behind = true;
+    }
+    /// An answer arrived for a chat that is `visible`: what is held is what
+    /// there is, unless the answer could not be used. Returns whether it may
+    /// not have been until now.
+    fn catch_up(&self, visible: &AtomicBool) -> bool {
+        let mut state = self.state();
+        visible.load(Ordering::Acquire) && !state.resync && std::mem::take(&mut state.behind)
+    }
+    /// Whether the chat fell behind and no read is to tell what it missed.
+    fn left_behind(&self) -> bool {
+        let state = self.state();
+        state.behind && !state.due && state.pending.is_none()
     }
     /// Ask for one read of a hidden chat.
     fn ask_ahead(&self) {
@@ -881,32 +953,40 @@ fn write_request(
         _ => None,
     };
     let hidden = visibility == Some(false);
-    let Wire {
-        stream,
-        codec,
-        body_requested,
-        announced,
-        hidings,
-    } = wire;
-    codec
-        .write(
-            stream,
-            &ClientEnvelope {
-                version: PROTOCOL_VERSION,
-                request_id: id,
-                proof: Some(proof.clone()),
-                request,
-            },
-        )
-        .map_err(|e| e.to_string())?;
+    wire.write_frame(&ClientEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: id,
+        proof: Some(proof.clone()),
+        request,
+    })
+    .map_err(|error| match error {
+        // Found before any of it was written.
+        ipc::FrameError::InvalidLength { .. } | ipc::FrameError::Allocation { .. } => {
+            super::failure::delivery::OVERSIZED_INPUT.into()
+        }
+        error => error.to_string(),
+    })?;
     if let Some(visible) = visibility {
-        *announced = visible;
+        wire.announced = visible;
+        let waiting_finds = std::mem::take(&mut wire.waiting_finds);
+        if visible {
+            for find in waiting_finds {
+                wire.write_frame(&find.frame.wire())
+                    .map_err(|e| e.to_string())?;
+            }
+        } else {
+            for find in waiting_finds {
+                let _ = find
+                    .reply
+                    .try_send(Err(super::failure::cache_read::HIDDEN.into()));
+            }
+        }
     }
     if hidden {
-        *hidings += 1;
+        wire.hidings += 1;
     }
-    if hidden || !body_requested.load(Ordering::Acquire) {
-        codec.release_spare();
+    if hidden || !wire.body_requested.load(Ordering::Acquire) {
+        wire.codec.release_spare();
     }
     Ok(())
 }
@@ -1072,6 +1152,7 @@ impl ClientHandle {
                         body_requested: body_requested.clone(),
                         announced: false,
                         hidings: 0,
+                        waiting_finds: Vec::new(),
                     })),
                     cancel,
                     reads: Arc::new(Reads::new(publication.clone(), body_requested.clone())),
@@ -1100,6 +1181,7 @@ impl ClientHandle {
                     file_pending: Arc::new(Mutex::new(BTreeMap::new())),
                     find_pending: Arc::default(),
                     can_find: false,
+                    can_stop_seen: false,
                     text_copy_pending: Arc::new(Mutex::new(BTreeMap::new())),
                     text_copies: AtomicUsize::new(0),
                     visibility_tx,
@@ -1378,6 +1460,14 @@ impl ClientHandle {
         self.inner
             .publication
             .replace(snapshot, &self.inner.body_requested, false, false);
+        self.deliver_unchanged_for_test();
+    }
+
+    /// Deliver the reply that says nothing changed since what is held.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn deliver_unchanged_for_test(&self) {
+        self.inner.reads.catch_up(&self.inner.visible);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1668,9 +1758,90 @@ impl ClientHandle {
         )
     }
 
-    /// Moves the idle conversation `source` to `replacement`'s account
-    /// before a send, unless `cancel` takes the send back first.
+    /// Moves this idle conversation, saved as `source`, to `replacement`'s
+    /// account before a send made while it showed `shown`, unless `cancel`
+    /// takes the send back first.
     pub fn switch_account(
+        &self,
+        endpoint: DeviceEndpoint,
+        source: Session,
+        replacement: Session,
+        shown: &Snapshot,
+        cancel: SwitchCancel,
+        wake: impl Fn(Wake) + Send + Sync + 'static,
+    ) -> Result<Self, StartFailure> {
+        let wake = Arc::new(wake);
+        self.ask_until_current(shown, &cancel, |generation| {
+            let wake = Arc::clone(&wake);
+            Self::ask_to_switch(
+                endpoint,
+                source.clone(),
+                replacement.clone(),
+                generation,
+                cancel.clone(),
+                move |change| wake(change),
+            )
+        })
+    }
+
+    /// Asks for a switch from the state in `shown`, and again from this
+    /// conversation's newer one where the daemon finds the first out of date.
+    ///
+    /// A turn's last reports, such as its final usage, can follow its end, so
+    /// a send right after it names a state that has just passed. The switch
+    /// is still the one the person asked for while no other turn has begun
+    /// and the settings it takes along are those they saw. The daemon judges
+    /// each state afresh, so one with work under way is refused as ever.
+    fn ask_until_current<T>(
+        &self,
+        shown: &Snapshot,
+        cancel: &SwitchCancel,
+        mut ask: impl FnMut(u64) -> Result<T, StartFailure>,
+    ) -> Result<T, StartFailure> {
+        let mut generation = shown.generation;
+        for _ in 1..SWITCH_ASKS {
+            let refused = match ask(generation) {
+                Err(failure)
+                    if failure.recovery == super::Recovery::NotAdmitted
+                        && failure.message == super::failure::ACCOUNT_SWITCH_OUTDATED =>
+                {
+                    failure
+                }
+                answered => return answered,
+            };
+            cancel.ask_again();
+            // The newer state arrives over this conversation's own
+            // connection, which the refusal can overtake.
+            let deadline = Instant::now() + SWITCH_NEWER_STATE;
+            let newer = loop {
+                let current = self.snapshot();
+                if current.generation != generation {
+                    break current;
+                }
+                if cancel.cancelled() {
+                    return Err(switch_withdrawn());
+                }
+                if !self.is_connected() || Instant::now() >= deadline {
+                    return Err(refused);
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            if newer.exited
+                || newer.turn_generation != shown.turn_generation
+                || newer.permission_mode != shown.permission_mode
+                || newer.selected_model != shown.selected_model
+                || newer.reasoning != shown.reasoning
+                || newer.fast_mode != shown.fast_mode
+            {
+                return Err(refused);
+            }
+            generation = newer.generation;
+        }
+        ask(generation)
+    }
+
+    /// Asks the daemon once for the switch of [`Self::switch_account`].
+    fn ask_to_switch(
         endpoint: DeviceEndpoint,
         source: Session,
         replacement: Session,
@@ -1991,7 +2162,7 @@ impl ClientHandle {
             upgrade_recovery = Some((session, expected.clone()));
             AttachRequest::baseline(ClientRequest::ChatAttach { session: expected })
         } else if let Some((source, automatic)) = account_recovery {
-            let execution_environment = native_environment(&session, true);
+            let execution_environment = native_environment(&session, true, capabilities);
             AttachRequest::baseline(ClientRequest::ChatRecoverAccount {
                 source,
                 replacement: session,
@@ -2016,6 +2187,7 @@ impl ClientHandle {
                 &proof,
                 source,
                 wake.as_ref(),
+                capabilities,
             )?)
         } else if intent == Intent::Resume {
             // Only this daemon's own proof names the ended actor it still
@@ -2031,7 +2203,7 @@ impl ClientHandle {
                     &mut upgrade_recovery,
                     &mut resumed_from,
                     Intent::Restore,
-                    can_resolve_existing,
+                    capabilities,
                     resume_origin,
                     wake.as_ref(),
                 )?
@@ -2046,6 +2218,7 @@ impl ClientHandle {
                     None,
                     resume_origin,
                     wake.as_ref(),
+                    capabilities,
                 )?
             })
         } else if intent == Intent::Start
@@ -2085,7 +2258,7 @@ impl ClientHandle {
                 ),
             };
             resumed_from = Some(session);
-            let execution_environment = native_environment(&prepared, true);
+            let execution_environment = native_environment(&prepared, true, capabilities);
             AttachRequest::baseline(ClientRequest::ChatStart {
                 session: prepared,
                 source: None,
@@ -2111,7 +2284,8 @@ impl ClientHandle {
                     wake.as_ref(),
                 )?;
             }
-            let execution_environment = native_environment(&session, source.is_none());
+            let execution_environment =
+                native_environment(&session, source.is_none(), capabilities);
             AttachRequest::baseline(match pane {
                 Some(pane) => ClientRequest::ChatStartInPane {
                     pane,
@@ -2135,7 +2309,7 @@ impl ClientHandle {
                 &mut upgrade_recovery,
                 &mut resumed_from,
                 intent,
-                can_resolve_existing,
+                capabilities,
                 resume_origin,
                 wake.as_ref(),
             )?)
@@ -2431,6 +2605,7 @@ impl ClientHandle {
             body_requested: body_requested.clone(),
             announced: false,
             hidings: 0,
+            waiting_finds: Vec::new(),
         }));
         let mut activity = ActivityObservation {
             generation: initial.generation,
@@ -2503,6 +2678,7 @@ impl ClientHandle {
                 file_pending: file_pending.clone(),
                 find_pending: find_pending.clone(),
                 can_find: capabilities.contains(ipc::named::ChatFind::CAPABILITY),
+                can_stop_seen: capabilities.contains(ipc::named::ChatStop::CAPABILITY),
                 text_copy_pending: text_copy_pending.clone(),
                 text_copies: AtomicUsize::new(0),
                 visibility_tx,
@@ -2545,7 +2721,12 @@ impl ClientHandle {
                         // the visible frame. The daemon announces a change
                         // for that frame too, and the read this makes finds
                         // nothing newer.
-                        Some(true) if std::mem::take(&mut fell_behind) => {
+                        // One shown again before the daemon heard it was
+                        // hidden ignored what was announced meanwhile.
+                        Some(true)
+                            if std::mem::take(&mut fell_behind)
+                                || visibility_reads.left_behind() =>
+                        {
                             visibility_reads.mark_due();
                         }
                         _ => {}
@@ -2621,13 +2802,16 @@ impl ClientHandle {
                 Ok(mut queue_read) => loop {
                 let envelope: ServerEnvelope = match codec.read_decoding(&mut reader_stream, ipc::named::Frame::decode) {
                     Ok(Some(ipc::named::Frame::Baseline(envelope))) => envelope,
-                    // Only a search is asked by name here, and its caller may
-                    // have stopped waiting.
+                    // Only a search and a Stop are asked by name here, and
+                    // whoever asked may have stopped waiting.
                     Ok(Some(ipc::named::Frame::Named(answer))) => {
                         if answer.version != PROTOCOL_VERSION || answer.proof != proof { break "Chat daemon identity/version changed; refusing replacement".into(); }
                         if let Some(reply) = find_pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&answer.request_id) {
                             let found = answer.decode_payload::<ipc::named::ChatFindReply>();
                             let _ = reply.try_send(found.map(|found| found.0).map_err(|error| error.to_string()));
+                        } else if let Some(command) = pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&answer.request_id) {
+                            let taken = answer.decode_payload::<ipc::named::ChatStopReply>();
+                            let _ = command.reply.try_send(taken.map(|taken| if taken.late { Answer::StopCameLate } else { Answer::Done }).map_err(|error| error.to_string().into()));
                         }
                         continue;
                     }
@@ -2673,7 +2857,7 @@ impl ClientHandle {
                             }
                         }
                         if let Some(reply) = envelope.request_id.and_then(|id| pending.lock().unwrap_or_else(|p|p.into_inner()).remove(&id)) {
-                            let _ = reply.reply.try_send(Ok(terminal));
+                            let _ = reply.reply.try_send(Ok(terminal.into()));
                         }
                         wake(Wake::Changed);
                         continue;
@@ -2692,7 +2876,7 @@ impl ClientHandle {
                     let replies=std::mem::take(&mut *pending.lock().unwrap_or_else(|p|p.into_inner()));
                     for (request,reply) in replies {
                         if Some(request) == envelope.request_id {
-                            let _ = reply.reply.try_send(Ok(terminal.clone()));
+                            let _ = reply.reply.try_send(Ok(terminal.clone().into()));
                         } else {
                             reply.disconnected("Chat was explicitly closed");
                         }
@@ -2732,7 +2916,7 @@ impl ClientHandle {
                     if reply.prompt && matches!(&envelope.message, ServerMessage::Response { response: ServerResponse::Accepted }) {
                         prompt_accepted.store(true, Ordering::Release);
                     }
-                    let result = match envelope.message { ServerMessage::Response { response: ServerResponse::Accepted | ServerResponse::Detached } => Ok(None), ServerMessage::Error(error) => Err(start_failure(error)), _ => Err("Unexpected chat command response".into()) };
+                    let result = match envelope.message { ServerMessage::Response { response: ServerResponse::Accepted | ServerResponse::Detached } => Ok(Answer::Done), ServerMessage::Error(error) => Err(start_failure(error)), _ => Err("Unexpected chat command response".into()) };
                     let _ = reply.reply.try_send(result);
                     // Request-specific command failures are delivered to the
                     // caller; they do not make presentation unavailable.
@@ -2822,11 +3006,15 @@ impl ClientHandle {
                             if resident != Some(true) && body_requested.load(Ordering::Acquire) {
                                 reads.resync();
                             }
-                            if shown() { wake(Wake::Changed); }
+                            if shown() { reads.catch_up(&visible); wake(Wake::Changed); }
                         } else if body_requested.load(Ordering::Acquire) && !publication.current.load().resident {
                             // A conditional read was already in flight at hide.
                             // Its unchanged response cannot hydrate an evicted base.
                             reads.resync();
+                        } else if reads.catch_up(&visible) {
+                            // Nothing was missed, which the surface can't tell
+                            // from an answer that is still to come.
+                            wake(Wake::Changed);
                         }
                         answered(false);
                     },
@@ -2864,7 +3052,7 @@ impl ClientHandle {
                         let resident = publication.current.load().resident;
                         if !accepted || (body_requested.load(Ordering::Acquire) && !resident) {
                             reads.resync();
-                        } else if shown() { wake(Wake::Changed); }
+                        } else if shown() { reads.catch_up(&visible); wake(Wake::Changed); }
                         answered(false);
                         let state = publication.current.load();
                         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_client", chat_id = %id,
@@ -3001,6 +3189,11 @@ impl ClientHandle {
         self.inner.alive.load(Ordering::Acquire)
     }
 
+    /// Whether a chat shown again may still hold what it held when it was
+    /// hidden: the read made for showing it has not been answered.
+    pub fn is_behind(&self) -> bool {
+        self.inner.reads.state().behind
+    }
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.inner.publication.current.load().snapshot.clone()
     }
@@ -3164,14 +3357,7 @@ impl ClientHandle {
         &self,
         request: ClientRequest,
         place: Option<Place>,
-    ) -> Result<Option<crate::model::TerminalSession>, StartFailure> {
-        let disconnected = "Chat is disconnected; exact reattachment is required";
-        if let Some(place) = &place {
-            place.reach();
-        }
-        if !self.is_connected() {
-            return Err(disconnected.into());
-        }
+    ) -> Result<Answer, StartFailure> {
         let uncertain = match &request {
             ClientRequest::ChatDeliver { .. } => true,
             ClientRequest::ChatCommand { command, .. } => {
@@ -3179,6 +3365,38 @@ impl ClientHandle {
             }
             _ => false,
         };
+        let prompt = matches!(
+            &request,
+            ClientRequest::ChatCommand {
+                command: Command::Prompt { .. },
+                ..
+            } | ClientRequest::ChatDeliver {
+                command: Command::Prompt { .. },
+                ..
+            }
+        );
+        self.await_reply(place, uncertain, prompt, |id| {
+            transmit(&self.inner.wire, &self.inner.proof, id, request)
+        })
+    }
+
+    /// Has `send` write a request under a new ID, and waits for its answer,
+    /// as [`Self::request_response`] says. `uncertain` is a request that may
+    /// have been taken though no answer came, and `prompt` a message.
+    fn await_reply(
+        &self,
+        place: Option<Place>,
+        uncertain: bool,
+        prompt: bool,
+        send: impl FnOnce(u64) -> Result<(), String>,
+    ) -> Result<Answer, StartFailure> {
+        let disconnected = "Chat is disconnected; exact reattachment is required";
+        if let Some(place) = &place {
+            place.reach();
+        }
+        if !self.is_connected() {
+            return Err(disconnected.into());
+        }
         let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
         let (reply, response) = crossbeam_channel::bounded(1);
         {
@@ -3190,25 +3408,16 @@ impl ClientHandle {
                 id,
                 PendingCommand {
                     uncertain,
-                    prompt: matches!(
-                        &request,
-                        ClientRequest::ChatCommand {
-                            command: Command::Prompt { .. },
-                            ..
-                        } | ClientRequest::ChatDeliver {
-                            command: Command::Prompt { .. },
-                            ..
-                        }
-                    ),
+                    prompt,
                     reply,
                 },
             );
         }
-        let sent = transmit(&self.inner.wire, &self.inner.proof, id, request);
+        let sent = send(id);
         drop(place);
         let result = sent
             .map_err(|error| {
-                if uncertain {
+                if uncertain && error != super::failure::delivery::OVERSIZED_INPUT {
                     super::failure::delivery::LOST_DELIVERY_OUTCOME.into()
                 } else {
                     StartFailure::from(error)
@@ -3221,7 +3430,7 @@ impl ClientHandle {
                         if uncertain {
                             super::failure::delivery::LOST_DELIVERY_OUTCOME
                         } else {
-                            "Chat request acknowledgement timed out; do not retry blindly"
+                            super::failure::REQUEST_UNACKNOWLEDGED
                         }
                     })?
             });
@@ -3241,18 +3450,19 @@ impl ClientHandle {
     /// The daemon retains and replays the resulting terminal across lost replies.
     /// Credentials stay entirely within the host's native/PTY execution context.
     pub fn return_terminal(&self) -> Result<crate::model::TerminalSession, StartFailure> {
-        let terminal = self
-            .request_response(
-                ClientRequest::ChatReturnTerminal {
-                    chat_id: self.inner.id,
-                },
-                None,
-            )?
-            .ok_or("Daemon did not return the exact replacement terminal")?;
+        let answer = self.request_response(
+            ClientRequest::ChatReturnTerminal {
+                chat_id: self.inner.id,
+            },
+            None,
+        )?;
+        let Answer::Terminal(terminal) = answer else {
+            return Err("Daemon did not return the exact replacement terminal".into());
+        };
         if terminal.continuity.live_proof().as_ref() != Some(&self.inner.proof) {
             return Err("Replacement terminal has no matching daemon ownership proof".into());
         }
-        Ok(terminal)
+        Ok(*terminal)
     }
     /// Read immutable cached edit data on this connection's own reply channel.
     /// Call off the UI thread; no watch publication or provider state is mutated.
@@ -3309,8 +3519,16 @@ impl ClientHandle {
         &self,
         request: &super::find::Request,
     ) -> Result<Option<super::find::Found>, String> {
+        self.find_within(request, FIND_TIMEOUT)
+    }
+    /// [`Self::find`], for someone who waits no longer than `timeout`.
+    pub fn find_within(
+        &self,
+        request: &super::find::Request,
+        timeout: Duration,
+    ) -> Result<Option<super::find::Found>, String> {
         match self.ask_find(request)? {
-            Some(asked) => asked.wait(),
+            Some(asked) => asked.wait(timeout),
             None => Ok(None),
         }
     }
@@ -3330,10 +3548,11 @@ impl ClientHandle {
             if pending.len() >= 64 {
                 return Err("Search request capacity reached".into());
             }
-            pending.insert(id, reply);
+            pending.insert(id, reply.clone());
         }
-        let asked = AskedFind {
+        let mut asked = AskedFind {
             pending: &self.inner.find_pending,
+            waits_on: None,
             id,
             answer,
         };
@@ -3346,9 +3565,14 @@ impl ClientHandle {
         )
         .map_err(|error| error.to_string())?;
         let mut wire = self.inner.wire.lock().unwrap_or_else(|p| p.into_inner());
-        let Wire { stream, codec, .. } = &mut *wire;
-        codec
-            .write(stream, &frame.wire())
+        // The daemon refuses a search of a chat it takes to be hidden, and
+        // the visibility worker may not have told it otherwise yet.
+        if !wire.announced && self.inner.visible.load(Ordering::Acquire) {
+            wire.waiting_finds.push(WaitingFind { frame, reply });
+            asked.waits_on = Some(&self.inner.wire);
+            return Ok(Some(asked));
+        }
+        wire.write_frame(&frame.wire())
             .map_err(|error| error.to_string())?;
         Ok(Some(asked))
     }
@@ -3498,6 +3722,36 @@ impl ClientHandle {
         };
         self.request_response(request, Some(place)).map(|_| ())
     }
+
+    /// Stops the turn that was on screen in the publication `seen`, from
+    /// `place` as [`Self::send_from`] does. The daemon lets a later turn that
+    /// has started since run on; one that predates telling them apart stops
+    /// whatever runs. Answers whether the Stop came late, and so stopped
+    /// nothing.
+    pub fn stop_from(&self, place: Place, seen: u64) -> Result<bool, StartFailure> {
+        if !self.inner.can_stop_seen {
+            return self
+                .send_from(place, Command::Interrupt, None)
+                .map(|()| false);
+        }
+        self.await_reply(Some(place), false, false, |id| {
+            let frame = ipc::named::NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                id,
+                self.inner.proof.clone(),
+                ipc::named::ChatStop::CAPABILITY,
+                ipc::named::ChatStop {
+                    chat: self.inner.id,
+                    seen,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            let mut wire = self.inner.wire.lock().unwrap_or_else(|p| p.into_inner());
+            wire.write_frame(&frame.wire())
+                .map_err(|error| error.to_string())
+        })
+        .map(|answer| answer == Answer::StopCameLate)
+    }
     pub fn known_append(&self, previous: &Arc<super::Item>, current: &Arc<super::Item>) -> bool {
         self.inner
             .publication
@@ -3571,6 +3825,9 @@ impl ClientHandle {
             return Err("Chat is disconnected".into());
         }
         let changed = self.inner.visible.swap(interested, Ordering::AcqRel) != interested;
+        if changed && !interested {
+            self.inner.reads.fall_behind();
+        }
         if interested || !retain_body {
             self.inner.reads.cancel_ahead();
         }
@@ -3718,10 +3975,11 @@ impl ClientHandle {
 /// Retire replay evidence only after every durable reference owned by this GUI
 /// has been replaced and saved. This never starts a daemon or a provider process.
 /// Retrying a lost acknowledgement is harmless.
+/// Each terminal comes with the live proof saved for it, if it has one.
 /// Results correspond to the input order. A rejected terminal does not block
 /// other receipts, and a missing daemon has no in-memory receipts to retire.
 pub fn acknowledge_terminal_handoffs(
-    terminals: &[crate::model::TerminalSession],
+    terminals: &[(TerminalId, Option<HostSessionProof>)],
 ) -> Vec<Result<(), String>> {
     if terminals.is_empty() {
         return Vec::new();
@@ -3735,7 +3993,7 @@ pub fn acknowledge_terminal_handoffs(
 
 fn acknowledge_terminal_handoffs_on(
     connection: Result<crate::control::ControlClient, crate::control::ControlError>,
-    terminals: &[crate::model::TerminalSession],
+    terminals: &[(TerminalId, Option<HostSessionProof>)],
 ) -> Vec<Result<(), String>> {
     use crate::control::ControlError;
 
@@ -3754,24 +4012,24 @@ fn acknowledge_terminal_handoffs_on(
     let mut connection_failure: Option<String> = None;
     terminals
         .iter()
-        .map(|terminal| {
+        .map(|(terminal, host)| {
             // Exited descriptors have no live proof; their saved UUID retires only
             // a matching receipt and never authorizes execution.
-            if let Some(expected) = terminal.continuity.live_proof() {
+            if let Some(expected) = host {
                 if !expected.is_complete() {
                     return Err(
                         "Terminal handoff acknowledgement has an incomplete daemon proof".into(),
                     );
                 }
                 // A different, proven daemon never held this in-memory receipt.
-                if &expected != client.proof() {
+                if expected != client.proof() {
                     return Ok(());
                 }
             }
             if let Some(error) = &connection_failure {
                 return Err(error.clone());
             }
-            match client.commit_terminal_handoff(terminal.id) {
+            match client.commit_terminal_handoff(*terminal) {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     // A correlated refusal leaves the stream in step. Transport

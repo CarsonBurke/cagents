@@ -808,3 +808,176 @@ fn remounted_owner_blocks_input_and_identity_replacement_drops_selection() {
     tree.diff(&mut widget as &mut dyn Widget<Message, Theme, Renderer>);
     assert!(!reviewing(&tree));
 }
+
+/// A program that follows drags, as a pane divider or a scrollbar in one does,
+/// gets the held button with each motion, and none once every button is up.
+#[test]
+fn a_drag_tells_the_program_which_button_is_held() {
+    use cagents::terminal::{MouseAction as Did, MouseButton as Button};
+    let peer = Peer::new();
+    let renderer = renderer();
+    let mut widget = widget(
+        &peer,
+        "dragged-card",
+        ReviewInputBarrier::default(),
+        true,
+        false,
+    );
+    widget.snapshot_override = Some(Arc::new(RenderSnapshot {
+        generation: 1,
+        rows: 10,
+        columns: 40,
+        scroll: ScrollSnapshot {
+            mouse_tracking: true,
+            ..Default::default()
+        },
+        ..RenderSnapshot::empty()
+    }));
+    let mut tree = Tree::new(&widget as &dyn Widget<Message, Theme, Renderer>);
+    let mut at = |event, x| {
+        dispatch_at(
+            &mut widget,
+            &mut tree,
+            &renderer,
+            Event::Mouse(event),
+            Point::new(x, 80.0),
+        );
+    };
+    let moved = |x| mouse::Event::CursorMoved {
+        position: Point::new(x, 80.0),
+    };
+    at(moved(60.0), 60.0);
+    at(mouse::Event::ButtonPressed(IcedMouseButton::Left), 60.0);
+    at(moved(100.0), 100.0);
+    at(mouse::Event::ButtonPressed(IcedMouseButton::Right), 100.0);
+    at(moved(140.0), 140.0);
+    at(mouse::Event::ButtonReleased(IcedMouseButton::Right), 140.0);
+    at(moved(180.0), 180.0);
+    at(mouse::Event::ButtonReleased(IcedMouseButton::Left), 180.0);
+    // This one was not pressed here, so its release is not the program's.
+    at(mouse::Event::ButtonReleased(IcedMouseButton::Middle), 180.0);
+    at(moved(220.0), 220.0);
+    // Another window takes the pointer, and the release with it.
+    at(mouse::Event::ButtonPressed(IcedMouseButton::Left), 220.0);
+    dispatch(
+        &mut widget,
+        &mut tree,
+        &renderer,
+        Event::Window(window::Event::Unfocused),
+    );
+    dispatch_at(
+        &mut widget,
+        &mut tree,
+        &renderer,
+        Event::Mouse(moved(260.0)),
+        Point::new(260.0, 80.0),
+    );
+    let sent: Vec<_> = peer
+        .fence()
+        .into_iter()
+        .filter_map(|request| match request {
+            ClientRequest::Mouse { input, .. } => {
+                Some((input.action, input.button, input.any_button_pressed))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (Did::Motion, None, false),
+            (Did::Press, Some(Button::Left), true),
+            (Did::Motion, Some(Button::Left), true),
+            (Did::Press, Some(Button::Right), true),
+            (Did::Motion, Some(Button::Right), true),
+            (Did::Release, Some(Button::Right), true),
+            (Did::Motion, Some(Button::Left), true),
+            (Did::Release, Some(Button::Left), false),
+            (Did::Motion, None, false),
+            (Did::Press, Some(Button::Left), true),
+            (Did::Release, Some(Button::Left), false),
+            (Did::Motion, None, false),
+        ]
+    );
+}
+
+/// A program that selects or resizes by dragging gets the pointer's place along
+/// the nearest edge while it is outside, wherever it goes there, and a hover
+/// outside stays the app's.
+#[test]
+fn a_drag_out_of_the_grid_follows_the_pointer_along_its_edge() {
+    use cagents::terminal::MouseAction as Did;
+    let peer = Peer::new();
+    let renderer = renderer();
+    let mut widget = widget(
+        &peer,
+        "dragged-out-card",
+        ReviewInputBarrier::default(),
+        true,
+        false,
+    );
+    widget.snapshot_override = Some(Arc::new(RenderSnapshot {
+        generation: 1,
+        rows: 10,
+        columns: 40,
+        scroll: ScrollSnapshot {
+            mouse_tracking: true,
+            ..Default::default()
+        },
+        ..RenderSnapshot::empty()
+    }));
+    let geometry = widget.geometry(Rectangle::with_size(Size::new(640.0, 320.0)));
+    let inside = Point::new(60.0, 80.0);
+    let (column, row) = geometry.cell_at(Point::new(
+        inside.x - geometry.grid_bounds.x,
+        inside.y - geometry.grid_bounds.y,
+    ));
+    let (right, bottom) = (geometry.columns - 1, geometry.rows - 1);
+    let mut tree = Tree::new(&widget as &dyn Widget<Message, Theme, Renderer>);
+    let mut at = |event, position| {
+        dispatch_at(
+            &mut widget,
+            &mut tree,
+            &renderer,
+            Event::Mouse(event),
+            position,
+        );
+    };
+    let moved = |position| mouse::Event::CursorMoved { position };
+    at(mouse::Event::ButtonPressed(IcedMouseButton::Left), inside);
+    let below = Point::new(60.0, 4000.0);
+    at(moved(below), below);
+    let sideways = Point::new(4000.0, 4000.0);
+    at(moved(sideways), sideways);
+    let above = Point::new(-4000.0, -4000.0);
+    at(mouse::Event::ButtonReleased(IcedMouseButton::Left), above);
+    at(moved(below), below);
+
+    let sent: Vec<_> = peer
+        .fence()
+        .into_iter()
+        .filter_map(|request| match request {
+            ClientRequest::Mouse { input, .. } => {
+                assert!(input.x >= 0.0 && input.x < input.screen_width as f32);
+                assert!(input.y >= 0.0 && input.y < input.screen_height as f32);
+                Some((
+                    input.action,
+                    (
+                        (input.x / input.cell_width as f32) as u16,
+                        (input.y / input.cell_height as f32) as u16,
+                    ),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (Did::Press, (column, row)),
+            (Did::Motion, (column, bottom)),
+            (Did::Motion, (right, bottom)),
+            (Did::Release, (0, 0)),
+        ]
+    );
+}

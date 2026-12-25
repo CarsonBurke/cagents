@@ -25,30 +25,40 @@ fun Accounts.defaultChoices(provider: AccountProvider): List<DefaultChoice> {
     return listOfNotNull(DefaultChoice(provider, null, from).takeUnless { provider.automatic }) + accounts
 }
 
-/** What asks whether to make [choice]. */
-fun defaultQuestion(choice: DefaultChoice): String =
-    choice.account?.let { "Use ${it.name} for new chats?" } ?: "Let cagents choose the account?"
-
-/** What [choice] changes on [computer], and what it doesn't, said before it is made. */
-fun defaultWarning(choice: DefaultChoice, computer: String, clock: LocalClock): String {
+/** What [choice] changed on [computer], said once it is made. */
+fun defaultMade(choice: DefaultChoice, computer: String, clock: LocalClock): String {
     val provider = choice.provider
     val account = choice.account
     val new = if (provider.shells) "New ${provider.label} chats, agents and shell terminals" else "New ${provider.label} chats and agents"
-    val change = if (account == null) {
-        "$new on $computer each start with the account cagents picks, by what every account has left."
-    } else {
-        "$new on $computer start with ${account.name}. While it is signed out or out of usage, they start with another account."
-    }
-    val now = account?.let {
-        when (it.state) {
-            AccountState.Limited -> "It is out of usage now${it.backAt?.takeUnless(clock::passed)?.let { at -> ", until ${clock.moment(at)}" }.orEmpty()}."
-            AccountState.SignedOut -> "It is signed out now: sign in again on $computer."
-            else -> null
+    if (account == null) return "$new on $computer each start with the account cagents picks."
+    val change = "$new on $computer start with ${account.name}."
+    return when (account.state) {
+        AccountState.Limited -> {
+            val back = account.backAt?.takeUnless(clock::passed)?.let { ", until ${clock.moment(it)}" }.orEmpty()
+            "$change It is out of usage now$back, so they start with another account meanwhile."
         }
+        AccountState.SignedOut -> "$change It is signed out now, so they start with another account until you sign in again on $computer."
+        else -> change
     }
-    val kept = "Open chats stay with the account they have, and a project with its own account keeps to it."
-    return listOfNotNull(change, now, kept).joinToString(" ")
 }
+
+/**
+ * The choice that puts back what this one replaced, by the accounts as they
+ * are [now]. Null when that can't be done, or this one no longer holds, so
+ * undoing it would replace another's. An account someone else has signed in
+ * to since is not the one it was, though it keeps its ID.
+ */
+fun DefaultChoice.undone(now: Accounts): DefaultChoice? {
+    val revision = now.revision ?: return null
+    val current = now.providers.firstOrNull { it.id == provider.id } ?: return null
+    val holds = if (account == null) current.automatic else !current.automatic && current.accounts.any { it.default && it.isStill(account) }
+    if (!holds) return null
+    if (provider.automatic) return DefaultChoice(current, null, revision)
+    val before = provider.accounts.firstOrNull { it.default && it.id != null } ?: return null
+    return current.accounts.firstOrNull { it.isStill(before) }?.let { DefaultChoice(current, it, revision) }
+}
+
+private fun AccountUsage.isStill(account: AccountUsage): Boolean = id == account.id && login == account.login
 
 /** The computer's accounts as last read, and why the latest try to read them failed. */
 data class AccountsShown(
@@ -87,12 +97,13 @@ class AccountsReading(
     }
 
     /**
-     * Makes [choice], unless another is under way, and throws why it wasn't
-     * made or may not have been. It is asked for once: after a lost answer
-     * the accounts are read again, which shows what became of it.
+     * Makes [choice], and throws why it wasn't made or may not have been;
+     * false when another is under way, which it leaves alone. It is asked for
+     * once: after a lost answer the accounts are read again, which shows what
+     * became of it.
      */
-    suspend fun choose(choice: DefaultChoice) {
-        if (_shown.value.choosing != null) return
+    suspend fun choose(choice: DefaultChoice): Boolean {
+        if (_shown.value.choosing != null) return false
         asking?.cancel()
         _shown.update { it.copy(reading = false, choosing = choice) }
         val now = try {
@@ -104,5 +115,6 @@ class AccountsReading(
         }
         _shown.update { if (now != null) AccountsShown(now) else it.copy(choosing = null) }
         if (now == null) read()
+        return true
     }
 }

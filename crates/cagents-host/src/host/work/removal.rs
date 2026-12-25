@@ -6,10 +6,12 @@ mod analysis;
 mod branch;
 mod clearing;
 pub(in crate::host) mod deletion;
+pub(in crate::host) mod restore;
 
 use std::path::{Path, PathBuf};
 
 use analysis::ContentError;
+pub(super) use clearing::Stays;
 
 use super::{Handle, SharedHost, agent_execution};
 use crate::{
@@ -19,18 +21,34 @@ use crate::{
 };
 
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-/// Deleting a large tree of build output can take minutes on a slow disk.
-const GIT_REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 const CHANGED: &str = "The worktree changed since its removal plan; review the new plan and retry";
 /// Removal reads and deletes branches by their UTF-8 name, so it refuses one
 /// whose name has other bytes rather than act on a lossy look-alike.
 const INVALID_BRANCH_NAME: &str = "This branch's name is not valid UTF-8; remove it with Git";
 
 /// A card's worktree, with what its content is judged against.
-struct Subject {
-    item: Item,
+pub(super) struct Subject {
+    pub(super) item: Item,
     request: worktree_content::Request,
     merged_pull_request: Option<u64>,
+}
+
+/// Who answers for a removal.
+#[derive(Clone, Copy)]
+pub(super) enum Care<'a> {
+    /// A person who saw its plan.
+    Accepted,
+    /// Nobody: this must still allow it once nothing new can start in the
+    /// worktree, and Git's own check for changed and untracked files has to
+    /// agree.
+    Unattended {
+        allows: &'a dyn Fn() -> Result<(), String>,
+        /// The last word before its files start to go, which nothing stops
+        /// then.
+        begins: &'a dyn Fn() -> Result<(), String>,
+        /// Stops it until `begins` returned.
+        cancellation: &'a CancellationToken,
+    },
 }
 
 impl Handle {
@@ -51,10 +69,25 @@ impl Handle {
     }
 
     pub(super) fn remove(&self, host: &SharedHost, removal: &Removal) -> Result<Removed, String> {
-        use crate::worktree_cleanup::{FencedTarget, WindowPolicy, remove_fenced};
         let subject = self.subject(host, &removal.scope, &removal.item)?;
+        self.remove_judged(host, &subject, removal, Care::Accepted)
+    }
+
+    /// Removes the worktree of `subject` as `removal` asks, if it still is
+    /// what the plan with its token judged.
+    pub(super) fn remove_judged(
+        &self,
+        host: &SharedHost,
+        subject: &Subject,
+        removal: &Removal,
+        care: Care<'_>,
+    ) -> Result<Removed, String> {
+        use crate::worktree_cleanup::{FencedTarget, WindowPolicy, remove_fenced, survey};
         let request = &subject.request;
-        let cancellation = &self.0.cancellation;
+        let cancellation = match care {
+            Care::Accepted => &self.0.cancellation,
+            Care::Unattended { cancellation, .. } => cancellation,
+        };
         // From here no session starts inside the worktree.
         let reservation = super::super::worktree_removal::Reservation::install(host, &request.path)
             .map_err(|error| error.message)?;
@@ -63,6 +96,9 @@ impl Handle {
         }
         reservation.ensure_unoccupied(host)?;
         reservation.ensure_no_processes()?;
+        if let Care::Unattended { allows, .. } = care {
+            allows()?;
+        }
         let inspection =
             analysis::inspect(request, cancellation).map_err(|error| error.to_string())?;
         if inspection.token.as_deref() != Some(removal.token.as_str()) {
@@ -83,24 +119,30 @@ impl Handle {
             return Err(CHANGED.into());
         }
         let mut snapshot = None;
+        let mut checked = Err(CHANGED.into());
         let removed = remove_fenced(
             target,
             WindowPolicy::AllowNone,
             |_| reservation.ensure_unoccupied(host),
             || {
                 // The reservation, not control admission, keeps sessions out,
-                // and holds off a daemon upgrade or shutdown until Git is done.
+                // and holds off a daemon upgrade or shutdown until it is over.
                 reservation.read_undisturbed(|| {
+                    checked = Ok(survey(&request.path)?);
                     let save = keep == Keep::Snapshot;
                     confirm_content(request, &removal.token, save, &mut snapshot, cancellation)
                         .map_err(|error| match error {
                             ContentError::Changed => CHANGED.into(),
                             error => error.to_string(),
                         })
-                })
+                })?;
+                if let Care::Unattended { begins, .. } = care {
+                    begins()?;
+                }
+                checked
             },
-            true,
-            GIT_REMOVE_TIMEOUT,
+            |aside| super::super::worktree_removal::ensure_left(aside, &[]),
+            matches!(care, Care::Accepted),
         );
         if let Err(error) = removed {
             return Err(match snapshot {
@@ -125,17 +167,14 @@ impl Handle {
         if removal.delete_branch
             && let Some(branch) = branch
         {
-            // A squash-merged branch is not merged as far as Git can tell;
-            // the plan proved its work landed, at exactly this commit.
-            match branch::delete_branch_checked_at(
+            match branch::delete_landed(
                 &subject.item.project,
                 &branch,
-                true,
                 head.as_deref(),
                 cancellation,
             ) {
                 Ok(()) => removed.deleted_branch = Some(branch),
-                Err(failure) => removed.branch_error = Some(failure.to_string()),
+                Err(error) => removed.branch_error = Some(error),
             }
         }
         if let Err(error) = compact_removed_view(host, &subject.item.project, &request.path) {
@@ -155,7 +194,7 @@ impl Handle {
         let mut snapshots = Vec::new();
         for project in self.resolve(host, scope)? {
             let (repository, name) = (project.repository, project.name);
-            let command = branch::git_command(&repository)
+            let command = branch::git_read_command(&repository)
                 .args([
                     "for-each-ref",
                     "--format=%(refname)%00%(objectname)%00%(creatordate:unix)%00%(subject)%00%(trailers:key=Cagents-Worktree,valueonly,separator=%x00)",
@@ -176,7 +215,11 @@ impl Handle {
     /// default branch, and a merged pull request's base and exact head.
     fn subject(&self, host: &SharedHost, scope: &Scope, name: &str) -> Result<Subject, String> {
         let board = self.board(host, scope, false)?;
-        let item = Self::card(&board, name)?;
+        self.subject_of(Self::card(&board, name)?)
+    }
+
+    /// [`Self::subject`] for a card already found.
+    pub(super) fn subject_of(&self, item: Item) -> Result<Subject, String> {
         if let crate::work::ItemKey::Branch(identity) = &item.key
             && crate::work::branch_name(identity).to_str().is_none()
         {
@@ -252,7 +295,15 @@ impl Handle {
     fn fetch(&self, worktree: &Path) -> Result<(), String> {
         use crate::process::ProcessExecutor;
         let command = branch::git_command(worktree)
-            .args(["fetch", "--all", "--no-tags", "--quiet"])
+            // Maintenance could remove the unfinished record of a worktree that
+            // is made meanwhile.
+            .args([
+                "fetch",
+                "--all",
+                "--no-tags",
+                "--quiet",
+                "--no-auto-maintenance",
+            ])
             .timeout(FETCH_TIMEOUT)
             .output_limits(64 * 1024, 64 * 1024);
         crate::process::SystemProcessExecutor
@@ -312,7 +363,7 @@ impl Subject {
 /// lives on whichever remote it was opened against.
 fn remote_branches(worktree: &Path, branch: &str) -> Result<Vec<String>, String> {
     use crate::process::ProcessExecutor;
-    let command = branch::git_command(worktree)
+    let command = branch::git_read_command(worktree)
         .args(["for-each-ref", "--format=%(refname)"])
         .arg(format!("refs/remotes/*/{branch}"))
         .output_limits(64 * 1024, 64 * 1024);

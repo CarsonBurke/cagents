@@ -1,7 +1,8 @@
 //! A device window's GitHub. The device's gh reads each project's pull
 //! requests and creates new ones, so the sidebar shows a device checkout's
 //! pull request and checks, and the project's pull requests, as a local
-//! window shows its own; a pull request or repository opens on GitHub here.
+//! window shows its own. A pull request opens in this window, a repository on
+//! GitHub.
 
 use super::*;
 use crate::repository::{GitHubRead, RepositoryRequest};
@@ -258,6 +259,7 @@ impl Cagents {
                     .find(|project| project.id == project_id)
                 {
                     row.revoke_github();
+                    row.github_refusal = Some("Update cagents to open pull requests from here.");
                     row.github_status = reason;
                 }
                 self.show_device_github(project_id);
@@ -291,6 +293,7 @@ impl Cagents {
             }
             GitHubAvailability::Loading { .. } | GitHubAvailability::Failed { .. } => {}
         }
+        let mut avatar = Task::none();
         if let Some(row) = self
             .sidebar_model
             .projects
@@ -298,6 +301,7 @@ impl Cagents {
             .find(|project| project.id == project_id)
         {
             row.github_ready = availability.repository_key().is_some();
+            row.github_refusal = availability.refusal();
             if let GitHubAvailability::Ready {
                 pull_requests,
                 read,
@@ -307,8 +311,8 @@ impl Cagents {
                 row.replace_pull_requests(
                     pull_requests
                         .iter()
-                        .map(|(pr, checks)| {
-                            SidebarPullRequest::from_github(project_id, pr, checks).read_by(*read)
+                        .map(|(pr, _)| {
+                            SidebarPullRequest::from_github(project_id, pr).read_by(*read)
                         })
                         .collect(),
                 );
@@ -317,6 +321,9 @@ impl Cagents {
                 row.revoke_github();
             }
             row.github_status = availability.label().into();
+            avatar = self
+                .project_ui
+                .project_avatar_task(row, &availability, None);
         }
         // A device's successful read confirms its pull requests' states, as
         // this computer's polls do, for every list and link that shows them.
@@ -335,9 +342,9 @@ impl Cagents {
         // availability to bind their source and open any saved PR number.
         let pending = self.open_pending_pull_requests(project_id);
         if again {
-            return Task::batch([pending, self.read_device_github(project_id, false)]);
+            return Task::batch([avatar, pending, self.read_device_github(project_id, false)]);
         }
-        pending
+        Task::batch([avatar, pending])
     }
 
     /// Gives each of a project's checkout rows the repository its branch
@@ -372,7 +379,7 @@ impl Cagents {
         else {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                self.device_github_missing(project_id),
+                self.github_missing(project_id),
             ));
             return Task::none();
         };
@@ -426,8 +433,9 @@ impl Cagents {
         Ok(request)
     }
 
-    /// Why a device project has no GitHub repository to act on.
-    pub(super) fn device_github_missing(&self, project_id: ProjectId) -> String {
+    /// Why a project, a device's or this computer's, has no GitHub repository
+    /// to act on.
+    pub(super) fn github_missing(&self, project_id: ProjectId) -> String {
         if let Some(reason) = self
             .device_github
             .projects

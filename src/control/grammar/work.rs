@@ -12,7 +12,7 @@ pub enum WorkCommand {
     List(WorkListArgs),
     /// Show one pull request or card: how it stands, who holds it and who else worked on it.
     #[command(
-        after_help = "The holder is the session that last opened the pull request, pushed to its branch or edited files there, itself or through a subagent."
+        after_help = "The holder is the chat or terminal that last opened the pull request, pushed to its branch or edited files there, itself or through a subagent."
     )]
     Show {
         /// A pull request's number in this project, its URL or OWNER/REPO#N;
@@ -48,15 +48,30 @@ pub enum WorkCommand {
     /// Remove a card's worktree, or every landed one, keeping the branch.
     #[command(
         visible_alias = "remove",
-        after_help = "Removal is refused while a session or process uses the worktree, and unless \
+        after_help = "Removal is refused while a chat, terminal or process uses the worktree, and unless \
             nothing unsaved would be lost or --snapshot or --discard says what happens to it. \
             --dry-run shows the plan. --landed leaves out every worktree that would lose \
             anything, ignored files such as .env included."
     )]
     Rm(RemoveArgs),
+    /// Bring back a removed worktree with the unsaved work its removal kept.
+    #[command(
+        after_help = "The worktree is made again where it was, on its branch if that hasn't moved on, with its \
+            staged, changed and new files. Ignored files, such as .env, are not in a snapshot. \
+            The snapshot stays."
+    )]
+    Restore {
+        /// The snapshot, as `cagents work snapshots` names it; the part after
+        /// the last slash is enough.
+        snapshot: String,
+        /// Only the open project with this name, or containing this path.
+        /// The default is every project.
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
     /// List the snapshots worktree removals kept, newest first.
     #[command(
-        after_help = "Restore one with `git stash apply --index REF` in any worktree of its project, on the device it was taken on."
+        after_help = "Bring a worktree back with `cagents work restore SNAPSHOT`, or restore into another with `git stash apply --index REF` in any worktree of its project, on the device it was taken on."
     )]
     Snapshots {
         /// Only the open project with this name, or containing this path.
@@ -76,6 +91,16 @@ pub enum WorkCommand {
     Comments {
         #[command(subcommand)]
         command: Option<WorkCommentsCommand>,
+    },
+    /// List or change the steward queue: work you marked for your automations.
+    #[command(
+        after_help = "Alone, `cagents work steward` lists the queue. An automation of yours that starts \
+            on the steward queue takes one item per run, in its worktree and with your own \
+            prompt. Only you can change the queue; agents can read it."
+    )]
+    Steward {
+        #[command(subcommand)]
+        command: Option<WorkStewardCommand>,
     },
     /// Inspect, initialize, trust, untrust, prepare, or run a repository's `.cagents/worktree.toml` setup.
     Setup {
@@ -113,8 +138,50 @@ pub enum WorkCommentsCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum WorkStewardCommand {
+    /// Put cards at the end of the queue, in this order.
+    #[command(
+        after_help = "A card that already waits keeps its place and takes the mode given here. One that finished is queued again."
+    )]
+    Add {
+        /// Each card's branch, its worktree's path, or its pull request's
+        /// number or address.
+        #[arg(required = true, value_name = "ITEM")]
+        items: Vec<String>,
+        /// Have it merged too. Without this, merging is left to you.
+        #[arg(long)]
+        merge: bool,
+        /// The open project the cards belong to, by name or path. The
+        /// default is the project containing the current directory.
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Move a card that waits.
+    #[command(group(clap::ArgGroup::new("place").required(true).args(["first", "last", "before"])))]
+    Move {
+        /// Its branch, worktree's path, pull request or ID, from `cagents work steward`.
+        item: String,
+        /// Have it taken next.
+        #[arg(long)]
+        first: bool,
+        /// Have it taken after all others.
+        #[arg(long)]
+        last: bool,
+        /// Have it taken right before this one.
+        #[arg(long, value_name = "ITEM")]
+        before: Option<String>,
+    },
+    /// Take cards off the queue. One an agent works on stays until its run ends.
+    Remove {
+        /// Each card's branch, worktree's path, pull request or ID, from `cagents work steward`.
+        #[arg(required = true, value_name = "ITEM")]
+        items: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum WorkSetupCommand {
-    /// Generate a starter `.cagents/worktree.toml` in the repository's primary checkout.
+    /// Generate a starter `.cagents/worktree.toml` in the repository's main checkout.
     Init {
         /// Repository or worktree path (default: current directory).
         #[arg(long)]
@@ -151,7 +218,7 @@ pub enum WorkSetupCommand {
     Prepare {
         /// Path to the linked worktree to prepare.
         worktree: PathBuf,
-        /// Repository or primary checkout path (default: inferred from the worktree).
+        /// Repository or main checkout path (default: inferred from the worktree).
         #[arg(long)]
         project: Option<PathBuf>,
         /// Skip copying and command preparation without modifying the worktree.
@@ -162,7 +229,7 @@ pub enum WorkSetupCommand {
     Run {
         /// Path to the linked worktree to set up.
         worktree: PathBuf,
-        /// Repository or primary checkout path (default: inferred from the worktree).
+        /// Repository or main checkout path (default: inferred from the worktree).
         #[arg(long)]
         project: Option<PathBuf>,
         /// Skip copying and command execution without modifying the worktree.
@@ -224,7 +291,7 @@ pub struct WorkListArgs {
     #[arg(long)]
     pub column: Option<Column>,
     /// Rescan the projects and poll GitHub first instead of reading the
-    /// daemon's latest facts.
+    /// background service's latest facts.
     #[arg(long)]
     pub fresh: bool,
     /// The newest cards of each column to list, or 0 for all of them.

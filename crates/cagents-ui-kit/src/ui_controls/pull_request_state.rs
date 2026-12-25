@@ -554,7 +554,7 @@ pub fn unpushed_glyph<'a, Message: 'a>(size: u16) -> Element<'a, Message> {
 }
 
 /// What [`unpushed_glyph`] says.
-pub const UNPUSHED_LABEL: &str = "Commits not pushed to the pull request";
+pub const UNPUSHED_LABEL: &str = "Commits here that aren't in the pull request";
 
 /// A pull request holding commits its worktree does not have yet, such as
 /// its author's since the worktree was made: the download glyph, since

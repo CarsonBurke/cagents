@@ -198,7 +198,7 @@ fn selection_and_find_paint_only_the_hit_testable_part_of_a_ligature() {
             );
             let pixels = renderer.screenshot(Size::new(400, 100), 1.0, iced::Color::WHITE);
             let color = if find {
-                design::accent_wash(&cosmic::theme::active())
+                design::find_match_wash(&cosmic::theme::active())
             } else {
                 design::selection_wash(&cosmic::theme::active())
             }
@@ -279,7 +279,7 @@ fn assert_bidirectional_paint(find: bool) {
     );
     let pixels = renderer.screenshot(Size::new(400, 100), 1.0, iced::Color::WHITE);
     let selected = if find {
-        design::accent_wash(&cosmic::theme::active())
+        design::find_match_wash(&cosmic::theme::active())
     } else {
         design::selection_wash(&cosmic::theme::active())
     }
@@ -746,6 +746,87 @@ fn hover_anchor_spans_full_link_and_line_so_card_never_overlaps_hovered_line() {
         "hover card must not overlap the hovered line: card={card_rect:?} anchor={window_anchor:?}"
     );
     assert!(card_rect.y + card_rect.height <= window_anchor.y);
+}
+
+#[test]
+fn a_selection_dragged_from_other_text_opens_no_pull_request_card() {
+    let renderer = crate::app::tests::headless_renderer();
+    let content = markdown::Content::parse_labelled(
+        "See https://github.com/acme/widgets/pull/20",
+        Arc::new(pull_request_links::fixture::fixture()),
+    );
+    let markdown::Item::Paragraph(text) = &content.items()[0] else {
+        panic!("a paragraph");
+    };
+    let inlines = text.inlines().expect("a labelled reference");
+    let linked = inlines.tips[0].0.clone();
+    let mut selectable = Selectable {
+        inlines: Some(inlines),
+        find_enabled: false,
+        plain: text.plain(),
+        spans: text.spans(markdown::Style::from(iced::Theme::Light)),
+        matches: vec![].into(),
+        size: design::TEXT_TRANSCRIPT.into(),
+        font: iced::Font::default(),
+        target: Target {
+            card: CardId::new(),
+            generation: 0,
+        },
+        logical: None,
+        flow: None,
+        _flow_ready: None,
+    };
+    let mut tree = Tree::new(&selectable as &dyn Widget<Message, cosmic::Theme, cosmic::Renderer>);
+    let viewport = Rectangle::with_size(Size::new(800.0, 400.0));
+    let node = selectable.layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(800.0, f32::INFINITY)),
+    );
+    let on_link = tree
+        .state
+        .downcast_ref::<State>()
+        .paragraph()
+        .buffer()
+        .layout_runs()
+        .find_map(|run| {
+            run.glyphs
+                .iter()
+                .find(|glyph| linked.contains(&glyph.metadata))
+                .map(|glyph| {
+                    Point::new(
+                        glyph.x + glyph.w * 0.5,
+                        run.line_top + run.line_height * 0.5,
+                    )
+                })
+        })
+        .expect("the link is drawn");
+    // Another paragraph, below this one.
+    let elsewhere = Point::new(on_link.x, node.size().height + 40.0);
+    let mut messages = Vec::new();
+    let mut opens_card = |event: mouse::Event, pointer: Point| {
+        selectable.update(
+            &mut tree,
+            &Event::Mouse(event),
+            Layout::new(&node),
+            mouse::Cursor::Available(pointer),
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        tree.state.downcast_ref::<State>().link.is_some()
+    };
+    let moved = mouse::Event::CursorMoved { position: on_link };
+    let left = mouse::Button::Left;
+
+    assert!(!opens_card(mouse::Event::ButtonPressed(left), elsewhere));
+    assert!(
+        !opens_card(moved, on_link),
+        "a card would take the release that ends the selection"
+    );
+    assert!(!opens_card(mouse::Event::ButtonReleased(left), on_link));
+    assert!(opens_card(moved, on_link), "the link's card opens again");
 }
 
 #[test]

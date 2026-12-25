@@ -286,6 +286,20 @@ class OfflineReviewCache(unittest.TestCase):
         self.assertEqual([error["path"] for error in answer["errors"]], [["f1"]])
         self.assertEqual(states(), {"docs/caching.md": "VIEWED", "src/cache.rs": "UNVIEWED"})
 
+        # While GitHub refuses, nothing changes and each file has the reason.
+        refusal = self.fixture / "home" / ".config" / "fixture-forge-viewed-error"
+        refusal.write_text("Marks are locked.\n")
+        status, answer = batch("markFileAsViewed", ["docs/caching.md", "src/cache.rs"])
+        self.assertEqual((status, answer["data"]), (1, {"f0": None, "f1": None}))
+        self.assertEqual([(error["path"], error["message"]) for error in answer["errors"]],
+                         [(["f0"], "Marks are locked."), (["f1"], "Marks are locked.")])
+        refused = mark("markFileAsViewed")
+        self.assertEqual((refused.returncode, refused.stderr), (1, "gh: Marks are locked.\n"))
+        self.assertEqual(states(), {"docs/caching.md": "VIEWED", "src/cache.rs": "UNVIEWED"})
+        refusal.unlink()
+        self.assertEqual(mark("markFileAsViewed").returncode, 0)
+        self.assertEqual(states()["src/cache.rs"], "VIEWED")
+
     def test_a_merge_is_refused_until_it_is_ready_and_then_shows_in_the_review(self):
         printed = json.loads(self.helper("--live").stdout)
         source = (GITHUB_SOURCE / "github" / "merging" / "acting.rs").read_text()
@@ -335,6 +349,175 @@ class OfflineReviewCache(unittest.TestCase):
         row = next(row for row in json.loads(seeds.read_text()) if row["id"] == "PR_fixture57")
         self.assertEqual(row["mergedAt"], merged["mergedAt"])
         self.assertEqual(row["fixtureMergeMessage"], {"title": "Mine", "body": "One\n\nTwo"})
+
+    def test_a_comment_is_kept_and_a_refused_one_is_not(self):
+        printed = json.loads(self.helper("--live", "--pictures").stdout)
+        config = self.fixture / "home" / ".config"
+
+        def comment(body):
+            answer = self.gh_run(
+                "api", "--include", "graphql", "-f",
+                "query=mutation($pull:ID!,$body:String!){addComment(input:{subjectId:$pull,body:$body}){clientMutationId}}",
+                "-f", "pull=PR_fixture57", "-f", f"body={body}", check=False)
+            return answer.returncode, json.loads(answer.stdout.split("\n\n", 1)[1])
+
+        def comments():
+            answer = self.graphql("query($number:Int!){repository{pullRequest(number:$number){comments(first:50,")
+            return json.loads(answer.stdout.split("\n\n", 1)[1])[
+                "data"]["repository"]["pullRequest"]["comments"]["nodes"]
+
+        self.assertEqual(comments(), [])
+        self.assertEqual(comment("Reads well"), (0, {"data": {"addComment": {"clientMutationId": None}}}))
+        (config / "fixture-forge-comment-error").write_text("Comments are locked.\n")
+        status, refused = comment("Once more")
+        self.assertEqual((status, refused["errors"][0]["message"]), (1, "Comments are locked."))
+        self.assertEqual([(row["author"]["login"], row["body"]) for row in comments()], [("fixture", "Reads well")])
+
+        # The description's pictures are the project's own, on no branch checked out.
+        seed = json.loads((config / "fixture-forge-prs.json").read_text())[0]
+        pictures = re.findall(r"/blob/([0-9a-f]+)/(pr-screenshots/[a-z-]+\.png)\?raw=true", seed["body"])
+        self.assertEqual([path for _, path in pictures],
+                         ["pr-screenshots/invoices-before.png", "pr-screenshots/invoices-after.png"])
+        for oid, path in pictures:
+            self.assertEqual(self.git(self.fixture / "project", "cat-file", "-t", f"{oid}:{path}"), "blob")
+        self.assertEqual(json.loads(self.helper("--live", "--pictures").stdout), printed)
+
+    def write(self, name, **fields):
+        """The app's own mutation NAME, answered by the forge: gh's status and GitHub's body."""
+        source = (GITHUB_SOURCE / "github.rs").read_text()
+        query = re.search(r'"(mutation\([^"{]*\{\{?' + name + r'\([^"]*)"', source)[1].replace("{{", "{").replace("}}", "}")
+        arguments = [part for field, value in fields.items()
+                     for part in ("-F" if isinstance(value, int) else "-f", f"{field}={value}")]
+        run = self.gh_run("api", "graphql", "--include", "--hostname", "github.com", "-f", f"query={query}",
+                          *arguments, check=False)
+        self.assertRegex(run.stdout, r"\AHTTP/2\.0 200 OK\n", run.stderr)
+        answer = json.loads(run.stdout.split("\n\n", 1)[1])
+        self.assertEqual("errors" in answer, run.returncode == 1, run.stderr)
+        return answer["errors"][0] if "errors" in answer else answer["data"][name]
+
+    def discussion(self, section):
+        answer = self.graphql(f"query($number:Int!){{repository{{pullRequest(number:$number){{{section}(first:50,")
+        return json.loads(answer.stdout.split("\n\n", 1)[1])["data"]["repository"]["pullRequest"][section]["nodes"]
+
+    def pending_reviews(self):
+        review = json.loads(self.graphql(self.refresh_query()).stdout.split("\n\n", 1)[1])
+        return review["data"]["repository"]["pullRequest"]["reviews"]["nodes"]
+
+    def review_writes(self):
+        log = (self.fixture / "home/.config/fixture-review-writes.tsv").read_text()
+        return [line.split("\t")[1:] for line in log.splitlines()]
+
+    def last_comment(self):
+        return self.discussion("reviewThreads")[-1]["comments"]["nodes"][-1]
+
+    def test_a_pending_review_s_comment_is_added_edited_submitted_and_edited_again(self):
+        head = json.loads(self.helper("--live").stdout)["head"]
+        review = self.write("addPullRequestReview", pullRequest="PR_fixture57", commit=head)["pullRequestReview"]
+        self.assertEqual((review["commit"], review["comments"]), ({"oid": head}, {"totalCount": 0}))
+        self.assertEqual(self.write("addPullRequestReview", pullRequest="PR_fixture57", commit=head)["type"],
+                         "UNPROCESSABLE", "one pending review at a time")
+        thread = self.write("addPullRequestReviewThread", review=review["id"], path="src/cache.rs", line=23,
+                            side="RIGHT", startLine=21, startSide="RIGHT", body="First\n\n= second")["thread"]
+        self.assertEqual((thread["line"], thread["startLine"], thread["diffSide"]), (23, 21, "RIGHT"))
+        self.assertEqual(self.discussion("reviewThreads")[-1], thread)
+        comment = self.last_comment()
+        self.assertEqual((comment["author"], comment["body"], comment["commentState"]),
+                         ({"login": "fixture"}, "First\n\n= second", "PENDING"))
+        self.assertTrue(comment["viewerDidAuthor"] and comment["viewerCanUpdate"] and comment["viewerCanDelete"])
+        [pending] = self.pending_reviews()
+        self.assertEqual((pending["id"], pending["comments"]), (review["id"], {"totalCount": 1}))
+
+        edited = self.write("updatePullRequestReviewComment", comment=comment["id"], body="Clearer")
+        self.assertEqual(edited, {"pullRequestReviewComment": {**comment, "body": "Clearer"}})
+        self.assertEqual(self.last_comment(), {**comment, "body": "Clearer"})
+
+        submitted = self.write("submitPullRequestReview", review=review["id"], event="REQUEST_CHANGES", body="Two things")
+        self.assertEqual((submitted["pullRequestReview"]["id"], submitted["pullRequestReview"]["state"]),
+                         (review["id"], "CHANGES_REQUESTED"))
+        self.assertEqual(self.pending_reviews(), [])
+        [read] = self.discussion("reviews")
+        self.assertEqual((read["body"], read["state"], read["viewerDidAuthor"]), ("Two things", "CHANGES_REQUESTED", True))
+        published = {**comment, "body": "Clearer", "commentState": "SUBMITTED"}
+        self.assertEqual(self.last_comment(), published)
+        self.assertEqual(self.write("submitPullRequestReview", review=review["id"], event="COMMENT")["type"],
+                         "UNPROCESSABLE")
+        self.write("updatePullRequestReviewComment", comment=comment["id"], body="Clearest")
+        self.assertEqual(self.last_comment(), {**published, "body": "Clearest"})
+        self.assertEqual([line[0] for line in self.review_writes()], [
+            "addPullRequestReview", "refused", "addPullRequestReviewThread", "updatePullRequestReviewComment",
+            "submitPullRequestReview", "refused", "updatePullRequestReviewComment"])
+        self.assertEqual(self.review_writes()[2], ["addPullRequestReviewThread", "src/cache.rs", "23", "First  = second"])
+
+        # One verdict per reviewer holds: the last.
+        self.write("addPullRequestReview", pullRequest="PR_fixture57", commit=head, event="APPROVE")
+        answer = json.loads(self.graphql(self.refresh_query()).stdout.split("\n\n", 1)[1])
+        opinions = answer["data"]["repository"]["pullRequest"]["latestOpinionatedReviews"]["nodes"]
+        self.assertEqual([opinion["state"] for opinion in opinions], ["APPROVED"])
+
+    def test_only_the_viewer_s_own_comments_that_are_still_there_change(self):
+        self.helper("--live")
+        [thread] = self.discussion("reviewThreads")
+        [theirs] = thread["comments"]["nodes"]
+        self.assertEqual((theirs["viewerDidAuthor"], theirs["viewerCanUpdate"], theirs["commentState"]),
+                         (False, False, "SUBMITTED"))
+        for name, fields in (("updatePullRequestReviewComment", {"body": "Mine now"}),
+                             ("deletePullRequestReviewComment", {})):
+            refused = self.write(name, comment=theirs["id"], **fields)
+            self.assertEqual((refused["type"], refused["path"]), ("FORBIDDEN", [name]))
+            self.assertEqual(self.write(name, comment="PRRC_gone", **fields)["type"], "NOT_FOUND")
+        self.assertEqual(self.discussion("reviewThreads"), [thread])
+
+        reply = self.write("addPullRequestReviewThreadReply", thread=thread["id"], body="It does")["comment"]
+        self.assertEqual((reply["commentState"], reply["viewerCanDelete"]), ("SUBMITTED", True))
+        self.assertEqual(self.discussion("reviewThreads")[0]["comments"]["nodes"], [theirs, reply])
+        self.assertTrue(self.write("resolveReviewThread", thread=thread["id"])["thread"]["isResolved"])
+        self.assertTrue(self.discussion("reviewThreads")[0]["isResolved"])
+        self.assertFalse(self.write("unresolveReviewThread", thread=thread["id"])["thread"]["isResolved"])
+        self.write("deletePullRequestReviewComment", comment=reply["id"])
+        self.assertEqual(self.discussion("reviewThreads")[0]["comments"]["nodes"], [theirs])
+
+    def test_discarding_a_pending_review_takes_its_comments_with_it(self):
+        head = json.loads(self.helper("--live").stdout)["head"]
+        before = self.discussion("reviewThreads")
+        review = self.write("addPullRequestReview", pullRequest="PR_fixture57", commit=head)["pullRequestReview"]["id"]
+        self.write("addPullRequestReviewThread", review=review, path="src/cache.rs", body="On the file")
+        reply = self.write("addPullRequestReviewThreadReply", thread=before[0]["id"], body="Later", review=review)
+        self.assertEqual(reply["comment"]["commentState"], "PENDING")
+        self.assertEqual(self.pending_reviews()[0]["comments"], {"totalCount": 2})
+        self.write("deletePullRequestReview", review=review)
+        self.assertEqual((self.pending_reviews(), self.discussion("reviewThreads")), ([], before))
+        self.assertEqual(self.write("deletePullRequestReview", review=review)["type"], "NOT_FOUND")
+
+    def test_a_comment_posted_alone_is_published_and_needs_no_graphql_quota(self):
+        head = json.loads(self.helper("--live").stdout)["head"]
+        config = self.fixture / "home" / ".config"
+
+        def post(number):
+            run = self.gh_run("api", "--include", "--hostname", "github.com", "--method", "POST",
+                              f"repos/Octo-Org/Fixture-App/pulls/{number}/comments", "--raw-field", "body=Alone",
+                              "--raw-field", f"commit_id={head}", "--raw-field", "path=src/cache.rs",
+                              "--field", "line=9", "--raw-field", "side=LEFT",
+                              "--field", "start_line=8", "--raw-field", "start_side=LEFT", check=False)
+            return run.returncode, run.stdout.split("\n", 1)[0], json.loads(run.stdout.split("\n\n", 1)[1])
+
+        # The pending comment is taken, and then the quota is spent.
+        review = self.write("addPullRequestReview", pullRequest="PR_fixture57", commit=head)["pullRequestReview"]["id"]
+        (config / "fixture-review-limit-after").write_text("60\n")
+        thread = self.write("addPullRequestReviewThread", review=review, path="src/cache.rs", line=3, side="RIGHT",
+                            body="Taken")["thread"]
+        self.assertEqual(self.write("submitPullRequestReview", review=review, event="COMMENT")["type"], "RATE_LIMITED")
+        self.assertEqual(self.review_writes()[-1], ["limited", "submitPullRequestReview"])
+        self.assertFalse((config / "fixture-review-limit-after").exists())
+
+        status, line, answer = post(57)
+        self.assertEqual((status, line), (0, "HTTP/2.0 201 Created"))
+        self.assertEqual(post(58)[:2], (1, "HTTP/2.0 404 Not Found"))
+        (config / "fixture-forge-graphql-reset").unlink()
+        taken, alone = self.discussion("reviewThreads")[-2:]
+        self.assertEqual(taken, thread)
+        self.assertEqual((alone["line"], alone["startLine"], alone["diffSide"], alone["startDiffSide"]), (9, 8, "LEFT", "LEFT"))
+        self.assertEqual((alone["comments"]["nodes"][0]["id"], alone["comments"]["nodes"][0]["commentState"]),
+                         (answer["node_id"], "SUBMITTED"))
 
     def test_a_device_review_is_seeded_in_the_device_s_project(self):
         device = self.fixture / "devices" / "fixture-device" / "home"

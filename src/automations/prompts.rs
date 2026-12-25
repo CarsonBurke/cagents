@@ -700,6 +700,8 @@ const LASTING_ACTIONS: &[&str] = &[
     "acceptForSession",
     "grant-session",
     "acceptWithExecpolicyAmendment",
+    chat::ALLOW_TOOL_IN_CHAT,
+    chat::ALLOW_TOOL_ALWAYS,
 ];
 
 /// How providers whose IDs are opaque label and describe lasting choices. A
@@ -738,6 +740,42 @@ pub fn may_choose(request: &chat::Request, action: &chat::Choice) -> bool {
         Some(mode) => request.kind == chat::RequestKind::Plan && mode == "manual",
         None => true,
     }
+}
+
+/// Whether `action` is kept past the conversation that asked, as a rule its
+/// provider saves is. Only a person gives such an answer. One with terms this
+/// version can't read counts as kept, as does any that says "always".
+pub fn outlasts_chat(action: &chat::Choice) -> bool {
+    if action
+        .description
+        .starts_with(chat::ACP_LASTING_DESCRIPTION)
+    {
+        return true;
+    }
+    let says_always = [&action.id, &action.label]
+        .iter()
+        .any(|words| words.to_ascii_lowercase().contains("always"));
+    let ends_with_it = matches!(
+        action.id.as_str(),
+        "allow_session" | "acceptForSession" | "grant-session" | chat::ALLOW_TOOL_IN_CHAT
+    ) || match action.description.as_str() {
+        // An ACP agent words its own options, and these say which kind one is.
+        // One it calls "always" isn't taken at that word.
+        chat::ACP_ALLOW_ONCE_DESCRIPTION => !says_always,
+        chat::ACP_REJECT_ONCE_DESCRIPTION => true,
+        _ => false,
+    } || action.label.ends_with(chat::FOR_THIS_CHAT)
+        || matches!(
+            action.label.as_str(),
+            "Allow once" | "Allow for session" | "Grant for session"
+        );
+    !ends_with_it
+        && (LASTING_ACTIONS.contains(&action.id.as_str())
+            || says_always
+            || LASTING_WORDS
+                .iter()
+                .any(|words| action.label.starts_with(words))
+            || chat::decides_with_terms(action))
 }
 
 /// The permission mode an agent of `provider` answers prompts in: one that

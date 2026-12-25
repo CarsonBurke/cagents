@@ -51,9 +51,10 @@ impl Measure {
 /// Like a browser's automatic table layout, the columns take the width
 /// their text wants when the table fits in `available`. Otherwise each
 /// keeps the width of its longest unbreakable run, which a cell can't
-/// wrap, and shares the room left with the others that want more. Only
-/// when even those widths do not fit does the table grow wider than
-/// `available`, to scroll.
+/// wrap, and shares the room left with the others that want more. A run too
+/// long to insist on, such as a path, first gets its whole width out of that
+/// room where the other columns keep readable lines. Only when even the least
+/// widths do not fit does the table grow wider than `available`, to scroll.
 pub fn column_widths(
     measures: &[Measure],
     text_size: f32,
@@ -69,6 +70,9 @@ pub fn column_widths(
     // A path or URL wraps by glyph past this, rather than making its
     // column, and so the table, wider than most of its text needs.
     let longest_word = advance * 24.0;
+    // One longer than this is broken wherever it stands: a whole line for it
+    // would leave the other columns' text in slivers.
+    let longest_whole = advance * 48.0;
     let natural: Vec<f32> = measures
         .iter()
         .map(|measure| padding + text(measure.line))
@@ -86,29 +90,64 @@ pub fn column_widths(
     if needed >= available {
         return least;
     }
-    // The room left goes to every column still wanting more in equal
-    // shares, each taking no more than it wants, so a short column such as
-    // a PR or a date gets all of its text on one line before the longest
-    // text takes the rest.
+    // The room left first makes whole each name that would be broken in the
+    // middle, the nearest to it first, where that leaves the other columns
+    // lines worth reading. One that can't be made whole takes no more than
+    // its share, since the text beside it would lose lines for nothing.
+    let lines = padding + text(16);
+    let mut widths = least.clone();
     let mut spare = available - needed;
-    let mut gained = vec![0.0f32; least.len()];
-    let mut open: Vec<usize> = (0..least.len())
-        .filter(|&column| natural[column] > least[column])
+    let readable: Vec<f32> = natural
+        .iter()
+        .zip(&least)
+        .map(|(natural, least)| lines.min(*natural).max(*least))
+        .collect();
+    let kept = readable.iter().sum::<f32>() - needed;
+    let mut broken: Vec<(f32, usize)> = measures
+        .iter()
+        .enumerate()
+        .filter_map(|(column, measure)| {
+            let word = text(measure.word);
+            let short = (padding + word).min(natural[column]) - least[column];
+            (word <= longest_whole && short > 0.0).then_some((short, column))
+        })
+        .collect();
+    broken.sort_by(|a, b| a.0.total_cmp(&b.0));
+    broken.retain(|&(short, column)| {
+        let fits = short + kept <= spare;
+        if fits {
+            widths[column] += short;
+            spare -= short;
+        }
+        fits
+    });
+    if !broken.is_empty() {
+        for (width, readable) in widths.iter_mut().zip(readable) {
+            let given = (readable - *width).max(0.0);
+            *width += given;
+            spare -= given;
+        }
+    }
+    // Then every column still wanting more takes an equal share, and no more
+    // than it wants, so a short column such as a PR or a date gets all of its
+    // text on one line before the longest text takes the rest.
+    let mut open: Vec<usize> = (0..widths.len())
+        .filter(|&column| natural[column] > widths[column])
         .collect();
     while spare >= 1.0 && !open.is_empty() {
         let share = spare / open.len() as f32;
         open.retain(|&column| {
-            let wants = natural[column] - least[column] - gained[column];
+            let wants = natural[column] - widths[column];
             let given = wants.min(share);
-            gained[column] += given;
+            widths[column] += given;
             spare -= given;
             wants > share
         });
     }
     least
         .iter()
-        .zip(gained)
-        .map(|(least, gained)| least + gained.floor())
+        .zip(widths)
+        .map(|(least, width)| least + (width - least).floor())
         .collect()
 }
 
@@ -496,5 +535,39 @@ mod tests {
             column_widths(&[measure(90, 90)], 10.0, 20.0, 100.0),
             [20.0 + 6.0 * 24.0]
         );
+    }
+
+    #[test]
+    fn a_long_name_stays_whole_while_there_is_room_for_it() {
+        let measure = |line, word| Measure { line, word };
+        let text = |columns: f32| 20.0 + 6.0 * (columns + 1.0);
+        // An index's name of 28 columns beside two columns of prose.
+        let index = [measure(28, 28), measure(80, 10), measure(80, 10)];
+        let widths = column_widths(&index, 10.0, 20.0, 480.0);
+        assert_eq!(widths[0], text(28.0), "{widths:?}");
+        assert_eq!(widths[1], widths[2]);
+        assert!(widths.iter().sum::<f32>() <= 480.0);
+        // Where it can't be whole, it takes no more than its share.
+        let widths = column_widths(&index, 10.0, 20.0, 350.0);
+        assert_eq!(widths, [168.0, 90.0, 90.0]);
+        // Nor does it leave text that could be broken anywhere, as Chinese
+        // can, in a sliver beside it.
+        let beside = [measure(40, 40), measure(80, 4)];
+        assert_eq!(column_widths(&beside, 10.0, 20.0, 340.0), [227.0, 113.0]);
+        assert_eq!(
+            column_widths(&beside, 10.0, 20.0, 400.0),
+            [text(40.0), 134.0]
+        );
+        // The narrowest gets its lines before the rest is shared.
+        let both = [measure(40, 40), measure(200, 4), measure(200, 16)];
+        assert_eq!(
+            column_widths(&both, 10.0, 20.0, 520.0),
+            [text(40.0), 127.0, 127.0]
+        );
+        // A URL, broken anyway, gets no more of the room than the text beside
+        // it.
+        let url = [measure(90, 90), measure(80, 10)];
+        let widths = column_widths(&url, 10.0, 20.0, 480.0);
+        assert_eq!(widths[0] - (20.0 + 6.0 * 24.0), widths[1] - text(10.0));
     }
 }

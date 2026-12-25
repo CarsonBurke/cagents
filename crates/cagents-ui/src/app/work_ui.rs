@@ -23,8 +23,7 @@ impl Cagents {
 
     /// Only a Work pane the user can see keeps the daemon's listings fresh.
     pub(super) fn work_subscription(&self) -> Subscription<Message> {
-        // The checkouts come from the window's own project model, and the
-        // agents from reads of their own.
+        // The checkouts come from the window's own project model.
         if !self.work_board_watched() {
             return Subscription::none();
         }
@@ -54,9 +53,6 @@ impl Cagents {
         if reopened || !self.work_ui.shows_worktrees() {
             self.worktrees_ui.fold_filter();
         }
-        if reopened || !self.work_ui.shows_agents() {
-            self.agents_ui.fold_filter();
-        }
     }
 
     pub(super) fn update_work_ui(&mut self, action: Action) -> Task<Message> {
@@ -73,15 +69,15 @@ impl Cagents {
                 .take_pull_requests(&self.pull_request_observations);
         }
         let shown = self.work_ui.layout();
+        let had_row = self.candidates_ui.keyboard_focus().is_some();
         let effect = self.work_ui.update(action);
         self.show_candidates_board();
+        let keyboard = self.hand_keyboard_to_candidates(had_row);
         self.fold_worktrees_filter(false);
         // The candidates are read as they or the checkouts, which link to
         // them, come on screen; the poll keeps them fresh after.
         let layout_changed = shown != self.work_ui.layout();
-        let follow_up = if layout_changed && self.work_ui.shows_agents() {
-            self.agents_shown()
-        } else if layout_changed
+        let follow_up = if layout_changed
             && (self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
         {
             self.candidates_shown()
@@ -89,10 +85,10 @@ impl Cagents {
             Task::none()
         };
         let Some(effect) = effect else {
-            return follow_up;
+            return Task::batch([follow_up, keyboard]);
         };
         let effect = self.work_effect(effect);
-        Task::batch([follow_up, effect])
+        Task::batch([follow_up, keyboard, effect])
     }
 
     fn work_effect(&mut self, effect: Effect) -> Task<Message> {
@@ -108,38 +104,40 @@ impl Cagents {
                 project,
                 item,
                 column,
-            } => mutation(
-                move |client| {
-                    let revision = work_client::pin_work_card(client, project, item, column)?;
-                    Ok(BoardVersion {
-                        daemon: Arc::new(client.proof().clone()),
-                        revision,
-                    })
-                },
-                move |result| Action::Pinned(ticket, result),
-            ),
+            } => {
+                // A new choice supersedes the failure of an earlier one.
+                self.resolve_notice(NoticeKey::WorkPin);
+                mutation(
+                    move |client| {
+                        let revision = work_client::pin_work_card(client, project, item, column)?;
+                        Ok(BoardVersion {
+                            daemon: Arc::new(client.proof().clone()),
+                            revision,
+                        })
+                    },
+                    move |result| Action::Pinned(ticket, result),
+                )
+            }
+            Effect::PinFailed(error) => {
+                let (sentence, report) = design::failure_parts(&error);
+                let notice = TransientNotice::error(Raised::Asked, sentence);
+                self.status = Some(
+                    match report {
+                        Some(report) => notice.with_details(report),
+                        None => notice,
+                    }
+                    .with_key(NoticeKey::WorkPin),
+                );
+                Task::none()
+            }
             Effect::OpenWorktree { project, path } => {
-                let opened = self
+                let project = self
                     .sidebar_model
                     .projects
                     .iter()
                     .find(|candidate| candidate.repository == project)
-                    .and_then(|project| {
-                        let worktree = project
-                            .worktrees
-                            .iter()
-                            .find(|worktree| worktree.path == path)?;
-                        Some(SidebarAction::OpenWorktree {
-                            project_id: project.id,
-                            worktree_id: worktree.id,
-                            path: worktree.path.clone(),
-                        })
-                    });
-                match opened {
-                    Some(action) => self.dispatch(Message::Sidebar(action)),
-                    // A worktree the sidebar has not listed yet still opens.
-                    None => self.navigate_to_worktree(path, false),
-                }
+                    .map(|project| project.id);
+                self.open_project_worktree(project, path)
             }
             Effect::OpenPullRequest {
                 project,
@@ -162,7 +160,7 @@ impl Cagents {
                             url,
                         }))
                     }
-                    None => self.open_clicked_link(url),
+                    None => self.open_pull_request_on_github(url),
                 }
             }
             Effect::OpenUrl(url) => match Url::parse(&url) {
@@ -409,6 +407,8 @@ fn watch(
     let mut first = true;
     let mut told = None;
     loop {
+        let standings = read_standings(&mut client).map_err(format_error)?;
+        crate::work::tell_standings(&mut board, &standings);
         send(Watch::Board {
             version: BoardVersion {
                 daemon: daemon.clone(),
@@ -442,6 +442,24 @@ fn read_sent_back(
             Ok(Vec::new())
         }
         Err(error) => Err(error),
+    }
+}
+
+/// What each agent is doing by everything the daemon knows. The daemon sends
+/// the board again when this changes. A board stands without it, in what its
+/// agents last reported.
+fn read_standings(
+    client: &mut crate::control::ControlClient,
+) -> Result<
+    std::collections::BTreeMap<crate::model::TerminalId, crate::agent::standing::Standing>,
+    crate::control::ControlError,
+> {
+    match client.agent_standings(crate::agent_execution::Authority::default()) {
+        Err(error @ crate::control::ControlError::Remote { .. }) => {
+            tracing::debug!(%error, "what the board's agents are doing can't be read");
+            Ok(Default::default())
+        }
+        read => read,
     }
 }
 
@@ -572,11 +590,110 @@ mod tests {
         );
     }
 
+    /// Pushes the board of one project with a card for each of `branches`.
+    fn push_board(app: &mut Cagents, revision: u64, branches: &[&str]) {
+        let items = branches
+            .iter()
+            .map(|branch| crate::work::Item {
+                project: "/src/atlas/.git".into(),
+                project_name: "atlas".into(),
+                key: crate::work::ItemKey::Branch((*branch).into()),
+                branch: Some((*branch).into()),
+                worktree: None,
+                head: None,
+                comparison: Some(crate::work::Comparison {
+                    base: "origin/main".into(),
+                    ahead: 1,
+                    behind: 0,
+                }),
+                dirty: None,
+                pull_request: None,
+                linear: None,
+                sessions: Vec::new(),
+                last_activity: None,
+                error: None,
+                column: crate::work::Column::Active,
+                derived: crate::work::Column::Active,
+                pinned: false,
+                head_comparison: None,
+                subject: None,
+                summary: None,
+                size: None,
+            })
+            .collect();
+        let projects = vec![crate::work::Project {
+            repository: "/src/atlas/.git".into(),
+            name: "atlas".into(),
+            root: Some("/src/atlas".into()),
+            base: Some("origin/main".into()),
+            scanned_at_unix_ms: Some(1_000),
+            scan_error: None,
+            forge: crate::work::Forge::NotGitHub,
+        }];
+        let generation = app.work_ui.watch_generation();
+        drop(app.update_work_ui(Action::Watched(
+            generation,
+            Watch::Board {
+                version: BoardVersion {
+                    daemon: Arc::new(HostSessionProof {
+                        host_session_id: crate::model::HostSessionId::new("host"),
+                        boot_id: crate::model::BootId::new("boot"),
+                        host_incarnation: crate::model::HostIncarnation::new("one"),
+                    }),
+                    revision,
+                },
+                board: Arc::new(crate::work::Board {
+                    generated_at_unix_ms: 1_000,
+                    stale_after_days: 7,
+                    projects,
+                    items,
+                    linear_unavailable: None,
+                }),
+                first: revision == 1,
+            },
+        )));
+    }
+
+    fn card(branch: &str) -> crate::work_ui::CardRef {
+        crate::work_ui::CardRef {
+            project: "/src/atlas/.git".into(),
+            key: crate::work::ItemKey::Branch(branch.into()),
+        }
+    }
+
+    /// A failed pin is said as the app says any other failure, where it can
+    /// be dismissed, and pinning again withdraws it.
+    #[test]
+    fn a_failed_pin_is_a_notice_until_the_next_choice() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        push_board(&mut app, 1, &["fix/seam"]);
+        let pin = Action::Pin(card("fix/seam"), Some(crate::work::Column::Stale));
+        let Some(Effect::Pin { ticket, .. }) = app.work_ui.update(pin.clone()) else {
+            panic!("pin")
+        };
+        drop(app.update_work_ui(Action::Pinned(
+            ticket,
+            Err("Couldn't pin this card.\nTry again once cagents reconnects.".into()),
+        )));
+        let notice = app.status.clone().expect("the failure is said");
+        assert_eq!(notice.severity, NoticeSeverity::Error);
+        assert_eq!(notice.message, "Couldn't pin this card.");
+        assert_eq!(
+            notice.details.as_deref(),
+            Some("Try again once cagents reconnects.")
+        );
+        // Boards arrive whenever work changes, too often to take it away.
+        push_board(&mut app, 2, &["fix/seam"]);
+        assert_eq!(app.status, Some(notice));
+        drop(app.update_work_ui(pin));
+        assert_eq!(app.status, None);
+    }
+
     /// The candidates are the board's work, so they follow it as the board
     /// itself does. The checkouts do not.
     #[test]
     fn the_candidates_follow_the_board() {
-        use crate::work_ui::{CardRef, Layout};
+        use crate::work_ui::Layout;
         let mut app = crate::app::tests::context_inspector_test_app(false);
         app.settings.candidates_enabled = true;
         // None of the work pushed here has a pull request.
@@ -595,76 +712,10 @@ mod tests {
         }
 
         let watched = subscription_ids(&app);
-        let push = |app: &mut Cagents, revision, branches: &[&str]| {
-            let items = branches
-                .iter()
-                .map(|branch| crate::work::Item {
-                    project: "/src/atlas/.git".into(),
-                    project_name: "atlas".into(),
-                    key: crate::work::ItemKey::Branch((*branch).into()),
-                    branch: Some((*branch).into()),
-                    worktree: None,
-                    head: None,
-                    comparison: Some(crate::work::Comparison {
-                        base: "origin/main".into(),
-                        ahead: 1,
-                        behind: 0,
-                    }),
-                    dirty: None,
-                    pull_request: None,
-                    linear: None,
-                    sessions: Vec::new(),
-                    last_activity: None,
-                    error: None,
-                    column: crate::work::Column::Active,
-                    derived: crate::work::Column::Active,
-                    pinned: false,
-                    head_comparison: None,
-                    subject: None,
-                    summary: None,
-                    size: None,
-                })
-                .collect();
-            let projects = vec![crate::work::Project {
-                repository: "/src/atlas/.git".into(),
-                name: "atlas".into(),
-                root: Some("/src/atlas".into()),
-                base: Some("origin/main".into()),
-                scanned_at_unix_ms: Some(1_000),
-                scan_error: None,
-                forge: crate::work::Forge::NotGitHub,
-            }];
-            let generation = app.work_ui.watch_generation();
-            drop(app.update_work_ui(Action::Watched(
-                generation,
-                Watch::Board {
-                    version: BoardVersion {
-                        daemon: Arc::new(HostSessionProof {
-                            host_session_id: crate::model::HostSessionId::new("host"),
-                            boot_id: crate::model::BootId::new("boot"),
-                            host_incarnation: crate::model::HostIncarnation::new("one"),
-                        }),
-                        revision,
-                    },
-                    board: Arc::new(crate::work::Board {
-                        generated_at_unix_ms: 1_000,
-                        stale_after_days: 7,
-                        projects,
-                        items,
-                        linear_unavailable: None,
-                    }),
-                    first: revision == 1,
-                },
-            )));
-        };
-        let card = |branch: &str| CardRef {
-            project: "/src/atlas/.git".into(),
-            key: crate::work::ItemKey::Branch(branch.into()),
-        };
-        push(&mut app, 1, &["fix/seam"]);
+        push_board(&mut app, 1, &["fix/seam"]);
         drop(app.update_candidates_ui(crate::candidates_ui::Action::SelectAll));
         assert_eq!(app.candidates_ui.selected(), [card("fix/seam")]);
-        push(&mut app, 2, &["feat/labels"]);
+        push_board(&mut app, 2, &["feat/labels"]);
         assert!(app.candidates_ui.selected().is_empty(), "it was landed");
         drop(app.update_candidates_ui(crate::candidates_ui::Action::SelectAll));
         assert_eq!(app.candidates_ui.selected(), [card("feat/labels")]);

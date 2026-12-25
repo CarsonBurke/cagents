@@ -436,7 +436,13 @@ fn newer_waiting_edge_queues_after_the_original_and_old_ack_cannot_delete_it() {
             .unwrap()
             .is_empty()
     );
-    assert_eq!(journal.list().unwrap()[0].event, queued[1]);
+    let mut unnamed = queued[1].clone();
+    assert!(unnamed.content.take().is_some());
+    assert_eq!(
+        journal.list().unwrap()[0].event,
+        unnamed,
+        "with previews off, the automation's name goes no further"
+    );
 }
 
 #[test]
@@ -456,7 +462,9 @@ fn withheld_journal_receipt_never_holds_control_host_or_registry_scope() {
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }));
     let gate = host.lock().unwrap().control_gate.clone();

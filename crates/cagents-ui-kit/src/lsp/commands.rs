@@ -313,6 +313,7 @@ mod tests {
                 worktree: Arc::from(Path::new("/")),
                 kind: RequestKind::Hover,
                 position: lsp_types::Position::new(0, 0),
+                indentation: Default::default(),
                 version: 1,
             }),
             SessionCommand::Close {

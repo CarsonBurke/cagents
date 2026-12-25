@@ -28,7 +28,8 @@ pub fn connect_until(
 
 /// An authenticated owner may bind before accepting any clients. Darwin can
 /// refuse a full backlog throughout that recovery, so wait within the same
-/// deadline while the exact process remains alive.
+/// deadline while the exact process remains alive. Once it has ended the error
+/// is `Interrupted`: nothing of it is left to wait for.
 pub(crate) fn connect_until_with_owner(
     path: &Path,
     deadline: Instant,
@@ -40,13 +41,28 @@ pub(crate) fn connect_until_with_owner(
         || !matches!(owner.exited(), Ok(false)),
         true,
     )?;
+    // Its listener can take a connection as it ends.
+    if owner.exited()? {
+        return Err(owner_ended());
+    }
     let peer = crate::daemon::peer_credentials(&stream)?;
-    if peer.uid != crate::daemon::current_uid() || peer.pid != owner.pid() || owner.exited()? {
+    if peer.uid != crate::daemon::current_uid() || peer.pid != owner.pid() {
         return Err(io::Error::other(
             "the socket does not belong to the selected daemon",
         ));
     }
+    // An owner that ended meanwhile could have left its pid to the peer.
+    if owner.exited()? {
+        return Err(owner_ended());
+    }
     Ok(stream)
+}
+
+fn owner_ended() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "the selected daemon ended before it answered",
+    )
 }
 
 fn connect_with_deadline(

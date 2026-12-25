@@ -419,6 +419,53 @@ fn accepted_usage_and_failures_keep_the_schedule_and_limit_backoff() {
 }
 
 #[test]
+fn a_failed_check_keeps_the_login_and_models_it_read() {
+    use cagents::account::observations::Failure;
+
+    let identity = |email: &str| Identity {
+        email: Some(email.into()),
+        plan: Some("max".into()),
+        ..Identity::default()
+    };
+    let models = CatalogObservation {
+        catalog: Catalog {
+            models: Vec::new(),
+            observed_at: NOW,
+            default_model: None,
+            reasoning_defaults: Default::default(),
+        },
+        reasoning_observed_at: None,
+        probed: true,
+    };
+    let failed = |email: &str| {
+        Outcome::Failed(Failure::after(
+            "fixture",
+            Some(identity(email)),
+            Some(models.clone()),
+        ))
+    };
+
+    let mut owner = ProbeOwner::new(Account::system(Provider::Claude));
+    let first = request(&mut owner, Trigger::Manual, NOW).answered(failed("first@x.test"), false);
+    let effects = applied(&mut owner, first, NOW);
+    assert_eq!(effects.catalog.as_ref(), Some(&models));
+    assert_eq!(owner.failure(), Some("fixture"));
+    assert!(owner.snapshot().is_none());
+    assert_eq!(owner.identity(), Some(&identity("first@x.test")));
+
+    // Figures on record keep the login they were read for.
+    let later = NOW + schedule::IN_FLIGHT_LIMIT;
+    let answered = request(&mut owner, Trigger::Manual, later);
+    let answered = answer(answered, ok(later), Some(identity("first@x.test")));
+    applied(&mut owner, answered, later);
+    let last = later + schedule::IN_FLIGHT_LIMIT;
+    let other = request(&mut owner, Trigger::Manual, last).answered(failed("other@x.test"), false);
+    applied(&mut owner, other, last);
+    assert_eq!(owner.failure(), Some("fixture"));
+    assert_eq!(owner.identity(), Some(&identity("first@x.test")));
+}
+
+#[test]
 fn resetting_usage_abandons_the_pre_reset_read() {
     let mut owner = ProbeOwner::new(Account::system(Provider::Claude));
     let old = request(&mut owner, Trigger::Manual, NOW);
@@ -668,6 +715,19 @@ fn catalog_and_usage_compare_their_own_times_to_the_codex_login_change() {
     }
 }
 
+/// Codex on an API key names no one and has no usage to report, and works.
+#[test]
+fn a_login_without_usage_to_report_keeps_its_place() {
+    for (identity, present) in [(Some(Identity::default()), true), (None, false)] {
+        let mut owner = ProbeOwner::new(Account::system(Provider::Codex));
+        owner.discover(true, Some(true), false);
+        let due = request(&mut owner, Trigger::Manual, NOW);
+        let no_usage = UsageSnapshot::state(UsageStatus::Unavailable, "", NOW + 1);
+        applied(&mut owner, answer(due, no_usage, identity), NOW + 1);
+        assert_eq!(owner.present(), present);
+    }
+}
+
 #[test]
 fn antigravity_busy_releases_manual_refresh_and_signed_out_is_an_answer() {
     let mut owner = ProbeOwner::new(Account::system(Provider::Antigravity));
@@ -680,6 +740,29 @@ fn antigravity_busy_releases_manual_refresh_and_signed_out_is_an_answer() {
     assert!(owner.present());
     assert_eq!(owner.schedule().failures(), 0);
     assert!(!owner.schedule().manual_ready(NOW + 2));
+}
+
+/// Coming back to a page that says an agent is signed out asks again at once,
+/// without trusting the answer another window saved. A signed-in one waits as
+/// usual.
+#[test]
+fn coming_back_rechecks_only_an_account_that_was_signed_out() {
+    for (status, asks) in [(UsageStatus::NeedsLogin, true), (UsageStatus::Ok, false)] {
+        let mut owner = ProbeOwner::new(Account::system(Provider::Codex));
+        let first = request(&mut owner, Trigger::Focus, NOW);
+        applied(
+            &mut owner,
+            answer(first, UsageSnapshot::state(status, "", NOW), None),
+            NOW,
+        );
+        let back = NOW + schedule::LOGIN_RETURN;
+        assert!(!owner.due(Trigger::Focus, back, true));
+        owner.recheck_signed_out(back);
+        assert_eq!(owner.due(Trigger::Focus, back, true), asks);
+        if asks {
+            assert!(request(&mut owner, Trigger::Focus, back).force());
+        }
+    }
 }
 
 #[test]

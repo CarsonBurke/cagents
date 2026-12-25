@@ -13,9 +13,10 @@
 use super::*;
 use crate::design::list;
 use crate::pull_request_observations::Observations;
+use crate::ui_controls::ReferenceState;
 use crate::work::{
-    Check, ConversationPullRequest, ConversationPullRequests, ConversationWorktree,
-    TranscriptCoverage,
+    Check, ConversationIssue, ConversationPullRequest, ConversationPullRequests,
+    ConversationWorktree, TranscriptCoverage,
 };
 use cagents_ui_transcript::chat_ui::pull_request_links::{
     conversation_evidence_at, conversation_read_at,
@@ -26,6 +27,9 @@ use cosmic::iced::futures::SinkExt;
 /// A pull request lists this many of its checks beneath its row, the ones
 /// most in need of attention first, before pointing at the rest on GitHub.
 const CHECKS_SHOWN: usize = 6;
+/// A run's page lists this many of the issues its chat named, the latest
+/// first, and counts the rest.
+const RUN_ISSUES_SHOWN: usize = 6;
 /// While GitHub cannot be reached, a row checked longer ago than this says
 /// when it was.
 const STALE_AFTER_MS: u64 = 5 * 60 * 1000;
@@ -160,7 +164,12 @@ pub struct State {
     /// `None` before computed or after `self.list` changes; `Some(None)` when
     /// no listed pull request can still lapse.
     lapses_at: Option<Option<u64>>,
+    /// The list, and when it next lapses, that [`State::changed_run_work`]
+    /// last answered for.
+    run_work_of: Option<RunWorkOf>,
 }
+
+type RunWorkOf = (Option<Arc<ConversationPullRequests>>, Option<Option<u64>>);
 
 /// What one Work row is known by: its pull request, its worktree, or both
 /// once the worktree is found to head the pull request.
@@ -302,6 +311,9 @@ impl State {
                     [state_until, evidence_until]
                 })
                 .flatten()
+                .chain(list.issues.iter().map(|issue| {
+                    ReferenceState::Issue(issue.state).holds_until(issue.observed_at_unix_ms)
+                }))
                 .filter(|&until| until > now && until != u64::MAX)
                 .min()
         });
@@ -589,6 +601,62 @@ impl State {
             .filter(move |worktree| !shown.contains(&worktree.path.as_path()))
     }
 
+    /// What the conversation worked on, as the page of the automation run
+    /// it was says it, or `None` while that is not read, or while what its
+    /// transcript names is not settled as pull requests or as nothing.
+    ///
+    /// Issues it named are shown even then: they may be all a run that looks
+    /// for bugs leaves behind. Its rows keep the daemon's order, strongest
+    /// relation first, for the reader wants what the run made before what it
+    /// touched.
+    pub(super) fn run_work(&self) -> Option<crate::automation_ui::RunWork> {
+        let list = self.list.as_deref().filter(|list| !unread(list))?;
+        let unsettled = list.pull_requests.is_empty()
+            && list.worktrees.is_empty()
+            && matches!(
+                list.transcript,
+                TranscriptCoverage::Complete | TranscriptCoverage::Partial
+            );
+        if unsettled && list.issues.is_empty() {
+            return None;
+        }
+        let items = self
+            .listed_work()
+            .iter()
+            .filter_map(|work| run_work_item(list, self.held_at, work))
+            .collect();
+        Some(crate::automation_ui::RunWork {
+            items,
+            issues: list
+                .issues
+                .iter()
+                .take(RUN_ISSUES_SHOWN)
+                .map(|issue| run_issue(list, self.held_at, issue))
+                .collect(),
+            more_issues: list.issues.len().saturating_sub(RUN_ISSUES_SHOWN),
+            note: coverage_note(&list.transcript),
+            unknown: unsettled || matches!(list.transcript, TranscriptCoverage::Unavailable { .. }),
+        })
+    }
+
+    /// [`State::run_work`], when the list or what its reads vouch for changed
+    /// since this last returned it.
+    pub(super) fn changed_run_work(&mut self) -> Option<Option<crate::automation_ui::RunWork>> {
+        let same = self.run_work_of.as_ref().is_some_and(|(list, lapses_at)| {
+            *lapses_at == self.lapses_at
+                && match (list, &self.list) {
+                    (Some(shown), Some(list)) => Arc::ptr_eq(shown, list),
+                    (None, None) => true,
+                    _ => false,
+                }
+        });
+        if same {
+            return None;
+        }
+        self.run_work_of = Some((self.list.clone(), self.lapses_at));
+        Some(self.run_work())
+    }
+
     /// How many rows the Work section lists: every pull request the
     /// conversation worked on and every edited worktree none of them shows.
     pub(crate) fn work_count(&self) -> usize {
@@ -606,6 +674,119 @@ impl State {
     /// Whether the Work section lists anything.
     pub(super) fn lists_work(&self) -> bool {
         self.work_count > 0
+    }
+}
+
+/// `issue` as a run's page says it, without a state no recent read confirms.
+fn run_issue(
+    list: &ConversationPullRequests,
+    now: u64,
+    issue: &ConversationIssue,
+) -> crate::automation_ui::NamedIssue {
+    let own = list
+        .repository
+        .as_ref()
+        .is_some_and(|own| own.same_repository(&issue.repository));
+    let number = if own {
+        format!("#{}", issue.number)
+    } else {
+        format!("{}#{}", repository_label(&issue.repository), issue.number)
+    };
+    let state = ReferenceState::Issue(issue.state);
+    let state = (state.holds_until(issue.observed_at_unix_ms) > now).then_some(state);
+    crate::automation_ui::NamedIssue {
+        title: issue.title.clone(),
+        facts: match state {
+            Some(state) => format!("{number} · {}", state.label()),
+            None => number,
+        },
+        state,
+        url: issue.url.clone(),
+    }
+}
+
+/// `work` as a run's page says it. A branch that was only checked out is
+/// nothing the run did, unlike the files it edited there.
+fn run_work_item(
+    list: &ConversationPullRequests,
+    now: u64,
+    work: &Work<'_>,
+) -> Option<crate::automation_ui::WorkItem> {
+    use crate::{automation_ui::WorkItem, sidebar::WorktreePullRequestState, work::Relation};
+    match *work {
+        Work::PullRequest { row, worktree } => {
+            let did = match row.relation {
+                Relation::Created => "Opened",
+                Relation::Pushed => "Pushed to",
+                Relation::Edited => "Edited files for",
+                Relation::Updated => "Updated",
+                Relation::Reviewed => "Reviewed or commented on",
+                Relation::CheckedOut | Relation::Mentioned => {
+                    return run_work_item(list, now, &Work::Worktree(worktree?));
+                }
+            };
+            let number = number_label(Some(list), row);
+            let last_state = row
+                .pull_request
+                .as_ref()
+                .map(WorktreePullRequestState::from_work);
+            let holds = crate::ui_controls::Holds::at(now, conversation_read_at(row));
+            let state = holds.shown(last_state);
+            let mut facts = vec![
+                format!("{did} {number}"),
+                match state {
+                    Some(state) => state.label().to_owned(),
+                    None if last_state.is_some() => holds.lapsed_words(last_state),
+                    None => "Not read from GitHub yet".to_owned(),
+                },
+            ];
+            // Checks that no recent read confirms are not passed off as
+            // current, and none listed is not said to have passed.
+            facts.extend(
+                crate::ui_controls::ChecksSummary::of(row.checks.iter().map(|check| check.state))
+                    .filter(|_| lists_checks(row, now))
+                    .map(|checks| checks.name()),
+            );
+            facts.extend(
+                head_marks(row, worktree)
+                    .into_iter()
+                    .map(|mark| mark.label().to_owned()),
+            );
+            facts.extend(
+                worktree
+                    .and_then(uncommitted)
+                    .map(|left| format!("{left} there now")),
+            );
+            Some(WorkItem::PullRequest {
+                title: row
+                    .pull_request
+                    .as_ref()
+                    .map_or(number, |pull_request| pull_request.title.clone()),
+                state,
+                facts: facts.join(" · "),
+                url: row.url(),
+            })
+        }
+        Work::Worktree(worktree) => {
+            // What is there now may be another's since.
+            let left = uncommitted(worktree).map_or_else(
+                || {
+                    match worktree.changed_paths {
+                        Some(_) => "Nothing uncommitted there now",
+                        None => "Changes not read yet",
+                    }
+                    .to_owned()
+                },
+                |left| format!("{left} there now"),
+            );
+            Some(WorkItem::Worktree {
+                branch: worktree_branch(worktree),
+                facts: format!(
+                    "Edited files here · {left} · {}",
+                    crate::ui_controls::display_path(&worktree.path)
+                ),
+            })
+        }
     }
 }
 

@@ -18,7 +18,11 @@ from rehearse_update_records import private_evidence, trace_process_identity, tr
 class StandbyFault:
     """Pause this staged update's genuine standby without modifying its binaries."""
 
-    _OVERDUE = 'Restoring sessions is taking longer. Saved windows will reopen after terminal startup settles.'
+    # The worker can be an older build, whose words come second.
+    _OVERDUE = (
+        'Restoring chats and terminals is taking longer. Saved windows will reopen after terminal startup settles.',
+        'Restoring sessions is taking longer. Saved windows will reopen after terminal startup settles.',
+    )
     _PARK_DEADLINE = 90
     _OVERDUE_DEADLINE = 180
     _SQLITE_DEADLINE = 180
@@ -218,7 +222,7 @@ class StandbyFault:
             raise RuntimeError('the paused standby lost its inherited launch fence before the startup wait expired')
         status = self._json(self.status)
         return (status and status.get('phase') == 'Installing' and status.get('version') == self.version
-                and status.get('message') == self._OVERDUE and status)
+                and status.get('message') in self._OVERDUE and status)
 
     def _run(self, source_fd):
         descriptor = None

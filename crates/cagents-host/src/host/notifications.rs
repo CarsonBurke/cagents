@@ -3,6 +3,7 @@
 //! outside HostState. Linux delivers through the freedesktop portal; macOS,
 //! where the daemon has no app bundle to post from, through `osascript`.
 mod batching;
+pub(super) mod device_notices;
 mod journal;
 pub(super) mod mobile_relay;
 pub(super) mod orphaned;
@@ -11,6 +12,7 @@ mod osascript;
 pub(super) mod phone_watch;
 #[cfg(target_os = "linux")]
 mod portal;
+pub(super) mod presenters;
 mod push_wake;
 mod review_monitor;
 mod withdrawals;
@@ -48,6 +50,33 @@ const MAX_WITHDRAWALS: usize = MAX_PENDING * 2;
 const MAX_ACTIONS: usize = 32;
 const MAX_ACTIVATION_TOKEN: usize = 4096;
 const RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// One notice as the desktop is given it.
+struct Toast {
+    /// What it replaces, and what withdraws it.
+    id: Uuid,
+    /// What a click sends back. macOS's helper brings none.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    opens: Uuid,
+    message: crate::notifications::presentation::Message,
+}
+
+impl Toast {
+    /// Content reaching this point has already passed broker privacy policy.
+    fn of(notice: &Notice) -> Self {
+        let id = batching::desktop_id(&notice.event.target);
+        Self {
+            id,
+            opens: if matches!(notice.event.target, Target::Automation { .. }) {
+                notice.id
+            } else {
+                id
+            },
+            message: crate::notifications::presentation::message(&notice.event, true),
+        }
+    }
+}
+
 #[derive(Default)]
 struct InboxAttention {
     pending: BTreeSet<crate::agent_execution::Lineage>,
@@ -125,6 +154,26 @@ struct QueuedReviewUpdate {
 
 const TERMINAL_WAIT_PREFIX: &str = "terminal-wait:";
 
+/// A request an agent saved for the person to decide, as to schedule work. It
+/// waits whatever its conversation does meanwhile, until it is decided.
+const SAVED_REQUEST_PREFIX: &str = "saved-request:";
+
+fn saved_request_key(id: Uuid) -> String {
+    format!("{SAVED_REQUEST_PREFIX}{id}")
+}
+
+/// Whether the unread notice of `unread` stays when `later` arrives for the same
+/// conversation: a failure does as [`Kind::outlasts`] says, and so does a saved
+/// request, which its agent finishing leaves undecided. The person was told of
+/// the request once, and isn't told again at the end of each turn.
+fn outlasts(unread: &Event, later: &Event) -> bool {
+    matches!(later.target, Target::Session(_))
+        && (unread.evidence.kind.outlasts(later.evidence.kind)
+            || unread.evidence.kind == Kind::Waiting
+                && unread.evidence.key.starts_with(SAVED_REQUEST_PREFIX)
+                && later.evidence.kind == Kind::Succeeded)
+}
+
 fn terminal_wait_prefix(boot: &BootId, process: AgentProcessIdentity) -> String {
     format!(
         "{TERMINAL_WAIT_PREFIX}{boot}:{}:{}:",
@@ -149,10 +198,11 @@ impl WaitingClear {
     fn matches(&self, event: &Event) -> bool {
         event.evidence.kind == Kind::Waiting
             && event.target == self.target
-            && self
-                .source_prefix
-                .as_ref()
-                .is_none_or(|prefix| event.evidence.key.starts_with(prefix))
+            && match &self.source_prefix {
+                Some(prefix) => event.evidence.key.starts_with(prefix),
+                // Its agent working on decides no saved request.
+                None => !event.evidence.key.starts_with(SAVED_REQUEST_PREFIX),
+            }
     }
 }
 
@@ -268,7 +318,7 @@ impl Pending {
     /// This batch's work with `newer`, a later batch, applied after it, as if
     /// both had been queued as one: a later retirement withdraws an earlier
     /// event for its session, and a later event replaces an earlier one, unless
-    /// the earlier one [outlasts](Kind::outlasts) it.
+    /// the earlier one [`outlasts`] it.
     fn followed_by(mut self, newer: Pending) -> Pending {
         for target in newer.retired {
             let key = target.storage_key();
@@ -320,10 +370,8 @@ impl Pending {
             .events
             .iter()
             .find(|(queued, _)| queued.storage_key() == key)
-            .map(|(_, queued)| queued.evidence.kind);
-        if matches!(target, Target::Session(_))
-            && queued.is_some_and(|queued| queued.outlasts(event.evidence.kind))
-        {
+            .map(|(_, queued)| queued);
+        if queued.is_some_and(|queued| outlasts(queued, &event)) {
             return;
         }
         let replaces_existing = queued.is_some();
@@ -440,6 +488,8 @@ struct Shared {
     retained_turn_slots: Arc<Semaphore>,
     presence: Mutex<BTreeMap<ClientId, Presence>>,
     snapshot: Mutex<Snapshot>,
+    presenters: Mutex<presenters::Presenters>,
+    device_notices: Mutex<device_notices::DeviceNotices>,
     restored: std::sync::atomic::AtomicBool,
     wake: mpsc::Sender<()>,
 }
@@ -553,6 +603,8 @@ impl Handle {
             retained_turn_slots: Arc::new(Semaphore::new(MAX_PENDING)),
             presence: Mutex::default(),
             snapshot: Mutex::default(),
+            presenters: Mutex::default(),
+            device_notices: Mutex::default(),
             restored: std::sync::atomic::AtomicBool::new(true),
             wake,
         });
@@ -581,7 +633,7 @@ impl Handle {
         let _ = self.0.wake.try_send(());
     }
 
-    pub(super) fn reconcile_automation_attention(&self) {
+    pub(in crate::host) fn reconcile_automation_attention(&self) {
         self.change(|_| {});
     }
 
@@ -678,6 +730,17 @@ impl Handle {
     pub fn clear_session_waiting(&self, session: TerminalId) {
         self.change(|pending| {
             pending.clear_waiting(WaitingClear::native(Target::Session(session)))
+        });
+    }
+
+    fn settle_saved_request(&self, sessions: Vec<TerminalId>, id: Uuid) {
+        self.change(|pending| {
+            for session in sessions {
+                pending.clear_waiting(WaitingClear {
+                    target: Target::Session(session),
+                    source_prefix: Some(saved_request_key(id)),
+                });
+            }
         });
     }
 
@@ -795,6 +858,100 @@ impl Handle {
         });
     }
 
+    /// `client`'s window offers the desktop of the computer it is on, or
+    /// withdraws the offer; see [`presenters`]. Returns the notices that
+    /// belong there now, or `None` until the journal is read: until then an
+    /// empty list wouldn't mean that nothing does.
+    pub(in crate::host) fn present(
+        &self,
+        client: ClientId,
+        offered: presenters::Offered,
+    ) -> Option<Vec<Notice>> {
+        if !self.is_restored() {
+            return None;
+        }
+        let snapshot = self.snapshot();
+        let (notices, changed) = self
+            .0
+            .presenters
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .offer(client, offered, &snapshot, Instant::now());
+        if changed {
+            self.change(|_| {});
+        }
+        Some(notices)
+    }
+
+    /// Someone pressed something in `window`, one of this computer's own,
+    /// `ago`.
+    pub(in crate::host) fn window_used(&self, window: &str, ago: Duration) {
+        let now = Instant::now();
+        let windows = self
+            .0
+            .presence
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let changed = self
+            .0
+            .presenters
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .use_here(&windows, window, now.checked_sub(ago).unwrap_or(now), now);
+        if changed {
+            self.change(|_| {});
+        }
+    }
+
+    /// Whose windows are in use; see [`presenters::Presenters::attended`].
+    pub(in crate::host) fn attended(&self) -> Option<crate::notifications::Side> {
+        self.0
+            .presenters
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .attended(Instant::now())
+    }
+
+    /// Shows a device's notices on this desktop in place of any `client`
+    /// already shows; see [`device_notices`]. The receiver yields once the
+    /// desktop took them, and disconnects if the broker stops first.
+    pub(in crate::host) fn show_device_notices(
+        &self,
+        client: ClientId,
+        claim: device_notices::Claim,
+        posted: &[Uuid],
+    ) -> std::sync::mpsc::Receiver<device_notices::Outcome> {
+        let answer = self
+            .0
+            .device_notices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .claim(client, claim, posted);
+        self.change(|_| {});
+        answer
+    }
+
+    /// `client` closed: its window shows this computer's notices no more, and
+    /// the notices of a device it worked with leave this desktop.
+    pub(in crate::host) fn forget(&self, client: ClientId) {
+        let offered = self
+            .0
+            .presenters
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .forget(client, Instant::now());
+        let claimed = self
+            .0
+            .device_notices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .forget(client);
+        if offered || claimed {
+            self.change(|_| {});
+        }
+    }
+
     pub fn acknowledge(&self, id: Uuid) {
         self.change(|pending| {
             if pending.acknowledged.len() < MAX_PENDING {
@@ -832,6 +989,29 @@ impl Handle {
             .filter_map(|notice| match notice.event.target {
                 Target::Automation { id, sequence } if !notice.acknowledged => {
                     Some((notice.id, id, sequence))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The unread notices of automations' runs that failed or were interrupted.
+    pub(in crate::host) fn unread_run_failures(&self) -> Vec<(Uuid, crate::model::RunId)> {
+        self.0
+            .snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .notices
+            .iter()
+            .filter_map(|notice| match notice.event.target {
+                Target::AgentRun(run)
+                    if !notice.acknowledged
+                        && matches!(
+                            notice.event.evidence.kind,
+                            Kind::Failed | Kind::Interrupted
+                        ) =>
+                {
+                    Some((notice.id, run))
                 }
                 _ => None,
             })
@@ -881,6 +1061,70 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     }
+}
+
+/// Tells of the request the agent of `session` just saved for the person to
+/// decide, and may be waiting for. The notice opens that conversation, which
+/// offers the request.
+pub(super) fn saved_request_waits(host: &SharedHost, session: TerminalId) {
+    if let Some(notifications) = host.services().notifications()
+        && let Some(asker) = super::agent_execution::live_session(host, session)
+        && let Some(provider) = asker.provider
+        && let Some((id, asks)) = undecided_request(host, session)
+    {
+        let mut event = Event::session(
+            session,
+            provider,
+            asker.directory,
+            crate::notifications::Evidence {
+                key: saved_request_key(id),
+                kind: Kind::Waiting,
+            },
+        );
+        // The broker names the conversation.
+        event.content = Some(crate::notifications::Content {
+            conversation: String::new(),
+            preview: crate::notifications::presentation::plain_preview(&asks),
+            request: Some(crate::notifications::RequestType::Approval),
+        });
+        notifications.record(event);
+    }
+}
+
+/// Settles what tells of the saved request `id` of the conversation `asker`,
+/// which was decided.
+pub(super) fn settle_saved_request(
+    host: &SharedHost,
+    asker: crate::agent_execution::Lineage,
+    id: Uuid,
+) {
+    let Some(notifications) = host.services().notifications() else {
+        return;
+    };
+    let sessions = super::agent_execution::registry(host).and_then(|registry| {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .lineage_succession(asker)
+    });
+    match sessions {
+        Ok(sessions) => notifications.settle_saved_request(sessions, id),
+        Err(error) => tracing::warn!(%error, "cannot settle the notice of a decided request"),
+    }
+}
+
+fn undecided_request(host: &SharedHost, session: TerminalId) -> Option<(Uuid, String)> {
+    super::agent_execution::registry(host)
+        .and_then(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .undecided_request(session)
+        })
+        .unwrap_or_else(|error| {
+            tracing::warn!(%session, %error, "cannot read what a notified session asked for");
+            None
+        })
 }
 
 /// Capture the exact predecessor set and committed notice boundary at
@@ -985,6 +1229,8 @@ impl Broker {
             retained_turn_slots: Arc::new(Semaphore::new(MAX_PENDING)),
             presence: Mutex::default(),
             snapshot: Mutex::default(),
+            presenters: Mutex::default(),
+            device_notices: Mutex::default(),
             restored: std::sync::atomic::AtomicBool::new(false),
             wake,
         }));
@@ -1476,6 +1722,7 @@ struct ReviewDelivery<'a> {
     schedule: &'a mut batching::Schedule,
     presence: &'a BTreeMap<ClientId, Presence>,
     policy: &'a Preferences,
+    handover: &'a presenters::Handover,
 }
 
 fn apply_review_updates(
@@ -1490,11 +1737,12 @@ fn apply_review_updates(
         match &mut queued.update {
             ReviewUpdate::Observed(observed) => {
                 while let Some((event, point)) = observed.front() {
-                    let focused = delivery
-                        .presence
-                        .values()
-                        .any(|window| window.focused_target.as_ref() == Some(&event.target));
-                    let suppressed = !delivery.policy.allows(event.evidence.kind, focused);
+                    let focused = delivery.handover.read(delivery.presence, event);
+                    let suppressed = !delivery.handover.allows_new(
+                        delivery.policy,
+                        event.evidence.kind,
+                        focused,
+                    );
                     if let Some(notice) = ReviewMonitor::record(
                         journal,
                         event.clone(),
@@ -1574,15 +1822,17 @@ fn shared_review_census_pending(shared: &Weak<Shared>, target: &Target) -> bool 
         })
 }
 
+/// When the next notice is due, none before its own `earliest`.
 fn delivery_deadline(
     delivery: &BTreeMap<Target, Notice>,
     schedule: &batching::Schedule,
     review_updates: &VecDeque<QueuedReviewUpdate>,
+    earliest: impl Fn(&Notice) -> Option<Instant>,
 ) -> Option<Instant> {
     delivery
-        .keys()
-        .filter(|target| !review_census_pending(review_updates, target))
-        .filter_map(|target| schedule.due(target))
+        .iter()
+        .filter(|(target, _)| !review_census_pending(review_updates, target))
+        .filter_map(|(target, notice)| Some(schedule.due(target)?.max(earliest(notice)?)))
         .min()
 }
 
@@ -1592,9 +1842,11 @@ fn delivery_batch(
     withdrawals: &Withdrawals,
     review_updates: &VecDeque<QueuedReviewUpdate>,
     now: Instant,
+    belongs: impl Fn(&Notice) -> bool,
 ) -> Vec<Notice> {
     delivery
         .values()
+        .filter(|notice| belongs(notice))
         .filter(|notice| {
             schedule.ready(&notice.event.target(), now)
                 && !withdrawals.contains(&batching::desktop_id(&notice.event.target))
@@ -1603,6 +1855,30 @@ fn delivery_batch(
         .take(8)
         .cloned()
         .collect()
+}
+
+/// Reads or changes who shows this computer's notices, while the broker runs.
+fn presenters<T>(
+    shared: &Weak<Shared>,
+    with: impl FnOnce(&mut presenters::Presenters) -> T,
+) -> Option<T> {
+    let shared = shared.upgrade()?;
+    let mut presenters = shared.presenters.lock().unwrap_or_else(|p| p.into_inner());
+    Some(with(&mut presenters))
+}
+
+/// Reads or changes the notices of devices this desktop shows, while the
+/// broker runs.
+fn device_notices<T>(
+    shared: &Weak<Shared>,
+    with: impl FnOnce(&mut device_notices::DeviceNotices) -> T,
+) -> Option<T> {
+    let shared = shared.upgrade()?;
+    let mut devices = shared
+        .device_notices
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    Some(with(&mut devices))
 }
 
 fn answer_tests(requesters: &[std::sync::mpsc::Sender<TestOutcome>], outcome: &TestOutcome) {
@@ -1727,6 +2003,7 @@ fn settle_review_updates_at_shutdown(
                 enabled: false,
                 ..Default::default()
             },
+            handover: &presenters::Handover::default(),
         },
     )
 }
@@ -2042,6 +2319,8 @@ impl JournalTestBridge {
             retained_turn_slots: Arc::new(Semaphore::new(MAX_PENDING)),
             presence: Mutex::default(),
             snapshot: Mutex::default(),
+            presenters: Mutex::default(),
+            device_notices: Mutex::default(),
             restored: std::sync::atomic::AtomicBool::new(false),
             wake,
         }));
@@ -2087,6 +2366,34 @@ impl JournalTestBridge {
                 || Ok(registry.clone()),
             )
         })
+    }
+
+    /// Withdraws the automation notices that are over and publishes the rest,
+    /// as the broker does each time it wakes.
+    pub(in crate::host) fn reconcile_automations(
+        &mut self,
+        registry: &super::agent_execution::SharedRegistry,
+    ) -> Result<(), String> {
+        let mut snapshot = Snapshot {
+            notices: self.journal.list()?,
+            ..Snapshot::default()
+        };
+        {
+            let registry = registry.lock().unwrap();
+            reconcile_automation_attention(
+                &mut self.journal,
+                &mut snapshot,
+                &mut Withdrawals::default(),
+                false,
+                |id, sequence| registry.automation_attention_resolved(id, sequence),
+            )?;
+        }
+        *self.handle.0.snapshot.lock().unwrap() = snapshot;
+        self.handle
+            .0
+            .restored
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     pub(in crate::host) fn flush_waiting_clears(&mut self) -> Result<(), String> {
@@ -2196,6 +2503,16 @@ async fn run(
     // apart from `deferred`, which later failures in a pass replace.
     let mut inbox_retry: Option<(Instant, InboxAttention)> = None;
     let mut inbox_retry_delay = RETRY_DELAY;
+    // What another computer's desktop shows, and when to hand it more after a
+    // failure here.
+    let mut handover = presenters::Handover::default();
+    let mut told_attended = None;
+    let started = Instant::now();
+    let mut next_handover = started;
+    let mut portal_problem: Option<String> = None;
+    // The latest notice of each group this daemon put on its own desktop, so
+    // that one handed to another computer leaves it.
+    let mut on_desktop = BTreeMap::<Uuid, Uuid>::new();
     let mut snapshot = Snapshot {
         diagnostic: settings_error.clone(),
         ..Default::default()
@@ -2250,17 +2567,37 @@ async fn run(
                 // while the journal is permanently unavailable.
                 return None;
             }
-            if proxy.is_none() {
-                if !withdrawals.is_empty() {
-                    Some(next_attempt)
-                } else {
-                    delivery_deadline(&delivery, &delivery_schedule, &deferred.review_updates)
-                        .map(|due| due.max(next_attempt))
-                }
+            let own_earliest = if proxy.is_none() {
+                next_attempt
             } else {
-                delivery_deadline(&delivery, &delivery_schedule, &deferred.review_updates)
-            }
+                started
+            };
+            delivery_deadline(
+                &delivery,
+                &delivery_schedule,
+                &deferred.review_updates,
+                |notice| {
+                    // Its own failing desktop doesn't delay what another shows.
+                    Some(if handover.presenter(notice).is_some() {
+                        next_handover
+                    } else {
+                        own_earliest
+                    })
+                },
+            )
             .into_iter()
+            .chain(
+                (proxy.is_none()
+                    && (!withdrawals.is_empty()
+                        || device_notices(&shared, |devices| devices.has_stale())
+                            .unwrap_or(false)))
+                .then_some(next_attempt),
+            )
+            .chain(
+                presenters(&shared, |presenters| presenters.deadline())
+                    .flatten()
+                    .map(|due| due.max(next_handover)),
+            )
             .chain(predecessor_retry.as_ref().map(|(due, _)| *due))
             .chain(withdrawal_retry.as_ref().map(|(due, _)| *due))
             .chain(automation_retry.deadline())
@@ -2442,6 +2779,17 @@ async fn run(
             }
             presence = current;
         }
+        handover.to = presenters(&shared, |presenters| {
+            // Windows that were open before this daemon come back to it.
+            presenters.attend(
+                &presence,
+                Instant::now(),
+                started.elapsed() < presenters::RETURN,
+            );
+            handover.attended = presenters.attended(Instant::now());
+            presenters.elected()
+        })
+        .flatten();
         match pending.flush_started_turns(journal) {
             Ok(rows) => withdraw_sessions(&mut withdrawals, &mut delivery, rows),
             Err(error) => {
@@ -2476,13 +2824,7 @@ async fn run(
             // published desktop group. Attention remains in the journal;
             // preferences never manufacture an acknowledgement.
             for notice in &snapshot.notices {
-                let focused = presence.values().any(|window| {
-                    notice
-                        .event
-                        .source_session()
-                        .is_some_and(|session| window.focused == Some(session))
-                        || window.focused_target.as_ref() == Some(&notice.event.target)
-                });
+                let focused = handover.read(&presence, &notice.event);
                 if !policy.allows(notice.event.evidence.kind, focused) {
                     withdraw_notice(&mut withdrawals, notice);
                 }
@@ -2609,6 +2951,7 @@ async fn run(
                     schedule: &mut delivery_schedule,
                     presence: &presence,
                     policy: &policy,
+                    handover: &handover,
                 },
             ) {
                 Ok(()) => {
@@ -2629,14 +2972,14 @@ async fn run(
                 return;
             }
             let (mut event, receipt) = pending.next_event().expect("checked that an event remains");
+            // Someone who turned off what waits for them still hears that the
+            // agent finished, which an unread request would keep from them.
+            if !policy.waiting && event.evidence.key.starts_with(SAVED_REQUEST_PREFIX) {
+                continue;
+            }
             name_conversation(&host, &mut event);
-            let focused = presence.values().any(|window| {
-                event
-                    .source_session()
-                    .is_some_and(|session| window.focused == Some(session))
-                    || window.focused_target.as_ref() == Some(&event.target)
-            });
-            let suppressed = !policy.allows(event.evidence.kind, focused);
+            let focused = handover.read(&presence, &event);
+            let suppressed = !handover.allows_new(&policy, event.evidence.kind, focused);
             let resolved = receipt.as_ref().is_some_and(|receipt| receipt.resolved);
             let direct_session = receipt.is_none() && matches!(event.target, Target::Session(_));
             let recorded = if direct_session {
@@ -2732,6 +3075,7 @@ async fn run(
                 answer_tests(&pending.tests, &TestOutcome::Unavailable(error.clone()));
                 proxy = None;
                 next_attempt = Instant::now() + retry_delay;
+                next_handover = next_attempt;
                 withdrawal_retry = Some((next_attempt, error));
                 retry_delay = (retry_delay * 2).min(Duration::from_secs(300));
                 deferred.review_updates = std::mem::take(&mut pending.review_updates);
@@ -2755,6 +3099,39 @@ async fn run(
                 *notice = current.clone();
             }
         }
+        let now = Instant::now();
+        let settled = presenters(&shared, |presenters| {
+            let settled = presenters.settle(&snapshot, |kind| policy.allows(kind, false), now);
+            handover.kept.clone_from(presenters.kept());
+            // One that didn't answer in time isn't handed anything now.
+            handover.to = presenters.elected();
+            handover.attended = presenters.attended(Instant::now());
+            // A window that reconnects can hold what this desktop took over
+            // meanwhile, or was about to.
+            for notice in &snapshot.notices {
+                if presenters.holds(notice.id) {
+                    delivery.retain(|_, waiting| waiting.id != notice.id);
+                    let group = batching::desktop_id(&notice.event.target);
+                    if on_desktop.remove(&group).is_some() {
+                        withdrawals.group(group);
+                    }
+                }
+            }
+            settled
+        })
+        .unwrap_or_default();
+        // Each window asks whether it is in use when it hears of a change.
+        let mut presented_changed = settled.changed || handover.attended != told_attended;
+        told_attended = handover.attended;
+        for notice in settled.reclaimed {
+            let group = batching::desktop_id(&notice.event.target);
+            if on_desktop.get(&group) != Some(&notice.id)
+                && !delivery.values().any(|waiting| waiting.id == notice.id)
+            {
+                delivery_schedule.update(notice.event.target(), notice.event.evidence.kind, now);
+                delivery.insert(notice.event.target(), notice);
+            }
+        }
         // Bound desktop retries to the current projection across disconnected
         // batches, including when durable unread session attention spills over.
         let retained = snapshot
@@ -2766,46 +3143,65 @@ async fn run(
         // A delayed completion stops being a desktop alert once the user has
         // returned to that pane or disabled its category.
         delivery.retain(|_, notice| {
-            let focused = presence.values().any(|window| {
-                notice
-                    .event
-                    .source_session()
-                    .is_some_and(|session| window.focused == Some(session))
-                    || window.focused_target.as_ref() == Some(&notice.event.target)
-            });
-            policy.allows(notice.event.evidence.kind, focused)
+            let focused = handover.read(&presence, &notice.event);
+            handover.allows(&policy, notice, focused)
         });
-        let now = Instant::now();
-        let backlog_due =
-            (delivery_deadline(&delivery, &delivery_schedule, &pending.review_updates)
-                .is_some_and(|due| due <= now)
-                || !withdrawals.is_empty())
-                && now >= next_attempt;
+        let handed = |notice: &Notice| handover.presenter(notice).is_some();
+        if handover.to.is_some()
+            && delivery.values().all(handed)
+            && snapshot.diagnostic.is_some()
+            && snapshot.diagnostic == portal_problem
+        {
+            // Nothing is missed: another desktop shows them.
+            snapshot.diagnostic.clone_from(&settings_error);
+        }
+        let mut device_steps = device_notices(&shared, |devices| devices.steps(&policy, &snapshot))
+            .unwrap_or_default();
+        let deliverable = delivery_deadline(
+            &delivery,
+            &delivery_schedule,
+            &pending.review_updates,
+            |notice| (!handed(notice)).then_some(started),
+        )
+        .is_some_and(|due| due <= now);
+        let own_due = (deliverable || !withdrawals.is_empty()) && now >= next_attempt;
+        let backlog_due = own_due || (device_steps.need_desktop() && now >= next_attempt);
         // A test is a person asking right now, so it retries a portal that
         // the backlog is still backing off from. Its failure is answered to
         // that person rather than raised as every window's diagnostic, and
         // leaves the backlog's schedule alone.
-        if proxy.is_none() && (backlog_due || !pending.tests.is_empty()) {
+        // A device's window asks just as directly, and tells the device when
+        // the answer is no.
+        if proxy.is_none()
+            && (backlog_due || !pending.tests.is_empty() || !device_steps.waiting.is_empty())
+        {
             match connect(shared.clone(), application, &mut activation).await {
                 Ok(connected) => {
                     proxy = Some(connected);
+                    portal_problem = None;
                     snapshot.diagnostic = None;
                     retry_delay = RETRY_DELAY;
                 }
                 Err(error) => {
                     answer_tests(&pending.tests, &TestOutcome::Unavailable(error.clone()));
+                    device_steps.answer(&Err(error.clone()));
                     if backlog_due {
-                        snapshot.diagnostic = Some(error);
+                        if deliverable || (own_due && handover.to.is_none()) {
+                            snapshot.diagnostic = Some(error.clone());
+                        }
+                        portal_problem = Some(error);
                         next_attempt = Instant::now() + retry_delay;
                         retry_delay = (retry_delay * 2).min(Duration::from_secs(300));
                     }
                 }
             }
         }
-        if let Some(backend) = &proxy {
+        if handover.to.is_some() || proxy.is_some() {
             let mut failed = false;
             // Ahead of the backlog, so the answer is not held behind it.
-            if !pending.tests.is_empty() {
+            if !pending.tests.is_empty()
+                && let Some(backend) = &proxy
+            {
                 let outcome = send_test(backend).await;
                 failed = outcome != TestOutcome::Sent;
                 answer_tests(&pending.tests, &outcome);
@@ -2814,17 +3210,29 @@ async fn run(
             // bounded batches, rather than delaying it behind thousands of alerts.
             // A portal that just failed the test is dropped below, not
             // handed the backlog as well.
-            let batch: Vec<_> = if failed {
-                Vec::new()
-            } else {
-                delivery_batch(
+            let mut batch = Vec::new();
+            if handover.to.is_some() && next_handover <= now {
+                // What this desktop still has to withdraw holds up nothing
+                // on another.
+                batch = delivery_batch(
+                    &delivery,
+                    &delivery_schedule,
+                    &Withdrawals::default(),
+                    &pending.review_updates,
+                    Instant::now(),
+                    handed,
+                );
+            }
+            if proxy.is_some() && !failed {
+                batch.extend(delivery_batch(
                     &delivery,
                     &delivery_schedule,
                     &withdrawals,
                     &pending.review_updates,
                     Instant::now(),
-                )
-            };
+                    |notice| !handed(notice),
+                ));
+            }
             for notice in batch {
                 if settle_attention_at_shutdown(&shared, journal, &mut pending) {
                     return;
@@ -2874,11 +3282,39 @@ async fn run(
                         Err(error) => {
                             snapshot.diagnostic = Some(error);
                             failed = true;
+                            next_handover = Instant::now() + RETRY_DELAY;
                             break;
                         }
                     }
                 }
-                match send(backend, &notice, activation.receives_actions()).await {
+                let group = batching::desktop_id(&notice.event.target);
+                let sent = match (handover.presenter(&notice), &proxy) {
+                    (Some(presenter), _) => {
+                        let carried = presenters(&shared, |presenters| {
+                            presenters.show(presenter.client, notice.clone(), Instant::now())
+                        });
+                        if carried != Some(true) {
+                            // The next pass finds it kept here.
+                            continue;
+                        }
+                        presented_changed = true;
+                        if on_desktop.remove(&group).is_some() {
+                            withdrawals.group(group);
+                        }
+                        Ok(())
+                    }
+                    (None, Some(backend)) => {
+                        let sent =
+                            send(backend, &Toast::of(&notice), activation.receives_actions()).await;
+                        if sent.is_ok() {
+                            on_desktop.insert(group, notice.id);
+                            presenters(&shared, |presenters| presenters.keep(notice.id));
+                        }
+                        sent
+                    }
+                    (None, None) => break,
+                };
+                match sent {
                     Ok(()) => {
                         delivery.remove(&notice.event.target());
                         if let Err(error) = journal.delivered(notice.id) {
@@ -2901,6 +3337,9 @@ async fn run(
                 if failed {
                     break;
                 }
+                let Some(backend) = &proxy else {
+                    break;
+                };
                 let Some(entry) = withdrawals.pop_first() else {
                     break;
                 };
@@ -2914,18 +3353,45 @@ async fn run(
                     break;
                 }
             }
+            if !failed && let Some(backend) = &proxy {
+                let outcome = device_notices::carry_out(
+                    &device_steps,
+                    backend,
+                    activation.receives_actions(),
+                    |id, posted| {
+                        device_notices(&shared, |devices| devices.note(id, posted));
+                    },
+                )
+                .await;
+                failed = outcome.is_err();
+                device_steps.answer(&outcome);
+            }
             if failed {
                 proxy = None;
                 next_attempt = Instant::now() + retry_delay;
                 retry_delay = (retry_delay * 2).min(Duration::from_secs(300));
-            } else if (delivery_deadline(&delivery, &delivery_schedule, &pending.review_updates)
-                .is_some_and(|due| due <= Instant::now())
-                || !withdrawals.is_empty())
+            } else if (delivery_deadline(
+                &delivery,
+                &delivery_schedule,
+                &pending.review_updates,
+                |notice| {
+                    if handed(notice) {
+                        Some(next_handover)
+                    } else {
+                        proxy.is_some().then_some(started)
+                    }
+                },
+            )
+            .is_some_and(|due| due <= Instant::now())
+                || (!withdrawals.is_empty() && proxy.is_some()))
                 && let Some(shared) = shared.upgrade()
             {
                 let _ = shared.wake.try_send(());
             }
         }
+        device_steps.answer(&Err(
+            "This computer's desktop notifications are not answering".into(),
+        ));
         match journal.list() {
             Ok(notices) => snapshot.notices = notices,
             Err(error) => snapshot.diagnostic = Some(error),
@@ -2950,6 +3416,23 @@ async fn run(
             }
         }
         for (action, token) in pending.actions {
+            if let Some(posted) =
+                device_notices(&shared, |devices| devices.posted(action)).flatten()
+            {
+                match crate::instance::activate_window_notice(
+                    &posted.window,
+                    posted.notice,
+                    token.as_deref(),
+                ) {
+                    Ok(true) => {}
+                    // Its notices are already on their way off the desktop.
+                    Ok(false) => tracing::debug!("a device's notice was opened after its window"),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not open a device's notice in its window");
+                    }
+                }
+                continue;
+            }
             if let Some(notice) = action_notice(&snapshot, action)
                 && let Some(host) = host.upgrade()
             {
@@ -2989,9 +3472,19 @@ async fn run(
             .map(batching::desktop_id)
             .collect::<BTreeSet<_>>();
         delivery_schedule.retain(|group| delivery_groups.contains(group));
+        let current_groups = snapshot
+            .notices
+            .iter()
+            .map(|notice| batching::desktop_id(&notice.event.target))
+            .collect::<BTreeSet<_>>();
+        on_desktop.retain(|group, _| current_groups.contains(group));
         // Keep the unfinished FIFO in this batch until all shutdown checks are done.
         deferred.review_updates = std::mem::take(&mut pending.review_updates);
         publish(&shared, &host, snapshot.clone());
+        if presented_changed && let Some(host) = host.upgrade() {
+            // The window showing them reads the list again.
+            host.watchers().notifications_changed();
+        }
     }
 }
 

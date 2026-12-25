@@ -691,6 +691,7 @@ where
     description: Option<String>,
     find_matches: Option<&'a MatchIndex>,
     current_match: usize,
+    matched_brackets: Option<[Position; 2]>,
     placeholder: Option<text::Fragment<'a>>,
     font: Option<Renderer::Font>,
     text_size: Option<Pixels>,
@@ -734,6 +735,7 @@ where
             description: None,
             find_matches: None,
             current_match: 0,
+            matched_brackets: None,
             placeholder: None,
             font: None,
             text_size: Some(Pixels(13.0)),
@@ -867,6 +869,13 @@ where
         self
     }
 
+    /// Where the bracket beside the caret and the one it pairs with start,
+    /// outlined while the editor has the keyboard.
+    pub fn matched_brackets(mut self, brackets: Option<[Position; 2]>) -> Self {
+        self.matched_brackets = brackets;
+        self
+    }
+
     /// Sets the text size of the [`TextEditor`].
     pub fn size(mut self, size: impl Into<Pixels>) -> Self {
         self.text_size = Some(size.into());
@@ -914,6 +923,7 @@ where
             description: self.description,
             find_matches: self.find_matches,
             current_match: self.current_match,
+            matched_brackets: self.matched_brackets,
             placeholder: self.placeholder,
             font: self.font,
             text_size: self.text_size,
@@ -1078,7 +1088,7 @@ where
 /// Ctrl deletes a word on Linux and Option does on macOS, as each system's
 /// own text fields do; iced's editor treats any modified Backspace as a
 /// single character.
-pub fn deletion_motion(modifiers: keyboard::Modifiers, key: &keyboard::Key) -> Option<Motion> {
+fn deletion_motion(modifiers: keyboard::Modifiers, key: &keyboard::Key) -> Option<Motion> {
     use keyboard::{Modifiers, key::Named};
     let forward = match key.as_ref() {
         keyboard::Key::Named(Named::Backspace) => false,
@@ -1152,22 +1162,41 @@ pub fn alt_digit(
         })
 }
 
-/// The platform's word and line deletions (see [`deletion_motion`]), then the
-/// usual iced editor chords (copy/cut/paste/select-all and caret motion).
-pub fn default_bindings<Message>(press: KeyPress) -> Option<Binding<Message>> {
+/// What Backspace or Delete does with the platform's word or line modifier in
+/// the focused editor, whose text is `selected` or not; `None` for any other
+/// press.
+///
+/// With a selection it deletes that and nothing more, as the bare key does.
+/// Without one it selects what the chord reaches and deletes it with the
+/// chord's own key, which at either end of the text finds nothing to delete
+/// rather than a character on the caret's other side.
+pub fn deletion<Message>(press: &KeyPress, selected: bool) -> Option<Binding<Message>> {
+    if !matches!(press.status, Status::Focused { .. }) {
+        return None;
+    }
+    let motion = deletion_motion(press.modifiers, &press.key)?;
+    let delete = match press.key {
+        keyboard::Key::Named(keyboard::key::Named::Delete) => Binding::Delete,
+        _ => Binding::Backspace,
+    };
+    Some(if selected {
+        delete
+    } else {
+        Binding::Sequence(vec![Binding::Select(motion), delete])
+    })
+}
+
+/// The platform's word and line deletions (see [`deletion`]), then the usual
+/// iced editor chords (copy/cut/paste/select-all and caret motion), in an
+/// editor whose text is `selected` or not.
+pub fn default_bindings<Message>(press: KeyPress, selected: bool) -> Option<Binding<Message>> {
     // Every editor on screen sees every key press. Only the focused one may
     // act on it, or Ctrl+Backspace typed anywhere else would delete a word
     // from each unfocused buffer too.
     if !matches!(press.status, Status::Focused { .. }) || switches_tabs(&press) {
         return None;
     }
-    if let Some(motion) = deletion_motion(press.modifiers, &press.key) {
-        return Some(Binding::Sequence(vec![
-            Binding::Select(motion),
-            Binding::Delete,
-        ]));
-    }
-    Binding::from_key_press(press)
+    deletion(&press, selected).or_else(|| Binding::from_key_press(press))
 }
 
 /// A step through the edit history that a chord asked for.
@@ -1183,16 +1212,24 @@ pub enum HistoryCommand {
 /// Letters are read through the physical key as well, so the chords stay
 /// where they are on a non-Latin keyboard layout.
 pub fn history_command(press: &KeyPress) -> Option<HistoryCommand> {
-    if !matches!(press.status, Status::Focused { .. })
-        || !press.modifiers.command()
-        || press.modifiers.alt()
-    {
+    matches!(press.status, Status::Focused { .. })
+        .then(|| history_chord(&press.key, press.physical_key, press.modifiers))
+        .flatten()
+}
+
+/// The same chords, for a surface that shows a buffer without its editor.
+pub fn history_chord(
+    key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+) -> Option<HistoryCommand> {
+    if !modifiers.command() || modifiers.alt() {
         return None;
     }
-    match crate::interaction::latin_key(&press.key, press.physical_key)? {
-        'z' if press.modifiers.shift() => Some(HistoryCommand::Redo),
+    match crate::interaction::latin_key(key, physical_key)? {
+        'z' if modifiers.shift() => Some(HistoryCommand::Redo),
         'z' => Some(HistoryCommand::Undo),
-        'y' if !press.modifiers.shift() => Some(HistoryCommand::Redo),
+        'y' if !modifiers.shift() => Some(HistoryCommand::Redo),
         _ => None,
     }
 }
@@ -2130,7 +2167,7 @@ where
     }
 
     /// Serializes lines `first..=last` exactly as [`Content::text`] would.
-    fn excerpt(&self, first: usize, last: usize) -> Excerpt {
+    pub(crate) fn excerpt(&self, first: usize, last: usize) -> Excerpt {
         let internal = self.0.borrow();
         let count = internal.editor.line_count();
         let mut excerpt = Excerpt::new(first);
@@ -2178,16 +2215,6 @@ where
                 return Some(position);
             }
         }
-    }
-
-    /// Measures a whole-document replacement against the native line map,
-    /// including boundaries which serializing and reparsing would change.
-    pub fn replacement_to_text(&self, replacement: &str) -> Option<TextChange> {
-        history::replacement(
-            &self.excerpt(0, self.line_count().saturating_sub(1)),
-            &Excerpt::document(replacement),
-            usize::MAX,
-        )
     }
 
     pub fn replace_range_recorded(
@@ -2358,6 +2385,9 @@ pub struct State<Highlighter: text::Highlighter, Theme = cosmic::Theme> {
     preedit: Option<input_method::Preedit>,
     last_click: Option<mouse::Click>,
     drag_click: Option<mouse::click::Kind>,
+    /// Whether the keyboard has selected text here since the primary
+    /// selection was last published.
+    keyboard_selection: bool,
     partial_scroll: f32,
     /// The last modifier state the compositor reported, because a wheel event
     /// carries none of its own and the Shift axis swap has to know.
@@ -2372,7 +2402,6 @@ pub struct State<Highlighter: text::Highlighter, Theme = cosmic::Theme> {
     highlighter: RefCell<Highlighter>,
     highlighter_settings: Highlighter::Settings,
     highlighter_format_address: usize,
-    context_menu_position: Option<Point>,
     pending_edit: Option<Action>,
     hover: Option<(Position, Instant, bool)>,
     /// The published hover whose popup is on screen. The pointer leaving it
@@ -2418,7 +2447,7 @@ impl<Highlighter: text::Highlighter, Theme> State<Highlighter, Theme> {
         self.focus = None;
         self.pending_paste.clear();
         self.drag_click = None;
-        self.context_menu_position = None;
+        self.keyboard_selection = false;
     }
 
     /// Clears focus, selection, and all interaction state.
@@ -2461,6 +2490,7 @@ where
             preedit: None,
             last_click: None,
             drag_click: None,
+            keyboard_selection: false,
             partial_scroll: 0.0,
             modifiers: keyboard::Modifiers::default(),
             scrollbar_grab: None,
@@ -2470,7 +2500,6 @@ where
             highlighter: RefCell::new(Highlighter::new(&self.highlighter_settings)),
             highlighter_settings: self.highlighter_settings.clone(),
             highlighter_format_address: self.highlighter_format as usize,
-            context_menu_position: None,
             pending_edit: None,
             hover: None,
             shown_hover: None,
@@ -2942,7 +2971,8 @@ where
             shell.request_redraw();
             return;
         }
-        // Handle context menu and focus-loss on clicks outside.
+        // Focus-loss on clicks outside, and the right click that opens the
+        // host's context menu.
         {
             let state = tree.state.downcast_mut::<State<Highlighter, Theme>>();
             let text_bounds = layout.bounds();
@@ -2956,42 +2986,32 @@ where
                 state.blur();
             }
 
-            match event {
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
-                    if let Some(pos) = visible_cursor.position_over(text_bounds) {
-                        if state.focus.is_none() {
-                            state.focus = Some(Focus::now());
-                        }
-                        state.context_menu_position = Some(pos);
-                        if let Some(on_context_menu) = &self.on_context_menu {
-                            let content_bounds = layout.bounds().shrink(self.text_padding());
-                            let hit = content_bounds
-                                .contains(pos)
-                                .then(|| {
-                                    let internal = self.content.0.borrow();
-                                    let local = pos
-                                        - content_bounds.position()
-                                        - Vector::new(internal.horizontal_translation(), 0.0);
-                                    let cursor = internal.editor.buffer().hit(local.x, local.y)?;
-                                    Some(Position {
-                                        line: cursor.line,
-                                        column: cursor.index,
-                                    })
-                                })
-                                .flatten();
-                            shell.publish(on_context_menu(hit));
-                        }
-                        shell.capture_event();
-                        return;
-                    }
+            if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
+                && let Some(pos) = visible_cursor.position_over(text_bounds)
+            {
+                if state.focus.is_none() {
+                    state.focus = Some(Focus::now());
                 }
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                    if state.context_menu_position.take().is_some() {
-                        shell.capture_event();
-                        return;
-                    }
+                if let Some(on_context_menu) = &self.on_context_menu {
+                    let content_bounds = layout.bounds().shrink(self.text_padding());
+                    let hit = content_bounds
+                        .contains(pos)
+                        .then(|| {
+                            let internal = self.content.0.borrow();
+                            let local = pos
+                                - content_bounds.position()
+                                - Vector::new(internal.horizontal_translation(), 0.0);
+                            let cursor = internal.editor.buffer().hit(local.x, local.y)?;
+                            Some(Position {
+                                line: cursor.line,
+                                column: cursor.index,
+                            })
+                        })
+                        .flatten();
+                    shell.publish(on_context_menu(hit));
                 }
-                _ => {}
+                shell.capture_event();
+                return;
             }
         }
 
@@ -3047,6 +3067,17 @@ where
                     }
                 }
             }
+            // A keyboard selection becomes the primary selection as one made
+            // with the pointer does. It is finished when its key comes up, by
+            // when the content holds it: once for Shift held down over a
+            // large selection, rather than once for every repeat.
+            Event::Keyboard(keyboard::Event::KeyReleased { .. })
+                if std::mem::take(&mut state.keyboard_selection) && state.focus.is_some() =>
+            {
+                if let Some(selection) = self.content.selection().filter(|text| !text.is_empty()) {
+                    clipboard.write(clipboard::Kind::Primary, selection);
+                }
+            }
             _ => {}
         }
 
@@ -3069,15 +3100,23 @@ where
         ) {
             match update {
                 Update::Click(click) => {
+                    // With Shift every press moves the selection's end, as a
+                    // drag does, and none is the first of a double click.
+                    let extends = state.modifiers.shift();
                     let action = match click.kind() {
+                        _ if extends => Action::Drag(click.position()),
                         mouse::click::Kind::Single => Action::Click(click.position()),
                         mouse::click::Kind::Double => Action::SelectWord,
                         mouse::click::Kind::Triple => Action::SelectLine,
                     };
 
                     state.focus = Some(Focus::now());
-                    state.last_click = Some(click);
-                    state.drag_click = Some(click.kind());
+                    state.last_click = (!extends).then_some(click);
+                    state.drag_click = Some(if extends {
+                        mouse::click::Kind::Single
+                    } else {
+                        click.kind()
+                    });
 
                     shell.publish(on_edit(action));
                     shell.capture_event();
@@ -3091,7 +3130,10 @@ where
                     // Every pane receives the release; only its gesture owner
                     // may publish a selection, including outside its viewport.
                     if state.drag_click.take().is_some()
-                        && let Some(selection) = self.content.selection()
+                        && let Some(selection) = self
+                            .content
+                            .selection()
+                            .filter(|selection| !selection.is_empty())
                     {
                         clipboard.write(clipboard::Kind::Primary, selection);
                     }
@@ -3180,6 +3222,7 @@ where
                             Binding::Unfocus => {
                                 state.focus = None;
                                 state.drag_click = None;
+                                state.keyboard_selection = false;
                                 state.pending_paste.clear();
                             }
                             Binding::Copy => {
@@ -3203,15 +3246,19 @@ where
                                 publish(Action::Move(motion));
                             }
                             Binding::Select(motion) => {
+                                state.keyboard_selection = true;
                                 publish(Action::Select(motion));
                             }
                             Binding::SelectWord => {
+                                state.keyboard_selection = true;
                                 publish(Action::SelectWord);
                             }
                             Binding::SelectLine => {
+                                state.keyboard_selection = true;
                                 publish(Action::SelectLine);
                             }
                             Binding::SelectAll => {
+                                state.keyboard_selection = true;
                                 publish(Action::SelectAll);
                             }
                             Binding::Insert(c) => {
@@ -3376,8 +3423,47 @@ where
                 );
             }
         }
+        if let Some(brackets) = self.matched_brackets.filter(|_| state.focus.is_some()) {
+            let mut outline = style.value;
+            outline.a *= 0.45;
+            for run in internal.editor.buffer().layout_runs() {
+                for bracket in brackets.iter().filter(|at| at.line == run.line_i) {
+                    let Some(glyph) = run
+                        .glyphs
+                        .iter()
+                        .find(|glyph| glyph.start == bracket.column)
+                    else {
+                        continue;
+                    };
+                    let bounds = Rectangle::new(
+                        Point::new(
+                            text_bounds.x + horizontal.x + glyph.x,
+                            text_bounds.y + run.line_top,
+                        ),
+                        Size::new(glyph.w, run.line_height),
+                    );
+                    if let Some(bounds) = text_bounds.intersection(&bounds) {
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds,
+                                border: Border {
+                                    color: outline,
+                                    width: 1.0,
+                                    radius: 2.0.into(),
+                                },
+                                ..Default::default()
+                            },
+                            cosmic::iced::Color::TRANSPARENT,
+                        );
+                    }
+                }
+            }
+        }
         let translation = text_bounds.position() - Point::ORIGIN + horizontal;
-        let selection = state.focus.as_ref().map(|_| internal.selection());
+        // A caret says where typing goes, so it needs the keyboard; selected
+        // text stays marked without it, as when a search shows a match here.
+        let selection = Some(internal.selection())
+            .filter(|selection| state.focus.is_some() || matches!(selection, Selection::Range(_)));
         if let Some(Selection::Range(ranges)) = &selection {
             let mut selection_color = style.selection;
             selection_color.a *= 0.24;

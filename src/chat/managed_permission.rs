@@ -41,23 +41,8 @@ struct ClaudeManagedPermissions {
 
 impl ClaudeManagedPermissions {
     fn read(directory: &Path) -> Self {
-        let mut drop_ins = std::fs::read_dir(directory.join("managed-settings.d"))
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .filter(|entry| !entry.file_name().as_encoded_bytes().starts_with(b"."))
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "json")
-            })
-            .collect::<Vec<_>>();
-        drop_ins.sort_unstable();
         let mut managed = Self::default();
-        for path in std::iter::once(directory.join("managed-settings.json")).chain(drop_ins) {
-            let Some(settings) = claude_policy_file(&path) else {
-                continue;
-            };
+        for settings in claude_managed_settings(directory) {
             if let Some(lock) = settings.get("disableAutoMode") {
                 managed.disable_auto = !lock.is_null();
             }
@@ -144,7 +129,28 @@ impl ClaudeManagedPermissions {
     }
 }
 
-fn claude_policy_file(path: &Path) -> Option<Value> {
+/// The policy an administrator set for Claude in `directory`: its main file,
+/// then its drop-ins in the order each overrides the ones before.
+pub(super) fn claude_managed_settings(directory: &Path) -> Vec<Value> {
+    let mut drop_ins = std::fs::read_dir(directory.join("managed-settings.d"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| !entry.file_name().as_encoded_bytes().starts_with(b"."))
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect::<Vec<_>>();
+    drop_ins.sort_unstable();
+    std::iter::once(directory.join("managed-settings.json"))
+        .chain(drop_ins)
+        .filter_map(|path| claude_policy_file(&path))
+        .collect()
+}
+
+pub(super) fn claude_policy_file(path: &Path) -> Option<Value> {
     read_policy(path).and_then(|bytes| serde_json::from_slice(&bytes).ok())
 }
 

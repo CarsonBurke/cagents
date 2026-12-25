@@ -65,6 +65,38 @@ pub(super) fn screen(terminal: &mut Terminal<'_>, budget: usize) -> Result<Vec<u
     Ok(screen)
 }
 
+/// The newest scrollback of `terminal` that fits in `budget` bytes, as lines
+/// that wrap again at another terminal's width.
+pub(super) fn scrolled_out(terminal: &Terminal<'_>, budget: usize) -> Result<Vec<u8>, String> {
+    let format = || -> Result<Vec<u8>, ghostty_vt::Error> {
+        let rows = u32::try_from(terminal.scrollback_rows()?)
+            .map_err(|_| ghostty_vt::Error::InvalidValue)?;
+        let Some(last) = rows.checked_sub(1) else {
+            return Ok(Vec::new());
+        };
+        let end = terminal.grid_ref(Point::History(PointCoordinate {
+            x: terminal.cols()?.saturating_sub(1),
+            y: last,
+        }))?;
+        if let Some(all) = formatted_history(terminal, 0, &end, Rows::Unwrapped, budget)? {
+            return Ok(all);
+        }
+        Ok(fit_history(terminal, 1..rows, &end, Rows::Unwrapped, budget)?.unwrap_or_default())
+    };
+    format().map_err(|error| format!("format terminal scrollback: {error}"))
+}
+
+/// How [`formatted_history`] ends.
+#[derive(Clone, Copy)]
+enum Rows {
+    /// Each row on a line, for a terminal of the same width.
+    Lines,
+    /// As `Lines`, then the last row's style.
+    LinesAndStyle,
+    /// A line that wrapped as one line.
+    Unwrapped,
+}
+
 const RESET: &[u8] = b"\x1b[0m";
 const HOME: &[u8] = b"\x1b[H";
 const NEWLINE: &[u8] = b"\r\n";
@@ -128,10 +160,10 @@ fn history(terminal: &Terminal<'_>, budget: usize) -> Result<Vec<u8>, ghostty_vt
     }
     // A partial resize can leave pages at different widths. Let Ghostty
     // select each interior page at its own width in a single selection.
-    if let Some(all) = formatted_history(terminal, 0, &end, true, budget)? {
+    if let Some(all) = formatted_history(terminal, 0, &end, Rows::LinesAndStyle, budget)? {
         return Ok(all);
     }
-    Ok(fit_history(terminal, 1..after, &end, true, budget)?.unwrap_or_default())
+    Ok(fit_history(terminal, 1..after, &end, Rows::LinesAndStyle, budget)?.unwrap_or_default())
 }
 
 fn history_by_block<'t>(
@@ -148,6 +180,11 @@ fn history_by_block<'t>(
         let page_top = (after - 1).saturating_sub(u32::from(end.page_row()));
         let last_block = blocks.is_empty();
         let separator = if last_block { 0 } else { NEWLINE.len() };
+        let rows = if last_block {
+            Rows::LinesAndStyle
+        } else {
+            Rows::Lines
+        };
         let Some(remaining) = (budget - used).checked_sub(separator) else {
             break;
         };
@@ -163,7 +200,7 @@ fn history_by_block<'t>(
             page_top
         };
 
-        match formatted_history(terminal, top, &end, last_block, remaining)? {
+        match formatted_history(terminal, top, &end, rows, remaining)? {
             Some(block) => {
                 used += block.len() + separator;
                 blocks.push(block);
@@ -177,9 +214,7 @@ fn history_by_block<'t>(
                 continue;
             }
             None => {
-                if let Some(page) =
-                    fit_history(terminal, top + 1..after, &end, last_block, remaining)?
-                {
+                if let Some(page) = fit_history(terminal, top + 1..after, &end, rows, remaining)? {
                     used += page.len() + separator;
                     blocks.push(page);
                 }
@@ -218,20 +253,20 @@ fn history_by_block<'t>(
 /// Finds the earliest eligible starting row with a fixed endpoint.
 fn fit_history(
     terminal: &Terminal<'_>,
-    mut rows: std::ops::Range<u32>,
+    mut tops: std::ops::Range<u32>,
     end: &GridRef<'_>,
-    restore_cursor_style: bool,
+    rows: Rows,
     budget: usize,
 ) -> Result<Option<Vec<u8>>, ghostty_vt::Error> {
     let mut kept = None;
-    while rows.start < rows.end {
-        let middle = rows.start + (rows.end - rows.start) / 2;
-        match formatted_history(terminal, middle, end, restore_cursor_style, budget)? {
+    while tops.start < tops.end {
+        let middle = tops.start + (tops.end - tops.start) / 2;
+        match formatted_history(terminal, middle, end, rows, budget)? {
             Some(page) => {
                 kept = Some(page);
-                rows.end = middle;
+                tops.end = middle;
             }
-            None => rows.start = middle + 1,
+            None => tops.start = middle + 1,
         }
     }
     Ok(kept)
@@ -241,13 +276,15 @@ fn formatted_history(
     terminal: &Terminal<'_>,
     top: u32,
     end: &GridRef<'_>,
-    restore_cursor_style: bool,
+    rows: Rows,
     budget: usize,
 ) -> Result<Option<Vec<u8>>, ghostty_vt::Error> {
     let start = terminal.grid_ref(Point::History(PointCoordinate { x: 0, y: top }))?;
     let selection = Selection::new(start, end.clone(), false);
+    let restore_cursor_style = matches!(rows, Rows::LinesAndStyle);
     let options = FormatterOptions::new()
         .with_format(Format::Vt)
+        .with_unwrap(matches!(rows, Rows::Unwrapped))
         .with_selection(&selection)
         .with_style(restore_cursor_style)
         .with_hyperlink(restore_cursor_style)

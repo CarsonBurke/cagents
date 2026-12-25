@@ -146,7 +146,12 @@ pub(super) fn paste(
         ));
     }
     let handle = host.presentation().surface_handle(client_id, terminal_id)?;
+    let pasted = !text.is_empty();
     handle.paste(text, origin).map_err(send_error)?;
+    if pasted {
+        // The worker moves only its own view, which a scrolled client left.
+        host.presentation().return_to_bottom(client_id, terminal_id);
+    }
     Ok((ServerResponse::Accepted, Vec::new(), false))
 }
 
@@ -287,7 +292,7 @@ pub(super) fn scroll(
 ) -> Result<RequestOutcome, ProtocolError> {
     if matches!(
         scroll,
-        TerminalScroll::Lines(delta) if !(-1_000_000..=1_000_000).contains(&delta)
+        TerminalScroll::Lines(delta) | TerminalScroll::Prompts(delta) if !(-1_000_000..=1_000_000).contains(&delta)
     ) {
         return Err(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,

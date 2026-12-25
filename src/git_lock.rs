@@ -8,6 +8,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use cagents_os::credentials::lines_without_credentials;
+use cagents_repository::git_read;
+
 use crate::{
     fs_safety,
     process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
@@ -26,13 +29,23 @@ pub(crate) fn git_base(
     }
     command = command
         .args([OsStr::new("-C"), repository.as_os_str()])
-        .args(["-c", "core.fsmonitor=false"])
+        .args(["-c", git_read::NO_MONITOR])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat");
     for variable in crate::project_location::GIT_REPOSITORY_ENVIRONMENT {
         command = command.env_remove(variable);
     }
     command
+}
+
+/// [`git_base`] for a command that only reads `repository`.
+pub(crate) fn git_reading(
+    program: impl Into<PathBuf>,
+    repository: &Path,
+    literal_pathspecs: bool,
+) -> CommandSpec {
+    git_base(program, repository, literal_pathspecs)
+        .args(["-c", git_read::bare_repositories(repository)])
 }
 
 #[cfg_attr(
@@ -71,7 +84,7 @@ pub(crate) fn common_dir(
     repository: &Path,
     cancellation: &CancellationToken,
 ) -> Result<PathBuf, String> {
-    let spec = git_base("git", repository, false).args([
+    let spec = git_reading("git", repository, false).args([
         "-c",
         "core.hooksPath=/dev/null",
         "rev-parse",
@@ -85,7 +98,7 @@ pub(crate) fn common_dir(
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
             "git rev-parse --git-common-dir failed: {}",
-            stderr.trim()
+            lines_without_credentials(stderr.trim())
         ));
     }
     let path = parse_single_path_line(&output.stdout, "common_dir")?;
@@ -98,7 +111,7 @@ pub(crate) fn git_dir(
     worktree: &Path,
     cancellation: &CancellationToken,
 ) -> Result<PathBuf, String> {
-    let spec = git_base("git", worktree, false).args([
+    let spec = git_reading("git", worktree, false).args([
         "-c",
         "core.hooksPath=/dev/null",
         "rev-parse",
@@ -121,7 +134,7 @@ pub(crate) fn primary_checkout(
     path: &Path,
     cancellation: &CancellationToken,
 ) -> Result<PathBuf, String> {
-    let spec = git_base("git", path, false).args([
+    let spec = git_reading("git", path, false).args([
         "-c",
         "core.hooksPath=/dev/null",
         "worktree",
@@ -133,7 +146,10 @@ pub(crate) fn primary_checkout(
         .map_err(|error| error.to_string())?;
     if !output.success {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Not a Git repository: {}", stderr.trim()));
+        return Err(format!(
+            "Not a Git repository: {}",
+            lines_without_credentials(stderr.trim())
+        ));
     }
     let text = std::str::from_utf8(&output.stdout)
         .map_err(|_| "Git worktree list output was not valid UTF-8".to_owned())?;
@@ -161,7 +177,8 @@ pub(crate) fn primary_checkout(
 }
 
 /// Never publish file bytes or remove a foreign/stale lock. A crash leaves
-/// the same stale-lock evidence Git itself leaves, requiring explicit recovery.
+/// the same lock file Git itself leaves. The daemon removes one only when it
+/// is from before the computer started; any other needs a person to delete it.
 pub struct GitFileLock {
     pub(crate) parent: fs_safety::Root,
     pub(crate) name: OsString,
@@ -221,7 +238,7 @@ impl GitFileLock {
         name.push(".lock");
         let (file, temporary) =
             fs_safety::create_temporary_in(&parent, 0o600).map_err(|error| error.to_string())?;
-        if let Err(error) = fs_safety::rename_new_within(&parent, &temporary, &name) {
+        if let Err(error) = fs_safety::publish_new_between(&parent, &temporary, &parent, &name) {
             let mut reason = format!(
                 "cannot acquire {}: {error}",
                 parent.path().join(&name).display()

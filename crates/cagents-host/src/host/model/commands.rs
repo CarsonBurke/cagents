@@ -562,6 +562,33 @@ impl Registry {
         Ok(read_proposal(&self.db, id, owner)?.map(|record| record.proposal))
     }
 
+    /// The latest request of `owner` that nobody has decided, and when it was
+    /// made.
+    pub(super) fn undecided_command(
+        &self,
+        owner: Lineage,
+    ) -> Result<Option<(i64, ProposalSummary)>, String> {
+        self.db
+            .prepare_cached(
+                "SELECT json_extract(record,'$.proposal.created_ms'), summary FROM command_proposals
+                WHERE owner=?1 AND pending=1 ORDER BY 1 DESC, id DESC LIMIT 1",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_row([owner.to_string()], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .optional()
+            })
+            .map_err(|error| error.to_string())?
+            .map(|(created, summary)| {
+                serde_json::from_str(&summary)
+                    .map(|summary| (created, summary))
+                    .map_err(|error| error.to_string())
+            })
+            .transpose()
+    }
+
     pub(in crate::host) fn pending_command_proposals(
         &self,
         after: Option<Uuid>,

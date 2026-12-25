@@ -52,6 +52,13 @@ impl Calendar {
         format!("{} at {}", self.day(at.date()), at.strftime("%H:%M"))
     }
 
+    /// `at` for a text that is read on any later day, as `15:03 on 24 December`.
+    pub fn dated(&self, at: Timestamp) -> String {
+        at.to_zoned(self.zone.clone())
+            .strftime("%H:%M on %-d %B")
+            .to_string()
+    }
+
     /// `at` as the end of something still going on, to follow "until": its
     /// time within the next hours, then `tomorrow`, a day in the coming week
     /// by its name, and any other by its date. None once it has passed.
@@ -226,6 +233,26 @@ impl Calendar {
             },
         };
         Recent { text, changes }
+    }
+
+    /// When `at` was, for rows that are told apart by the time of day: `today
+    /// 14:20`, `yesterday 18:07`, `Mon 09:15`, `Dec 2 09:15`, and `Dec 2,
+    /// 2025` once the year is not this one.
+    pub fn clock(&self, at: Timestamp) -> String {
+        let here = at.to_zoned(self.zone.clone());
+        let today = self.today();
+        let days = here
+            .date()
+            .until(today)
+            .map_or(i32::MAX, |span| span.get_days());
+        let format = match days {
+            0 => "today %H:%M",
+            1 => "yesterday %H:%M",
+            2..=6 => "%a %H:%M",
+            _ if here.year() == today.year() => "%b %-d %H:%M",
+            _ => "%b %-d, %Y",
+        };
+        here.strftime(format).to_string()
     }
 
     fn today(&self) -> Date {
@@ -405,6 +432,15 @@ mod tests {
 
     fn calendar(now: &str, name: &str) -> Calendar {
         Calendar::new(at(now), zone(name))
+    }
+
+    #[test]
+    fn a_dated_time_reads_the_same_on_any_later_day() {
+        let berlin = calendar("2026-12-24T09:00:00Z", "Europe/Berlin");
+        assert_eq!(
+            berlin.dated(at("2026-12-04T07:05:00Z")),
+            "08:05 on 4 December"
+        );
     }
 
     #[test]
@@ -670,6 +706,19 @@ mod tests {
             later.recent(at("2027-01-02T13:00:00Z")).changes,
             Some(at("2027-12-31T23:00:00Z"))
         );
+    }
+
+    #[test]
+    fn a_clock_label_names_the_day_as_near_as_it_is() {
+        let berlin = calendar("2026-12-09T14:00:00Z", "Europe/Berlin");
+        let clock = |text| berlin.clock(at(text));
+        assert_eq!(clock("2026-12-09T13:20:00Z"), "today 14:20");
+        assert_eq!(clock("2026-12-08T17:07:00Z"), "yesterday 18:07");
+        // Midnight is Berlin's, not UTC's.
+        assert_eq!(clock("2026-12-08T23:05:00Z"), "today 00:05");
+        assert_eq!(clock("2026-12-07T08:15:00Z"), "Mon 09:15");
+        assert_eq!(clock("2026-12-02T08:15:00Z"), "Dec 2 09:15");
+        assert_eq!(clock("2025-12-02T08:15:00Z"), "Dec 2, 2025");
     }
 
     #[test]

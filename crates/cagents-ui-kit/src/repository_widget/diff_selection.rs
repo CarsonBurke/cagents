@@ -3,6 +3,7 @@
 //! The selection names rows of the model, so scrolling, folding and unfolding
 //! leave it alone, and it is held with the texts it was made in: one made in
 //! another comparison never shows in this one.
+use super::diff_menu::{Entry, copy_entries, text_menu, text_without_removed};
 use super::diff_quote::Lines;
 use super::*;
 use crate::diff_view::{DiffLineText, InlineDiffRow, SplitDiffRow};
@@ -23,18 +24,45 @@ pub(super) struct DiffTextState {
 }
 
 /// The two texts of a comparison, as its identity: another comparison, or the
-/// same one read again, has others.
-pub(super) struct Texts([Weak<str>; 2]);
+/// same one read again, has others. The same texts have other rows when their
+/// whitespace is ignored.
+#[derive(Debug, Clone)]
+pub(super) struct Texts {
+    sides: [Weak<str>; 2],
+    ignores_whitespace: bool,
+}
 
 impl Texts {
     pub(super) fn of(model: &DiffModel) -> Self {
-        Self([Arc::downgrade(&model.before), Arc::downgrade(&model.after)])
+        Self {
+            sides: [Arc::downgrade(&model.before), Arc::downgrade(&model.after)],
+            ignores_whitespace: model.ignored_whitespace.is_some(),
+        }
     }
 
     pub(super) fn are_of(&self, model: &DiffModel) -> bool {
-        let [before, after] = &self.0;
-        std::ptr::addr_eq(before.as_ptr(), Arc::as_ptr(&model.before))
+        let [before, after] = &self.sides;
+        self.ignores_whitespace == model.ignored_whitespace.is_some()
+            && std::ptr::addr_eq(before.as_ptr(), Arc::as_ptr(&model.before))
             && std::ptr::addr_eq(after.as_ptr(), Arc::as_ptr(&model.after))
+    }
+}
+
+/// The lines selected in one comparison, for an action to carry: it names
+/// nothing in any other, however alike.
+#[derive(Debug, Clone)]
+pub struct LinesRef {
+    texts: Texts,
+    mode: DiffMode,
+    rows: Range<usize>,
+}
+
+impl LinesRef {
+    /// The lines in `model`, if that is the comparison they were selected in.
+    pub(super) fn of<'a>(&self, model: &'a DiffModel) -> Option<Lines<'a>> {
+        self.texts
+            .are_of(model)
+            .then(|| Lines::new(model, self.mode, self.rows.clone()))
     }
 }
 
@@ -42,6 +70,9 @@ struct Held {
     texts: Texts,
     mode: DiffMode,
     selection: Selection,
+    /// The comparison was read again with other lines between the ends of the
+    /// selection than the reader selected.
+    altered: bool,
 }
 
 impl Held {
@@ -50,6 +81,7 @@ impl Held {
             texts: Texts::of(model),
             mode,
             selection,
+            altered: false,
         }
     }
 
@@ -82,8 +114,9 @@ pub(super) fn line(model: &DiffModel, side: Side, row: usize) -> Option<&str> {
 
 /// Where the lines of `selection`, made in `from`, are in `to`, a later
 /// comparison of the same file. A line keeps its place when it is among those
-/// that begin or end both texts alike; when either end's own line is not, the
-/// selection has nothing to stand on and is dropped.
+/// that begin or end both texts alike. Between edits above and below it, the
+/// selected lines are followed by what they say; when they aren't there any
+/// more, or can't be told from others, the selection is dropped.
 fn carried(
     from: &DiffModel,
     to: &DiffModel,
@@ -91,13 +124,14 @@ fn carried(
     selection: Selection,
 ) -> Option<Selection> {
     let (before, after) = (from.row_count(mode), to.row_count(mode));
-    let same = |old: usize, new: usize| match mode {
+    let same_line = |a: &DiffModel, row_a: usize, b: &DiffModel, row_b: usize| match mode {
         DiffMode::Inline => {
-            let (old, new) = (&from.inline_rows[old], &to.inline_rows[new]);
-            old.kind == new.kind && source(from, &old.text) == source(to, &new.text)
+            let (row_a, row_b) = (&a.inline_rows[row_a], &b.inline_rows[row_b]);
+            row_a.kind == row_b.kind && source(a, &row_a.text) == source(b, &row_b.text)
         }
-        DiffMode::Split => line(from, selection.side, old) == line(to, selection.side, new),
+        DiffMode::Split => line(a, selection.side, row_a) == line(b, selection.side, row_b),
     };
+    let same = |old: usize, new: usize| same_line(from, old, to, new);
     let shared = before.min(after);
     let head = (0..shared).take_while(|row| same(*row, *row)).count();
     let tail = (0..shared - head)
@@ -115,15 +149,71 @@ fn carried(
             None
         }
     };
+    if let (Some(anchor), Some(head)) = (moved(selection.anchor), moved(selection.head)) {
+        return Some(Selection {
+            anchor,
+            head,
+            ..selection
+        });
+    }
+    let (start, end) = selection.ends();
+    let (old, new) = (head..before - tail, head..after - tail);
+    if !old.contains(&start.row) {
+        return None;
+    }
+    // Of lines that say the same, it is the one with as many before it, as
+    // long as none came or went.
+    let earlier = (old.start..start.row)
+        .filter(|row| same_line(from, *row, from, start.row))
+        .count();
+    let later = (start.row + 1..old.end)
+        .filter(|row| same_line(from, *row, from, start.row))
+        .count();
+    let alike: Vec<usize> = new
+        .filter(|row| same_line(from, start.row, to, *row))
+        .collect();
+    if alike.len() != earlier + 1 + later {
+        return None;
+    }
+    let first = alike[earlier];
+    let rows = end.row - start.row;
+    if first + rows >= after || !(1..=rows).all(|row| same(start.row + row, first + row)) {
+        return None;
+    }
+    let followed = |at: At| At {
+        row: first + at.row - start.row,
+        ..at
+    };
     Some(Selection {
-        anchor: moved(selection.anchor)?,
-        head: moved(selection.head)?,
+        anchor: followed(selection.anchor),
+        head: followed(selection.head),
         ..selection
     })
 }
 
+/// Whether `old` rows of `from` show just what `new` rows of `to` do, on both
+/// sides and in how their lines end.
+fn same_rows(
+    from: &DiffModel,
+    old: Range<usize>,
+    to: &DiffModel,
+    new: Range<usize>,
+    mode: DiffMode,
+) -> bool {
+    old.len() == new.len()
+        && old.zip(new).all(|(old, new)| {
+            let kind = match mode {
+                DiffMode::Inline => from.inline_rows[old].kind == to.inline_rows[new].kind,
+                DiffMode::Split => from.split_rows[old].kind == to.split_rows[new].kind,
+            };
+            kind && from.row_texts(mode, old) == to.row_texts(mode, new)
+        })
+}
+
 /// `selection` in the other layout of the same comparison, or `None` for one
-/// with lines of both sides, which no column of the split layout holds.
+/// with lines of both sides, which no column of the split layout holds. An end
+/// in the old text of a line whose whitespace change is hidden has no place in
+/// the unified row, which shows the new text.
 fn relaid(model: &DiffModel, from: DiffMode, selection: Selection) -> Option<Selection> {
     let (start, end) = selection.ends();
     match from {
@@ -147,6 +237,9 @@ fn relaid(model: &DiffModel, from: DiffMode, selection: Selection) -> Option<Sel
                     .position(|row: &SplitDiffRow| {
                         number(row.old_line, row.new_line) == Some(wanted)
                     })
+                    .filter(|row| {
+                        side != OLD || !model.hides_whitespace_in(&model.split_rows[*row])
+                    })
                     .map(|row| At { row, ..at })
             };
             Some(Selection {
@@ -159,6 +252,9 @@ fn relaid(model: &DiffModel, from: DiffMode, selection: Selection) -> Option<Sel
             let old = selection.side == OLD;
             let place = |at: At| {
                 let row = model.split_rows.get(at.row)?;
+                if old && model.hides_whitespace_in(row) {
+                    return None;
+                }
                 let wanted = if old { row.old_line } else { row.new_line }?;
                 model
                     .inline_rows
@@ -197,8 +293,23 @@ impl RepositoryRuntime {
         if !held.is_of(previous, mode) || held.is_of(model, mode) {
             return;
         }
-        state.held = carried(previous, model, mode, held.selection)
-            .map(|selection| Held::new(model, mode, selection));
+        let (from, altered) = (held.selection, held.altered);
+        let held = carried(previous, model, mode, from).map(|selection| Held {
+            altered: altered || !same_rows(previous, from.rows(), model, selection.rows(), mode),
+            ..Held::new(model, mode, selection)
+        });
+        // The keyboard goes on from where the lines were, as after staging
+        // them.
+        state.held = held.or_else(|| {
+            let last = model.row_count(mode).checked_sub(1)?;
+            let row = from.ends().0.row.min(last);
+            let side = [from.side, NEW, OLD]
+                .into_iter()
+                .find(|side| line(model, *side, row).is_some())?;
+            state
+                .keyboard
+                .then(|| Held::new(model, mode, Selection::caret(side, At { row, byte: 0 })))
+        });
     }
 
     /// Moves the selection to layout `mode` of the comparison on screen.
@@ -209,24 +320,115 @@ impl RepositoryRuntime {
         let selection = self
             .selection()
             .and_then(|selection| relaid(model, self.diff_mode, selection));
-        self.diff_text.borrow_mut().held =
-            selection.map(|selection| Held::new(model, mode, selection));
+        let altered = self.selection_altered();
+        self.diff_text.borrow_mut().held = selection.map(|selection| Held {
+            altered,
+            ..Held::new(model, mode, selection)
+        });
     }
 
-    /// The whole lines the selection takes, and the side it is on. A line
-    /// whose first character isn't reached is left out.
+    fn selection_altered(&self) -> bool {
+        let state = self.diff_text.borrow();
+        state.held.as_ref().is_some_and(|held| held.altered)
+    }
+
+    /// Why the selected lines, which change something, can't be staged or
+    /// reverted whatever the comparison offers.
+    fn lines_withheld(&self) -> Option<&'static str> {
+        self.selection_altered()
+            .then_some("These lines changed since you selected them. Select them again")
+    }
+
+    /// The selected lines, for an action to carry.
+    fn lines_ref(&self) -> Option<LinesRef> {
+        Some(LinesRef {
+            texts: Texts::of(self.diff_model()?),
+            mode: self.diff_mode,
+            rows: self.selection()?.rows(),
+        })
+    }
+
+    /// The menu's entries that stage or unstage the selected lines, and revert
+    /// them, where the comparison has such actions.
+    fn change_entries(&self) -> Vec<Entry> {
+        let offers = self.hunk_offers();
+        let lines = self.selected_diff_lines().map(|(lines, _)| lines);
+        let count = lines.as_ref().and_then(Lines::count);
+        let entry = |verb: &str, command, refusal: &dyn Fn(&Lines<'_>) -> Option<&'static str>| {
+            let refusal = match (&lines, &count) {
+                (Some(lines), Some(_)) => self.lines_withheld().or_else(|| refusal(lines)),
+                _ => Some("No changed line is selected"),
+            };
+            let what = count.as_deref().unwrap_or("lines");
+            (format!("{verb} {what}").into(), command, refusal)
+        };
+        let mut entries = Vec::new();
+        if let Some(stage) = offers.stage {
+            entries.push(entry(
+                if stage { "Stage" } else { "Unstage" },
+                DiffTextCommand::StageLines,
+                &|lines| self.staged_lines(lines, stage).err(),
+            ));
+        }
+        if offers.revert {
+            entries.push(entry("Revert", DiffTextCommand::RevertLines, &|lines| {
+                self.reverted_lines(lines).err()
+            }));
+        }
+        entries
+    }
+
+    /// What a menu's `command`, or its key, asks for.
+    fn text_action(&self, card: CardId, command: DiffTextCommand) -> RepositoryAction {
+        let stage = self.hunk_offers().stage;
+        match (command, self.lines_ref(), stage) {
+            (DiffTextCommand::StageLines, Some(lines), Some(stage)) => {
+                RepositoryAction::StageLines { card, lines, stage }
+            }
+            (DiffTextCommand::RevertLines, Some(lines), _) => {
+                RepositoryAction::RevertLines { card, lines }
+            }
+            _ => RepositoryAction::DiffText { card, command },
+        }
+    }
+
+    /// What Space and Delete do to the selected lines, as the menu says.
+    pub(super) fn diff_text_key(
+        &self,
+        card: CardId,
+        key: &keyboard::Key,
+    ) -> Option<RepositoryAction> {
+        let command = match key {
+            keyboard::Key::Character(key) if key == " " => DiffTextCommand::StageLines,
+            keyboard::Key::Named(keyboard::key::Named::Delete) => DiffTextCommand::RevertLines,
+            _ => return None,
+        };
+        // A caret selects nothing.
+        if self.selection()?.is_empty() {
+            return None;
+        }
+        let entries = self.change_entries();
+        let (_, _, refusal) = entries.iter().find(|(_, offered, _)| *offered == command)?;
+        Some(match *refusal {
+            Some(reason) => RepositoryAction::LinesRefused { card, reason },
+            None => self.text_action(card, command),
+        })
+    }
+
+    /// The whole lines the selection takes, and the side it is on.
     fn selected_diff_lines(&self) -> Option<(Lines<'_>, Side)> {
         let model = self.diff_model()?;
         let selection = self.selection()?;
-        let (start, end) = selection.ends();
-        let past = usize::from(end.byte > 0 || end.row == start.row);
         Some((
-            Lines::new(model, self.diff_mode, start.row..end.row + past),
+            Lines::new(model, self.diff_mode, selection.rows()),
             selection.side,
         ))
     }
 
     fn diff_patch(&self) -> Option<String> {
+        if self.hunks_withheld() {
+            return None;
+        }
         let (lines, _) = self.selected_diff_lines()?;
         let path = self.diff_pathspec()?;
         let old = self.comparison_old_path();
@@ -245,7 +447,7 @@ impl RepositoryRuntime {
         let (lines, side) = self.selected_diff_lines()?;
         let path = self.diff_pathspec()?;
         let old = self.comparison_old_path();
-        let comparison = match &self.diff_basis {
+        let mut comparison = match &self.diff_basis {
             DiffBasis::IndexToWorktree => "the unstaged changes".to_owned(),
             DiffBasis::HeadToIndex => "the staged changes".to_owned(),
             DiffBasis::MergeBaseToHead { base_ref, .. } => {
@@ -253,44 +455,28 @@ impl RepositoryRuntime {
             }
             DiffBasis::CommitToParent { oid, .. } => format!("commit {}", oid.short()),
             DiffBasis::PullRequest { number, .. } => format!("pull request #{number}"),
+            DiffBasis::PullRequestSince { number, viewed, .. } => {
+                format!("pull request #{number} since commit {}", viewed.short())
+            }
         };
+        if self
+            .diff_model()
+            .is_some_and(|model| model.hidden_whitespace() > 0)
+        {
+            comparison.push_str(" (whitespace changes are hidden)");
+        }
         lines.quote(old.as_deref().unwrap_or(&path), &path, side, &comparison)
-    }
-
-    /// The selected rows, when some are removed lines and some aren't.
-    fn rows_with_and_without_removed(&self) -> Option<(&DiffModel, &[InlineDiffRow], At, At)> {
-        let model = self.diff_model()?;
-        let selection = self
-            .selection()
-            .filter(|selection| selection.side == UNIFIED)?;
-        let (start, end) = selection.ends();
-        let rows = model.inline_rows.get(start.row..=end.row)?;
-        let has = |removed: bool| {
-            rows.iter()
-                .any(|row| (row.kind == DiffRowKind::Deletion) == removed)
-        };
-        (has(true) && has(false)).then_some((model, rows, start, end))
     }
 
     /// The selected text without its removed lines, when it has both kinds.
     fn text_without_removed(&self) -> Option<String> {
-        let (model, rows, start, end) = self.rows_with_and_without_removed()?;
-        let kept: Vec<&str> = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.kind != DiffRowKind::Deletion)
-            .filter_map(|(index, row)| {
-                let text = source(model, &row.text);
-                let from = if index == 0 { start.byte } else { 0 };
-                let to = if index + 1 == rows.len() {
-                    end.byte
-                } else {
-                    text.len()
-                };
-                text.get(from.min(text.len())..to.min(text.len()))
-            })
-            .collect();
-        Some(kept.join("\n"))
+        let rows = &self.diff_model()?.inline_rows;
+        self.selection()
+            .filter(|selection| selection.side == UNIFIED)?;
+        text_without_removed(self, |row| {
+            rows.get(row)
+                .is_some_and(|row| row.kind == DiffRowKind::Deletion)
+        })
     }
 
     /// The line of the file to open the editor at, where the pane has one.
@@ -327,6 +513,8 @@ impl RepositoryRuntime {
             DiffTextCommand::CopyWithoutRemoved => self.text_without_removed(),
             DiffTextCommand::CopyPatch => self.diff_patch(),
             DiffTextCommand::CopyReference => self.diff_reference(),
+            // [`Self::text_action`] sends these as actions of their own.
+            DiffTextCommand::StageLines | DiffTextCommand::RevertLines => None,
             DiffTextCommand::OpenInEditor => {
                 return self
                     .editor_line()
@@ -379,81 +567,48 @@ impl RepositoryRuntime {
 
     /// The comparison's menu, for the lines selected as it opens.
     pub(super) fn diff_text_menu(&self, card: CardId) -> Vec<widget::menu::Tree<RepositoryAction>> {
-        use widget::menu::{Item, KeyBind, key_bind::Modifier};
         let lines = self.selected_diff_lines();
         let nothing = lines.is_none().then_some("Nothing is selected");
         let changes = lines.is_some_and(|(lines, _)| lines.has_change());
-        // Each entry with why it can't be used, if it can't, in groups.
-        let mut copies = vec![("Copy", DiffTextCommand::Copy, nothing)];
-        if self.rows_with_and_without_removed().is_some() {
-            copies.push((
-                "Copy without removed lines",
-                DiffTextCommand::CopyWithoutRemoved,
-                None,
-            ));
-        }
-        copies.extend([
-            (
-                "Copy as patch",
-                DiffTextCommand::CopyPatch,
-                nothing.or((!changes).then_some("No changed line is selected")),
-            ),
-            (
-                "Copy line reference",
-                DiffTextCommand::CopyReference,
-                nothing,
-            ),
-        ]);
+        let copies = copy_entries(
+            self.text_without_removed().is_some(),
+            nothing,
+            nothing
+                .or((!changes).then_some("No changed line is selected"))
+                .or(self
+                    .hunks_withheld()
+                    .then_some("Show whitespace to copy these lines as a patch")),
+            nothing,
+        );
         let editor = nothing.or_else(|| {
             self.editor_line()
                 .is_none()
                 .then(|| self.editor_line_refusal())
         });
-        let groups = [
+        let mut groups = vec![
             copies,
             vec![
-                ("Ask an agent", DiffTextCommand::AskAgent, nothing),
-                ("Open in editor", DiffTextCommand::OpenInEditor, editor),
+                (
+                    "Ask about these lines".into(),
+                    DiffTextCommand::AskAgent,
+                    nothing,
+                ),
+                (
+                    "Open in editor".into(),
+                    DiffTextCommand::OpenInEditor,
+                    editor,
+                ),
             ],
             vec![
-                ("Select all", DiffTextCommand::SelectAll, None),
-                ("Find", DiffTextCommand::Find, None),
+                ("Select all".into(), DiffTextCommand::SelectAll, None),
+                ("Find".into(), DiffTextCommand::Find, None),
             ],
         ];
-        let mut items = Vec::new();
-        let mut refused = Vec::new();
-        for group in groups {
-            if !items.is_empty() {
-                items.push(Item::Divider);
-            }
-            for (label, command, refusal) in group {
-                let command = DiffTextMenuCommand(card, command);
-                items.push(match refusal {
-                    None => Item::Button(label, None, command),
-                    Some(refusal) => {
-                        refused.push((items.len(), label, refusal));
-                        Item::ButtonDisabled(label, None, command)
-                    }
-                });
-            }
+        let changes = self.change_entries();
+        if !changes.is_empty() {
+            groups.insert(0, changes);
         }
-        let chord = |key: &str| KeyBind {
-            modifiers: vec![Modifier::Ctrl],
-            key: iced::keyboard::Key::Character(key.into()),
-        };
-        let keys = HashMap::from([
-            (chord("c"), DiffTextMenuCommand(card, DiffTextCommand::Copy)),
-            (
-                chord("a"),
-                DiffTextMenuCommand(card, DiffTextCommand::SelectAll),
-            ),
-            (chord("f"), DiffTextMenuCommand(card, DiffTextCommand::Find)),
-        ]);
-        let mut trees = widget::menu::items(&keys, items);
-        for (index, label, refusal) in refused {
-            trees[index] = refused_entry(label, refusal);
-        }
-        trees
+        text_menu(groups, &|command| self.text_action(card, command))
     }
 
     /// Puts the caret on the change the reader stepped to, for the keys that
@@ -480,27 +635,6 @@ impl RepositoryRuntime {
     pub(super) fn reveal_diff_caret(&self) {
         self.diff_text.borrow_mut().reveal = true;
     }
-}
-
-/// A greyed menu entry with the reason it can't be used beneath its name.
-fn refused_entry(
-    label: &'static str,
-    refusal: &'static str,
-) -> widget::menu::Tree<RepositoryAction> {
-    widget::menu::Tree::from(Element::from(
-        widget::menu::menu_button(vec![
-            // The room the menu's own entries leave for an icon.
-            widget::space::horizontal()
-                .width(14.0 + f32::from(cosmic::theme::spacing().space_xxs))
-                .into(),
-            widget::column::with_children([
-                widget::text(label).into(),
-                crate::design::caption(refusal).into(),
-            ])
-            .into(),
-        ])
-        .height(Length::Fixed(48.0)),
-    ))
 }
 
 /// The columns of code in a diff `width` wide.
@@ -537,7 +671,7 @@ impl Document for RepositoryRuntime {
     }
 
     fn row_id(&self, side: Side, row: usize) -> widget::Id {
-        widget::Id::new(format!("{:?}.{side}.{row}", self.diff_scroll_id))
+        crate::ui_controls::listbox::option_id(format!("{:?}.{side}.{row}", self.diff_scroll_id))
     }
 
     fn neighbour(&self, row: usize, forward: bool) -> Option<usize> {
@@ -562,7 +696,8 @@ impl Document for RepositoryRuntime {
         let height = self.diff_typography().line_height;
         self.diff_layout().map_or((0.0, height), |layout| {
             let display = layout.folded(self.diff_mode).display(row);
-            (layout.rows(self.diff_mode).offset(display), height)
+            let rows = layout.rows(self.diff_mode);
+            (rows.offset(display), rows.code_height(display))
         })
     }
 
@@ -608,20 +743,6 @@ impl Document for RepositoryRuntime {
 
     fn take_reveal(&self) -> bool {
         std::mem::take(&mut self.diff_text.borrow_mut().reveal)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DiffTextMenuCommand(CardId, DiffTextCommand);
-
-impl widget::menu::Action for DiffTextMenuCommand {
-    type Message = RepositoryAction;
-
-    fn message(&self) -> RepositoryAction {
-        RepositoryAction::DiffText {
-            card: self.0,
-            command: self.1,
-        }
     }
 }
 

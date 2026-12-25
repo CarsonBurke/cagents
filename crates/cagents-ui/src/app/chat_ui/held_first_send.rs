@@ -189,7 +189,7 @@ impl Cagents {
             }) else {
                 tasks.push(self.unhold_first_send(
                     target,
-                    "The workspace changed before this message was sent. Nothing was started; your message is kept, so send it again when ready.",
+                    "Your projects changed before this message was sent. Nothing was started; your message is kept, so send it again when ready.",
                 ));
                 continue;
             };
@@ -215,7 +215,7 @@ impl Cagents {
             if self.shared_chat_creation_revoked(card, Some(&scope)) {
                 tasks.push(self.unhold_first_send(
                     target,
-                    "This pane was closed or its creation was refused. Nothing was started. Your draft is retained; copy it before closing this pane.",
+                    "This pane was closed or its creation was refused. Nothing was started. Your draft is kept; copy it before closing this pane.",
                 ));
                 continue;
             }

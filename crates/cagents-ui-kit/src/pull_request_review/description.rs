@@ -17,6 +17,8 @@ pub(super) enum Landing {
 pub(super) struct Description {
     article: Article,
     scroll: widget::Id,
+    /// The box beneath it, where the pull request is answered.
+    answer: widget::Id,
 }
 
 impl Description {
@@ -39,7 +41,18 @@ impl State {
         self.description = Some(Description {
             article: Article::new(self.syntax_theme, open),
             scroll: widget::Id::unique(),
+            answer: widget::Id::unique(),
         });
+        self
+    }
+
+    /// Has the pictures `read` finds in a pull request's repository shown in
+    /// its description.
+    #[must_use]
+    pub fn with_pictures(mut self, read: github_markdown::ReadPicture) -> Self {
+        if let Some(description) = &mut self.description {
+            description.article.set_pictures(read);
+        }
         self
     }
 
@@ -57,6 +70,17 @@ impl State {
         self.description.is_some() && self.is_open() && self.selected.is_none()
     }
 
+    /// The comment box, while it is on the page, takes text and has nothing
+    /// open over it.
+    pub fn answer_id(&self) -> Option<&widget::Id> {
+        let description = self.description.as_ref()?;
+        let covered = self.is_submitting_review()
+            || (self.steward_menu == Some(self.generation) && self.offers_stewarding())
+            || self.existing_checkout_question().is_some();
+        (self.shows_description() && self.can_write_comment() && !covered)
+            .then_some(&description.answer)
+    }
+
     /// Reads the open pull request's description, unless it already has.
     pub(super) fn describe(&mut self) -> ActionTask {
         let (Some(description), Some(target)) = (&mut self.description, &self.target) else {
@@ -69,8 +93,16 @@ impl State {
         };
         description
             .article
-            .show(body, Some(&target.repository))
+            .show(body, Some(&target.repository), &target.worktree)
             .map(Action::Description)
+    }
+
+    /// Has the description's missing pictures looked for once more: the
+    /// commit they are in may have been fetched since.
+    pub(super) fn look_for_pictures_again(&mut self) {
+        if let Some(description) = &mut self.description {
+            description.article.look_again();
+        }
     }
 
     /// Has the open pull request described as `text`, read at once, for tests
@@ -95,7 +127,7 @@ impl State {
 
     /// Whether what follows an open is about the pull request that opened,
     /// rather than one which a write under way kept open instead.
-    fn is_on(&self, number: u64) -> bool {
+    pub fn is_on(&self, number: u64) -> bool {
         self.subject().is_some_and(|(_, open)| open == number)
     }
 
@@ -111,6 +143,7 @@ impl State {
         self.restore_selection = None;
         self.pages.wanted = None;
         self.pages.seek_unviewed = false;
+        self.opening_waits = false;
         if self.selected.take().is_some() {
             self.effects.push(Effect::CloseFile);
             self.cache_dirty = true;
@@ -132,7 +165,7 @@ impl State {
                 if self.selected.is_none()
                     && let Some(path) = self.restore_selection.take()
                 {
-                    self.select_file(path);
+                    self.go_on_to_file(path);
                 }
             }
             Some(Landing::Changes) => {
@@ -143,10 +176,10 @@ impl State {
                     .is_some_and(|index| !self.files[index].viewed);
                 if reading {
                     self.landing = None;
-                } else if !self.select_unviewed(0)
+                } else if !self.select_unviewed(0, Self::go_on_to_file)
                     && let Some(first) = self.rows.iter().find_map(|row| row.file)
                 {
-                    self.select_file(self.files[first].entry.path.clone());
+                    self.go_on_to_file(self.files[first].entry.path.clone());
                 }
             }
         }
@@ -157,7 +190,8 @@ impl State {
         }
     }
 
-    /// The review's description on a page `width` wide, beneath `above`.
+    /// The review's description on a page `width` wide, beneath `above`, with
+    /// the box to answer it in at the foot of the page.
     pub fn description_page<'a>(
         &'a self,
         above: Option<Element<'a, Action>>,
@@ -186,7 +220,13 @@ impl State {
         if description.article.leaves_out() {
             text = text.push(self.left_out());
         }
-        widget::scrollable(
+        let answer = self.comment_box(description.answer.clone()).map(|answer| {
+            widget::container(answer)
+                .width(Length::Fill)
+                .max_width(design::READABLE_MEASURE + 2.0 * space::S)
+                .padding([space::S, space::S + space::XS])
+        });
+        let page = widget::scrollable(
             widget::container(
                 widget::column::with_capacity(2)
                     .push_maybe(above)
@@ -198,8 +238,12 @@ impl State {
         .id(description.scroll.clone())
         .class(cosmic::style::iced::Scrollable::Minimal)
         .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+        .height(Length::Fill);
+        widget::column::with_capacity(2)
+            .push(page)
+            .push_maybe(answer)
+            .height(Length::Fill)
+            .into()
     }
 
     /// Says that a description is not all here, and leads to where it is.
@@ -285,7 +329,8 @@ mod tests {
         github::PullRequestFilePage, repository::ChangeKind, shortcut_hints::EditorChords,
     };
 
-    const LONG: &str = "Reads it once.\n\n## Testing\n\nRan it. Twice.";
+    const LONG: &str =
+        "Reads it once.\n\n## Testing\n\nRan it. Twice.\n\n```sh\nmise run test\n```";
 
     /// A pane that shows descriptions, folded.
     fn pane() -> State {
@@ -395,7 +440,13 @@ mod tests {
     fn a_pull_request_being_looked_up_has_the_descriptions_place() {
         let list = |state: &State| {
             press_named(
-                || state.file_list(false, &EditorChords::default()),
+                || {
+                    state.file_list(
+                        false,
+                        crate::repository_widget::CommentRoom::Shown,
+                        &EditorChords::default(),
+                    )
+                },
                 "Description",
             )
         };
@@ -607,7 +658,13 @@ mod tests {
             assert_eq!(state.selected, selected.map(path));
         }
         let pressed = press_named(
-            || state.file_list(false, &EditorChords::default()),
+            || {
+                state.file_list(
+                    false,
+                    crate::repository_widget::CommentRoom::Shown,
+                    &EditorChords::default(),
+                )
+            },
             "Description",
         );
         assert!(matches!(
@@ -621,7 +678,13 @@ mod tests {
         finish_load(&mut state, changes(&files));
         drop(state.update(Action::PreviousFile));
         assert_eq!(state.selected, Some(path("b.rs")), "the last one");
-        let list = || state.file_list(false, &EditorChords::default());
+        let list = || {
+            state.file_list(
+                false,
+                crate::repository_widget::CommentRoom::Shown,
+                &EditorChords::default(),
+            )
+        };
         assert!(press_named(list, "Description").is_none());
     }
 }

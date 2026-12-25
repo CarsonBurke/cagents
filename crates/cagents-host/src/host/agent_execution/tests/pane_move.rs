@@ -273,12 +273,16 @@ fn an_agent_moves_only_the_panes_it_controls_and_makes_a_channel_only_by_moving_
     assert_eq!(working.launch.working_directory, project);
     move_as(AGENT, None, PaneDestination::Channel(other)).unwrap();
     assert_eq!(placed(own.id), Some(Scope::Channel(other)));
-    // A session with no saved pane is told what to do instead.
-    let message = refused(
-        move_as(LONELY, None, PaneDestination::Channel(other)),
-        ProtocolErrorCode::InvalidRequest,
-    );
-    assert!(message.contains("Ask the person to move it"), "{message}");
+    // A session with no saved pane gets one where it moves itself.
+    let moved = move_as(LONELY, None, PaneDestination::Channel(other)).unwrap();
+    let CardKind::Terminal(shown) = &moved.pane.kind else {
+        panic!("the session's pane is its terminal");
+    };
+    assert_eq!(shown.id, lonely.id);
+    assert_eq!(placed(moved.pane.id), Some(Scope::Channel(other)));
+    let again = move_as(LONELY, None, PaneDestination::Channel(home)).unwrap();
+    assert_eq!(again.pane.id, moved.pane.id, "the same pane from then on");
+    assert_eq!(placed(moved.pane.id), Some(Scope::Channel(home)));
 
     // It makes a channel only for a pane it moves, in that pane's project.
     let made = ChannelId::new();

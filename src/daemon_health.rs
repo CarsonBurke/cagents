@@ -6,7 +6,11 @@
 //! health of its own, read from the requests that reach its bridge, so a
 //! window that shows several devices can tell which one went away or came
 //! back.
-use crate::{control::ControlError, device::DeviceKey, terminal::ipc::FrameError};
+use crate::{
+    control::ControlError,
+    device::DeviceKey,
+    terminal::ipc::{FrameError, ShutdownState},
+};
 use std::{
     collections::HashMap,
     io,
@@ -20,6 +24,8 @@ use std::{
 };
 use tokio::sync::watch;
 
+mod disk;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum State {
     #[default]
@@ -27,6 +33,8 @@ pub enum State {
     Unresponsive {
         since: SystemTime,
         timeout: Duration,
+        /// It seems to be waiting for storage; see `disk`.
+        disk: bool,
     },
     Unreachable {
         since: SystemTime,
@@ -34,6 +42,13 @@ pub enum State {
     Incompatible {
         since: SystemTime,
         actual: u16,
+    },
+    /// It refuses requests while its chats and terminals close.
+    Stopping {
+        since: SystemTime,
+        /// It said that it couldn't confirm they had closed. It tries again
+        /// on its own, so this holds until it has ended.
+        blocked: bool,
     },
 }
 
@@ -55,6 +70,10 @@ struct Observation {
     state: State,
     /// [`REPLIES`] as of this daemon's latest recorded reply.
     replied: u64,
+    /// Whether a thread reads how its stop is going; see [`follow_stop`].
+    stop_followed: bool,
+    /// Whether a thread looks for why it is silent; see [`follow_silence`].
+    silence_followed: bool,
 }
 struct Monitor {
     state: Mutex<Observation>,
@@ -67,6 +86,8 @@ impl Monitor {
             state: Mutex::new(Observation {
                 state: State::Responsive,
                 replied: 0,
+                stop_followed: false,
+                silence_followed: false,
             }),
             sender,
         }
@@ -86,6 +107,52 @@ impl Monitor {
             self.sender.send_replace(next);
         }
     }
+    /// Whether a stop has begun that nothing follows yet. The caller then
+    /// follows it until [`Self::stop_continues`] says no.
+    fn claim_stop(&self) -> bool {
+        let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        matches!(observation.state, State::Stopping { .. })
+            && !std::mem::replace(&mut observation.stop_followed, true)
+    }
+    /// Whether a silence has begun that nothing looks into yet. The caller
+    /// then does until [`Self::silence_lasts`] says no.
+    fn claim_silence(&self) -> bool {
+        let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        matches!(observation.state, State::Unresponsive { .. })
+            && !std::mem::replace(&mut observation.silence_followed, true)
+    }
+    /// When the silence that goes on began.
+    fn silence_lasts(&self) -> Option<SystemTime> {
+        let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let began = match observation.state {
+            State::Unresponsive { since, .. } => Some(since),
+            _ => None,
+        };
+        observation.silence_followed = began.is_some();
+        began
+    }
+    /// Says whether the silence since `began` seems to be the disk's, unless it
+    /// ended.
+    fn waits_for_disk(&self, began: SystemTime, waits: bool) {
+        let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let State::Unresponsive { since, disk, .. } = &mut observation.state
+            && *since == began
+            && *disk != waits
+        {
+            *disk = waits;
+            let state = observation.state.clone();
+            tracing::warn!(
+                waits,
+                "whether the silent daemon waits for the disk changed"
+            );
+            self.sender.send_replace(state);
+        }
+    }
+    fn stop_continues(&self) -> bool {
+        let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        observation.stop_followed = matches!(observation.state, State::Stopping { .. });
+        observation.stop_followed
+    }
 }
 impl Observation {
     /// Records `outcome`, and returns the new state if it changed.
@@ -95,23 +162,43 @@ impl Observation {
         // mismatch can belong to the previous daemon. It cannot clear that
         // mismatch. Preserve ordinary transport recovery's existing behavior.
         let compatible = matches!(outcome, Outcome::Responsive);
+        let replied = !matches!(outcome, Outcome::TimedOut(_) | Outcome::Unreachable);
         if observation.replied > request.0
             && (!compatible || matches!(observation.state, State::Incompatible { .. }))
         {
             return None;
         }
-        if compatible || matches!(outcome, Outcome::Incompatible(_)) {
+        if replied {
             observation.replied = REPLIES.fetch_add(1, Ordering::Relaxed) + 1;
         }
         let state = &mut observation.state;
+        let stopping = |blocked| match &*state {
+            State::Stopping {
+                since,
+                blocked: before,
+            } => State::Stopping {
+                since: *since,
+                blocked: blocked || *before,
+            },
+            _ => State::Stopping {
+                since: now,
+                blocked,
+            },
+        };
         let next = match outcome {
-            Outcome::Responsive => State::Responsive,
+            // A stopping daemon still answers a few requests. Its end, or
+            // what its successor says of itself, ends the stop.
+            Outcome::Responsive if matches!(state, State::Stopping { .. }) => (*state).clone(),
+            Outcome::Responsive | Outcome::Shutdown(ShutdownState::Running) => State::Responsive,
+            Outcome::Shutdown(ShutdownState::Draining) => stopping(false),
+            Outcome::Shutdown(ShutdownState::CleanupFailed { .. }) => stopping(true),
             Outcome::TimedOut(_) if matches!(state, State::Incompatible { .. }) => (*state).clone(),
             Outcome::TimedOut(timeout) => match &*state {
                 State::Unresponsive { .. } => (*state).clone(),
                 _ => State::Unresponsive {
                     since: now,
                     timeout,
+                    disk: false,
                 },
             },
             Outcome::Incompatible(actual) => State::Incompatible {
@@ -147,6 +234,9 @@ enum Outcome {
     TimedOut(Duration),
     Unreachable,
     Incompatible(u16),
+    /// What the daemon said of its own stop, as it refused a request or was
+    /// asked for its status.
+    Shutdown(ShutdownState),
 }
 fn monitor() -> &'static Monitor {
     static MONITOR: OnceLock<Monitor> = OnceLock::new();
@@ -175,6 +265,8 @@ impl Devices {
         let observation = observations.entry(device).or_insert(Observation {
             state: State::Responsive,
             replied: 0,
+            stop_followed: false,
+            silence_followed: false,
         });
         // A device's first answer is news too: until then, nothing said it
         // could be reached.
@@ -215,8 +307,89 @@ pub enum Target {
 fn observe(target: Target, outcome: Outcome, request: Request) {
     let now = SystemTime::now();
     match target {
-        Target::Primary => monitor().observe_request(outcome, now, request),
-        Target::Device(device) => devices().observe_request(device, outcome, now, request),
+        Target::Primary => {
+            monitor().observe_request(outcome, now, request);
+            follow_stop();
+            follow_silence();
+        }
+        Target::Device(device) => {
+            // Nothing follows another device's stop, so it reads as before:
+            // reachable until it isn't.
+            let outcome = match outcome {
+                Outcome::Shutdown(_) => Outcome::Responsive,
+                outcome => outcome,
+            };
+            devices().observe_request(device, outcome, now, request);
+        }
+    }
+}
+/// How often a stopping daemon is asked how its stop is going.
+const STOP_POLL: Duration = Duration::from_secs(2);
+/// Reads the status of a primary daemon that is stopping until that stop has
+/// ended: only the status says that it is stuck, or that the daemon answering
+/// now is another one. The reads neither start a daemon nor stop one.
+fn follow_stop() {
+    if !monitor().claim_stop() {
+        return;
+    }
+    let follow = || {
+        while monitor().stop_continues() {
+            // A daemon that can't be asked is recorded by the attempt.
+            if let Ok(socket) = crate::terminal::ipc::daemon_socket_path()
+                && let Ok(status) = crate::control::ControlClient::inspect_daemon(&socket)
+            {
+                // One too old to say has answered as a serving daemon does.
+                let shutdown = status.shutdown.unwrap_or(ShutdownState::Running);
+                monitor().observe_request(Outcome::Shutdown(shutdown), SystemTime::now(), begin());
+            }
+            std::thread::sleep(STOP_POLL);
+        }
+    };
+    if let Err(error) = std::thread::Builder::new()
+        .name("daemon-stop-status".into())
+        .spawn(follow)
+    {
+        // The next refusal tries again.
+        tracing::warn!(%error, "could not follow the daemon's stop");
+        let mut observation = monitor().state.lock().unwrap_or_else(|p| p.into_inner());
+        observation.stop_followed = false;
+    }
+}
+/// How long after one look at why the daemon is silent comes the next.
+const SILENCE_POLL: Duration = Duration::from_secs(2);
+/// How many looks in a row must find no wait before the disk no longer seems
+/// to be why. A struggling disk ends one wait only for the next to begin.
+const CLEAR_LOOKS: u32 = 3;
+/// Looks for why the primary daemon doesn't answer until it does. The daemon
+/// is asked nothing. Finding its process stats the files it has open, so one on
+/// a network drive that is gone can hold this thread, and no other, up.
+fn follow_silence() {
+    if !cfg!(target_os = "linux") || crate::device::is_remote() || !monitor().claim_silence() {
+        return;
+    }
+    let follow = || {
+        let mut clear = 0;
+        while let Some(since) = monitor().silence_lasts() {
+            if disk::holds_up_daemon() {
+                clear = 0;
+                monitor().waits_for_disk(since, true);
+            } else {
+                clear += 1;
+                if clear >= CLEAR_LOOKS {
+                    monitor().waits_for_disk(since, false);
+                }
+            }
+            std::thread::sleep(SILENCE_POLL);
+        }
+    };
+    if let Err(error) = std::thread::Builder::new()
+        .name("daemon-silence".into())
+        .spawn(follow)
+    {
+        // The next timeout tries again.
+        tracing::warn!(%error, "could not look into why the daemon is silent");
+        let mut observation = monitor().state.lock().unwrap_or_else(|p| p.into_inner());
+        observation.silence_followed = false;
     }
 }
 pub fn current() -> State {
@@ -268,6 +441,11 @@ fn timeout(error: &FrameError) -> bool {
 }
 fn control_outcome<T>(result: &Result<T, ControlError>) -> Option<Outcome> {
     match result {
+        Err(ControlError::Remote { code, message, .. })
+            if crate::control::is_daemon_stopping(*code, message) =>
+        {
+            Some(Outcome::Shutdown(ShutdownState::Draining))
+        }
         Ok(_) | Err(ControlError::Remote { .. }) => Some(Outcome::Responsive),
         Err(ControlError::UnsupportedVersion { actual }) => Some(Outcome::Incompatible(*actual)),
         Err(ControlError::ReplyTimeout { timeout, .. }) => Some(Outcome::TimedOut(*timeout)),
@@ -373,7 +551,10 @@ pub(crate) fn disconnected(stream: &UnixStream, request: Request) {
     }
 }
 pub fn retry_delay() -> Duration {
-    if current().unavailable() {
+    let state = current();
+    // One that is stopping refuses at once, and its successor may be a moment
+    // away.
+    if state.unavailable() && !matches!(state, State::Stopping { .. }) {
         Duration::from_secs(30)
     } else {
         Duration::from_secs(2)
@@ -411,7 +592,9 @@ pub fn replaces_notice(state: &State, message: &str) -> bool {
     let protocol_failure = matches!(state, State::Incompatible { .. })
         && (message.contains("daemon protocol version")
             || message.contains("Daemon version mismatch"));
-    protocol_failure || state.unavailable() && is_transport_failure(message)
+    let stopping = matches!(state, State::Stopping { .. })
+        && message.contains(crate::terminal_ipc::DAEMON_STOPPING);
+    protocol_failure || stopping || state.unavailable() && is_transport_failure(message)
 }
 
 #[cfg(test)]
@@ -515,7 +698,8 @@ mod tests {
             *monitor.sender.borrow(),
             State::Unresponsive {
                 since: first,
-                timeout: Duration::from_secs(5)
+                timeout: Duration::from_secs(5),
+                disk: false
             }
         );
         monitor.observe(Outcome::Responsive, first + Duration::from_secs(31));
@@ -606,6 +790,84 @@ mod tests {
         assert!(
             matches!(control_outcome(&remote), Some(Outcome::TimedOut(timeout)) if timeout == Duration::from_secs(75))
         );
+    }
+    #[test]
+    fn a_silence_is_looked_into_until_it_ends() {
+        let monitor = Monitor::new();
+        let timed_out = Outcome::TimedOut(Duration::from_secs(5));
+        let first = SystemTime::UNIX_EPOCH;
+        let later = first + Duration::from_secs(30);
+        let state = |since, disk| State::Unresponsive {
+            since,
+            timeout: Duration::from_secs(5),
+            disk,
+        };
+        assert!(!monitor.claim_silence());
+        monitor.observe(timed_out, first);
+        assert!(monitor.claim_silence());
+        assert!(!monitor.claim_silence(), "one thread looks into it");
+        monitor.waits_for_disk(first, true);
+        assert_eq!(*monitor.sender.borrow(), state(first, true));
+        // Another timeout says nothing of the disk.
+        monitor.observe(timed_out, later);
+        assert_eq!(*monitor.sender.borrow(), state(first, true));
+        // The disk caught up and the daemon still doesn't answer.
+        assert_eq!(monitor.silence_lasts(), Some(first));
+        monitor.waits_for_disk(first, false);
+        assert_eq!(*monitor.sender.borrow(), state(first, false));
+
+        monitor.waits_for_disk(first, true);
+        monitor.observe(Outcome::Responsive, later);
+        assert_eq!(*monitor.sender.borrow(), State::Responsive);
+        assert_eq!(monitor.silence_lasts(), None);
+        // What was seen in the last silence says nothing of the next.
+        monitor.observe(timed_out, later);
+        monitor.waits_for_disk(first, true);
+        assert_eq!(*monitor.sender.borrow(), state(later, false));
+        assert!(monitor.claim_silence());
+    }
+    #[test]
+    fn a_stop_is_followed_until_the_daemon_ends_or_another_answers() {
+        let started = SystemTime::UNIX_EPOCH;
+        let later = started + Duration::from_secs(30);
+        let refused: Result<(), _> = Err(ControlError::Remote {
+            code: crate::terminal::ipc::ProtocolErrorCode::TerminalUnavailable,
+            message: crate::terminal_ipc::DAEMON_STOPPING.into(),
+            retryable: true,
+        });
+        let refused = || control_outcome(&refused).unwrap();
+        let failed = Outcome::Shutdown(ShutdownState::CleanupFailed { failed_attempts: 3 });
+        let stopping = |blocked| State::Stopping {
+            since: started,
+            blocked,
+        };
+        let monitor = Monitor::new();
+        let state = || monitor.sender.borrow().clone();
+        assert!(!monitor.claim_stop());
+        monitor.observe(refused(), started);
+        assert_eq!(state(), stopping(false));
+        assert!(monitor.claim_stop());
+        monitor.observe(refused(), later);
+        assert!(!monitor.claim_stop(), "one reader follows it");
+
+        // The requests it still answers don't say that it serves again.
+        monitor.observe(Outcome::Responsive, later);
+        monitor.observe(failed, later);
+        assert_eq!(state(), stopping(true));
+        // It tries again on its own, and is still stuck until it has ended.
+        monitor.observe(Outcome::Shutdown(ShutdownState::Draining), later);
+        assert_eq!(state(), stopping(true));
+        assert!(monitor.stop_continues());
+        monitor.observe(Outcome::Shutdown(ShutdownState::Running), later);
+        assert_eq!(state(), State::Responsive);
+        assert!(!monitor.stop_continues());
+
+        monitor.observe(refused(), started);
+        assert!(monitor.claim_stop());
+        monitor.observe(Outcome::Unreachable, later);
+        assert!(!monitor.stop_continues());
+        monitor.observe(Outcome::Responsive, later);
+        assert_eq!(state(), State::Responsive);
     }
     #[test]
     fn an_expired_terminal_list_budget_does_not_change_daemon_health() {

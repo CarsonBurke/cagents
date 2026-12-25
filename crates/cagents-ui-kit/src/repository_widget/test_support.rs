@@ -65,6 +65,56 @@ pub fn isolated_test_inner(name: &str, ignored: bool) -> bool {
     true
 }
 
+/// Answers the comparison `runtime` is waiting on with one of two texts, as
+/// its worker would.
+pub fn finish_comparison(runtime: &mut RepositoryRuntime, before: &str, after: &str) {
+    let comparison = RenderedDiff::Text {
+        model: Arc::new(crate::diff_view::build_diff(before, after)),
+        old_label: "Base".into(),
+        new_label: "Head".into(),
+    };
+    runtime.set_diff_state(runtime.diff_basis.clone(), DiffState::ready(comparison));
+}
+
+/// Scrolls the comparison so that new-side `line` is the first row, as the
+/// reader would.
+pub fn read_line(runtime: &mut RepositoryRuntime, card: CardId, line: u32) {
+    let row = runtime
+        .diff_model()
+        .unwrap()
+        .inline_rows
+        .iter()
+        .position(|row| row.new_line == Some(line))
+        .unwrap();
+    runtime.reveal_diff_row(row);
+    let layout = runtime.diff_layout().unwrap();
+    let offset = layout
+        .rows(DiffMode::Inline)
+        .offset(layout.folded(DiffMode::Inline).display(row));
+    drop(runtime.update(RepositoryAction::DiffViewport {
+        card,
+        offset,
+        height: 100.0,
+        horizontal: 0.0,
+        user_initiated: true,
+    }));
+}
+
+/// The new-side line of the first row on screen that has one.
+pub fn top_line(runtime: &RepositoryRuntime) -> Option<u32> {
+    let Some(diff_layout::Anchor::Row { row, .. }) = runtime.current_diff_viewport().row else {
+        return None;
+    };
+    runtime.diff_model()?.inline_rows[row..]
+        .iter()
+        .find_map(|row| row.new_line)
+}
+
+/// Which of the comparison's changes the reader is at, from zero.
+pub fn current_change(runtime: &RepositoryRuntime) -> usize {
+    runtime.diff_change
+}
+
 #[derive(Debug)]
 pub struct LoadCompletion {
     pub action: &'static str,
@@ -150,7 +200,7 @@ pub async fn finish(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction
                                     "DocumentReloaded"
                                 };
                                 let accepted = runtime.accepts_selected(identity);
-                                let revision = runtime.document_watch.as_ref().map(DocumentWatch::revision);
+                                let revision = runtime.document_watch.as_ref().map(FileWatch::revision);
                                 let read_revision = result.as_ref().ok().and_then(|read| read.watch_revision);
                                 let stale = read_revision.zip(revision).is_some_and(|(read, now)| read != now);
                                 // These fixtures read their own synthetic files.

@@ -613,7 +613,8 @@ fn a_shell_location_title_gives_way_to_the_foreground_command() {
     // and its builtin read keeps it there until the worker drops.
     let (mut worker, events) = capture_worker_for(LaunchRecipe {
         unset_environment: Default::default(),
-        program: "/bin/sh".into(),
+        // A Mac's /bin/sh becomes bash, and is named so.
+        program: "/bin/bash".into(),
         arguments: vec!["-c".into(), "printf ready; IFS= read -r release".into()],
         working_directory: working.clone(),
         environment: BTreeMap::new(),
@@ -666,7 +667,7 @@ fn a_shell_location_title_gives_way_to_the_foreground_command() {
         "{shown:?}"
     );
     let fallback = worker.display_title.clone();
-    assert_eq!(fallback, "sh · billing-service");
+    assert_eq!(fallback, "bash · billing-service");
     worker.process_output(b"\x1b]2;main.rs - VIM\x07".to_vec());
     assert_eq!(titles(&events), vec!["main.rs - VIM".to_owned()]);
     worker.process_output(format!("\x1b]2;cargo build {}\x07", canonical.display()).into_bytes());
@@ -691,7 +692,7 @@ fn a_recognized_agent_replaces_the_shells_title() {
     agent_sleep_fixture(&executable);
     let (mut worker, events) = capture_worker_for(LaunchRecipe {
         unset_environment: Default::default(),
-        program: "/bin/sh".into(),
+        program: "/bin/bash".into(),
         arguments: vec![
             "-c".into(),
             "printf ready; read line; exec \"$AGENT\" 10".into(),
@@ -722,14 +723,23 @@ fn a_recognized_agent_replaces_the_shells_title() {
     };
     // The shell's location title, which the agent never replaces.
     worker.process_output(format!("\x1b]2;{}\x07", working.display()).into_bytes());
-    assert_eq!(worker.display_title, "sh · casmi");
+    assert_eq!(worker.display_title, "bash · casmi");
+    // As bash and zsh write it; `bash · casmi` still names the shell.
+    let located = format!("\x1b]2;marvin@fw16: {}\x07", working.display());
+    worker.process_output(located.clone().into_bytes());
     worker.write_pty(b"start\n", "fixture input");
     let deadline = Instant::now() + Duration::from_secs(3);
     while worker.agent_process.is_none() {
         worker.observe_foreground();
-        assert!(Instant::now() < deadline, "the agent was never recognized");
+        assert!(
+            Instant::now() < deadline,
+            "the agent was never recognized; {}",
+            foreground_evidence(&worker)
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
+    assert_eq!(worker.display_title, "claude · casmi");
+    worker.process_output(located.into_bytes());
     assert_eq!(worker.display_title, "claude · casmi");
     let _ = titles(&events);
 
@@ -800,7 +810,6 @@ fn a_recognized_agent_replaces_the_shells_title() {
     worker.run();
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn fallback_process_title_tracks_foreground_process_directory() {
     use std::io::Read as _;
@@ -832,7 +841,12 @@ fn fallback_process_title_tracks_foreground_process_directory() {
     let title = super::foreground_process_title(Some(child.id() as libc::pid_t), &launch);
     child.stdin.take().unwrap().write_all(b"release\n").unwrap();
     assert!(child.wait().unwrap().success());
-    assert_eq!(title, "sh · alpha");
+    // macOS's /bin/sh is a stub that becomes another shell.
+    if cfg!(target_os = "macos") {
+        assert!(title.ends_with(" · alpha"), "{title}");
+    } else {
+        assert_eq!(title, "sh · alpha");
+    }
 }
 
 #[test]
@@ -3177,7 +3191,11 @@ fn fresh_omp_activity_does_not_require_a_resumable_session() {
     });
     let deadline = Instant::now() + Duration::from_secs(3);
     while worker.observe_agent_process().is_none() {
-        assert!(Instant::now() < deadline, "PTY foreground never became OMP");
+        assert!(
+            Instant::now() < deadline,
+            "PTY foreground never became OMP; {}",
+            foreground_evidence(&worker)
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
     // Only Linux verifies OMP's synthetic /dev/pts marker. Darwin should
@@ -3281,6 +3299,45 @@ fn an_exited_root_keeps_the_conversation_last_observed() {
     worker.run();
 }
 
+/// An agent closing its conversation is seen in none for a moment, then only
+/// by its command line, which names the one it was started in (#9435).
+#[test]
+fn a_look_that_finds_nothing_does_not_bring_back_the_first_conversation() {
+    let conversation = |id: &str| LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "agy".into(),
+        arguments: vec!["--conversation".into(), id.into()],
+        working_directory: "/".into(),
+        environment: BTreeMap::new(),
+    };
+    let hint =
+        |id| crate::model::agent_recovery::observed_hint_from_launch(&conversation(id)).unwrap();
+    let (mut worker, _events) = capture_worker_for(LaunchRecipe {
+        program: "/bin/sleep".into(),
+        arguments: vec!["5".into()],
+        ..conversation("")
+    });
+    let agent = crate::model::agent_recovery::AgentProcessIdentity { pid: 7, start: 5 };
+    let (first, later) = (
+        hint("45b36806-695e-4c11-a704-bccc3406e757"),
+        hint("5f0f4c3e-0b0b-4b7e-9d1c-3a0f7d1f7a55"),
+    );
+    let source = |shown| {
+        Some(crate::model::agent_recovery::HintSource {
+            process: agent,
+            shown,
+        })
+    };
+    worker.adopt_resume_hint(Some(first.clone()), source(false), false);
+    assert_eq!(worker.resume_hint.as_ref(), Some(&first));
+    worker.adopt_resume_hint(Some(later.clone()), source(true), false);
+    assert_eq!(worker.resume_hint.as_ref(), Some(&later));
+    worker.adopt_resume_hint(None, None, false);
+    assert_eq!(worker.resume_hint, None);
+    worker.adopt_resume_hint(Some(first), source(false), false);
+    assert_eq!(worker.resume_hint, Some(later));
+}
+
 /// A dying root can hold its terminal's foreground after its command line is
 /// gone. This one is never recognized as an agent, and only whether it is
 /// exiting changes.
@@ -3329,7 +3386,8 @@ fn activity_application_rejects_replaced_processes_and_expired_results() {
         }
         assert!(
             Instant::now() < startup_deadline,
-            "PTY foreground never became Claude"
+            "PTY foreground never became Claude; {}",
+            foreground_evidence(&worker)
         );
         std::thread::sleep(Duration::from_millis(1));
     };
@@ -3424,6 +3482,151 @@ fn parser_metadata_storm_is_collapsed_before_semantic_delivery() {
             TerminalEvent::TitleChanged("title-9999".into()),
         ]
     );
+    worker.run();
+}
+
+#[test]
+fn a_program_asking_for_a_notification_rings_the_bell() {
+    for (output, rings) in [
+        ("\x1b]9;Build finished\x07", true),
+        ("\x1b]777;notify;Build;finished\x1b\\", true),
+        // Progress, which is no request to look.
+        ("\x1b]9;4;1;50\x07", false),
+    ] {
+        let (mut worker, events) = capture_worker();
+        worker.process_output(output.as_bytes().to_vec());
+        let rang = events.try_iter().any(|event| event == TerminalEvent::Bell);
+        assert_eq!(rang, rings, "{output:?}");
+        worker.run();
+    }
+}
+
+#[test]
+fn a_program_can_write_the_clipboards_but_never_read_or_clear_them() {
+    use crate::terminal::ProgramClipboard::{Primary, Standard};
+    let (mut worker, events) = capture_worker();
+    let written = |events: &Receiver<TerminalEvent>| {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                TerminalEvent::ClipboardWrite { clipboard, text } => Some((clipboard, text)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // "c29vbg==" is "soon", "eWFuaw==" is "yank".
+    worker.process_output(
+        b"\x1b]52;c;c29vbg==\x07\x1b]52;p;c29vbg==\x07\x1b]52;c;eWFuaw==\x1b\\".to_vec(),
+    );
+    worker.publish_program_copies();
+    let mut copies = written(&events);
+    worker.program_copies.next = None;
+    worker.publish_program_copies();
+    copies.extend(written(&events));
+    copies.dedup();
+    assert_eq!(copies.last(), Some(&(Standard, "yank".into())));
+    assert!(copies.contains(&(Primary, "soon".into())));
+
+    worker.program_copies.next = None;
+    let replies = worker.effects.borrow().ordered.len();
+    worker.process_output(
+        b"\x1b]52;c;?\x07\x1b]52;c;\x07\x1b]52;c;!\x07\x1b]5522;type=read;dGV4dC9wbGFpbg==\x1b\\"
+            .to_vec(),
+    );
+    worker.publish_program_copies();
+    assert!(written(&events).is_empty());
+    assert_eq!(worker.effects.borrow().ordered.len(), replies);
+    assert!(
+        !worker.reply_pending(),
+        "a read must get no answer with contents"
+    );
+    worker.run();
+}
+
+#[test]
+fn rapid_program_copies_leave_only_the_newest() {
+    use crate::terminal::ProgramClipboard::{Primary, Standard};
+    let now = std::time::Instant::now();
+    let mut copies = ProgramCopies::default();
+    copies.push(Standard, "first".into());
+    assert_eq!(copies.take_ready(now), [(Standard, "first".to_owned())]);
+    for index in 0..100 {
+        copies.push(Standard, format!("copy {index}"));
+        copies.push(Primary, "selected".into());
+        assert!(
+            copies
+                .take_ready(now + PROGRAM_CLIPBOARD_INTERVAL / 2)
+                .is_empty()
+        );
+    }
+    assert!(copies.release_after().is_some());
+    assert_eq!(
+        copies.take_ready(now + PROGRAM_CLIPBOARD_INTERVAL),
+        [
+            (Standard, "copy 99".to_owned()),
+            (Primary, "selected".to_owned())
+        ]
+    );
+    assert!(copies.release_after().is_none());
+}
+
+#[test]
+fn a_copy_takes_its_text_after_older_rows_are_dropped() {
+    let (mut worker, events) = capture_worker();
+    let write = |worker: &mut Worker, lines: std::ops::Range<usize>| {
+        for start in lines.step_by(1_000) {
+            let text = (start..start + 1_000)
+                .fold(String::new(), |text, line| text + &format!("{line:07}\r\n"));
+            worker.process_output(text.into_bytes());
+        }
+    };
+    let latest = Arc::new(AtomicU64::new(1));
+    let copy = |worker: &mut Worker, selection| {
+        worker.handle_command(Command::CopySelection {
+            request: uuid::Uuid::new_v4(),
+            selection,
+        });
+        events
+            .try_iter()
+            .find_map(|event| match event {
+                TerminalEvent::ClipboardText { result, .. } => Some(result),
+                _ => None,
+            })
+            .unwrap()
+    };
+    // Fill the history until it drops rows, then name a row near its end.
+    let mut line = 0;
+    while worker.pruned_rows.measure(&worker.terminal).unwrap() == 0 {
+        write(&mut worker, line..line + 1_000);
+        line += 1_000;
+        assert!(line < 5_000_000, "the history never reached its limit");
+    }
+    let wanted = format!("{:07}", line - 1);
+    worker.handle_command(Command::Search {
+        owner: None,
+        request: 1,
+        query: wanted.clone(),
+        case_sensitive: true,
+        latest,
+    });
+    let found = events
+        .try_iter()
+        .find_map(|event| match event {
+            TerminalEvent::SearchResults { matches, .. } => matches.first().copied(),
+            _ => None,
+        })
+        .unwrap();
+    let before = worker.pruned_rows.last();
+    while worker.pruned_rows.measure(&worker.terminal).unwrap() == before {
+        write(&mut worker, line..line + 1_000);
+        line += 1_000;
+    }
+    assert_eq!(copy(&mut worker, found), Ok(wanted));
+    while worker.pruned_rows.measure(&worker.terminal).unwrap() <= found.start_row {
+        write(&mut worker, line..line + 1_000);
+        line += 1_000;
+    }
+    assert_eq!(copy(&mut worker, found), Err(search::unavailable()));
     worker.run();
 }
 
@@ -3685,6 +3888,70 @@ fn frozen_viewport_keeps_the_row_of_an_unresolved_absolute_anchor() {
         read_after_scroll(Some(&pending), TerminalScroll::Lines(-1)),
         live.scroll.offset - omitted - 1
     );
+}
+
+#[test]
+fn a_view_goes_from_prompt_to_prompt() {
+    use super::super::ipc::TerminalScroll::{self, Lines, Prompts};
+    use ghostty_vt::terminal::ScrollViewport;
+
+    let (mut worker, _) = capture_worker();
+    let rows = worker.current_size.rows;
+    let mut output = String::new();
+    for command in 0..3 {
+        output += &format!("\x1b]133;A\x07$ \x1b]133;B\x07run {command}\r\n\x1b]133;C\x07");
+        output += &format!("output of {command}\r\n").repeat(usize::from(rows) * 2);
+        output += "\x1b]133;D;0\x07";
+    }
+    worker.process_output(output.into_bytes());
+    let block = u64::from(rows) * 2 + 1;
+    let bottom = read_worker_viewport(&mut worker, None, rows, false);
+    let maximum = bottom.scroll.max_offset();
+
+    let mut view = None;
+    let mut go = |worker: &mut _, moves: &[TerminalScroll]| {
+        for scroll in moves {
+            view =
+                ViewportAnchor::for_scroll(view.as_deref(), *scroll, maximum, None).map(Arc::new);
+        }
+        let anchor = view.as_ref().unwrap();
+        let offset = read_anchored_viewport(worker, anchor, rows).scroll.offset;
+        (offset, anchor.follows())
+    };
+    assert_eq!(go(&mut worker, &[Prompts(-1)]), (block * 2, false));
+    // Presses between two frames each count.
+    assert_eq!(go(&mut worker, &[Prompts(-1), Prompts(-1)]), (0, false));
+    assert_eq!(go(&mut worker, &[Prompts(-1)]), (0, false), "the first");
+    // Back and at once forward again is where it was, not the bottom.
+    assert_eq!(go(&mut worker, &[Prompts(-1), Prompts(1)]), (0, false));
+    assert_eq!(go(&mut worker, &[Prompts(1)]), (block, false));
+    // So does the wheel, in the order it was turned.
+    assert_eq!(
+        go(&mut worker, &[Prompts(1), Lines(-3)]),
+        (block * 2 - 3, false)
+    );
+    assert_eq!(
+        go(&mut worker, &[Prompts(-1), Lines(-3), Prompts(-1)]),
+        (0, false)
+    );
+    assert_eq!(go(&mut worker, &[Prompts(2)]), (block * 2, false));
+    assert_eq!(
+        go(&mut worker, &[Prompts(1)]),
+        (maximum, true),
+        "past the last is the bottom"
+    );
+
+    // The grid's own view is only lent, wherever it is.
+    for own in [ScrollViewport::Bottom, ScrollViewport::Row(5)] {
+        worker.terminal.scroll_viewport(own);
+        let before = worker.terminal.scrollbar().unwrap().offset;
+        let anchor =
+            Arc::new(ViewportAnchor::for_scroll(None, Prompts(-1), maximum, None).unwrap());
+        let shown = read_anchored_viewport(&mut worker, &anchor, rows);
+        assert_eq!(shown.scroll.offset, block * 2);
+        assert_eq!(worker.terminal.scrollbar().unwrap().offset, before);
+    }
+    worker.run();
 }
 
 #[test]
@@ -4473,7 +4740,7 @@ fn agent_process_edges_wake_even_when_the_activity_scalar_is_unchanged() {
     assert_eq!(wakes.load(Ordering::Acquire), 2);
     assert_eq!(
         *worker.published.agent_process.lock().unwrap(),
-        Some(process)
+        Some(process.clone())
     );
     assert_eq!(
         events
@@ -4505,6 +4772,53 @@ fn agent_process_edges_wake_even_when_the_activity_scalar_is_unchanged() {
     worker.adopt_agent_process(None);
     assert_eq!(wakes.load(Ordering::Acquire), 3);
     assert!(worker.published.agent_process.lock().unwrap().is_none());
+    // The name outlives a moment without its agent, and goes with the next.
+    let names = |events: &Receiver<TerminalEvent>| {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                TerminalEvent::ConversationTitleChanged(title) => Some(title),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    worker.adopt_agent_process(Some(process.clone()));
+    assert!(names(&events).is_empty());
+    process.start += 1;
+    worker.adopt_agent_process(Some(process));
+    assert_eq!(names(&events), [""]);
+    worker.run();
+}
+
+/// Whoever hears that an agent arrived reads its process at once, to tell
+/// later whether it exited or only left the foreground.
+#[test]
+fn an_agents_process_is_published_before_its_activity() {
+    let (mut worker, _events) = capture_worker();
+    let published = Arc::clone(&worker.published);
+    let (held, holds) = crossbeam_channel::bounded(1);
+    let reader = std::thread::spawn(move || {
+        // No event leaves the worker while this is held.
+        let _observer = published.event_observer.lock().unwrap();
+        held.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while published.agent_process.lock().unwrap().is_none() {
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    });
+    holds.recv().unwrap();
+    worker.adopt_agent_process(Some(AgentProcess {
+        pid: 1,
+        start: 2,
+        provider: crate::agent::Provider::Claude,
+        launch: worker.launch.clone(),
+        recovery: worker.launch.clone(),
+    }));
+    assert!(reader.join().unwrap());
     worker.run();
 }
 
@@ -4530,7 +4844,8 @@ fn foreground_sampling_discovers_shell_exec_without_a_process_group_change() {
         worker.observe_foreground();
         assert!(
             std::time::Instant::now() < deadline,
-            "unchanged foreground group hid shell exec"
+            "unchanged foreground group hid shell exec; {}",
+            foreground_evidence(&worker)
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -4543,6 +4858,46 @@ fn foreground_sampling_discovers_shell_exec_without_a_process_group_change() {
     worker.run();
 }
 
+/// A program that writes its title over its arguments, where Darwin reads them
+/// from, no longer shows which conversation or options it was started with. It
+/// is neither an agent nor some other program, but unknown.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_agent_that_renames_its_process_is_unknown() {
+    use crate::model::agent_recovery::observed_program;
+
+    let directory = tempdir().unwrap();
+    let executable = directory.path().join("claude");
+    agent_sleep_fixture(&executable);
+    let (mut worker, _) = capture_worker_for(LaunchRecipe {
+        unset_environment: Default::default(),
+        program: executable.to_str().unwrap().into(),
+        arguments: vec!["10".into(), "rename".into()],
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let group = loop {
+        let renamed = worker.foreground_group().filter(|group| {
+            crate::process::inspect::arguments(group.unsigned_abs())
+                .is_ok_and(|read| read.arguments.first().is_some_and(|name| name == b"claude"))
+        });
+        if let Some(group) = renamed {
+            break group;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the agent never renamed itself; {}",
+            foreground_evidence(&worker)
+        );
+        thread::sleep(Duration::from_millis(1));
+    };
+    let start = crate::process::table::record(group).unwrap().start.unwrap();
+    assert_eq!(observed_program(group, start), None);
+    assert!(worker.observe_agent_process().is_none());
+    worker.run();
+}
+
 #[cfg(target_os = "linux")]
 fn agent_sleep_fixture(path: &std::path::Path) {
     symlink("/bin/sleep", path).unwrap();
@@ -4550,12 +4905,32 @@ fn agent_sleep_fixture(path: &std::path::Path) {
 
 #[cfg(target_os = "macos")]
 fn agent_sleep_fixture(path: &std::path::Path) {
-    // Give the stand-in an inspectable provider environment. The protected
-    // system sleep binary does not expose the environment on Darwin.
-    fs::copy("/bin/sleep", path).unwrap();
-    let result = std::process::Command::new("/usr/bin/codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(path)
+    // Darwin hides the environment of its own sleep, and kills a copy signed
+    // here: system programs are arm64e, which only Apple may sign. Rust links
+    // with the system compiler, so one is present to build a stand-in. Given
+    // a second argument it renames itself `claude`, as Node does for
+    // `process.title`: over its arguments, with NULs for the rest.
+    const SOURCE: &str = r#"
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+int main(int argc, char **argv) {
+    double seconds = argc > 1 ? atof(argv[1]) : 0;
+    struct timespec left = {(time_t)seconds, (long)((seconds - (time_t)seconds) * 1e9)};
+    if (argc > 2) {
+        char title[] = "claude";
+        char *end = argv[argc - 1] + strlen(argv[argc - 1]);
+        memset(argv[0], 0, end - argv[0]);
+        memcpy(argv[0], title, sizeof title);
+    }
+    return nanosleep(&left, NULL);
+}
+"#;
+    let source = tempfile::Builder::new().suffix(".c").tempfile().unwrap();
+    fs::write(source.path(), SOURCE).unwrap();
+    let result = std::process::Command::new("/usr/bin/cc")
+        .arg("-o")
+        .args([path, source.path()])
         .output()
         .unwrap();
     assert!(
@@ -4563,6 +4938,27 @@ fn agent_sleep_fixture(path: &std::path::Path) {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+/// What the kernel says holds the terminal's foreground, for a test whose
+/// agent was not recognized. It counts the environment rather than showing it.
+fn foreground_evidence(worker: &Worker) -> String {
+    let Some(group) = worker.foreground_group() else {
+        return "no foreground group".into();
+    };
+    let program = crate::process::program_of(group.unsigned_abs())
+        .map(|(path, arguments)| (path, String::from_utf8_lossy(&arguments).into_owned()));
+    #[cfg(target_os = "linux")]
+    let kernel = fs::read_to_string(format!("/proc/{group}/stat"));
+    #[cfg(target_os = "macos")]
+    let kernel = (
+        crate::process::table::record(group)
+            .map(|record| (record.name(), record.bsd.pbsi_status, record.session)),
+        crate::process::inspect::arguments(group.unsigned_abs())
+            .map(|read| (read.arguments.len(), read.environment.len())),
+        crate::process::inspect::working_directory(group.unsigned_abs()),
+    );
+    format!("group {group}: program {program:?}, kernel {kernel:?}")
 }
 
 #[test]
@@ -4891,7 +5287,7 @@ fn shutdown_bypasses_a_saturated_input_queue_and_coalesced_wake() {
             worker: joins::JoinOwner::empty(Arc::clone(&worker.published)),
         }),
     };
-    assert!(handle.inner.commands.is_full());
+    assert_eq!(handle.inner.commands.queue.len(), 1);
     let _ = handle.inner.published.capture_tx.try_send(());
     handle.request_shutdown();
     worker.run();
@@ -5246,6 +5642,48 @@ fn control_c_interrupts_whatever_keyboard_protocol_the_shell_left_behind() {
     }
 }
 
+/// Alt is a chord on every device. The window has already taken it off a
+/// character that a Mac's Option typed, which is then text whichever keyboard
+/// protocol the program asked for.
+#[test]
+fn alt_is_a_chord_on_every_device() {
+    let mut terminal = Terminal::new(TerminalOptions {
+        cols: 80,
+        rows: 24,
+        max_scrollback: 100,
+    })
+    .unwrap();
+    let mut encoder = KeyEncoder::new().unwrap();
+    let mut encode = |terminal: &Terminal<'_>, key, text, unshifted, alt| {
+        let mut input = key_input(KeyAction::Press, key, text, unshifted);
+        input.modifiers.alt = alt;
+        String::from_utf8(encode_key_input(terminal, &mut encoder, input).unwrap()).unwrap()
+    };
+    let character = TerminalKey::Character;
+    for (protocol, chord) in [
+        (&b""[..], "\x1bp"),
+        (b"\x1b[=1u", "\x1b[112;3u"),
+        (b"\x1b[=5u", "\x1b[112;3u"),
+    ] {
+        terminal.vt_write(protocol);
+        assert_eq!(
+            encode(&terminal, character('p'), Some("p"), Some('p'), true),
+            chord,
+            "{protocol:?}"
+        );
+        assert_eq!(
+            encode(&terminal, character('8'), Some("{"), Some('8'), false),
+            "{",
+            "{protocol:?}"
+        );
+        assert_eq!(
+            encode(&terminal, TerminalKey::ArrowLeft, None, None, true),
+            "\x1b[1;3D",
+            "{protocol:?}"
+        );
+    }
+}
+
 #[test]
 fn control_c_interrupts_on_a_non_latin_layout() {
     let mut terminal = Terminal::new(TerminalOptions {
@@ -5310,6 +5748,47 @@ fn control_backspace_kills_words_only_in_legacy_encoding() {
         encode_key_input(&terminal, &mut encoder, input).unwrap(),
         b"\x1b[127;5u"
     );
+}
+
+/// Shells and agents delete a word on Alt+Backspace, a Mac's Option too. The
+/// widget hands Backspace over without the U+007F macOS types for it.
+#[test]
+fn backspace_keeps_its_modifiers_in_every_protocol() {
+    let mut terminal = Terminal::new(TerminalOptions {
+        cols: 80,
+        rows: 24,
+        max_scrollback: 100,
+    })
+    .unwrap();
+    let mut encoder = KeyEncoder::new().unwrap();
+    let alt = KeyModifiers {
+        alt: true,
+        ..KeyModifiers::default()
+    };
+    let shift = KeyModifiers {
+        shift: true,
+        ..KeyModifiers::default()
+    };
+    for (protocol, with_alt, with_shift) in [
+        (&b""[..], &b"\x1b\x7f"[..], &b"\x7f"[..]),
+        (b"\x1b[=1u", b"\x1b[127;3u", b"\x1b[127;2u"),
+        (b"\x1b[=5u", b"\x1b[127;3u", b"\x1b[127;2u"),
+    ] {
+        terminal.vt_write(protocol);
+        for (modifiers, expected) in [
+            (KeyModifiers::default(), &b"\x7f"[..]),
+            (alt, with_alt),
+            (shift, with_shift),
+        ] {
+            let mut input = key_input(KeyAction::Press, TerminalKey::Backspace, None, None);
+            input.modifiers = modifiers;
+            assert_eq!(
+                encode_key_input(&terminal, &mut encoder, input).unwrap(),
+                expected,
+                "{protocol:?} {modifiers:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -5400,8 +5879,8 @@ fn wheel_key_tap_does_not_release_a_physical_arrow_key() {
 }
 
 #[test]
-fn wheel_key_repeat_keeps_the_physical_release_obligation_after_a_mode_change() {
-    let (mut worker, _) = capture_worker();
+fn a_key_held_through_a_mode_change_ends_with_its_one_release() {
+    let (mut worker, events) = capture_worker();
     worker.test_write_budget = Some(0);
     worker.terminal.vt_write(b"\x1b[?1049h");
 
@@ -5415,17 +5894,57 @@ fn wheel_key_repeat_keeps_the_physical_release_obligation_after_a_mode_change() 
     assert_eq!(worker.pending_input.front(), b"\x1b[1;1:2B");
     worker.pending_input.consume(b"\x1b[1;1:2B".len());
 
-    // Legacy encoding can no longer express the release owed by the repeat.
+    // Legacy encoding has no release, so the one the view sends is the last
+    // of the hold, and the child is told nothing.
     worker.terminal.vt_write(b"\x1b[<u");
     worker.handle_command(arrow(KeyAction::Release));
-    assert!(worker.pending_input.has_held_input());
-    assert!(worker.input_drained_for_handoff().is_err());
-
-    worker.terminal.vt_write(b"\x1b[>2u");
-    worker.handle_command(arrow(KeyAction::Release));
-    assert_eq!(worker.pending_input.front(), b"\x1b[1;1:3B");
-    worker.pending_input.consume(b"\x1b[1;1:3B".len());
+    assert!(worker.pending_input.is_empty());
+    assert!(!worker.pending_input.has_held_input());
     assert!(worker.input_drained_for_handoff().is_ok());
+    assert!(
+        !events
+            .try_iter()
+            .any(|event| matches!(event, TerminalEvent::Error { .. }))
+    );
+    worker.run();
+}
+
+/// As when a click on a full-screen program's own Quit button ends it: the
+/// button comes up after the program stopped asking for the mouse.
+#[test]
+fn a_mouse_button_released_after_reporting_ends_is_no_failure() {
+    let (mut worker, events) = capture_worker();
+    worker.test_write_budget = Some(0);
+    worker.terminal.vt_write(b"\x1b[?1000h\x1b[?1006h");
+    let click = |action| {
+        Command::Mouse(MouseInput {
+            action,
+            button: Some(MouseButton::Left),
+            modifiers: KeyModifiers::default(),
+            x: 25.0,
+            y: 45.0,
+            screen_width: 800,
+            screen_height: 600,
+            cell_width: 10,
+            cell_height: 20,
+            any_button_pressed: action != MouseAction::Release,
+        })
+    };
+    worker.handle_command(click(MouseAction::Press));
+    let sent = worker.pending_input.len();
+    assert_ne!(sent, 0);
+    worker.pending_input.consume(sent);
+    assert!(worker.pending_input.owes_release());
+
+    worker.terminal.vt_write(b"\x1b[?1006l\x1b[?1000l");
+    worker.handle_command(click(MouseAction::Release));
+    assert!(worker.pending_input.is_empty());
+    assert!(!worker.pending_input.has_held_input());
+    assert!(
+        !events
+            .try_iter()
+            .any(|event| matches!(event, TerminalEvent::Error { .. }))
+    );
     worker.run();
 }
 
@@ -5774,6 +6293,65 @@ fn a_held_mouse_button_is_released_where_it_was_pressed_before_a_handoff() {
     worker.run();
 }
 
+/// The bytes a program reads for each report, in the mode that follows drags
+/// (1002) and the one that also follows a pointer with no button held (1003).
+#[test]
+fn a_drag_and_the_side_buttons_reach_the_program_as_what_they_are() {
+    let report = |mode: &[u8], action, button, held| {
+        let (mut worker, _) = capture_worker();
+        worker.test_write_budget = Some(0);
+        worker.terminal.vt_write(mode);
+        worker.handle_command(Command::Mouse(MouseInput {
+            action,
+            button,
+            modifiers: KeyModifiers::default(),
+            x: 25.0,
+            y: 45.0,
+            screen_width: 800,
+            screen_height: 600,
+            cell_width: 10,
+            cell_height: 20,
+            any_button_pressed: held,
+        }));
+        let bytes = worker.pending_input.front().to_vec();
+        if !bytes.is_empty() {
+            worker.pending_input.consume(bytes.len());
+        }
+        worker.run();
+        String::from_utf8(bytes).unwrap()
+    };
+    let drags = b"\x1b[?1002h\x1b[?1006h";
+    let motion = b"\x1b[?1003h\x1b[?1006h";
+    for mode in [drags, motion] {
+        for (button, expected) in [
+            (MouseButton::Left, "\x1b[<32;3;3M"),
+            (MouseButton::Middle, "\x1b[<33;3;3M"),
+            (MouseButton::Right, "\x1b[<34;3;3M"),
+        ] {
+            assert_eq!(
+                report(mode, MouseAction::Motion, Some(button), true),
+                expected
+            );
+        }
+    }
+    assert_eq!(report(drags, MouseAction::Motion, None, false), "");
+    assert_eq!(
+        report(motion, MouseAction::Motion, None, false),
+        "\x1b[<35;3;3M"
+    );
+    for (button, expected) in [
+        (MouseButton::Back, "\x1b[<128;3;3M"),
+        (MouseButton::Forward, "\x1b[<129;3;3M"),
+        (MouseButton::WheelUp, "\x1b[<64;3;3M"),
+        (MouseButton::WheelDown, "\x1b[<65;3;3M"),
+    ] {
+        assert_eq!(
+            report(motion, MouseAction::Press, Some(button), true),
+            expected
+        );
+    }
+}
+
 #[test]
 fn a_press_still_queued_keeps_its_hold_and_the_refusal_names_the_terminal() {
     let (mut worker, _) = capture_worker();
@@ -5886,7 +6464,7 @@ fn transcript_writer_privatizes_storage_and_preserves_append_behavior() {
     fs::write(&path, b"before\n").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
 
-    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 1, 1 << 20).unwrap();
+    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 1 << 20).unwrap();
     writer.send(b"after\n".to_vec()).unwrap();
     writer.finish();
 
@@ -5907,7 +6485,7 @@ fn transcript_output_reaches_disk_without_an_orderly_finish() {
     let directory = root.path().join("transcripts");
     fs::create_dir(&directory).unwrap();
     let path = directory.join("terminal.log");
-    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 8, 1 << 20).unwrap();
+    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 1 << 20).unwrap();
     writer.send(b"output before the crash\n".to_vec()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while fs::read(&path).unwrap() != b"output before the crash\n" {
@@ -5917,13 +6495,33 @@ fn transcript_output_reaches_disk_without_an_orderly_finish() {
     writer.finish();
 }
 
+/// Small pieces come faster than a busy disk writes them, and count for what
+/// they hold rather than for how many they are.
+#[test]
+fn a_transcript_records_small_output_faster_than_its_disk() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("transcripts/terminal.log");
+    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 1 << 20).unwrap();
+    let mut expected = Vec::new();
+    for line in 0..20_000 {
+        let line = format!("line {line:06}\r\n").into_bytes();
+        expected.extend_from_slice(&line);
+        writer.send(line).unwrap();
+    }
+    writer.finish();
+    assert!(
+        fs::read(&path).unwrap() == expected,
+        "the transcript lost output"
+    );
+}
+
 #[test]
 fn transcript_writer_creates_private_storage() {
     let root = tempdir().unwrap();
     let directory = root.path().join("new-transcripts");
     let path = directory.join("terminal.log");
 
-    TranscriptWriter::start(path.clone(), TerminalId::new(), 1, 1 << 20)
+    TranscriptWriter::start(path.clone(), TerminalId::new(), 1 << 20)
         .unwrap()
         .finish();
 
@@ -5937,8 +6535,14 @@ fn transcript_writer_creates_private_storage() {
     );
 }
 
+fn numbered_lines(lines: std::ops::Range<usize>) -> Vec<u8> {
+    lines
+        .flat_map(|line| format!("line {line:06}\r\n").into_bytes())
+        .collect()
+}
+
 #[test]
-fn transcript_writer_caps_output_and_pruning_keeps_the_marked_file() {
+fn a_full_transcript_keeps_the_newest_output_and_outlives_pruning() {
     use crate::persistence::{
         StateStore, TranscriptListing, TranscriptOwners, TranscriptRetention,
     };
@@ -5950,24 +6554,21 @@ fn transcript_writer_caps_output_and_pruning_keeps_the_marked_file() {
     let terminal = TerminalId::new();
     let path = directory.join(format!("{terminal}.log"));
     let limit = DEFAULT_TRANSCRIPT_MAX_BYTES;
+    let printed = numbered_lines(0..100_000);
+    assert!(printed.len() as u64 > limit);
 
-    let writer = TranscriptWriter::start(path.clone(), terminal, 8, limit).unwrap();
-    writer.send(vec![b'x'; limit as usize]).unwrap();
-    writer.send(b"overflow".to_vec()).unwrap();
-    writer.send(b"discarded".to_vec()).unwrap();
+    let writer = TranscriptWriter::start(path.clone(), terminal, limit).unwrap();
+    for piece in printed.chunks(1000) {
+        writer.send(piece.to_vec()).unwrap();
+    }
     writer.finish();
 
     let content = fs::read(&path).unwrap();
-    assert_eq!(
-        content.len(),
-        limit as usize + TRANSCRIPT_TRUNCATED_MARKER.len()
-    );
-    assert!(content[..limit as usize].iter().all(|&byte| byte == b'x'));
-    assert!(content.ends_with(TRANSCRIPT_TRUNCATED_MARKER));
-
-    let reopened = TranscriptWriter::start(path.clone(), terminal, 8, limit).unwrap();
-    assert!(!reopened.accepts());
-    reopened.finish();
+    assert!(content.len() as u64 <= limit);
+    let kept = content.strip_prefix(TRANSCRIPT_TRUNCATED_MARKER).unwrap();
+    assert!(kept.len() as u64 > limit / 4);
+    assert!(kept.starts_with(b"line "), "it starts at a line's start");
+    assert!(printed.ends_with(kept));
 
     let store = StateStore::open(root.path().join("window.sqlite3"), BootId::new("boot")).unwrap();
     let report = store
@@ -5982,202 +6583,287 @@ fn transcript_writer_caps_output_and_pruning_keeps_the_marked_file() {
         )
         .unwrap();
     assert_eq!(report.removed(), 0);
-    assert_eq!(fs::read(&path).unwrap(), content);
-}
 
-#[test]
-fn transcript_writer_continues_after_a_literal_marker_below_the_cap() {
-    let root = tempdir().unwrap();
-    let path = root.path().join("terminal.log");
-    let terminal = TerminalId::new();
-    let writer = TranscriptWriter::start(path.clone(), terminal, 8, 128).unwrap();
-    writer.send(b"before\n".to_vec()).unwrap();
-    let (first, last) = TRANSCRIPT_TRUNCATED_MARKER.split_at(12);
-    writer.send(first.to_vec()).unwrap();
-    writer.finish();
-
-    let writer = TranscriptWriter::start(path.clone(), terminal, 8, 128).unwrap();
-    writer.send(last.to_vec()).unwrap();
-    writer.finish();
-
-    let reopened = TranscriptWriter::start(path.clone(), terminal, 8, 128).unwrap();
-    assert!(reopened.accepts());
-    reopened.send(b"after\n".to_vec()).unwrap();
+    let reopened = TranscriptWriter::start(path.clone(), terminal, limit).unwrap();
+    reopened.send(b"after\r\n".to_vec()).unwrap();
     reopened.finish();
     assert_eq!(
         fs::read(&path).unwrap(),
-        [b"before\n", TRANSCRIPT_TRUNCATED_MARKER, b"after\n"].concat()
+        [content.as_slice(), b"after\r\n"].concat()
     );
 }
 
+/// Such as one an earlier cagents stopped recording at its size.
 #[test]
-fn transcript_writer_persists_an_early_cap_on_reopen() {
+fn a_transcript_over_its_size_makes_room_for_new_output() {
     let root = tempdir().unwrap();
     let path = root.path().join("terminal.log");
-    let terminal = TerminalId::new();
-    let writer = TranscriptWriter::start(path.clone(), terminal, 8, 128).unwrap();
-    writer.send(vec![b'x'; 64]).unwrap();
-    writer.send(vec![b'y'; 128]).unwrap();
-    writer.finish();
-    let capped = [vec![b'x'; 64], TRANSCRIPT_TRUNCATED_MARKER.to_vec()].concat();
-    assert_eq!(fs::read(&path).unwrap(), capped);
-    assert!(capped.len() < 128);
+    fs::write(&path, numbered_lines(0..100)).unwrap();
 
-    let reopened = TranscriptWriter::start(path.clone(), terminal, 8, 128).unwrap();
-    assert!(!reopened.accepts());
-    reopened.send(b"must stay discarded".to_vec()).unwrap();
-    reopened.finish();
-    assert_eq!(fs::read(&path).unwrap(), capped);
+    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 256).unwrap();
+    writer.send(b"new\r\n".to_vec()).unwrap();
+    writer.finish();
+
+    // 128 bytes, less the start of a line cut in two.
+    let expected = [
+        TRANSCRIPT_TRUNCATED_MARKER,
+        &numbered_lines(91..100),
+        b"new\r\n",
+    ]
+    .concat();
+    assert_eq!(
+        String::from_utf8(fs::read(&path).unwrap()).unwrap(),
+        String::from_utf8(expected).unwrap()
+    );
 }
 
+/// The size output was printed at outlives what named it.
 #[test]
-fn transcript_writer_preserves_an_early_legacy_cap() {
+fn a_full_transcript_still_says_how_wide_its_terminal_was() {
     let root = tempdir().unwrap();
     let path = root.path().join("terminal.log");
-    let capped = [b"before\n", TRANSCRIPT_TRUNCATED_MARKER].concat();
-    fs::write(&path, &capped).unwrap();
-
-    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 8, 128).unwrap();
-    assert!(!writer.accepts());
-    writer.send(b"discarded".to_vec()).unwrap();
-    writer.finish();
-    assert_eq!(fs::read(&path).unwrap(), capped);
-}
-
-#[test]
-fn transcript_writer_keeps_a_fallback_cap_after_a_literal_marker() {
-    let root = tempdir().unwrap();
-    let path = root.path().join("terminal.log");
-    let terminal = TerminalId::new();
-    let (saving, cap_save_started) = crossbeam_channel::bounded(1);
-    let (release, resume_save) = crossbeam_channel::bounded(1);
-    let writer = TranscriptWriter::start_with_cap_save(path.clone(), terminal, 8, 256, move |_| {
-        saving.send(()).unwrap();
-        resume_save.recv_timeout(Duration::from_secs(5)).unwrap();
-        Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
-    })
-    .unwrap();
-    writer.send(TRANSCRIPT_TRUNCATED_MARKER.to_vec()).unwrap();
-    writer.send(vec![b'x'; 256]).unwrap();
-    cap_save_started
-        .recv_timeout(Duration::from_secs(5))
+    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 4096).unwrap();
+    writer
+        .send_size(TerminalSize {
+            columns: 180,
+            rows: 50,
+            cell_width_px: 1,
+            cell_height_px: 1,
+        })
         .unwrap();
-
-    // A different terminal ID cannot take over the inode while the cap
-    // is being persisted and the log still ends in the literal marker.
-    assert!(TranscriptWriter::start(path.clone(), TerminalId::new(), 8, 256).is_err());
-    release.send(()).unwrap();
-    writer.finish();
-
-    let saved = TRANSCRIPT_TRUNCATED_MARKER.repeat(2);
-    assert_eq!(fs::read(&path).unwrap(), saved);
-    assert_eq!(
-        crate::fs_safety::read_attribute_with_limit(
-            &File::open(&path).unwrap(),
-            TRANSCRIPT_CAP_ATTRIBUTE,
-            8
-        )
-        .unwrap()
-        .as_deref(),
-        Some((TRANSCRIPT_MARKER_LEN as u64).to_le_bytes().as_slice())
-    );
-    let reopened = TranscriptWriter::start(path.clone(), TerminalId::new(), 8, 256).unwrap();
-    assert!(!reopened.accepts());
-    reopened.send(b"discarded".to_vec()).unwrap();
-    reopened.finish();
-    assert_eq!(fs::read(&path).unwrap(), saved);
-}
-
-#[test]
-fn transcript_writer_uses_the_marker_when_attributes_are_unsupported() {
-    for errno in [libc::ENOTSUP, libc::EOPNOTSUPP] {
-        assert!(transcript_attributes_unsupported(
-            &std::io::Error::from_raw_os_error(errno)
-        ));
+    // Recorded first, so what the writer skips below doesn't hold it.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fs::read(&path).unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the size was never recorded");
+        thread::sleep(Duration::from_millis(5));
     }
-    assert!(!transcript_attributes_unsupported(
-        &std::io::Error::from_raw_os_error(libc::ENOSPC)
-    ));
-
-    let root = tempdir().unwrap();
-    let path = root.path().join("terminal.log");
-    let terminal = TerminalId::new();
-    let writer = TranscriptWriter::start_with_cap_save(path.clone(), terminal, 8, 128, |_| {
-        Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
-    })
-    .unwrap();
-    writer.send(b"accepted\n".to_vec()).unwrap();
-    writer.send(vec![b'x'; 128]).unwrap();
+    writer.send(numbered_lines(0..1000)).unwrap();
     writer.finish();
+    let content = fs::read(&path).unwrap();
+    let kept = content.strip_prefix(TRANSCRIPT_TRUNCATED_MARKER).unwrap();
+    let (length, size) = transcript::opening_size(kept).unwrap();
+    assert_eq!(size, (180, 50));
+    assert!(numbered_lines(0..1000).ends_with(&kept[length..]));
+}
 
-    let reopened = TranscriptWriter::start(path.clone(), terminal, 8, 128).unwrap();
-    assert!(!reopened.accepts());
-    reopened.finish();
-    assert_eq!(
-        fs::read(&path).unwrap(),
-        [b"accepted\n", TRANSCRIPT_TRUNCATED_MARKER].concat()
+/// A shell session whose transcript is `directory`'s, in place of `other`.
+fn recorded_session(
+    script: &str,
+    directory: &std::path::Path,
+    other: Option<&TerminalSession>,
+) -> TerminalSession {
+    let mut session = shell_session(script);
+    session.transcript_path = Some(directory.join(format!("{}.log", session.id)));
+    session.predecessor = other.map(|other| other.id);
+    session
+}
+
+fn prior(session: &TerminalSession) -> Option<String> {
+    let options = TerminalOptions {
+        cols: 80,
+        rows: 5,
+        max_scrollback: 1 << 20,
+    };
+    prior_output::PriorOutput::read(session, options)
+        .map(|prior| String::from_utf8(prior.drawn).unwrap())
+}
+
+#[test]
+fn a_terminal_started_in_place_of_another_shows_what_that_printed() {
+    let root = tempdir().unwrap();
+    let directory = root.path().join("transcripts");
+    let run = |script: &str, other: Option<&TerminalSession>, shows: &str| {
+        let session = recorded_session(script, &directory, other);
+        let handle =
+            TerminalHandle::spawn(session.clone(), TerminalConfig::default(), |_| {}).unwrap();
+        let screen = wait_for_text(&handle, shows);
+        drop(handle);
+        let path = session.transcript_path.clone().unwrap();
+        crate::test_timing::wait_for("the terminal to have recorded its output", || {
+            fs::read_to_string(&path)
+                .is_ok_and(|log| log.contains(shows))
+                .then_some(())
+        });
+        (session, screen)
+    };
+    let (first, screen) = run("echo first; exec sleep 60", None, "first");
+    assert!(!screen.contains("started again"), "{screen}");
+    let (second, screen) = run("echo second; exec sleep 60", Some(&first), "second");
+    let place = |text: &str| {
+        screen
+            .find(text)
+            .unwrap_or_else(|| panic!("{text}: {screen}"))
+    };
+    assert!(place("first") < place("from before this terminal started again"));
+    assert!(place("started again") < place("second"));
+    // The second recorded what it showed, so its own successor shows both.
+    let (_, screen) = run("echo third; exec sleep 60", Some(&second), "third");
+    assert!(screen.contains("first"), "{screen}");
+    assert_eq!(screen.matches("started again").count(), 2, "{screen}");
+}
+
+#[test]
+fn a_shell_starts_again_in_the_folder_it_was_in_last() {
+    let root = tempdir().unwrap();
+    let (first, last) = (root.path().join("first"), root.path().join("my last"));
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&last).unwrap();
+    let other = recorded_session("exit", root.path(), None);
+    let url = |directory| url::Url::from_directory_path(directory).unwrap();
+    let printed = format!(
+        "\x1b]7;{}\x07$ cd\r\n\x1b]7;{}\x1b\\$ ssh elsewhere\r\n\x1b]7;file://elsewhere.invalid/tmp\x07$ ",
+        url(&first),
+        url(&last),
     );
+    crate::secure_file::open_private_append_file(other.transcript_path.as_ref().unwrap())
+        .unwrap()
+        .write_all(printed.as_bytes())
+        .unwrap();
+    let mut again = recorded_session("exit", root.path(), Some(&other));
+    // A command runs again where it ran.
+    assert_eq!(prior_output::last_directory(&again), None);
+    again.launch.arguments.clear();
+    assert_eq!(prior_output::last_directory(&again), Some(last.join("")));
+    // One another user owns, as after `sudo -s`, would not start at all.
+    if unsafe { libc::geteuid() } != 0 {
+        fs::set_permissions(&last, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(prior_output::last_directory(&again), None);
+    }
+    fs::remove_dir(&last).unwrap();
+    // What it printed itself since is newer.
+    crate::secure_file::open_private_append_file(again.transcript_path.as_ref().unwrap())
+        .unwrap()
+        .write_all(format!("\x1b]7;{}\x07$ ", url(&first)).as_bytes())
+        .unwrap();
+    assert_eq!(prior_output::last_directory(&again), Some(first.join("")));
+    fs::remove_dir(&first).unwrap();
+    assert_eq!(prior_output::last_directory(&again), None);
 }
 
 #[test]
-fn transcript_writer_keeps_a_persisted_cap_without_a_marker() {
+fn earlier_output_leaves_out_what_was_cleared_and_full_screen_programs() {
     let root = tempdir().unwrap();
-    let path = root.path().join("terminal.log");
-    fs::write(&path, b"saved before the cap\n").unwrap();
-    let file = open_private_read_append_file(&path).unwrap();
-    // The host stopped after committing the metadata but before the marker.
-    save_transcript_cap_attribute(&file, TRANSCRIPT_CAPPED).unwrap();
-    drop(file);
+    let earlier = |printed: &[u8]| {
+        let other = recorded_session("exit", root.path(), None);
+        let log = other.transcript_path.as_ref().unwrap();
+        crate::secure_file::open_private_append_file(log)
+            .unwrap()
+            .write_all(printed)
+            .unwrap();
+        prior(&recorded_session("exit", root.path(), Some(&other)))
+    };
+    let shown = earlier(b"$ vim\r\n\x1b[?1049h\x1b[Hdrawn\x1b[?1049l$ ls\r\n").unwrap();
+    assert!(
+        shown.contains("$ vim") && shown.contains("$ ls"),
+        "{shown:?}"
+    );
+    assert!(!shown.contains("drawn"), "{shown:?}");
+    // The power went while the program filled the screen.
+    let shown = earlier(b"$ vim\r\n\x1b[?1049h\x1b[Hdrawn").unwrap();
+    assert!(
+        shown.contains("$ vim") && !shown.contains("drawn"),
+        "{shown:?}"
+    );
+    // It has drawn more than is read again.
+    let drawn = b"drawn\r\n".repeat(100_000);
+    let shown = earlier(&[b"$ htop\r\n\x1b[?1049h", drawn.as_slice()].concat()).unwrap();
+    assert!(
+        shown.contains("$ htop") && !shown.contains("drawn"),
+        "{shown:?}"
+    );
+    // One that leaves a screen it never entered draws nothing of its own.
+    let shown = earlier(b"$ reset\r\n\x1b[?1049l$ ls\r\n").unwrap();
+    assert!(shown.contains("$ reset") && shown.contains("$ ls"));
+    // Its start is no longer recorded.
+    let shown =
+        earlier(&[TRANSCRIPT_TRUNCATED_MARKER, b"drawn\x1b[?1049l$ ls\r\n"].concat()).unwrap();
+    assert!(
+        shown.contains("$ ls") && !shown.contains("drawn"),
+        "{shown:?}"
+    );
+    let shown = earlier(b"old\r\n\x1b[H\x1b[2J\x1b[3J$ new\r\n").unwrap();
+    assert!(
+        shown.contains("$ new") && !shown.contains("old"),
+        "{shown:?}"
+    );
+    // Neither a title nor a request for one reaches the new terminal.
+    let shown = earlier(b"\x1b]2;title\x07\x1b[c\x1b[?2004hplain\r\n").unwrap();
+    assert!(shown.contains("plain"), "{shown:?}");
+    assert!(
+        !shown.contains("title") && !shown.contains("[c") && !shown.contains("2004"),
+        "{shown:?}"
+    );
+    assert_eq!(earlier(b"old\r\n\x1b[H\x1b[2J\x1b[3J"), None);
+    assert_eq!(earlier(b""), None);
+}
 
-    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 8, 128).unwrap();
-    assert!(!writer.accepts());
-    writer.send(b"discarded".to_vec()).unwrap();
-    writer.finish();
-    assert_eq!(fs::read(&path).unwrap(), b"saved before the cap\n");
+/// Its lines wrap again at the width of the pane they are shown in, with what
+/// was set apart in them where it was.
+#[test]
+fn earlier_output_from_a_wider_pane_keeps_its_lines() {
+    let root = tempdir().unwrap();
+    let line = "0123456789".repeat(11);
+    let size = |columns| TerminalSize {
+        columns,
+        rows: 5,
+        cell_width_px: 1,
+        cell_height_px: 1,
+    };
+    for last in [120, 60] {
+        let other = recorded_session("exit", root.path(), None);
+        let log = other.transcript_path.clone().unwrap();
+        let writer = TranscriptWriter::start(log, other.id, 1 << 20).unwrap();
+        writer.send_size(size(120)).unwrap();
+        writer
+            .send(format!("{line}\r\nleft\x1b[100Gright\r\n").into_bytes())
+            .unwrap();
+        writer.send_size(size(last)).unwrap();
+        writer.send(b"after\r\n".to_vec()).unwrap();
+        writer.finish();
+        let drawn = prior(&recorded_session("exit", root.path(), Some(&other))).unwrap();
+        // The pane is narrow when it starts and wide once it is laid out.
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 80,
+            rows: 5,
+            max_scrollback: 1 << 20,
+        })
+        .unwrap();
+        terminal.vt_write(drawn.as_bytes());
+        terminal.resize(120, 30, 1, 1).unwrap();
+        let options = ghostty_vt::fmt::FormatterOptions::new()
+            .with_format(ghostty_vt::fmt::Format::Plain)
+            .with_unwrap(true);
+        let shown = ghostty_vt::fmt::Formatter::new(&terminal, options)
+            .unwrap()
+            .format_vec()
+            .unwrap();
+        let shown = String::from_utf8(shown).unwrap();
+        let shown: Vec<&str> = shown.lines().map(str::trim_end).collect();
+        assert!(shown.contains(&line.as_str()), "{last}: {shown:?}");
+        let apart = format!("left{}right", " ".repeat(95));
+        assert!(shown.contains(&apart.as_str()), "{last}: {shown:?}");
+        assert!(shown.contains(&"after"), "{last}: {shown:?}");
+    }
 }
 
 #[test]
-fn transcript_writer_cap_follows_the_inherited_file_across_terminal_owners() {
+fn only_a_shell_or_command_starts_with_earlier_output() {
     let root = tempdir().unwrap();
-    let original = TerminalId::new();
-    let resumed = TerminalId::new();
-    let path = root.path().join(format!("{original}.log"));
-    let writer = TranscriptWriter::start(path.clone(), original, 8, 128).unwrap();
-    writer.send(b"before\n".to_vec()).unwrap();
-    writer.send(vec![b'x'; 128]).unwrap();
-    writer.finish();
-
-    let saved = [b"before\n", TRANSCRIPT_TRUNCATED_MARKER].concat();
-    let inherited = TranscriptWriter::start(path.clone(), resumed, 8, 128).unwrap();
-    assert!(!inherited.accepts());
-    inherited.send(b"discarded".to_vec()).unwrap();
-    inherited.finish();
-    assert_eq!(fs::read(&path).unwrap(), saved);
-
-    // Pruning or replacement ends the old file's lifetime. A fresh inode at
-    // the same path is writable even when the resumed terminal ID is reused.
-    let old = root.path().join("old.log");
-    fs::rename(&path, &old).unwrap();
-    let fresh = TranscriptWriter::start(path.clone(), resumed, 8, 128).unwrap();
-    assert!(fresh.accepts());
-    fresh.send(b"new file\n".to_vec()).unwrap();
-    fresh.finish();
-    assert_eq!(fs::read(&path).unwrap(), b"new file\n");
-    assert_eq!(fs::read(&old).unwrap(), saved);
-}
-
-#[test]
-fn transcript_writer_leaves_preexisting_oversized_files_untouched() {
-    let root = tempdir().unwrap();
-    let path = root.path().join("terminal.log");
-    fs::write(&path, vec![b'y'; 32]).unwrap();
-
-    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 8, 16).unwrap();
-    assert!(!writer.accepts());
-    writer.send(b"new output\n".to_vec()).unwrap();
-    writer.finish();
-
-    assert_eq!(fs::read(&path).unwrap(), vec![b'y'; 32]);
+    let other = recorded_session("exit", root.path(), None);
+    let log = other.transcript_path.as_ref().unwrap();
+    crate::secure_file::open_private_append_file(log)
+        .unwrap()
+        .write_all(b"printed\r\n")
+        .unwrap();
+    let mut next = recorded_session("exit", root.path(), Some(&other));
+    assert!(prior(&next).is_some());
+    next.launch.program = "claude".into();
+    next.launch.arguments.clear();
+    assert_eq!(prior(&next), None);
+    // Nor does one that keeps no record, such as a sign-in.
+    let mut next = recorded_session("exit", root.path(), Some(&other));
+    next.transcript_path = None;
+    assert_eq!(prior(&next), None);
 }
 
 #[test]
@@ -6190,7 +6876,7 @@ fn transcript_writer_rejects_file_and_directory_symlinks() {
     let linked_file = directory.join("linked.log");
     symlink(&victim, &linked_file).unwrap();
 
-    assert!(TranscriptWriter::start(linked_file, TerminalId::new(), 1, 1 << 20).is_err());
+    assert!(TranscriptWriter::start(linked_file, TerminalId::new(), 1 << 20).is_err());
     assert_eq!(fs::read(&victim).unwrap(), b"unchanged");
 
     let real_directory = root.path().join("real");
@@ -6201,7 +6887,6 @@ fn transcript_writer_rejects_file_and_directory_symlinks() {
         TranscriptWriter::start(
             linked_directory.join("terminal.log"),
             TerminalId::new(),
-            1,
             1 << 20
         )
         .is_err()
@@ -6209,14 +6894,7 @@ fn transcript_writer_rejects_file_and_directory_symlinks() {
 }
 
 #[test]
-fn command_and_pty_channels_are_bounded() {
-    let (commands, _receiver) = command_channel(1);
-    commands.try_send(Command::Hide).unwrap();
-    assert!(matches!(
-        commands.try_send(Command::Reveal),
-        Err(TrySendError::Full(_))
-    ));
-
+fn the_pty_channel_is_bounded() {
     let (pty, _receiver) = crossbeam_channel::bounded(1);
     pty.try_send(PtyMessage::Bytes(vec![1])).unwrap();
     assert!(matches!(
@@ -7495,4 +8173,137 @@ fn only_a_provider_terminal_credits_cagents_in_its_commits() {
         shell.get_env(ENVIRONMENT),
         Some(OsStr::new("'commit.gpgsign=false'"))
     );
+}
+
+/// Codex refuses a `CODEX_HOME` that doesn't exist, so without this the first
+/// sign-in on a computer fails.
+#[test]
+fn only_a_codex_terminal_creates_the_default_codex_home() {
+    use std::os::unix::fs::PermissionsExt;
+    let user = tempfile::tempdir().unwrap();
+    let default = user.path().join(".codex");
+    let linked = user.path().join("disk/codex");
+    let start = |program: &str, home: &std::path::Path| {
+        let mut command = CommandBuilder::new(program);
+        command.env("HOME", user.path());
+        command.env("CODEX_HOME", home);
+        let launch = LaunchRecipe {
+            program: program.to_owned(),
+            ..env_recipe(BTreeMap::new())
+        };
+        create_default_codex_home(&command, &launch);
+    };
+
+    start("/bin/bash", &default);
+    assert!(!default.exists());
+    start("/usr/bin/codex", &linked);
+    start("/usr/bin/codex", &user.path().join("codex-work"));
+    assert_eq!(std::fs::read_dir(user.path()).unwrap().count(), 0);
+
+    start("/usr/bin/codex", &default);
+    let mode = std::fs::metadata(&default).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    std::fs::write(default.join("kept"), "{}").unwrap();
+    start("/usr/bin/codex", &default);
+    assert!(default.join("kept").exists());
+}
+
+/// A worker that ends with a request still queued, as one whose program just
+/// died can, answers it by dropping it. An update would wait on it forever.
+#[test]
+fn a_handover_queued_as_its_worker_ends_is_refused() {
+    for request in HANDOVERS {
+        let (handle, inbox) = idle_handle();
+        let answered = asked(&handle, request);
+        let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+        while inbox.is_empty() {
+            assert!(Instant::now() < deadline, "the request was never queued");
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(inbox);
+        let answer = answered.recv_timeout(crate::test_timing::EVENTUALLY);
+        assert!(answer.expect("the caller still waits").is_err());
+        assert_eq!(handle.command_budget().used(), 0);
+    }
+}
+
+/// The worker drops its queue before it records how its terminal ended.
+#[test]
+fn a_terminal_that_completes_as_it_is_preserved_is_preserved() {
+    let (commands, inbox) = command_channel(1);
+    let (_, events) = crossbeam_channel::unbounded();
+    let published = Arc::new(PublishedState::new(true, Arc::new(|_| {})));
+    let owner = joins::JoinOwner::new(published.clone(), joins::reserve().unwrap());
+    let handle = TerminalHandle {
+        inner: Arc::new(HandleInner {
+            commands,
+            events,
+            published: published.clone(),
+            worker: owner.clone(),
+        }),
+    };
+    let (dropped, queue_gone) = crossbeam_channel::bounded(1);
+    let (finish, finishing) = crossbeam_channel::bounded::<()>(1);
+    let body = owner.clone();
+    owner.install(thread::spawn(move || {
+        let _body = joins::BodyCompletion(body);
+        let request = inbox.recv_timeout(crate::test_timing::EVENTUALLY);
+        drop((request, inbox));
+        dropped.send(()).unwrap();
+        let _ = finishing.recv_timeout(crate::test_timing::EVENTUALLY);
+        published.mark_completed();
+    }));
+    let answered = asked(&handle, TerminalHandle::preserve_for_restart);
+    queue_gone
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .unwrap();
+    assert!(
+        answered.recv_timeout(Duration::from_millis(50)).is_err(),
+        "answered before the worker recorded how it ended"
+    );
+    finish.send(()).unwrap();
+    let answer = answered.recv_timeout(crate::test_timing::EVENTUALLY);
+    answer.expect("the caller still waits").unwrap();
+}
+
+#[test]
+fn a_terminal_whose_startup_is_unresolved_refuses_a_handover() {
+    for request in HANDOVERS {
+        let (handle, inbox) = idle_handle();
+        let published = &handle.inner.published;
+        published.startup_unresolved.store(true, Ordering::Release);
+        let answer = asked(&handle, request).recv_timeout(crate::test_timing::EVENTUALLY);
+        assert!(answer.expect("the caller still waits").is_err());
+        assert!(inbox.is_empty());
+    }
+}
+
+type Handover = fn(&TerminalHandle) -> Result<(), String>;
+
+const HANDOVERS: [Handover; 2] = [TerminalHandle::preserve_for_restart, |handle| {
+    handle.carry(PathBuf::from("/nowhere")).map(drop)
+}];
+
+/// The answer to a request made from another thread, as it may never come.
+fn asked(handle: &TerminalHandle, request: Handover) -> Receiver<Result<(), String>> {
+    let (answer, answered) = crossbeam_channel::bounded(1);
+    let caller = handle.clone();
+    thread::spawn(move || answer.send(request(&caller)));
+    answered
+}
+
+/// A terminal whose worker reads nothing, and the commands sent to it.
+fn idle_handle() -> (TerminalHandle, Receiver<Command>) {
+    let (commands, inbox) = command_channel(1);
+    let (_, events) = crossbeam_channel::unbounded();
+    let published = Arc::new(PublishedState::new(true, Arc::new(|_| {})));
+    let handle = TerminalHandle {
+        inner: Arc::new(HandleInner {
+            commands,
+            events,
+            published: published.clone(),
+            worker: joins::JoinOwner::empty(published),
+        }),
+    };
+    (handle, inbox)
 }

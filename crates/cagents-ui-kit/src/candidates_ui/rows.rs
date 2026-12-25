@@ -354,6 +354,11 @@ impl Filter {
         }
     }
 
+    /// Whether it keeps one project's work, or what is worked on.
+    pub fn narrows_otherwise(&self) -> bool {
+        self.worked_on || self.project.is_some()
+    }
+
     /// Whether it lets any of these rows through.
     pub fn finds_any(&self, rows: &[Row]) -> bool {
         self.matches(rows).contains(&true)
@@ -1031,6 +1036,7 @@ pub(super) mod tests {
             title: Some("Rounding tiles".to_owned()),
             state: ActivityState::Working,
             background: None,
+            standing: None,
         }];
         let mut reviewed = branch("atlas", "feat/labels", "wip", 2);
         reviewed.summary = Some("Labels stay upright while the map turns.".to_owned());

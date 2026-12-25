@@ -131,20 +131,20 @@ mod tests {
                 selection: Some(point(0, 3)),
             }
         );
-        // Dragged back over the word before, the caret leads at the start.
+        // Moved back over the space before, the caret leads at the start.
         content.perform(text_editor::Action::Select(text_editor::Motion::Left));
-        assert_eq!(content.selection().as_deref(), Some("ab 中中"));
+        assert_eq!(content.selection().as_deref(), Some(" 中中"));
         assert_eq!(
             span(&content),
             Cursor {
-                position: point(0, 0),
+                position: point(0, 2),
                 selection: Some(point(0, 9)),
             }
         );
         let change = edit(&mut content, Edit::Insert('x')).unwrap();
-        assert_eq!(change.start, point(0, 0));
-        assert_eq!(change.removed, "ab 中中");
-        assert_eq!(content.text(), "x中\nnext");
+        assert_eq!(change.start, point(0, 2));
+        assert_eq!(change.removed, " 中中");
+        assert_eq!(content.text(), "abx中\nnext");
 
         content.move_to(Cursor {
             position: point(1, 2),
@@ -160,6 +160,28 @@ mod tests {
         );
         content.perform(text_editor::Action::ClearSelection);
         assert_eq!(span(&content).selection, None);
+    }
+
+    /// Right goes back through right-to-left text, so it extends a selected
+    /// word from the edge before it.
+    #[test]
+    fn a_selected_right_to_left_word_extends_from_the_edge_the_motion_faces() {
+        use text_editor::{Action, Motion};
+        for (motion, expected) in [
+            (Motion::WordRight, "אחת שתים"),
+            (Motion::WordLeft, "שתים שלוש"),
+        ] {
+            let mut content = Content::<cosmic::Renderer>::with_text("אחת שתים שלוש");
+            content.move_to(Cursor {
+                position: point(0, 9),
+                selection: None,
+            });
+            content.perform(Action::Move(Motion::Left));
+            content.perform(Action::SelectWord);
+            assert_eq!(content.selection().as_deref(), Some("שתים"));
+            content.perform(Action::Select(motion));
+            assert_eq!(content.selection().as_deref(), Some(expected));
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! Positive delivery evidence in a provider's own saved conversation.
+//! What a provider's own saved conversation says of a prompt that may have
+//! been sent there.
 use super::resume_point::open_native_history;
 use crate::{
     agent::Provider,
@@ -11,9 +12,28 @@ use std::{
     io::{BufRead, BufReader, Read},
 };
 
-const HISTORY_LIMIT: u64 = 256 * 1024 * 1024;
 const RECORD_LIMIT: u64 = 8 * 1024 * 1024;
 const CLAUDE_INDEX_LIMIT: usize = 200_000;
+
+/// Whether a saved conversation has a prompt after where it was held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    Delivered,
+    /// All of it since then was read, and nothing in it is the prompt.
+    Missing,
+    /// It couldn't be read, or not as far back as that.
+    Unknown,
+}
+
+impl Look {
+    fn of(delivered: bool) -> Self {
+        if delivered {
+            Self::Delivered
+        } else {
+            Self::Missing
+        }
+    }
+}
 
 pub fn supports(provider: Provider, anchors: &[HeldPromptAnchor]) -> bool {
     matches!(provider, Provider::Claude | Provider::Codex)
@@ -25,24 +45,26 @@ pub fn supports(provider: Provider, anchors: &[HeldPromptAnchor]) -> bool {
         })
 }
 
-/// Use only the exact launch's history. An unreadable or unrecognized record
-/// cannot be used as evidence to discard saved input.
+/// Whether [`look`] finds the prompt delivered.
 pub fn delivered(session: &Session, anchors: &[HeldPromptAnchor], prompt: &str) -> bool {
+    look(session, anchors, prompt) == Look::Delivered
+}
+
+/// Use only the exact launch's history. An unreadable or unrecognized record
+/// cannot be used as evidence to discard saved input, nor to send it again.
+pub fn look(session: &Session, anchors: &[HeldPromptAnchor], prompt: &str) -> Look {
     if prompt.is_empty()
         || !supports(session.launch.provider, anchors)
         || !anchors.iter().all(|anchor| anchor.matches_session(session))
     {
-        return false;
+        return Look::Unknown;
     }
     let Some(id) = session.launch.session_id.as_deref() else {
-        return false;
+        return Look::Unknown;
     };
     let Some((file, len)) = open_native_history(&session.launch) else {
-        return false;
+        return Look::Unknown;
     };
-    if len > HISTORY_LIMIT {
-        return false;
-    }
     let provider = session.launch.provider;
     let required = anchors
         .iter()
@@ -52,7 +74,7 @@ pub fn delivered(session: &Session, anchors: &[HeldPromptAnchor], prompt: &str) 
     match provider {
         Provider::Claude => claude(history, id, required, prompt),
         Provider::Codex => codex(history, id, required, prompt),
-        _ => false,
+        _ => Look::Unknown,
     }
 }
 
@@ -75,7 +97,13 @@ fn input_id(provider: Provider, id: &str) -> Option<&str> {
     (!message.is_empty()).then_some(message)
 }
 
-fn records(mut history: impl BufRead, mut record: impl FnMut(Value)) -> bool {
+/// Reads each record in turn. One too large to read ends it, unless its start
+/// tells `without_prompt` that it cannot be one that matters here.
+fn records(
+    mut history: impl BufRead,
+    without_prompt: impl Fn(&[u8]) -> bool,
+    mut record: impl FnMut(Value),
+) -> bool {
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -84,7 +112,11 @@ fn records(mut history: impl BufRead, mut record: impl FnMut(Value)) -> bool {
             .read_until(b'\n', &mut line)
         {
             Ok(0) => return true,
-            Ok(_) if line.len() as u64 > RECORD_LIMIT => return false,
+            Ok(_) if line.len() as u64 > RECORD_LIMIT => {
+                if !without_prompt(&line) || !line.ends_with(b"\n") && !ends_whole(&mut history) {
+                    return false;
+                }
+            }
             Ok(_) if line.ends_with(b"\n") => {
                 if line.iter().all(u8::is_ascii_whitespace) {
                     continue;
@@ -100,12 +132,43 @@ fn records(mut history: impl BufRead, mut record: impl FnMut(Value)) -> bool {
     }
 }
 
-fn codex(history: impl BufRead, id: &str, mut required: HashSet<&str>, prompt: &str) -> bool {
+/// Skips the rest of a record, and says whether it was finished.
+fn ends_whole(history: &mut impl BufRead) -> bool {
+    loop {
+        let (read, ended) = match history.fill_buf() {
+            Ok([]) | Err(_) => return false,
+            Ok(bytes) => match bytes.iter().position(|byte| *byte == b'\n') {
+                Some(end) => (end + 1, true),
+                None => (bytes.len(), false),
+            },
+        };
+        history.consume(read);
+        if ended {
+            return true;
+        }
+    }
+}
+
+/// Whether a Codex record is a compaction, by what comes before its payload.
+/// It repeats the messages the model keeps, with every image among them, so
+/// one can be too large to read, and none of them is a new prompt.
+fn codex_compaction(start: &[u8]) -> bool {
+    let head = &start[..start.len().min(1024)];
+    let payload = br#""payload":"#;
+    head.windows(payload.len())
+        .position(|bytes| bytes == payload)
+        .is_some_and(|end| {
+            let kind = br#""type":"compacted""#;
+            head[..end].windows(kind.len()).any(|bytes| bytes == kind)
+        })
+}
+
+fn codex(history: impl BufRead, id: &str, mut required: HashSet<&str>, prompt: &str) -> Look {
     let mut headers = 0;
     let mut exact = false;
     let mut delivered = false;
     let mut seen = HashSet::new();
-    records(history, |row| {
+    let read = records(history, codex_compaction, |row| {
         let payload = &row["payload"];
         if row["type"] == "session_meta" {
             headers += 1;
@@ -133,8 +196,12 @@ fn codex(history: impl BufRead, id: &str, mut required: HashSet<&str>, prompt: &
             delivered = true;
         }
         required.remove(key.as_str());
-    }) && exact
-        && delivered
+    });
+    if read && exact && required.is_empty() {
+        Look::of(delivered)
+    } else {
+        Look::Unknown
+    }
 }
 
 struct ClaudeRecord {
@@ -143,89 +210,98 @@ struct ClaudeRecord {
     matches: bool,
     conversation: bool,
     visible: bool,
+    /// Whether what came before it was compacted away behind it.
+    compacted: bool,
 }
 
-fn claude(history: impl BufRead, id: &str, mut required: HashSet<&str>, prompt: &str) -> bool {
+fn claude(history: impl BufRead, id: &str, mut required: HashSet<&str>, prompt: &str) -> Look {
     let mut chain = HashMap::new();
     let mut inputs = HashSet::new();
     let mut retracted = HashSet::new();
     let mut ambiguous = false;
     let mut head = None;
-    if !records(history, |row| {
-        if ambiguous {
-            return;
-        }
-        if row["sessionId"]
-            .as_str()
-            .is_some_and(|session| session != id)
-        {
-            ambiguous = true;
-            return;
-        }
-        for field in ["supersedes", "retracted_message_uuids"] {
-            if let Some(ids) = row[field].as_array() {
-                retracted.extend(ids.iter().filter_map(Value::as_str).map(str::to_owned));
+    let read = records(
+        history,
+        |_| false,
+        |row| {
+            if ambiguous {
+                return;
             }
-        }
-        let Some(carrier) = row["uuid"].as_str() else {
-            return;
-        };
-        let kind = row["type"].as_str();
-        if !matches!(
-            kind,
-            Some("user" | "assistant" | "progress" | "system" | "attachment")
-        ) {
-            return;
-        }
-        let main = row["isSidechain"] != true && row["teamName"].as_str().is_none_or(str::is_empty);
-        let conversation = matches!(kind, Some("user" | "assistant"));
-        let parent = match row.get("parentUuid") {
-            Some(parent) => parent.as_str().map(str::to_owned),
-            None if conversation && main => chain.get(carrier).map_or_else(
-                || head.clone(),
-                |record: &ClaudeRecord| record.parent.clone(),
-            ),
-            None => None,
-        };
-        let message = &row["message"];
-        let input = (row["type"] == "user"
-            && row["sessionId"].as_str() == Some(id)
-            && crate::agent::claude::root_input(&row))
-        .then(|| message["id"].as_str().unwrap_or(carrier).to_owned());
-        let matches = input.is_some() && text_matches(&message["content"], prompt);
-        let visible = conversation
-            && main
-            && (row["isMeta"] != true || row["origin"]["kind"] == "peer")
-            && row["repeatsCompactSummary"] != true;
-        if let Some(previous) = chain.get(carrier) {
-            ambiguous = previous.parent != parent
-                || previous.input != input
-                || previous.matches != matches
-                || previous.visible != visible
-                || previous.conversation != conversation
-                || conversation && main && head.as_deref() != Some(carrier);
-            return;
-        }
-        if chain.len() == CLAUDE_INDEX_LIMIT {
-            ambiguous = true;
-            return;
-        }
-        chain.insert(
-            carrier.to_owned(),
-            ClaudeRecord {
-                parent,
-                input: input.filter(|id| inputs.insert(id.clone())),
-                matches,
-                conversation,
-                visible,
-            },
-        );
-        if conversation && main {
-            head = Some(carrier.to_owned());
-        }
-    }) || ambiguous
-    {
-        return false;
+            if row["sessionId"]
+                .as_str()
+                .is_some_and(|session| session != id)
+            {
+                ambiguous = true;
+                return;
+            }
+            for field in ["supersedes", "retracted_message_uuids"] {
+                if let Some(ids) = row[field].as_array() {
+                    retracted.extend(ids.iter().filter_map(Value::as_str).map(str::to_owned));
+                }
+            }
+            let Some(carrier) = row["uuid"].as_str() else {
+                return;
+            };
+            let kind = row["type"].as_str();
+            if !matches!(
+                kind,
+                Some("user" | "assistant" | "progress" | "system" | "attachment")
+            ) {
+                return;
+            }
+            let main =
+                row["isSidechain"] != true && row["teamName"].as_str().is_none_or(str::is_empty);
+            let conversation = matches!(kind, Some("user" | "assistant"));
+            let parent = match row.get("parentUuid") {
+                Some(parent) => parent.as_str().map(str::to_owned),
+                None if conversation && main => chain.get(carrier).map_or_else(
+                    || head.clone(),
+                    |record: &ClaudeRecord| record.parent.clone(),
+                ),
+                None => None,
+            };
+            let message = &row["message"];
+            let input = (row["type"] == "user"
+                && row["sessionId"].as_str() == Some(id)
+                && crate::agent::claude::root_input(&row))
+            .then(|| message["id"].as_str().unwrap_or(carrier).to_owned());
+            let matches = input.is_some() && text_matches(&message["content"], prompt);
+            let visible = conversation
+                && main
+                && (row["isMeta"] != true || row["origin"]["kind"] == "peer")
+                && row["repeatsCompactSummary"] != true;
+            if let Some(previous) = chain.get(carrier) {
+                ambiguous = previous.parent != parent
+                    || previous.input != input
+                    || previous.matches != matches
+                    || previous.visible != visible
+                    || previous.conversation != conversation
+                    || conversation && main && head.as_deref() != Some(carrier);
+                return;
+            }
+            if chain.len() == CLAUDE_INDEX_LIMIT {
+                ambiguous = true;
+                return;
+            }
+            chain.insert(
+                carrier.to_owned(),
+                ClaudeRecord {
+                    parent,
+                    input: input.filter(|id| inputs.insert(id.clone())),
+                    matches,
+                    conversation,
+                    visible,
+                    compacted: row["subtype"] == "compact_boundary"
+                        || row["logicalParentUuid"].is_string(),
+                },
+            );
+            if conversation && main {
+                head = Some(carrier.to_owned());
+            }
+        },
+    );
+    if !read || ambiguous {
+        return Look::Unknown;
     }
     // A hidden or retracted tip can make the transcript renderer select a
     // different leaf. Leave the saved input available when the branch is unclear.
@@ -234,7 +310,7 @@ fn claude(history: impl BufRead, id: &str, mut required: HashSet<&str>, prompt: 
             && chain.get(head).is_some_and(|record| record.visible)
             && !has_later_claude_message(&chain, head)
     }) {
-        return false;
+        return Look::Unknown;
     }
     // Read only the selected branch. An earlier sibling can carry identical
     // words without having delivered the saved prompt in this conversation.
@@ -242,7 +318,7 @@ fn claude(history: impl BufRead, id: &str, mut required: HashSet<&str>, prompt: 
     let mut found = false;
     while let Some(id) = head {
         let Some(record) = chain.remove(&id) else {
-            break;
+            return Look::Unknown;
         };
         if let Some(input) = record.input.as_deref()
             && !retracted.contains(&id)
@@ -255,11 +331,18 @@ fn claude(history: impl BufRead, id: &str, mut required: HashSet<&str>, prompt: 
             }
         }
         if required.is_empty() && (found || !after_anchors) {
-            return found;
+            return Look::of(found);
+        }
+        if record.compacted {
+            return Look::Unknown;
         }
         head = record.parent;
     }
-    false
+    if required.is_empty() {
+        Look::of(found)
+    } else {
+        Look::Unknown
+    }
 }
 
 fn has_later_claude_message(records: &HashMap<String, ClaudeRecord>, tip: &str) -> bool {
@@ -351,23 +434,61 @@ mod tests {
                 .into_iter()
                 .chain([item("other", "later", "held")]),
         );
-        assert!(!codex(
-            earlier.as_slice(),
-            THREAD,
-            [key.as_str()].into(),
-            "held"
-        ));
+        assert_eq!(
+            codex(earlier.as_slice(), THREAD, [key.as_str()].into(), "held"),
+            Look::Missing
+        );
+        assert_eq!(
+            codex(earlier.as_slice(), THREAD, ["elsewhere"].into(), "held"),
+            Look::Unknown,
+            "where it was held is not in it"
+        );
         let later = lines(
             start
                 .into_iter()
                 .chain([item(THREAD, "later", "held\nmore")]),
         );
-        assert!(codex(
-            later.as_slice(),
-            THREAD,
-            [key.as_str()].into(),
-            "held"
-        ));
+        assert_eq!(
+            codex(later.as_slice(), THREAD, [key.as_str()].into(), "held"),
+            Look::Delivered
+        );
+    }
+
+    #[test]
+    fn a_huge_codex_compaction_does_not_hide_whether_a_prompt_arrived() {
+        let item = |id: &str, text: &str| {
+            json!({
+                "type":"event_msg",
+                "payload":{
+                    "type":"item_completed","thread_id":THREAD,"turn_id":TURN,
+                    "item":{"id":id,"type":"UserMessage","content":[{"type":"text","text":text}]},
+                },
+            })
+        };
+        let key = format!("{TURN}/anchor");
+        let huge = "x".repeat(RECORD_LIMIT as usize + 1);
+        let look = |record: String, end: &str| {
+            let mut history = lines([
+                json!({"type":"session_meta","payload":{"id":THREAD}}),
+                item("anchor", "earlier"),
+            ]);
+            history.extend(record.into_bytes());
+            history.extend(end.as_bytes());
+            if end == "\n" {
+                history.extend(lines([item("later", "held")]));
+            }
+            codex(history.as_slice(), THREAD, [key.as_str()].into(), "held")
+        };
+        // Codex writes the record's kind before its payload.
+        let compacted = format!(
+            r#"{{"timestamp":"t","type":"compacted","payload":{{"message":"","replacement_history":["{huge}"]}}}}"#
+        );
+        assert_eq!(look(compacted.clone(), "\n"), Look::Delivered);
+        assert_eq!(look(compacted, ""), Look::Unknown, "it is not finished");
+        let other = format!(
+            r#"{{"type":"event_msg","payload":{{"type":"compacted","payload":"{huge}"}}}}"#
+        );
+        assert_eq!(look(other, "\n"), Look::Unknown);
     }
 
     #[test]
@@ -386,21 +507,17 @@ mod tests {
         ];
         let required = HashSet::from(["anchor"]);
         let sibling = lines(start.clone());
-        assert!(!claude(
-            sibling.as_slice(),
-            THREAD,
-            required.clone(),
-            "held"
-        ));
+        assert_eq!(
+            claude(sibling.as_slice(), THREAD, required.clone(), "held"),
+            Look::Missing
+        );
         let mut meta = input("meta", Some("sibling"), "injected");
         meta["isMeta"] = json!(true);
         let hidden_tip = lines(start.clone().into_iter().chain([meta]));
-        assert!(!claude(
-            hidden_tip.as_slice(),
-            THREAD,
-            required.clone(),
-            "held"
-        ));
+        assert_eq!(
+            claude(hidden_tip.as_slice(), THREAD, required.clone(), "held"),
+            Look::Unknown
+        );
         let mut child = input("child", Some("sent"), "side conversation");
         child["isSidechain"] = json!(true);
         let hidden_child = lines(
@@ -409,23 +526,19 @@ mod tests {
                 .into_iter()
                 .chain([input("sent", Some("anchor"), "held"), child]),
         );
-        assert!(!claude(
-            hidden_child.as_slice(),
-            THREAD,
-            required.clone(),
-            "held"
-        ));
+        assert_eq!(
+            claude(hidden_child.as_slice(), THREAD, required.clone(), "held"),
+            Look::Unknown
+        );
         let rewritten = lines(start.clone().into_iter().chain([
             input("sent", Some("branch"), "held"),
             input("confirmed", Some("sent"), "unrelated"),
             input("sent", Some("branch"), "revised"),
         ]));
-        assert!(!claude(
-            rewritten.as_slice(),
-            THREAD,
-            required.clone(),
-            "held"
-        ));
+        assert_eq!(
+            claude(rewritten.as_slice(), THREAD, required.clone(), "held"),
+            Look::Unknown
+        );
         let mut history = lines(
             start
                 .into_iter()
@@ -440,6 +553,38 @@ mod tests {
             })]));
             parent = id;
         }
-        assert!(claude(history.as_slice(), THREAD, required, "held"));
+        assert_eq!(
+            claude(history.as_slice(), THREAD, required, "held"),
+            Look::Delivered
+        );
+    }
+
+    #[test]
+    fn a_prompt_is_missing_only_from_a_conversation_read_whole() {
+        let input = |id: &str, parent: Option<&str>| {
+            json!({
+                "type":"user","sessionId":THREAD,"uuid":id,"parentUuid":parent,
+                "message":{"role":"user","content":"something else"},
+            })
+        };
+        let look = |rows: Vec<Value>| claude(lines(rows).as_slice(), THREAD, [].into(), "held");
+        assert_eq!(
+            look(vec![input("first", None), input("next", Some("first"))]),
+            Look::Missing
+        );
+        assert_eq!(look(vec![input("next", Some("not here"))]), Look::Unknown);
+        let boundary = json!({
+            "type":"system","subtype":"compact_boundary","sessionId":THREAD,
+            "uuid":"boundary","parentUuid":null,"logicalParentUuid":"first",
+        });
+        assert_eq!(
+            look(vec![
+                input("first", None),
+                boundary,
+                input("next", Some("boundary"))
+            ]),
+            Look::Unknown,
+            "what was said before the compaction is no longer in the branch"
+        );
     }
 }

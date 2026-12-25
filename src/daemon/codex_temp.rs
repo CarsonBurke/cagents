@@ -4,9 +4,12 @@ use std::{
     collections::HashSet,
     ffi::OsStr,
     fs, io,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
+
+#[cfg(any(target_os = "linux", test, feature = "host"))]
+use std::os::unix::fs::MetadataExt;
 
 use super::holder_registry::{Process, exited_as_absent};
 
@@ -15,9 +18,16 @@ const RANDOM_BYTES: usize = 6;
 pub const TEMP_ENV_KEYS: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
 const PROC: &str = "/proc";
 
+// Only the daemon sweeps, and only Linux can tell who uses a directory.
+#[cfg_attr(
+    not(all(target_os = "linux", any(test, feature = "host"))),
+    allow(dead_code)
+)]
 struct Owner {
     namespace: u64,
     process: Process,
+    /// When the directory was made, on the clock that dates processes.
+    created: u64,
 }
 
 pub struct PrivateDir {
@@ -54,8 +64,7 @@ impl PrivateDir {
         let namespace = pid_namespace()?;
         let owner = Process::read(std::process::id() as i32)?;
         // PID and start time are published atomically with mkdir, so a
-        // concurrent sweep cannot mistake a new directory for an orphan.
-        let _ = sweep_base(&base, namespace, Path::new(PROC));
+        // daemon's sweep cannot mistake a new directory for an orphan.
         let created = crate::process::clock::start_ticks_now()?;
         let prefix = format!(
             "{PREFIX}{namespace:x}-{:x}-{:x}-{created:x}-",
@@ -179,25 +188,34 @@ fn owner(path: &Path) -> Option<Owner> {
     if pid <= 0 {
         return None;
     }
-    u64::from_str_radix(created, 16).ok()?;
     Some(Owner {
         namespace: u64::from_str_radix(namespace, 16).ok()?,
         process: Process {
             pid,
             start: u64::from_str_radix(start, 16).ok()?,
         },
+        created: u64::from_str_radix(created, 16).ok()?,
     })
 }
 
 #[cfg(feature = "host")]
 pub fn sweep() -> io::Result<()> {
-    sweep_base(
-        &base(std::env::var_os("TMPDIR").as_deref(), None)?,
-        pid_namespace()?,
-        Path::new(PROC),
-    )
+    let own = base(std::env::var_os("TMPDIR").as_deref(), None)?;
+    // A provider's TMPDIR is usually ours, or the system's other one.
+    let system = [PathBuf::from("/tmp"), PathBuf::from("/var/tmp")];
+    let bases = if system.contains(&own) {
+        system.to_vec()
+    } else {
+        vec![own]
+    };
+    let namespace = pid_namespace()?;
+    bases
+        .iter()
+        .map(|base| sweep_base(base, namespace, Path::new(PROC)))
+        .fold(Ok(()), Result::and)
 }
 
+#[cfg(any(feature = "host", all(test, target_os = "linux")))]
 fn sweep_base(base: &Path, namespace: u64, proc: &Path) -> io::Result<()> {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
@@ -227,10 +245,11 @@ fn sweep_base(base: &Path, namespace: u64, proc: &Path) -> io::Result<()> {
             stale.insert(path);
         }
     }
-    for path in unused(proc, &stale)? {
-        remove(path)?;
-    }
-    Ok(())
+    // One that cannot be removed must not keep the others.
+    unused(proc, &stale)?
+        .into_iter()
+        .map(remove)
+        .fold(Ok(()), Result::and)
 }
 
 fn reclaim(path: PathBuf) -> io::Result<()> {
@@ -321,6 +340,13 @@ fn unused(proc: &Path, candidates: &HashSet<PathBuf>) -> io::Result<HashSet<Path
     unused_with_census(proc, candidates, || process_census(proc))
 }
 
+/// How often every process is inspected while others come and go.
+#[cfg(target_os = "linux")]
+const FULL_SCANS: usize = 2;
+/// How often the processes that started since are, which takes a moment each.
+#[cfg(target_os = "linux")]
+const CATCH_UP_SCANS: usize = 16;
+
 #[cfg(target_os = "linux")]
 fn unused_with_census(
     proc: &Path,
@@ -332,18 +358,31 @@ fn unused_with_census(
     }
     let mut unused = candidates.clone();
     let mut processes = census()?;
-    for _ in 0..3 {
-        for (&(pid, _), _) in processes.identities.iter().filter(|&(_, live)| *live) {
+    let mut inspected = HashSet::new();
+    for scan in 1..=FULL_SCANS + CATCH_UP_SCANS {
+        for (&(pid, started), _) in processes.identities.iter().filter(|&(_, live)| *live) {
+            if !inspected.insert((pid, started)) && scan > FULL_SCANS {
+                continue;
+            }
             let process = proc.join(pid.to_string());
             match inspect_process(&process, &mut unused) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                    if unreadable_process_may_hold_references(&process)? {
+                    // Every login has some, such as `(sd-pam)`. One started
+                    // before a directory was made cannot have inherited it.
+                    let may_use = |path: &PathBuf| {
+                        owner(path).is_none_or(|directory| started >= directory.created)
+                    };
+                    if unused.iter().any(may_use)
+                        && unreadable_process_may_hold_references(proc, &process)?
+                    {
+                        let before = unused.len();
+                        unused.retain(|path| !may_use(path));
                         tracing::debug!(
                             pid,
-                            "Deferring Codex temporary cleanup for unreadable process"
+                            kept = before - unused.len(),
+                            "Keeping Codex temporary directories an unreadable process may use"
                         );
-                        return Ok(HashSet::new());
                     }
                 }
                 Err(error) => return Err(error),
@@ -353,7 +392,19 @@ fn unused_with_census(
             }
         }
         let after = census()?;
-        if census_is_stable(&processes, &after) {
+        // Processes come and go throughout a scan on a busy machine, so waiting
+        // for a quiet one would keep every directory. After the full scans only
+        // a process that started since can have inherited a reference. What
+        // stays unseen is one handed over, during the last scans, by a process
+        // that then ended at once, and a child whose PID wrapped around to below
+        // where the listing had got.
+        let caught_up = scan >= FULL_SCANS
+            && !after.vanished_during_read
+            && after
+                .identities
+                .iter()
+                .all(|(identity, live)| !live || inspected.contains(identity));
+        if caught_up || census_is_stable(&processes, &after) {
             return Ok(unused);
         }
         processes = after;
@@ -520,13 +571,62 @@ fn may_share_uid(status: &[u8]) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn unreadable_process_may_hold_references(process: &Path) -> io::Result<bool> {
+fn unreadable_process_may_hold_references(proc: &Path, process: &Path) -> io::Result<bool> {
     let Some(status) = proc_entry(fs::read(process.join("status")))? else {
         // An unreadable resource can race with process exit, but a missing
         // status alone does not establish that its process is gone.
         return process.try_exists();
     };
-    Ok(!is_exited(&status) && may_share_uid(&status))
+    if is_exited(&status) {
+        return Ok(false);
+    }
+    let Some(mut parent) = parent(&status) else {
+        return Ok(true);
+    };
+    // Init adopts what outlives its parent. There a tool's `sudo` looks like a
+    // system service, but for the login it was started in.
+    if parent <= 1 {
+        return Ok(may_share_uid(&status) || started_in_our_login(process)?);
+    }
+    // A tool's `sudo` and what that starts have an ancestor that runs as us,
+    // and sshd's process for a connection has none, though it can be ours.
+    while parent > 1 {
+        let Some(status) = proc_entry(fs::read(proc.join(parent.to_string()).join("status")))?
+        else {
+            return Ok(true);
+        };
+        if may_share_uid(&status) {
+            return Ok(true);
+        }
+        let Some(next) = self::parent(&status) else {
+            return Ok(true);
+        };
+        parent = next;
+    }
+    Ok(false)
+}
+
+/// By its control group, which systemd names for the user who logged in, and
+/// which `sudo` keeps.
+#[cfg(target_os = "linux")]
+fn started_in_our_login(process: &Path) -> io::Result<bool> {
+    // SAFETY: geteuid has no preconditions.
+    let slice = format!("user-{}.slice", unsafe { libc::geteuid() });
+    Ok(
+        proc_entry(fs::read(process.join("cgroup")))?.is_some_and(|groups| {
+            groups
+                .split(|byte| matches!(byte, b'/' | b'\n'))
+                .any(|part| part == slice.as_bytes())
+        }),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn parent(status: &[u8]) -> Option<i32> {
+    std::str::from_utf8(status_value(status, b"PPid:")?)
+        .ok()?
+        .parse()
+        .ok()
 }
 
 #[cfg(all(
@@ -746,6 +846,37 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn processes_that_keep_starting_do_not_defer_cleanup_or_hide_a_reference() {
+        for (holder, kept) in [(None, false), (Some(5), true)] {
+            let fixture = tempfile::tempdir().unwrap();
+            let proc = fixture.path();
+            fake_process(proc, 1);
+            let candidate = PathBuf::from("/base/candidate");
+            let candidates = HashSet::from([candidate.clone()]);
+            let mut pid = 1;
+            let unused = unused_with_census(proc, &candidates, || {
+                // Each census finds the last newcomer gone and another there,
+                // until the machine is quiet for a moment.
+                if pid > 1 {
+                    fs::remove_dir_all(proc.join(pid.to_string())).ok();
+                }
+                pid += 1;
+                if pid < 7 {
+                    let process = fake_process(proc, pid);
+                    if holder == Some(pid) {
+                        fs::create_dir(process.join("fd"))?;
+                        symlink(candidate.join("file"), process.join("fd/3"))?;
+                    }
+                }
+                process_census(proc)
+            })
+            .unwrap();
+            assert_eq!(unused.is_empty(), kept, "{holder:?}");
+        }
+    }
+
+    #[test]
     fn relative_tmpdir_uses_launch_cwd_and_managed_paths_do_not_nest() {
         let fixture = tempfile::tempdir().unwrap();
         let base = fixture.path().join("temp");
@@ -867,6 +998,59 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn an_unreadable_process_keeps_only_what_it_can_have_inherited() {
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        if uid == 0 {
+            return; // Nothing is unreadable to root.
+        }
+        let directory =
+            |created: u64| PathBuf::from(format!("/base/{PREFIX}1-1-1-{created:x}-AbCd12"));
+        let newer = directory(101);
+        let candidates = HashSet::from([directory(99), directory(100), newer.clone()]);
+        let not_inherited = HashSet::from([newer]);
+        let ours = [
+            (2, 1, uid),     // Our shell.
+            (3, 2, uid + 1), // Its `sudo`.
+            (4, 1, uid + 1), // sshd, and its process for a connection.
+            (5, 4, uid + 1),
+        ];
+        for (name, parent, runs_as, expected) in [
+            ("our orphan", 1, uid, &not_inherited),
+            ("our tool", 2, uid, &not_inherited),
+            ("sudo", 2, uid + 1, &not_inherited),
+            ("what sudo starts", 3, uid + 1, &not_inherited),
+            ("what sudo starts as us", 3, uid, &not_inherited),
+            ("our ssh connection", 5, uid, &candidates),
+            ("sudo from our login, orphaned", 1, uid + 1, &not_inherited),
+            ("a system service", 1, uid + 1, &candidates),
+        ] {
+            let fixture = tempfile::tempdir().unwrap();
+            let proc = fixture.path();
+            for (pid, parent, uid) in ours.into_iter().chain([(9, parent, runs_as)]) {
+                let process = fake_process(proc, pid);
+                write_process_stat(&process, "S", 1, 100);
+                fs::write(
+                    process.join("status"),
+                    format!("PPid:\t{parent}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+                )
+                .unwrap();
+            }
+            let group = if name.contains("login") {
+                format!("user.slice/user-{uid}.slice/session-5.scope")
+            } else {
+                "system.slice/a.service".into()
+            };
+            fs::write(proc.join("9/cgroup"), format!("0::/{group}\n")).unwrap();
+            let environ = proc.join("9/environ");
+            fs::write(&environ, b"").unwrap();
+            fs::set_permissions(&environ, fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(&unused(proc, &candidates).unwrap(), expected, "{name}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn an_unreadable_zombie_can_only_keep_references_through_live_threads() {
         let fixture = tempfile::tempdir().unwrap();
         let process = fixture.path();
@@ -881,7 +1065,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                unreadable_process_may_hold_references(process).unwrap(),
+                unreadable_process_may_hold_references(fixture.path(), process).unwrap(),
                 can_hold_references
             );
         }

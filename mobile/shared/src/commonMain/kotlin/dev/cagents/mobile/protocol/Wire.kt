@@ -7,6 +7,7 @@ import kotlinx.serialization.descriptors.buildClassSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -16,6 +17,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -59,6 +61,7 @@ sealed interface ServerLine {
         val changes: WorkChanges? = null,
         val saved: SavedConversations? = null,
         val next: WorkNext? = null,
+        val merge: MergeOffer? = null,
         val done: WorkDone? = null,
         val accounts: Accounts? = null,
         val limit: LimitWait? = null,
@@ -79,6 +82,9 @@ sealed interface Event {
     data class Sessions(val sessions: List<Session>, val projects: List<Project>? = null) : Event
     data class Notifications(val notices: List<Notice>) : Event
     data class WorkUpdated(val work: Work) : Event
+
+    /** [Welcome.computers] as they are now. */
+    data class Computers(val computers: List<IntroducedComputer>) : Event
     data class TerminalScreenUpdated(val screen: TerminalScreen) : Event
     data class TerminalWatchEnded(val ending: TerminalEnded) : Event
     data class Conversation(val update: ConversationUpdate) : Event
@@ -113,6 +119,7 @@ fun decodeServerLine(line: String): ServerLine {
             changes = obj["changes"]?.let { WireJson.decodeFromJsonElement<WorkChanges>(it) },
             saved = obj["saved"]?.let { WireJson.decodeFromJsonElement<SavedConversations>(it) },
             next = obj["next"]?.let { WireJson.decodeFromJsonElement<WorkNext>(it) },
+            merge = obj["merge"]?.let { WireJson.decodeFromJsonElement<MergeOffer>(it) },
             done = obj["done"]?.let { WireJson.decodeFromJsonElement<WorkDone>(it) },
             accounts = obj["accounts"]?.let { WireJson.decodeFromJsonElement<Accounts>(it) },
             limit = obj["limit"]?.let { WireJson.decodeFromJsonElement<LimitWait>(it) },
@@ -131,6 +138,7 @@ fun decodeServerLine(line: String): ServerLine {
 private fun decodeEvent(name: String?, data: JsonElement): Event = when (name) {
     "sessions" -> WireJson.decodeFromJsonElement<SessionList>(data).let { Event.Sessions(it.sessions, it.projects) }
     "notifications" -> Event.Notifications(WireJson.decodeFromJsonElement<NoticeList>(data).notices)
+    "computers" -> Event.Computers(WireJson.decodeFromJsonElement<IntroducedComputerList>(data).computers)
     "work" -> Event.WorkUpdated(WireJson.decodeFromJsonElement(data))
     "conversation" -> Event.Conversation(WireJson.decodeFromJsonElement(data))
     "terminal_screen" -> Event.TerminalScreenUpdated(WireJson.decodeFromJsonElement(data))
@@ -178,6 +186,9 @@ object ItemSerializer : KSerializer<Item> {
             at = obj.long("at"),
             // A step the app can't read leaves the item without one rather than failing the update.
             step = (obj["step"] as? JsonObject)?.let { runCatching { json.decodeFromJsonElement<StepTitle>(it) }.getOrNull() },
+            pictures = (obj["pictures"] as? JsonArray).orEmpty().mapNotNull {
+                runCatching { json.decodeFromJsonElement<Picture>(it) }.getOrNull()
+            },
         )
     }
 
@@ -310,6 +321,24 @@ sealed class Call(val op: String) {
         }
     }
 
+    /** Reads what merging the pull request of [item] would do; [shown] is the commit of it the person was looking at. */
+    data class AskMerge(val item: String, val shown: String? = null) : Call("work.merge_question") {
+        override fun params() = buildJsonObject {
+            put("item", item)
+            shown?.let { put("shown", it) }
+        }
+    }
+
+    /** Merges what the [MergeOffer] named [seen] described: with [anyway], despite all it said stands against it. */
+    data class MergePullRequest(val item: String, val seen: String, val message: MergeWords? = null, val anyway: Boolean = false) : Call("work.merge") {
+        override fun params() = buildJsonObject {
+            put("item", item)
+            put("seen", seen)
+            message?.let { put("message", WireJson.encodeToJsonElement(it)) }
+            if (anyway) put("anyway", true)
+        }
+    }
+
     data class AcknowledgeNotification(val id: String) : Call("notification.acknowledge") {
         override fun params() = buildJsonObject { put("id", id) }
     }
@@ -421,11 +450,14 @@ sealed class Call(val op: String) {
         val kind: DetailKind,
         val path: String? = null,
         val cursor: String? = null,
+        /** The [Picture.id] of one of the item's [Item.pictures]; without it, the image the item is. */
+        val picture: String? = null,
     ) : OnSession("conversation.${kind.wire}") {
         override fun params() = buildJsonObject {
             put("session", session)
             put("item", item)
             path?.let { put("path", it) }
+            picture?.let { put("picture", it) }
             cursor?.let { put("cursor", it) }
         }
     }
@@ -669,11 +701,15 @@ sealed class Call(val op: String) {
         }
     }
 
-    /** What a new agent in [project], or in its worktree [worktree], can start on, and the project's worktrees. */
-    data class ReadWorkOptions(val project: String, val worktree: String? = null) : Call("work.options") {
+    /**
+     * What a new agent in [project], or in its worktree [worktree], can start on, and the project's worktrees.
+     * [fresh] has the computer first read again the models its list is old of, which can take most of a minute.
+     */
+    data class ReadWorkOptions(val project: String, val worktree: String? = null, val fresh: Boolean = false) : Call("work.options") {
         override fun params() = buildJsonObject {
             put("project", project)
             worktree?.let { put("worktree", it) }
+            if (fresh) put("fresh", true)
         }
     }
 
@@ -737,6 +773,41 @@ sealed class Call(val op: String) {
 
         // The first message is the person's own words; it stays out of logs.
         override fun toString() = "StartSession($channel, ${surface.wire}, $provider, $idempotencyKey)"
+    }
+
+    /**
+     * Starts a chat as [StartSession] does, whose first message carries
+     * [images] and then the [files] staged on this connection, under
+     * [Feature.StartAttachments]. [prompt] is never blank. A repeat with the
+     * same key needs its files staged only when none was started.
+     */
+    data class StartAttached(
+        val channel: String,
+        val provider: String,
+        val permissionMode: String?,
+        val prompt: String,
+        val idempotencyKey: String,
+        val images: List<ImageAttachment>,
+        val files: List<String>,
+        val model: String? = null,
+        val reasoning: String? = null,
+        val account: String? = null,
+    ) : Call("session.start_attached") {
+        override fun params() = buildJsonObject {
+            put("channel", channel)
+            put("provider", provider)
+            permissionMode?.let { put("permission_mode", it) }
+            model?.let { put("model", it) }
+            reasoning?.let { put("reasoning", it) }
+            account?.let { put("account", it) }
+            put("prompt", prompt)
+            put("idempotency_key", idempotencyKey)
+            if (images.isNotEmpty()) put("images", imageUploads(images))
+            if (files.isNotEmpty()) put("files", buildJsonArray { files.forEach { add(JsonPrimitive(it)) } })
+        }
+
+        // As a start without them, it stays out of logs, and so does what goes with it.
+        override fun toString() = "StartAttached($channel, $provider, $idempotencyKey)"
     }
 }
 

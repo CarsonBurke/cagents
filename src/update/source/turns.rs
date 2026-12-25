@@ -43,9 +43,7 @@ impl Observation {
             .map_err(|error| invalid(error.to_string()))?
         {
             if snapshot.generation <= self.activity.generation {
-                return Err(invalid(
-                    "The waiting conversation's publication did not advance",
-                ));
+                return Err(invalid("The waiting chat's publication did not advance"));
             }
             self.activity = snapshot.into();
         }
@@ -195,9 +193,9 @@ impl TurnReview {
                 let session = matches
                     .next()
                     .filter(|session| session.proof.as_ref() == Some(&daemon.capability.proof))
-                    .ok_or_else(|| invalid("The waiting conversation's source owner changed"))?;
+                    .ok_or_else(|| invalid("The waiting chat's source owner changed"))?;
                 if matches.next().is_some() {
-                    return Err(invalid("The waiting conversation's source is ambiguous"));
+                    return Err(invalid("The waiting chat's source is ambiguous"));
                 }
                 self.observations.insert(
                     *id,

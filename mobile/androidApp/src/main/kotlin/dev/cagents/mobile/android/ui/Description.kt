@@ -107,6 +107,7 @@ private fun firstLine(blocks: List<MarkdownBlock>): String? = blocks.withIndex()
         is MarkdownBlock.Table -> (block.header.takeIf { header -> header.any { it.isNotBlank() } } ?: block.rows.firstOrNull())
             ?.filter { it.isNotBlank() }
             ?.joinToString(" · ", transform = ::plain)
+        is MarkdownBlock.Figures -> block.figures.firstOrNull { it.caption.isNotEmpty() }?.caption
         MarkdownBlock.Rule -> null
     }
     line?.let(::onOneLine)?.takeIf { it.isNotEmpty() }

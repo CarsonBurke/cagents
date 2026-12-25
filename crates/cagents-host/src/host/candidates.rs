@@ -4,6 +4,7 @@
 mod git;
 mod item_store;
 pub(super) mod items;
+pub(super) mod steward;
 mod store;
 
 use crate::digest::sha256_hex;

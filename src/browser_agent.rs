@@ -270,8 +270,8 @@ pub fn refused_opening(url: &Url) -> Option<String> {
     refused_url(url)
 }
 
-/// The title a new agent pane shows until its page reports one: its host,
-/// as the app titles a page it opens.
+/// The title a new agent pane is saved with: its host, as the app titles a
+/// page it opens.
 pub fn initial_title(url: &Url) -> String {
     url.host_str()
         .and_then(crate::names::normalize_card_name)

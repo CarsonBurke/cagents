@@ -112,7 +112,7 @@ impl Runtime {
                 }
                 controls.push(denial_control_id(card, &denial.tool_use_id, false));
             }
-            if !(self.session.launch.provider == Provider::Codex && self.snapshot.busy) {
+            if !self.permission_change_waits_for_turn() {
                 controls.extend(
                     self.snapshot
                         .capabilities
@@ -162,7 +162,7 @@ impl Runtime {
                 .align_y(Alignment::Center),
             )
             .padding(iced::Padding {
-                top: space::XXS,
+                top: space::S,
                 right: space::XXS,
                 bottom: 0.0,
                 left: design::POPOVER_ROW_INSET_X,
@@ -181,7 +181,7 @@ impl Runtime {
         }
         if self.commands.awaiting_permissions() {
             content.push(
-                widget::container(design::caption("Waiting for provider confirmation…"))
+                widget::container(design::caption("Waiting for the agent to confirm…"))
                     .padding([0.0, design::POPOVER_ROW_INSET_X])
                     .into(),
             );
@@ -240,6 +240,7 @@ impl Runtime {
                         .as_ref()
                         .and_then(|review| review.note(&request.id)),
                     directory: self.working_directory(),
+                    files: self.patch_place(),
                     width,
                     ceiling: view::REQUEST_CEILING,
                     theme: self.syntax_theme,
@@ -262,9 +263,12 @@ impl Runtime {
                 ))
                 .into(),
                 view::body(if denial.reason.is_empty() {
-                    "Claude did not provide a denial reason."
+                    format!(
+                        "{} did not provide a denial reason.",
+                        self.session.launch.provider.label()
+                    )
                 } else {
-                    denial.reason.as_str()
+                    denial.reason.clone()
                 }),
             ];
             if let Some(agent) = &denial.agent_id {
@@ -291,14 +295,14 @@ impl Runtime {
                     .into(),
                 );
             } else {
-                details.push(design::caption("Exact input is unavailable. Review the tool in the transcript before authorizing a retry.").into());
+                details.push(design::caption("The input wasn't recorded. Find the tool in the chat before you allow a retry.").into());
             }
             details.push(
                 widget::row::with_children(vec![
                     crate::ui_controls::button::secondary("Review retry")
                         .id(denial_control_id(target.card, &denial.tool_use_id, true))
                         .disabled_reason(if enabled {
-                            "The exact input is unavailable"
+                            "The input wasn't recorded"
                         } else {
                             UNAVAILABLE
                         })
@@ -331,16 +335,30 @@ impl Runtime {
             content.push(design::caption("Review retry adds the exact action to your draft. Send it to authorize a retry. Deny rules and hard safety blocks still apply.").into());
         }
         if !snapshot.capabilities.permission_modes.is_empty() {
-            content.push(
-                widget::container(design::popover_section_label("What the agent may do"))
-                    .padding(iced::Padding {
-                        top: space::XXS,
-                        right: design::POPOVER_ROW_INSET_X,
-                        bottom: 0.0,
-                        left: design::POPOVER_ROW_INSET_X,
-                    })
+            // Sets the modes apart from the requests and blocks above them.
+            // Alone, they are what the popover's own title names.
+            if blocked_count > 0 {
+                content.push(
+                    widget::container(design::popover_section_label("What the agent may do"))
+                        .padding(iced::Padding {
+                            top: space::XXS,
+                            right: design::POPOVER_ROW_INSET_X,
+                            bottom: 0.0,
+                            left: design::POPOVER_ROW_INSET_X,
+                        })
+                        .into(),
+                );
+            }
+            let waits_for_turn = self.permission_change_waits_for_turn();
+            if waits_for_turn {
+                content.push(
+                    widget::container(
+                        design::caption(self.permission_change_turn_refusal()).width(Length::Fill),
+                    )
+                    .padding([0.0, design::POPOVER_ROW_INSET_X])
                     .into(),
-            );
+                );
+            }
             let chosen = self.chosen_permission_mode();
             let modes = snapshot.capabilities.permission_modes.iter().map(|mode| {
                 let current = chosen == Some(mode.as_str());
@@ -358,8 +376,7 @@ impl Runtime {
                 ))
                 .selected(current)
                 .on_press_maybe(
-                    (enabled
-                        && !(self.session.launch.provider == Provider::Codex && snapshot.busy))
+                    (enabled && !waits_for_turn)
                         .then(|| action(Action::PermissionMode(target, mode.clone()))),
                 )
                 .into()

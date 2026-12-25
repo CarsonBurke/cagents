@@ -351,6 +351,7 @@ impl Cagents {
         close_retry: Option<PendingPaneClose>,
         error: &str,
     ) {
+        self.index_cards();
         let Some(kept) = self
             .workspace_model
             .views
@@ -361,6 +362,19 @@ impl Cagents {
             tracing::debug!(?scope, %operation, %error, %card, "a refused close's pane is already gone");
             return;
         };
+        // A worktree's close names its own operation, so its pane never comes
+        // back to have its removal sent again as a channel's does.
+        let own_close =
+            close_retry.filter(|close| self.worktree_close_retry_revision(close).is_some());
+        if let (Some(close), CardKind::Chat(session)) = (&own_close, &kept.kind)
+            && self.chat_close_yet_to_stop(card, session)
+        {
+            tracing::debug!(?scope, %operation, %error, %card, "a worktree close is sent again once its chat has stopped");
+            self.shared_views
+                .worktree_closes_after_stop
+                .insert(card, (close.clone(), error.to_owned()));
+            return;
+        }
         if self
             .shared_views
             .pending
@@ -371,8 +385,9 @@ impl Cagents {
                 _ => false,
             })
             || self.detached_close_waiting_for(kept)
-            || matches!(&kept.kind, CardKind::Chat(session)
-                if self.chat_close_can_retry_removal(card, session))
+            || (own_close.is_none()
+                && matches!(&kept.kind, CardKind::Chat(session)
+                    if self.chat_close_can_retry_removal(card, session)))
         {
             // The close is still settling, or reconciliation has already
             // sent the removal of a pane whose conversation stopped.
@@ -389,15 +404,12 @@ impl Cagents {
         .map(str::trim)
         .find(|title| !title.is_empty())
         .map(str::to_owned);
-        self.index_cards();
         if self.closed_here(card) {
             // The pane stays closed here whatever the registry kept: storage
             // holds its tombstone, and the view does not bring it back.
             tracing::warn!(?scope, %operation, %error, %card, "the registry kept a pane closed here");
             let title = self.closed_pane_notice_title(card, scope);
-            if let Some(close) = close_retry
-                && self.worktree_close_retry_revision(&close).is_some()
-            {
+            if let Some(close) = own_close {
                 self.report_worktree_close_retry(card, close, title.as_deref(), error);
             } else {
                 let notice = pane_closed_here_kept_elsewhere(title.as_deref());
@@ -587,6 +599,14 @@ impl Cagents {
             || (self.shared_views.attached.contains(&card)
                 && self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
                 && !explicit_retry)
+    }
+
+    /// Whether `card` hasn't started because the daemon's disk has no room to
+    /// record its pane.
+    pub(in crate::app) fn waits_for_disk_space(&self, card: CardId) -> bool {
+        self.shared_views.disk_full
+            && !self.shared_views.quarantined.contains(&card)
+            && self.terminal_start_held(card, false)
     }
 
     /// Whether a peer can see this pane, including an insert already queued
@@ -1075,7 +1095,7 @@ impl Cagents {
             return None;
         }
         if self.workspace_model.identity == crate::workspace_model::NO_REGISTRY {
-            return Some((None, "the shared workspace has not answered this window"));
+            return Some((None, "the background service has not answered this window"));
         }
         let scope = self.active_view_scope()?;
         if self
@@ -1186,7 +1206,7 @@ impl Cagents {
             return None;
         }
         if self.workspace_model.identity == crate::workspace_model::NO_REGISTRY {
-            return Some("the shared workspace has not answered this window");
+            return Some("the background service has not answered this window");
         }
         let relevant = |scope: &&Scope| {
             // A missing project may never load. Its saved channel's own view
@@ -1249,7 +1269,7 @@ impl Cagents {
             // A daemon whose registry store is unavailable never admits the
             // view, so its rows attach from their own descriptors as before.
             return (!self.shared_views.registry_unavailable)
-                .then_some("the shared workspace has not answered this window");
+                .then_some("the background service has not answered this window");
         }
         let mut owners = self.workspace_model.views.iter().flat_map(|view| {
             view.panes
@@ -1262,13 +1282,13 @@ impl Cagents {
             // is this window's own and attaches from its descriptor without
             // waiting on unrelated background scopes.
             return (!self.card_scope_admitted(card, views_ready))
-                .then_some("the shared workspace does not list its pane");
+                .then_some("the background service does not list its pane");
         };
         if owners.next().is_some() {
-            return Some("the shared workspace lists its pane in more than one view");
+            return Some("the background service lists its pane in more than one channel");
         }
         if view.retired.contains(&card) {
-            return Some("the shared workspace closed its pane");
+            return Some("its pane was already closed");
         }
         if self.shared_views.quarantined.contains(&card) {
             return Some("its saved session is not the one its agent is running now");
@@ -1277,10 +1297,10 @@ impl Cagents {
             return Some(hold);
         }
         if pane.pending_terminal_start {
-            return Some("the shared workspace is still starting its terminal");
+            return Some("the background service is still starting its terminal");
         }
         if !matches!(&pane.kind, CardKind::Terminal(current) if current == source) {
-            return Some("the shared workspace names a different terminal for its pane");
+            return Some("the background service names a different terminal for its pane");
         }
         None
     }
@@ -1949,7 +1969,8 @@ impl Cagents {
             return Err("scope admission is unsettled");
         }
         let selected: HashSet<_> = before.panes.iter().map(|pane| pane.id).collect();
-        if self.navigation_save.is_some()
+        // A snapshot still to be saved holds nothing a shared view reads.
+        if self.navigation_save == Some(DeferredSave::Views)
             || self.shared_views.creating_default.is_some()
             || self.shared_views.deferred_default.is_some()
             || !self.shared_views.requested_transfers.is_empty()
@@ -2143,7 +2164,8 @@ impl Cagents {
             || self.reopen_pending(card)
     }
 
-    pub(super) fn pane_transfer_source(&self, card: CardId) -> Option<(&View, &Path)> {
+    /// Where `card` moves from, when it can move now.
+    pub(super) fn pane_transfer_source(&self, card: CardId) -> Option<PaneSource<'_>> {
         if self.workspace_write_held() {
             return None;
         }
@@ -2170,11 +2192,14 @@ impl Cagents {
         if self.shared_views.quarantined.contains(&card) {
             return None;
         }
-        let source = self
+        let Some(source) = self
             .workspace_model
             .views
             .iter()
-            .find(|view| view.panes.iter().any(|pane| pane.id == card))?;
+            .find(|view| view.panes.iter().any(|pane| pane.id == card))
+        else {
+            return self.local_terminal_source(card);
+        };
         if self.shared_views.blocked.contains(&source.scope)
             || self.shared_views.seed_failures.contains_key(&source.scope)
             || matches!(&source.scope, Scope::Channel(id) if self.channel_ui.is_deleting(*id) || self.channel_ui.was_deleted(*id))
@@ -2185,7 +2210,79 @@ impl Cagents {
             Scope::Channel(id) => &self.workspace_model.channel(*id)?.repository,
             Scope::Worktree { repository, .. } => repository,
         };
-        Some((source, repository))
+        Some(PaneSource {
+            scope: Cow::Borrowed(&source.scope),
+            revision: Some(source.revision),
+            shown_in: repository,
+        })
+    }
+
+    /// Where this window shows `card`, a running terminal it holds in a pane
+    /// of its own, as it does one started from the command line (#5705).
+    fn local_terminal_source(&self, card: CardId) -> Option<PaneSource<'_>> {
+        if !self.shared_views.retained.contains(&card) {
+            return None;
+        }
+        let CardKind::Terminal(session) = &self.card_state(card)?.kind else {
+            return None;
+        };
+        session.continuity.live_proof()?;
+        let channel = self
+            .durable
+            .channels
+            .iter()
+            .filter(|channel| channel.cards.contains(&card))
+            .find_map(|channel| self.workspace_model.channel(channel.id));
+        if let Some(channel) = channel {
+            return Some(PaneSource {
+                scope: Cow::Owned(Scope::Channel(channel.id)),
+                revision: None,
+                shown_in: &channel.repository,
+            });
+        }
+        let (project, checkout) = self
+            .worktree_paths
+            .checkout_of(self.local_terminal_directory(card, session))?;
+        let repository = &self.sidebar_model.project(project)?.repository;
+        Some(PaneSource {
+            scope: Cow::Owned(Scope::Worktree {
+                repository: repository.clone(),
+                path: checkout.to_path_buf(),
+            }),
+            revision: None,
+            shown_in: repository,
+        })
+    }
+
+    /// Where this window filed a terminal of its own: the workspace that was
+    /// open when no project held its directory, else that directory.
+    fn local_terminal_directory<'a>(
+        &'a self,
+        card: CardId,
+        session: &'a TerminalSession,
+    ) -> &'a Path {
+        self.durable
+            .card_scopes
+            .get(&card)
+            .unwrap_or(&session.launch.working_directory)
+    }
+
+    /// The shared pane a running terminal of this window's own gets when it
+    /// moves to a channel. Under an identity of its own, it takes the place
+    /// of every window's pane for that terminal, this one's included.
+    fn shared_terminal_pane(&self, card: CardId) -> Option<Pane> {
+        let state = self.card_state(card)?;
+        let CardKind::Terminal(session) = &state.kind else {
+            return None;
+        };
+        let checkout = self
+            .worktree_paths
+            .checkout_of(self.local_terminal_directory(card, session))
+            .map(|(_, checkout)| checkout.to_path_buf());
+        let mut pane = Pane::from_card(state, checkout)?;
+        pane.id = CardId::new();
+        pane.user_title = self.chrome_ui.user_titles.get(&card).cloned();
+        Some(pane)
     }
 
     /// Any open channel but the pane's own: in any open project for a
@@ -2243,22 +2340,21 @@ impl Cagents {
         &self,
         card: CardId,
         channel: crate::model::ChannelId,
-    ) -> Option<(Scope, u64)> {
-        let (source, shown_in) = self.pane_transfer_source(card)?;
+    ) -> Option<PaneSource<'_>> {
+        let source = self.pane_transfer_source(card)?;
         let destination = self.workspace_model.channel(channel)?;
         let crosses = self.pane_moves_across_projects(card);
-        self.pane_move_destination_allowed(&source.scope, shown_in, crosses, destination)
-            .then(|| (source.scope.clone(), source.revision))
+        self.pane_move_destination_allowed(&source.scope, source.shown_in, crosses, destination)
+            .then_some(source)
     }
 
     pub(in crate::app) fn pane_has_move_destination(&self, card: CardId) -> bool {
         let crosses = self.pane_moves_across_projects(card);
-        self.pane_transfer_source(card)
-            .is_some_and(|(source, shown_in)| {
-                self.workspace_model.channels.iter().any(|channel| {
-                    self.pane_move_destination_allowed(&source.scope, shown_in, crosses, channel)
-                })
+        self.pane_transfer_source(card).is_some_and(|source| {
+            self.workspace_model.channels.iter().any(|channel| {
+                self.pane_move_destination_allowed(&source.scope, source.shown_in, crosses, channel)
             })
+        })
     }
 
     pub(super) fn pane_moves_across_projects(&self, card: CardId) -> bool {
@@ -2335,17 +2431,14 @@ impl Cagents {
         &self,
         card: CardId,
     ) -> Vec<&crate::workspace_model::ModelChannel> {
-        let Some((source, shown_in)) = self.pane_transfer_source(card) else {
+        let Some(PaneSource {
+            scope, shown_in, ..
+        }) = self.pane_transfer_source(card)
+        else {
             return Vec::new();
         };
         let open_projects = self.open_project_names();
-        self.pane_move_destinations_with_projects(
-            card,
-            &source.scope,
-            shown_in,
-            false,
-            &open_projects,
-        )
+        self.pane_move_destinations_with_projects(card, &scope, shown_in, false, &open_projects)
     }
 
     /// Batch version of `pane_move_destinations` paired with each
@@ -2363,13 +2456,16 @@ impl Cagents {
             Many,
         }
 
-        let Some((source, shown_in)) = self.pane_transfer_source(card) else {
+        let Some(PaneSource {
+            scope, shown_in, ..
+        }) = self.pane_transfer_source(card)
+        else {
             return Vec::new();
         };
         let open_projects = self.open_project_names();
         let destinations = self.pane_move_destinations_with_projects(
             card,
-            &source.scope,
+            &scope,
             shown_in,
             elsewhere,
             &open_projects,
@@ -2422,7 +2518,7 @@ impl Cagents {
     /// named by channel alone.
     pub(in crate::app) fn pane_move_shown_in(&self, card: CardId) -> Option<&Path> {
         self.pane_transfer_source(card)
-            .map(|(_, repository)| repository)
+            .map(|source| source.shown_in)
     }
 
     /// A destination's name in a move menu or picker: its title, numbered
@@ -2527,10 +2623,10 @@ impl Cagents {
         if let Some(channel) = existing {
             return self.move_pane_to_channel(card, channel);
         }
-        let Some((from, _)) = self.pane_transfer_source(card) else {
+        let Some(from) = self.pane_transfer_source(card) else {
             return Task::none();
         };
-        let from = from.scope.clone();
+        let from = from.scope.into_owned();
         if self.is_chat_card(card)
             && let Some(open) = self.open_automation_pane_for_input(card, || {
                 super::super::automation_pane::Interaction::Move {
@@ -2567,8 +2663,7 @@ impl Cagents {
             checkout,
         }) {
             self.report_move_refusal(
-                "The workspace connection is unavailable. Try again once cagents reconnects."
-                    .into(),
+                "cagents can't reach its background service. Try again once it reconnects.".into(),
             );
             return Task::none();
         }
@@ -2632,7 +2727,7 @@ impl Cagents {
             };
             let still_there = self
                 .pane_transfer_source(card)
-                .is_some_and(|(source, _)| source.scope == awaited.from);
+                .is_some_and(|source| *source.scope == awaited.from);
             if still_there {
                 moves.push(self.start_pane_transfer(card, channel, Some(home)));
             }
@@ -2733,7 +2828,10 @@ impl Cagents {
             ));
             return Task::none();
         }
-        let Some((scope, expected_revision)) = self.pane_channel_transfer(card, channel) else {
+        let Some((scope, revision)) = self
+            .pane_channel_transfer(card, channel)
+            .map(|source| (source.scope.into_owned(), source.revision))
+        else {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 "That channel can't take this pane right now; choose another",
@@ -2752,10 +2850,25 @@ impl Cagents {
             return open;
         }
         let operation = uuid::Uuid::new_v4();
-        let change = Change::Transfer {
-            id: card,
-            destination: Scope::Channel(channel),
-            before: None,
+        let destination = Scope::Channel(channel);
+        let (scope, expected_revision, change) = if let Some(revision) = revision {
+            let change = Change::Transfer {
+                id: card,
+                destination,
+                before: None,
+            };
+            (scope, revision, change)
+        } else {
+            let Some(pane) = self.shared_terminal_pane(card) else {
+                return Task::none();
+            };
+            let revision = self
+                .workspace_model
+                .views
+                .iter()
+                .find(|view| view.scope == destination)
+                .map_or(0, |view| view.revision);
+            (destination, revision, Change::Insert { pane, before: None })
         };
         self.shared_views.requested_transfers.insert(
             operation,
@@ -2772,8 +2885,7 @@ impl Cagents {
         }) {
             self.reject_pane_transfer(
                 operation,
-                "The workspace connection is unavailable. Try again once cagents reconnects."
-                    .into(),
+                "cagents can't reach its background service. Try again once it reconnects.".into(),
             );
         }
         // Runtime and local placement remain authoritative until the daemon
@@ -2791,7 +2903,7 @@ impl Cagents {
     ) -> Task<Message> {
         if !self
             .pane_transfer_source(card)
-            .is_some_and(|(view, _)| &view.scope == source)
+            .is_some_and(|from| from.scope.as_ref() == source)
         {
             self.report_move_refusal("The pane's location changed. Try moving it again.".into());
             return Task::none();
@@ -2952,6 +3064,22 @@ impl Cagents {
         FirstSendAdmission::Admitted
     }
 
+    /// Whether the registry had listed `card` in `scope` when this window last
+    /// settled that view, rather than this window having only offered it.
+    pub(in crate::app) fn view_listed_pane(&self, scope: &Scope, card: CardId) -> bool {
+        self.shared_views.initialized.contains(scope)
+            && self
+                .shared_views
+                .baseline
+                .get(scope)
+                .is_some_and(|panes| panes.iter().any(|pane| pane.id == card))
+            && !self.shared_views.pending.iter().any(|(_, _, change)| {
+                matches!(change, Change::Insert { pane, .. } if pane.id == card)
+                    || matches!(change, Change::Transfer { id, destination, .. }
+                        if *id == card && destination == scope)
+            })
+    }
+
     /// Whether a new terminal's Insert went unqueued, which the next
     /// reconciliation derives again. One that can't be derived yet, as in a
     /// scope still seeding or held back, waits for the edge that changes
@@ -3100,17 +3228,30 @@ impl Cagents {
         }
         let mut phase = WorkspaceProjectionTiming::new(matches!(projection, ViewProjection::All));
         let LocalViews {
-            scopes,
+            mut scopes,
             cards,
             mut panes,
             mut settled,
         } = projected;
+        // A channel being deleted publishes nothing. It and its baseline may
+        // still hold a pane someone has since moved out of it, so it is no
+        // end of a transfer either.
+        let deleting = |scope: &Scope| {
+            matches!(scope, Scope::Channel(id)
+                if self.channel_ui.was_deleted(*id) || self.channel_ui.is_deleting(*id))
+        };
+        let unsettled = panes.len();
+        scopes.retain(|scope| !deleting(scope));
+        panes.retain(|scope, _| !deleting(scope));
+        settled.retain(|scope| !deleting(scope));
+        let withheld = panes.len() != unsettled;
         // Ownership is global even when only one destination is published: a
         // transfer's source can be outside the projected scopes.
         let previous_owners = self
             .shared_views
             .baseline
             .iter()
+            .filter(|(scope, _)| !deleting(scope))
             .flat_map(|(scope, panes)| panes.iter().map(|pane| (pane.id, scope.clone())))
             .collect::<HashMap<_, _>>();
         // A settled scope's panes are its baseline. It publishes nothing
@@ -3152,6 +3293,7 @@ impl Cagents {
         phase.mark("publish_owners");
         if matches!(projection, ViewProjection::All)
             && panes.is_empty()
+            && !withheld
             && self.publication_has_no_outstanding_default_or_close()
         {
             return true;
@@ -3262,7 +3404,6 @@ impl Cagents {
         self.publish_detached_closes();
         // Prioritize the active/visible scope so its SeedView and edits are
         // queued ahead of background or historical scopes.
-        let mut scopes = scopes;
         if let Some(active) = self.active_view_scope()
             && let Some(index) = scopes.iter().position(|scope| *scope == active)
             && index > 0
@@ -3276,19 +3417,18 @@ impl Cagents {
             {
                 continue;
             }
-            if matches!(&scope, Scope::Channel(id) if self.channel_ui.was_deleted(*id) || self.channel_ui.is_deleting(*id))
-            {
-                continue;
-            }
             let settled = settled.contains(&scope);
             let panes = panes.remove(&scope).unwrap_or_default();
             if !settled && !self.shared_views.initialized.contains(&scope) {
                 if self.shared_views.seeding.insert(scope.clone()) {
                     // Only close IDs belonging to this host view. The window
                     // store also records omissions, which are not deliberate
-                    // closes. Other views' tombstones and utility panes are
-                    // unrelated client state.
+                    // closes, and closes it only inferred from an older model
+                    // the registry's listing disproves. Other views' tombstones
+                    // and utility panes are unrelated client state.
                     // A detached Close has its own scoped, bounded publication.
+                    // A pane given another terminal or conversation since it
+                    // closed here isn't what closed.
                     let closed: Vec<CardId> = view_indices
                         .get(&scope)
                         .map(|&index| &self.workspace_model.views[index])
@@ -3302,9 +3442,10 @@ impl Cagents {
                                                 &card.existence,
                                                 Existence::Closed { tombstone }
                                                     if tombstone.operation_id.is_none()
+                                                        && !Self::closed_for_absence(tombstone)
                                             ) && !cagents_window_store::is_snapshot_absence(
                                                 &card.existence,
-                                            )
+                                            ) && holds_what_closed(&card.kind, &pane.kind)
                                         })
                                         .then_some(pane.id)
                                 })
@@ -3483,10 +3624,13 @@ impl Cagents {
     ) {
         if let Some(operation) = operation {
             self.settle_detached_close(&scope, operation);
-            if let Some(transfer) = self.shared_views.requested_transfers.remove(&operation)
-                && !self.pane_transfer_pending(transfer.card)
-            {
-                self.resolve_close_kept_if(transfer.card, CloseKeptCondition::Transferring);
+            if let Some(transfer) = self.shared_views.requested_transfers.remove(&operation) {
+                if self.workspace.focused() == Some(transfer.card) {
+                    self.input_focus.moved_away = Some(transfer.card);
+                }
+                if !self.pane_transfer_pending(transfer.card) {
+                    self.resolve_close_kept_if(transfer.card, CloseKeptCondition::Transferring);
+                }
             }
             if self.workspace_write_held()
                 && self.shared_views.pending.iter().any(|(id, _, change)| {
@@ -3967,7 +4111,7 @@ impl Cagents {
         if stale_actor {
             self.notices.record(TransientNotice::warning(
                 Raised::Background,
-                "Kept the current pane session because an incoming session update could not be verified"
+                "Kept a pane as it was, because an update to it couldn't be checked",
             ));
         }
     }
@@ -4284,4 +4428,10 @@ impl Cagents {
         }
         selected
     }
+}
+
+/// Whether a view's pane `held` still holds the terminal or conversation the
+/// card `closed` did when it closed.
+fn holds_what_closed(closed: &CardKind, held: &CardKind) -> bool {
+    views::same_resource(closed, held) || !matches!(held, CardKind::Terminal(_) | CardKind::Chat(_))
 }

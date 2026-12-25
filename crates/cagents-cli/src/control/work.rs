@@ -4,6 +4,7 @@ mod comments;
 
 use super::fields::{Detail, Row, seconds, word};
 use super::*;
+use cagents::agent_execution::directory::Shown;
 use cagents::control::grammar::work::*;
 use cagents::work::{
     Board, CheckOutcome, Column, Forge, Item, ItemKey, Keep, PullRequestState, Removal,
@@ -14,6 +15,7 @@ use cagents_work_client::{self as work_client, BOARD_TIMEOUT, FRESH_BOARD_TIMEOU
 
 mod holders;
 mod show;
+mod steward;
 use holders::{holder_cell, holder_json};
 
 /// How long a board may wait on its first scan or a fresh rescan, on top of
@@ -159,8 +161,10 @@ pub(super) fn execute_with_context(
         WorkCommand::Unpin { item, project } => pin(item, None, project, context),
         WorkCommand::Rm(arguments) if arguments.landed => landed::remove(arguments, context),
         WorkCommand::Rm(arguments) => remove(arguments, context),
+        WorkCommand::Restore { snapshot, project } => restore::restore(&snapshot, project, context),
         WorkCommand::Snapshots { project, limit } => snapshots(project, limit, context),
         WorkCommand::Comments { command } => comments::execute(command, context),
+        WorkCommand::Steward { command } => steward::execute(command, context),
         WorkCommand::Setup { command } => setup(command, context),
     }
 }
@@ -188,7 +192,7 @@ fn setup(
     if cagents::device::is_remote() {
         return Err(AppError::new(
             "work_setup_local_only",
-            "Worktree setup operates on local checkouts; omit --device or use --device local",
+            "Worktree setup operates on worktrees on this computer; omit --device or use --device local",
         ));
     }
     let cancel = cagents::process::CancellationToken::new();
@@ -329,7 +333,7 @@ fn setup(
             if context.hosted_agent() {
                 return Err(AppError::new(
                     "work_setup_user_only",
-                    "Trusting .cagents/worktree.toml requires the user's local CLI, outside a hosted agent session",
+                    "Trusting .cagents/worktree.toml requires the user's local CLI, outside cagents chats and terminals",
                 ));
             }
             let start = match project {
@@ -376,7 +380,7 @@ fn setup(
             if context.hosted_agent() {
                 return Err(AppError::new(
                     "work_setup_user_only",
-                    "Revoking .cagents/worktree.toml trust requires the user's local CLI, outside a hosted agent session",
+                    "Revoking .cagents/worktree.toml trust requires the user's local CLI, outside cagents chats and terminals",
                 ));
             }
             let start = match project {
@@ -443,6 +447,11 @@ fn setup(
                 ));
                 if let Some(command) = &prepared.command {
                     lines.push(format!("Setup command:\n{command}"));
+                } else if prepared.trust_required {
+                    lines.push(
+                        "Setup commands aren't trusted. Review them with `cagents work setup show`, then approve them with `cagents work setup trust`."
+                            .to_owned(),
+                    );
                 }
             }
             Ok(CommandOutput {
@@ -477,9 +486,24 @@ fn setup(
                     human: format!("No .cagents/worktree.toml in {}", primary.display()),
                 });
             };
+            // Asked to run commands it may not, this copies nothing either.
+            if !skip
+                && !cagents::worktree_setup::is_trusted(&primary, &plan, &cancel)
+                    .map_err(setup_error)?
+            {
+                return Err(setup_error(
+                    cagents::worktree_setup::SetupError::TrustRequired,
+                ));
+            }
             let prepared =
                 cagents::worktree_setup::prepare(&primary, &worktree, &plan, skip, &cancel)
                     .map_err(setup_error)?;
+            // Trust was withdrawn while the files were copied.
+            if prepared.trust_required {
+                return Err(setup_error(
+                    cagents::worktree_setup::SetupError::TrustRequired,
+                ));
+            }
             if prepared.skipped {
                 return Ok(CommandOutput {
                     command: "work.setup.run",
@@ -602,7 +626,7 @@ fn remove(
     let Response::RemovalPlan(plan) = daemon.send(request, timeout)? else {
         return Err(AppError::new("work", "Unexpected Work board response"));
     };
-    // The removal, which may take minutes, asks on a connection of its own.
+    // The removal, which reads the worktree again, asks on a connection of its own.
     drop(daemon);
     let described = plan_human(&plan);
     if arguments.dry_run {
@@ -662,10 +686,7 @@ fn remove(
     };
     Ok(CommandOutput {
         command: "work.rm",
-        human: removed_human(
-            &removed,
-            cagents::device::selected().map(|device| device.name.as_str()),
-        ),
+        human: removed_human(&removed),
         data: json!({ "plan": plan, "removed": removed }),
     })
 }
@@ -811,26 +832,16 @@ fn plan_human(plan: &RemovalPlan) -> String {
     lines.join("\n")
 }
 
-/// What a removal on `device`, or this one when `None`, did. The snapshot is
-/// in that device's repository alone, so the receipt says where to restore it:
-/// the command would fail in another clone.
-fn removed_human(removed: &Removed, device: Option<&str>) -> String {
+/// What a removal did. The snapshot is in that device's repository alone, so
+/// the command to restore it names the device.
+fn removed_human(removed: &Removed) -> String {
     let mut lines = vec![format!("Removed {}", removed.path.display())];
     if let Some(snapshot) = &removed.snapshot {
-        // Git restores into a worktree, not into the common directory that
-        // names the project.
-        let project = match removed.project.parent() {
-            Some(checkout) if removed.project.ends_with(".git") => checkout,
-            _ => &removed.project,
-        };
-        let device = device.map_or_else(String::new, |device| {
-            format!(" on {}", super::format::plain(device))
-        });
+        let refname = &snapshot.refname;
         lines.push(format!(
-            "Unsaved work is in {refname}; restore it with `git stash apply --index {refname}` \
-             in any worktree of {project}{device}",
-            refname = snapshot.refname,
-            project = project.display(),
+            "Unsaved work is in {refname}; bring the worktree back with `{} work restore {}`",
+            super::format::program(),
+            refname.rsplit('/').next().unwrap_or(refname),
         ));
     }
     if let Some(branch) = &removed.deleted_branch {
@@ -918,15 +929,27 @@ fn list(
     let holders_shown = !board.items.is_empty()
         && (arguments.fields.is_empty() || arguments.fields.iter().any(|field| field == "holder"));
     // The board is worth listing without its holders.
+    let mut reads_on = true;
     let (holders, holders_unavailable) = if holders_shown {
         match daemon.client.work_holders(scope.clone()) {
             Ok(Some(holders)) => (holders, None),
             Ok(None) => (Holders::default(), Some(HOLDERS_NEED_UPDATE.to_owned())),
-            Err(error) => (Holders::default(), Some(error.to_string())),
+            Err(error) => {
+                reads_on = false;
+                (Holders::default(), Some(error.to_string()))
+            }
         }
     } else {
         (Holders::default(), None)
     };
+    // A failed read may leave its reply behind for the next, so this is the
+    // last, and is left out after one.
+    let sessions_shown =
+        arguments.fields.is_empty() || arguments.fields.iter().any(|field| field == "sessions");
+    if reads_on && sessions_shown && board.items.iter().any(|item| !item.sessions.is_empty()) {
+        let standings = super::sessions::standings(&mut daemon.client);
+        cagents::work::tell_standings(&mut board, &standings);
+    }
     // The card of the worktree this shell is in is always listed.
     let current =
         local_directory().and_then(|directory| current_worktree(&board.items, &directory));
@@ -1213,7 +1236,7 @@ fn card_json(
         .map(|session| {
             Row::new(detail)
                 .put("id", session.id)
-                .put("state", session.state.observed(session.provider).map(word))
+                .put("state", state_word(session))
                 .into_value()
         })
         .collect();
@@ -1445,7 +1468,7 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
             )
         }))
         .chain(listing.holders.reading.then(|| {
-            "The background service is still reading what earlier sessions did, so a card may miss its holder."
+            "The background service is still reading what earlier chats did, so a card may miss its holder."
                 .to_owned()
         }))
         .collect::<Vec<_>>();
@@ -1643,60 +1666,52 @@ fn row(
     ]
 }
 
+/// What a session is doing, in the words of `cagents ls --json`, save that
+/// it names what a wait is for. A terminal with no observed agent has no
+/// state.
+fn state_word(session: &cagents::work::Session) -> Option<Value> {
+    Some(match session.shown()? {
+        Shown::Reported(activity) => word(activity),
+        shown => shown.word().replace(' ', "_").into(),
+    })
+}
+
 /// A card's sessions counted by what they are doing, busiest first:
 /// "2 working, 3 idle", then terminals with no observed agent, which have
-/// no state: "1 shell". `cagents ls` lists them.
+/// no state: "1 shell". `cagents ls` lists them, in the same words.
 fn sessions(sessions: &[cagents::work::Session]) -> String {
-    use cagents::agent::ActivityState;
-    let count = |of: fn(Option<ActivityState>) -> bool| {
+    use cagents::agent::{ActivityState, standing::Failure};
+    const ORDER: [Shown; 14] = [
+        Shown::Reported(ActivityState::Working),
+        Shown::Stopping,
+        Shown::Starting,
+        // Every kind of wait counts as waiting.
+        Shown::Reported(ActivityState::Waiting),
+        Shown::Failed(Failure::Failed),
+        Shown::Failed(Failure::Crashed),
+        Shown::Failed(Failure::CutOff),
+        Shown::Limited,
+        Shown::Reported(ActivityState::Background),
+        Shown::Reported(ActivityState::LeftRunning),
+        Shown::Reported(ActivityState::Scheduled),
+        Shown::Reported(ActivityState::Idle),
+        Shown::Reported(ActivityState::Unknown),
+        Shown::Exited,
+    ];
+    let count = |name: Option<&str>| {
         sessions
             .iter()
-            .filter(|session| of(session.state.observed(session.provider)))
+            .filter(|session| session.shown().map(Shown::word) == name)
             .count()
     };
-    let counts = [
-        (
-            count(|state| state == Some(ActivityState::Working)),
-            "working",
-            "working",
-        ),
-        // Every kind of wait counts as waiting.
-        (
-            count(|state| state.is_some_and(ActivityState::waits_on_user)),
-            "waiting",
-            "waiting",
-        ),
-        (
-            count(|state| state == Some(ActivityState::Background)),
-            "background",
-            "background",
-        ),
-        (
-            count(|state| state == Some(ActivityState::LeftRunning)),
-            "left running",
-            "left running",
-        ),
-        (
-            count(|state| state == Some(ActivityState::Scheduled)),
-            "scheduled",
-            "scheduled",
-        ),
-        (
-            count(|state| state == Some(ActivityState::Idle)),
-            "idle",
-            "idle",
-        ),
-        (
-            count(|state| state == Some(ActivityState::Unknown)),
-            "running",
-            "running",
-        ),
-        (count(|state| state.is_none()), "shell", "shells"),
-    ]
-    .into_iter()
-    .filter(|(count, ..)| *count > 0)
-    .map(|(count, one, many)| format!("{count} {}", if count == 1 { one } else { many }))
-    .collect::<Vec<_>>();
+    let shells = count(None);
+    let counts = ORDER
+        .into_iter()
+        .map(|shown| (count(Some(shown.word())), shown.word()))
+        .chain([(shells, if shells == 1 { "shell" } else { "shells" })])
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, name)| format!("{count} {name}"))
+        .collect::<Vec<_>>();
     if counts.is_empty() {
         "-".into()
     } else {
@@ -1705,5 +1720,6 @@ fn sessions(sessions: &[cagents::work::Session]) -> String {
 }
 
 mod landed;
+mod restore;
 #[cfg(test)]
 mod tests;

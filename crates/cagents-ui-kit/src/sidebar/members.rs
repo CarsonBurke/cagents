@@ -37,85 +37,17 @@ use cosmic::{
     widget::{self, icon::Handle},
 };
 
-use super::RowInk;
+use super::{AttentionSummary, RowInk};
 use crate::{
-    agent::Provider,
+    agent::{Provider, standing::Standing},
     design,
     ui_controls::{Icon, provider_artwork},
 };
 
-/// What one agent in a channel is doing, in the order the row lists them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum MemberState {
-    Working,
-    /// Waiting for the user to allow or refuse an action.
-    Approval,
-    /// Waiting for the user to review the plan it made.
-    Plan,
-    /// Waiting for the user to answer a question.
-    Question,
-    /// Waiting on the user for something its provider does not name.
-    Waiting,
-    Limited,
-    /// Doing nothing itself while something it left running goes on.
-    Background,
-    Idle,
-    /// The provider runs but has not said what it is doing.
-    Running,
-}
-
-impl MemberState {
-    const ALL: [Self; 9] = [
-        Self::Working,
-        Self::Approval,
-        Self::Plan,
-        Self::Question,
-        Self::Waiting,
-        Self::Limited,
-        Self::Background,
-        Self::Idle,
-        Self::Running,
-    ];
-
-    /// The state a pane's reported activity and usage limit give its agent.
-    pub fn of(activity: crate::agent::ActivityState, limited: bool) -> Self {
-        use crate::agent::ActivityState;
-        if limited {
-            return Self::Limited;
-        }
-        match activity {
-            ActivityState::Working => Self::Working,
-            ActivityState::Approval => Self::Approval,
-            ActivityState::Plan => Self::Plan,
-            ActivityState::Question => Self::Question,
-            ActivityState::Waiting => Self::Waiting,
-            ActivityState::Background | ActivityState::LeftRunning => Self::Background,
-            // Its turn has yet to start; the row's clock says when.
-            ActivityState::Idle | ActivityState::Scheduled => Self::Idle,
-            ActivityState::Unknown => Self::Running,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Working => "working",
-            // As its mark's tooltip says them, inside a sentence.
-            Self::Approval => "waiting for your permission",
-            Self::Plan => "waiting for you to review a plan",
-            Self::Question => "waiting for your answer",
-            Self::Waiting => "waiting for your input",
-            Self::Limited => "out of usage",
-            Self::Background => "running something in the background",
-            Self::Idle => "idle",
-            Self::Running => "running",
-        }
-    }
-}
-
 /// One member of a channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Member {
-    Agent(Provider, MemberState),
+    Agent(Provider, Standing),
     /// An open terminal running no provider agent.
     Terminal,
 }
@@ -124,7 +56,7 @@ pub enum Member {
 /// state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Members {
-    agents: [[u16; MemberState::ALL.len()]; Provider::ALL.len()],
+    agents: [[u16; Standing::ALL.len()]; Provider::ALL.len()],
     terminals: u16,
     /// The member the mark stands for when the caller names one, as a Work
     /// card names the agent its mark focuses.
@@ -132,8 +64,8 @@ pub struct Members {
 }
 
 impl Members {
-    pub fn add_agent(&mut self, provider: Provider, state: MemberState) {
-        let index = MemberState::ALL
+    pub fn add_agent(&mut self, provider: Provider, state: Standing) {
+        let index = Standing::ALL
             .iter()
             .position(|known| *known == state)
             .expect("every state is listed");
@@ -172,8 +104,8 @@ impl Members {
     }
 
     /// How many agents, of every provider, are in `state`.
-    pub fn agents_in(&self, state: MemberState) -> usize {
-        let index = MemberState::ALL
+    pub fn agents_in(&self, state: Standing) -> usize {
+        let index = Standing::ALL
             .iter()
             .position(|known| *known == state)
             .expect("every state is listed");
@@ -183,9 +115,33 @@ impl Members {
             .sum()
     }
 
+    /// The agents as a row's attention counts them, so that it can say only
+    /// what they don't.
+    pub fn summary(&self) -> AttentionSummary {
+        use crate::agent::standing::Failure;
+        let agents = |state| self.agents_in(state);
+        let [approval, plan, question] =
+            [Standing::Approval, Standing::Plan, Standing::Question].map(agents);
+        let [failed, crashed, cut_off] = [Failure::Failed, Failure::Crashed, Failure::CutOff]
+            .map(|how| agents(Standing::Failed(how)));
+        AttentionSummary {
+            working: agents(Standing::Working) + agents(Standing::Stopping),
+            waiting: approval + plan + question + agents(Standing::Waiting),
+            approval,
+            plan,
+            question,
+            failed: failed + crashed + cut_off,
+            crashed,
+            cut_off,
+            limited: agents(Standing::Limited),
+            background: agents(Standing::Background),
+            ..AttentionSummary::default()
+        }
+    }
+
     /// Each kind of member with how many there are, in display order.
     fn groups(&self) -> impl Iterator<Item = (Member, u16)> + '_ {
-        MemberState::ALL
+        Standing::ALL
             .iter()
             .enumerate()
             .flat_map(move |(index, state)| {
@@ -220,7 +176,7 @@ impl Members {
         let mut parts = Vec::new();
         for (member, count) in groups {
             let (name, state) = match member {
-                Member::Agent(provider, state) => (provider.label(), Some(state.label())),
+                Member::Agent(provider, state) => (provider.label(), Some(state.in_sentence())),
                 Member::Terminal => ("Terminal", None),
             };
             let name = if count == 1 {
@@ -660,27 +616,60 @@ fn cut(svg: &str, size: f32, hole: Hole) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::Provider::{Claude, Codex, Omp};
+    use crate::agent::{
+        Provider::{Claude, Codex, Omp},
+        standing::Failure,
+    };
 
     /// A row, a project's description and a mark's tooltip name a state in
     /// the same words, so a person never reads two names for one state.
     #[test]
     fn every_surface_names_a_state_as_its_mark_does() {
         use crate::sidebar::AttentionState;
-        for (member, attention) in [
-            (MemberState::Approval, AttentionState::Approval),
-            (MemberState::Plan, AttentionState::Plan),
-            (MemberState::Question, AttentionState::Question),
-            (MemberState::Waiting, AttentionState::Waiting),
-            (MemberState::Working, AttentionState::Working),
-            (MemberState::Limited, AttentionState::Limited),
-            (MemberState::Background, AttentionState::Background),
-        ] {
-            assert_eq!(member.label(), attention.in_sentence(), "{member:?}");
+        for standing in Standing::ALL {
+            // How it failed is said beside the one mark for a failure.
+            if matches!(standing, Standing::Failed(how) if how != Failure::Failed) {
+                continue;
+            }
+            // One that is stopping still works, and has that mark.
+            if standing == Standing::Stopping {
+                continue;
+            }
+            if let Some(mark) = AttentionState::of_standing(standing) {
+                assert_eq!(standing.in_sentence(), mark.in_sentence(), "{standing:?}");
+            }
         }
     }
 
-    fn members(agents: &[(Provider, MemberState)], terminals: usize) -> Members {
+    /// The row's own line adds only what the members don't say.
+    #[test]
+    fn the_members_count_as_the_row_does() {
+        let summary = members(
+            &[
+                (Codex, Standing::Working),
+                (Claude, Standing::Approval),
+                (Claude, Standing::Limited),
+                (Omp, Standing::Failed(Failure::Crashed)),
+                (Omp, Standing::Idle),
+            ],
+            1,
+        )
+        .summary();
+        assert_eq!(
+            summary,
+            AttentionSummary {
+                working: 1,
+                waiting: 1,
+                approval: 1,
+                limited: 1,
+                failed: 1,
+                crashed: 1,
+                ..AttentionSummary::default()
+            }
+        );
+    }
+
+    fn members(agents: &[(Provider, Standing)], terminals: usize) -> Members {
         let mut members = Members::default();
         for (provider, state) in agents {
             members.add_agent(*provider, *state);
@@ -695,27 +684,27 @@ mod tests {
     fn working_agents_lead_then_idle_agents_then_terminals() {
         let members = members(
             &[
-                (Codex, MemberState::Idle),
-                (Claude, MemberState::Idle),
-                (Codex, MemberState::Working),
-                (Omp, MemberState::Waiting),
+                (Codex, Standing::Idle),
+                (Claude, Standing::Idle),
+                (Codex, Standing::Working),
+                (Omp, Standing::Waiting),
             ],
             1,
         );
         assert_eq!(
             members.iter().collect::<Vec<_>>(),
             vec![
-                Member::Agent(Codex, MemberState::Working),
-                Member::Agent(Omp, MemberState::Waiting),
-                Member::Agent(Claude, MemberState::Idle),
-                Member::Agent(Codex, MemberState::Idle),
+                Member::Agent(Codex, Standing::Working),
+                Member::Agent(Omp, Standing::Waiting),
+                Member::Agent(Claude, Standing::Idle),
+                Member::Agent(Codex, Standing::Idle),
                 Member::Terminal,
             ]
         );
         assert_eq!(members.len(), 5);
         assert_eq!(
             members.lead(),
-            Some(Member::Agent(Codex, MemberState::Working))
+            Some(Member::Agent(Codex, Standing::Working))
         );
     }
 
@@ -723,18 +712,15 @@ mod tests {
     fn the_first_other_provider_peeks_behind_the_lead() {
         let mixed = members(
             &[
-                (Claude, MemberState::Working),
-                (Claude, MemberState::Idle),
-                (Codex, MemberState::Idle),
-                (Omp, MemberState::Idle),
+                (Claude, Standing::Working),
+                (Claude, Standing::Idle),
+                (Codex, Standing::Idle),
+                (Omp, Standing::Idle),
             ],
             0,
         );
         assert_eq!(mixed.peek(), Some(Omp), "Oh My Pi is declared first");
-        let same = members(
-            &[(Claude, MemberState::Working), (Claude, MemberState::Idle)],
-            2,
-        );
+        let same = members(&[(Claude, Standing::Working), (Claude, Standing::Idle)], 2);
         assert_eq!(same.peek(), None, "terminals have no provider to show");
         let terminals = members(&[], 2);
         assert_eq!(terminals.lead(), Some(Member::Terminal));
@@ -744,11 +730,11 @@ mod tests {
 
     #[test]
     fn a_named_lead_stands_for_the_members_whatever_their_order() {
-        let mut named = members(&[(Codex, MemberState::Working)], 0);
-        named.add_lead(Member::Agent(Claude, MemberState::Approval));
+        let mut named = members(&[(Codex, Standing::Working)], 0);
+        named.add_lead(Member::Agent(Claude, Standing::Approval));
         assert_eq!(
             named.lead(),
-            Some(Member::Agent(Claude, MemberState::Approval))
+            Some(Member::Agent(Claude, Standing::Approval))
         );
         assert_eq!(named.peek(), Some(Codex));
         assert_eq!(named.len(), 2);
@@ -794,12 +780,12 @@ mod tests {
     #[test]
     fn a_rows_lead_keeps_the_glyph_columns_centre_under_its_badge() {
         let gutter = super::super::ROW_GUTTER;
-        let claude = members(&[(Claude, MemberState::Working)], 0);
+        let claude = members(&[(Claude, Standing::Working)], 0);
         let crowd = members(
             &[
-                (Claude, MemberState::Working),
-                (Codex, MemberState::Idle),
-                (Omp, MemberState::Idle),
+                (Claude, Standing::Working),
+                (Codex, Standing::Idle),
+                (Omp, Standing::Idle),
             ],
             4,
         );
@@ -808,10 +794,7 @@ mod tests {
         for (members, label) in [
             (crowd, "a mixed crowd"),
             (
-                members(
-                    &[(Claude, MemberState::Working), (Claude, MemberState::Idle)],
-                    0,
-                ),
+                members(&[(Claude, Standing::Working), (Claude, Standing::Idle)], 0),
                 "two of one provider",
             ),
             (members(&[], 10), "ten terminals"),
@@ -861,20 +844,16 @@ mod tests {
     #[test]
     fn the_description_names_each_agent_and_what_it_is_doing() {
         assert_eq!(
-            members(
-                &[(Codex, MemberState::Idle), (Claude, MemberState::Working)],
-                1
-            )
-            .description(),
+            members(&[(Codex, Standing::Idle), (Claude, Standing::Working)], 1).description(),
             "Claude Code, working; Codex, idle; Terminal"
         );
         assert_eq!(
             members(
                 &[
-                    (Claude, MemberState::Working),
-                    (Claude, MemberState::Working),
-                    (Omp, MemberState::Limited),
-                    (Codex, MemberState::Running),
+                    (Claude, Standing::Working),
+                    (Claude, Standing::Working),
+                    (Omp, Standing::Limited),
+                    (Codex, Standing::Running),
                 ],
                 0
             )
@@ -883,37 +862,6 @@ mod tests {
         );
         assert_eq!(members(&[], 2).description(), "2 Terminals");
         assert_eq!(Members::default().description(), "");
-    }
-
-    #[test]
-    fn a_usage_limit_outranks_whatever_the_agent_last_reported() {
-        use crate::agent::ActivityState;
-        assert_eq!(
-            MemberState::of(ActivityState::Working, true),
-            MemberState::Limited
-        );
-        assert_eq!(
-            MemberState::of(ActivityState::Unknown, false),
-            MemberState::Running
-        );
-    }
-
-    /// A member waiting on the user says what for, as the row's mark does.
-    #[test]
-    fn a_waiting_member_keeps_what_it_waits_for() {
-        use crate::agent::{ActivityState, Provider::Claude};
-        assert_eq!(
-            MemberState::of(ActivityState::Approval, false),
-            MemberState::Approval
-        );
-        assert_eq!(
-            MemberState::of(ActivityState::Question, false),
-            MemberState::Question
-        );
-        assert_eq!(
-            members(&[(Claude, MemberState::Approval)], 0).description(),
-            "Claude Code, waiting for your permission"
-        );
     }
 
     #[test]

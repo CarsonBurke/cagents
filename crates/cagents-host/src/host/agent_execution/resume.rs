@@ -22,12 +22,14 @@ use crate::{
         resume::{Resumed, Scope, Stopped, StoppedSessions},
     },
     chat::{self, Session},
+    host::model::RESUMED_SIGN_IN_KEY,
     model::{AgentId, BootId, ChannelId, RunId, TerminalId},
     terminal_ipc::{ClientRequest, ProtocolError, ServerResponse},
     upgrade::floor,
 };
 use std::{
     collections::BTreeSet,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -116,6 +118,7 @@ fn listed(
         .filter(|member| !member.exited)
         .map(|member| member.session.lineage)
         .collect();
+    let unfinished = host.services().unfinished();
     let mut candidates: Vec<&Member> = listing
         .members()
         .filter(|member| {
@@ -191,6 +194,12 @@ fn listed(
             }
             let read = descriptor_in(host, &store, id, agent);
             drop(store);
+            // A window may have reopened the conversation under this ID since
+            // it was cut off under another.
+            let lost = unfinished.as_ref().and_then(|record| match &read {
+                Ok(Some(source)) => record.lost(source),
+                _ => record.lost_in(id),
+            });
             if let Ok(Some(source)) = &read
                 && agent
                     .or(bound.as_ref())
@@ -228,7 +237,7 @@ fn listed(
                     provider,
                     title: member.session.title.clone(),
                     agent: agent.map(|agent| agent.id),
-                    failure: member.failure.clone(),
+                    failure: member.failure.clone().or(lost),
                 },
             )
         },
@@ -280,7 +289,7 @@ fn listed(
             provider: session.launch.provider,
             title: agent.name.clone(),
             agent: Some(agent.id),
-            failure: None,
+            failure: unfinished.as_ref().and_then(|record| record.lost(session)),
         });
     }
     Ok(Listing {
@@ -448,6 +457,24 @@ fn one_per_lineage<T, L: Eq + std::hash::Hash>(
     found
 }
 
+/// How a handle that names nothing current is refused.
+const NO_MATCH: &str = "No session or agent matches";
+
+/// The sessions to look for when nothing current is named `handle`, as it is
+/// the ID of a session whose conversation was resumed since: the latest one of
+/// its lineage, then the first, whose ID names the lineage.
+pub(super) fn successors(
+    registry: &Mutex<crate::host::model::Registry>,
+    handle: &str,
+) -> Result<Vec<TerminalId>, String> {
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(lineage) = mailbox::earlier(&registry, handle)? else {
+        return Ok(Vec::new());
+    };
+    let latest = registry.lineage_succession(lineage)?.first().copied();
+    Ok(latest.into_iter().chain([lineage.0]).collect())
+}
+
 /// Reopens the stopped conversation `handle` names, a session, lineage or
 /// agent ID or a prefix of one, and says what runs it now.
 pub(super) fn resume(
@@ -478,18 +505,44 @@ pub(super) fn resume(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .agents(None)?;
-    let named = match resolve(
-        listing.members(),
-        &agents,
-        handle,
-        |lineage| {
-            registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .lineage_succession(lineage)
-        },
-        |id| may_resume(&origin, open_agent(&agents, id)),
-    )? {
+    let find = |handle: &str| {
+        resolve(
+            listing.members(),
+            &agents,
+            handle,
+            |lineage| {
+                registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .lineage_succession(lineage)
+            },
+            |id| may_resume(&origin, open_agent(&agents, id)),
+        )
+    };
+    let found = match find(handle) {
+        Err(refused) if refused.starts_with(NO_MATCH) => {
+            let ids = successors(&registry, handle)?;
+            // One that is here but can't be reopened says why; only when none
+            // is here is the handle itself what is wrong.
+            let mut why = refused;
+            let mut found = None;
+            for id in ids {
+                match find(&id.to_string()) {
+                    Ok(resolved) => {
+                        found = Some(resolved);
+                        break;
+                    }
+                    Err(error) if why.starts_with(NO_MATCH) && !error.starts_with(NO_MATCH) => {
+                        why = error;
+                    }
+                    Err(_) => {}
+                }
+            }
+            found.ok_or(why)?
+        }
+        found => found?,
+    };
+    let named = match found {
         Resolved::Running(member) => {
             let repaired = retry_codex_pair(host, &registry, &origin, &agents, member)?;
             let id = member.session.id;
@@ -749,7 +802,7 @@ fn refused_initial_prompt(
             name: None,
             destination: Destination::Existing(agent.id),
             prompt: original.prompt,
-            idempotency_key: format!("resume-sign-in:{}", run.id),
+            idempotency_key: format!("{RESUMED_SIGN_IN_KEY}{}", run.id),
         },
     )))
 }
@@ -1637,7 +1690,7 @@ pub(super) fn resolve<'a>(
                 "More than one agent matches {handle}; give more of the ID"
             )),
             (None, _) => Err(format!(
-                "No session or agent matches {handle}; `cagents resume` lists the stopped sessions you can resume"
+                "{NO_MATCH} {handle}; `cagents resume` lists the stopped sessions you can resume"
             )),
         };
     };
@@ -1809,11 +1862,17 @@ pub(super) struct Pass {
     pub(super) interrupted: bool,
 }
 
-/// Once the daemon serves, resumes, if the person opted in and this is the
-/// first daemon of this boot to get this far, stopped conversations from an
-/// earlier boot. The scheduler retains control of untouched fresh runs.
+/// Once the daemon serves, puts away the consoles an earlier boot ran. Then
+/// resumes, if the person opted in and this is the first daemon of this boot to
+/// get this far, stopped conversations from an earlier boot. The scheduler
+/// retains control of untouched fresh runs.
 /// Each failed resume is announced and stays listed by `cagents resume`.
 pub(in crate::host) fn resume_after_boot(host: std::sync::Weak<crate::host::state::HostLock>) {
+    if let Some(host) = host.upgrade()
+        && let Err(error) = consoles::drop_from_earlier_boots(&host)
+    {
+        tracing::warn!(%error, "consoles an earlier boot ran stay in their panes");
+    }
     if let AfterBoot::Ran(pass) = resume_once_per_boot(&host) {
         tracing::info!(
             resumed = pass.resumed.len(),

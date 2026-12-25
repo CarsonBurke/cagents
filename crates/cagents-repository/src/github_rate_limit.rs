@@ -33,6 +33,19 @@ pub fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+
+/// The longest a clock runs before looking at a pause again.
+#[cfg(any(feature = "ui", test))]
+const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// How long to wait for `retry_at`, both Unix seconds. GitHub, or a proxy in
+/// front of it, sends that time, and adding one centuries away to an
+/// [`Instant`](std::time::Instant) panics. A pause longer than a day is
+/// waited for a day at a time, so callers check again when the wait is over.
+#[cfg(any(feature = "ui", test))]
+pub fn wait_for(retry_at: u64, now: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(retry_at.saturating_sub(now)).min(LONGEST_WAIT)
+}
 impl RateLimit {
     /// When a message this type displays says the limit resets, such as
     /// `18:42 UTC`, for a reader that has only the message: the Work board
@@ -155,6 +168,12 @@ impl RateLimit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_pause_is_waited_for_a_day_at_most() {
+        assert_eq!(wait_for(1_030, 1_000).as_secs(), 30);
+        assert_eq!(wait_for(1_000, 1_030).as_secs(), 0);
+        assert_eq!(wait_for(u64::MAX, 1_000), LONGEST_WAIT);
+    }
     #[test]
     fn a_message_names_the_reset_it_displays() {
         let limit = RateLimit::primary("graphql", 18 * 3600 + 42 * 60);

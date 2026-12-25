@@ -128,6 +128,8 @@ pub(super) fn switch_account(
             shared: Some(shared),
             until,
             withdrawn: &withdrawn,
+            chosen: false,
+            keeps_settings: true,
         }),
         execution_environment.clone(),
     )
@@ -235,6 +237,7 @@ pub(super) fn start_agent<'gate>(
         request,
         authority,
         submit,
+        &[],
         spec,
         crate::host::agent_execution::Unnamed::Provider,
         stream,
@@ -258,12 +261,19 @@ pub(super) fn spawn_agent<'gate>(
     request: &ClientRequest,
     authority: &crate::agent_execution::Authority,
     submit: &crate::agent_execution::Submit,
+    attachments: &[crate::chat::Attachment],
     spec: &crate::agent_execution::Spec,
     unnamed: crate::host::agent_execution::Unnamed,
     stream: Option<&UnixStream>,
 ) -> Result<crate::host::agent_execution::Started, WireFailure> {
-    let started =
-        crate::host::agent_execution::spawn(host, authority, submit, spec, unnamed, |refresh| {
+    let started = crate::host::agent_execution::spawn(
+        host,
+        authority,
+        submit,
+        attachments,
+        spec,
+        unnamed,
+        |refresh| {
             drop(shared.take());
             refresh.run(host)?;
             *shared = Some(gate.shared());
@@ -272,7 +282,8 @@ pub(super) fn spawn_agent<'gate>(
             }
             admit_shared_request(host, client_id, request)?;
             Ok(())
-        })?;
+        },
+    )?;
     crate::host::agent_execution::handed_over(host, authority, submit, &started.accepted);
     Ok(started)
 }
@@ -290,21 +301,7 @@ pub(super) fn reply_to_device(
 ) -> Result<RequestOutcome<Answer>, WireFailure> {
     use crate::agent_execution::{Operation, Reply, mailbox::Handed};
 
-    drop(shared);
-    if stream.is_some_and(|stream| request_abandoned(stream, false)) {
-        return Err(WireFailure::Abandoned);
-    }
-    let sent = reply.send().map_err(agent_acceptance_refusal)?;
-    let delivery = if sent.needs_record() {
-        let _shared = gate.shared();
-        if ensure_control_open(host).is_ok() {
-            sent.record().map_err(agent_acceptance_refusal)?
-        } else {
-            sent.into_delivery()
-        }
-    } else {
-        sent.into_delivery()
-    };
+    let delivery = carry_to_device(host, gate, shared, reply, stream)?;
     let reply = match operation {
         Operation::SendMessage(_) => Reply::Sent(delivery.sent),
         Operation::Send(_) => Reply::Delivered(delivery),
@@ -314,6 +311,29 @@ pub(super) fn reply_to_device(
         }),
     };
     Ok((ServerResponse::Agent(reply).into(), Vec::new(), false))
+}
+
+/// Takes `reply` to its device outside the admission `shared` holds, and says
+/// how it reaches its recipient there.
+pub(super) fn carry_to_device(
+    host: &SharedHost,
+    gate: &ControlGate,
+    shared: Option<Shared<'_>>,
+    reply: crate::host::agent_execution::mailbox::DeviceReply,
+    stream: Option<&UnixStream>,
+) -> Result<crate::agent_execution::mailbox::Delivery, WireFailure> {
+    drop(shared);
+    if stream.is_some_and(|stream| request_abandoned(stream, false)) {
+        return Err(WireFailure::Abandoned);
+    }
+    let sent = reply.send().map_err(agent_acceptance_refusal)?;
+    if sent.needs_record() {
+        let _shared = gate.shared();
+        if ensure_control_open(host).is_ok() {
+            return Ok(sent.record().map_err(agent_acceptance_refusal)?);
+        }
+    }
+    Ok(sent.into_delivery())
 }
 
 /// How long after an agent's close was asked for it still waits for the move

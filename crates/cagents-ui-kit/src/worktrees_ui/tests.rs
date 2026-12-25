@@ -1,22 +1,6 @@
 use super::*;
 use crate::repository::RepositoryId;
 
-/// Each kind of wait the sidebar names is named in a checkout's row too,
-/// rather than reading as an unnamed wait.
-#[test]
-fn each_named_wait_has_its_own_words() {
-    let unnamed = AgentState::Waiting(AttentionState::Waiting).label();
-    let mut said = std::collections::HashSet::new();
-    for state in AttentionState::ALL
-        .into_iter()
-        .filter(|state| state.waits_on_user() && *state != AttentionState::Waiting)
-    {
-        let label = AgentState::Waiting(state).label();
-        assert_ne!(label, unnamed, "{state:?}");
-        assert!(said.insert(label), "{state:?}: {label}");
-    }
-}
-
 fn worktree(path: &str, branch: &str, created: i64) -> SidebarWorktree {
     let mut row =
         SidebarWorktree::from_durable(WorktreeId::new(), path.into(), Some(branch.to_owned()));
@@ -137,6 +121,7 @@ fn header_controls(
         editors: &[],
         device: None,
         current: None,
+        focused: true,
         modal_open: false,
         shortcuts: &shortcuts,
     };
@@ -169,6 +154,7 @@ fn every_header_and_heading_control_stays_whole_inside_a_narrow_pane() {
         editors: &[],
         device: None,
         current: None,
+        focused: true,
         modal_open: false,
         shortcuts: &shortcuts,
     };
@@ -197,7 +183,8 @@ fn every_header_and_heading_control_stays_whole_inside_a_narrow_pane() {
 
 /// #5703: a Git project's key is its common Git directory. Its heading
 /// names the folder a person opened, and a bare repository, which has no
-/// checkout, keeps its own path. The project menu's Copy path item names
+/// checkout, keeps its own path. Either is said once: not in the heading
+/// while the folder has a row of its own. The project menu's Copy path item names
 /// the same [`SidebarProject::folder`]; this renders only the heading.
 #[test]
 fn a_project_is_shown_by_its_folder_not_its_git_directory() {
@@ -205,27 +192,55 @@ fn a_project_is_shown_by_its_folder_not_its_git_directory() {
 
     let shortcuts = crate::settings::KeyboardShortcuts::default();
     // Git lists a bare repository itself as its first worktree.
-    for (key, first, folder) in [
-        ("/src/acme-api/.git", "/src/acme-api", "/src/acme-api"),
-        ("/src/mirror.git", "/src/mirror.git", "/src/mirror.git"),
+    // A search for the other worktree leaves the folder's row out.
+    let fix = || worktree("/src/acme-api-fix", "fix", 0);
+    let main = |folder| worktree(folder, "main", 0);
+    for (key, folder, worktrees, query, listed) in [
+        (
+            "/src/acme-api/.git",
+            "/src/acme-api",
+            vec![fix()],
+            "",
+            false,
+        ),
+        (
+            "/src/acme-api/.git",
+            "/src/acme-api",
+            vec![main("/src/acme-api"), fix()],
+            "",
+            true,
+        ),
+        (
+            "/src/acme-api/.git",
+            "/src/acme-api",
+            vec![main("/src/acme-api"), fix()],
+            "api-fix",
+            false,
+        ),
+        ("/src/mirror.git", "/src/mirror.git", vec![], "", false),
+        (
+            "/src/mirror.git",
+            "/src/mirror.git",
+            vec![main("/src/mirror.git"), fix()],
+            "",
+            true,
+        ),
     ] {
-        let mut entity = project(
-            "acme-api",
-            vec![
-                worktree(first, "main", 0),
-                worktree("/src/acme-api-fix", "fix", 0),
-            ],
-        );
+        let mut entity = project("acme-api", worktrees);
         entity.repository = key.into();
         assert_eq!(entity.folder(), std::path::Path::new(folder));
         let projects = [entity];
-        let state = State::default();
+        let state = State {
+            entries: list(&projects, query, PullRequestFilter::Any),
+            ..State::default()
+        };
         let view = View {
             state: &state,
             projects: &projects,
             editors: &[],
             device: None,
             current: None,
+            focused: true,
             modal_open: false,
             shortcuts: &shortcuts,
         };
@@ -253,8 +268,9 @@ fn a_project_is_shown_by_its_folder_not_its_git_directory() {
             .flatten()
             .map(str::to_owned)
             .collect();
-        assert!(
+        assert_eq!(
             text.iter().any(|text| text.contains(folder)),
+            !listed,
             "{key}: {text:?}"
         );
         if key.ends_with("/.git") {
@@ -391,6 +407,82 @@ fn the_pull_request_filter_keeps_the_main_checkout_and_the_matching_others() {
     );
 }
 
+/// What the pane's body draws as text, in order.
+fn body_texts(state: &State, projects: &[SidebarProject]) -> Vec<String> {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{
+        Layout, layout,
+        widget::{Operation, Tree},
+    };
+    struct Texts(Vec<String>);
+    impl Operation for Texts {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
+            self.0.push(text.to_owned());
+        }
+    }
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let view = View {
+        state,
+        projects,
+        editors: &[],
+        device: None,
+        current: None,
+        focused: true,
+        modal_open: false,
+        shortcuts: &shortcuts,
+    };
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut element = view.body();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(800.0, 400.0)),
+    );
+    let mut texts = Texts(Vec::new());
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+    texts.0
+}
+
+/// With only the worktrees that have a pull request listed, a query naming
+/// one without doesn't say that nothing mentions it.
+#[test]
+fn nothing_found_names_the_pull_request_filter_that_may_hide_it() {
+    let projects = vec![project(
+        "tools",
+        vec![
+            worktree("/src/tools", "main", 0),
+            worktree("/src/tools-a", "fix-login", 1),
+        ],
+    )];
+    let mut state = State::default();
+    drop(state.update(Action::Filter(SearchEvent::Input("login".into()))));
+    for (filter, detail) in [
+        (PullRequestFilter::Any, None),
+        (
+            PullRequestFilter::With,
+            Some("No project or worktree with a pull request mentions “login”."),
+        ),
+    ] {
+        state.set_pull_request_filter(filter);
+        state.refresh(1, &projects);
+        let drawn = body_texts(&state, &projects);
+        assert_eq!(
+            drawn
+                .iter()
+                .find(|text| text.contains("mentions"))
+                .map(String::as_str),
+            detail,
+            "{drawn:?}"
+        );
+    }
+}
+
 #[test]
 fn the_main_checkout_leads_and_a_query_keeps_what_it_finds() {
     let mut cagents = project(
@@ -517,20 +609,26 @@ fn in_channel(mut agent: Agent, channel: AgentChannel) -> Agent {
 /// in tab order, whatever order the window holds the panes in.
 #[test]
 fn a_checkout_lists_what_needs_the_user_then_what_they_used_last() {
-    let mut used = pane("used", AgentState::Idle, 0);
+    let mut used = pane("used", AgentState::Agent(Standing::Idle), 0);
     used.last_used = Some(3);
-    let mut just_used = pane("just used", AgentState::Idle, 1);
+    let mut just_used = pane("just used", AgentState::Agent(Standing::Idle), 1);
     just_used.last_used = Some(0);
     let agents = vec![
-        in_channel(pane("old", AgentState::Idle, 2), channel(1)),
+        in_channel(
+            pane("old", AgentState::Agent(Standing::Idle), 2),
+            channel(1),
+        ),
         used,
         pane("shell", AgentState::Shell, 9),
-        pane("working", AgentState::Working, 3),
+        pane("working", AgentState::Agent(Standing::Working), 3),
         just_used,
-        pane("tab", AgentState::Idle, 7),
-        in_channel(pane("new", AgentState::Idle, 8), channel(5)),
-        pane("asks", AgentState::Waiting(AttentionState::Approval), 4),
-        pane("starting", AgentState::Starting, 5),
+        pane("tab", AgentState::Agent(Standing::Idle), 7),
+        in_channel(
+            pane("new", AgentState::Agent(Standing::Idle), 8),
+            channel(5),
+        ),
+        pane("asks", AgentState::Agent(Standing::Approval), 4),
+        pane("starting", AgentState::Agent(Standing::Starting), 5),
     ];
     let listed = sessions(&agents);
     assert_eq!(
@@ -556,6 +654,34 @@ fn a_checkout_lists_what_needs_the_user_then_what_they_used_last() {
     );
 }
 
+/// A setup that needs a look leads and one still running follows, each apart
+/// from its channel's other panes under the same name; one that finished
+/// folds with the quiet ones.
+#[test]
+fn a_setup_is_listed_apart_by_how_it_went() {
+    let new = channel(0);
+    let setup =
+        |state, position| in_channel(pane("fix-login", AgentState::Setup(state), position), new);
+    let listed = sessions(&[
+        setup(Setup::Finished, 0),
+        in_channel(pane("fix-login", AgentState::Shell, 1), new),
+        setup(Setup::Running, 2),
+        setup(Setup::Failed, 3),
+    ]);
+    let states: Vec<_> = listed.iter().map(|s| (s.state, s.panes)).collect();
+    assert_eq!(
+        states,
+        [
+            (AgentState::Setup(Setup::Failed), 1),
+            (AgentState::Setup(Setup::Running), 1),
+            (AgentState::Setup(Setup::Finished), 1),
+            (AgentState::Shell, 1),
+        ]
+    );
+    assert!(AgentState::Setup(Setup::NotStarted).active());
+    assert!(!AgentState::Setup(Setup::Finished).active());
+}
+
 /// A channel's panes whose tabs read the same are one session, so a chat
 /// that goes on with a channel under its name is not listed twice; the
 /// session goes to the one that most needs the user. A pane titled apart
@@ -564,11 +690,31 @@ fn a_checkout_lists_what_needs_the_user_then_what_they_used_last() {
 #[test]
 fn a_channels_panes_that_read_the_same_are_one_session() {
     let login = channel(0);
-    let first = in_channel(pane("Fix the login race", AgentState::Idle, 0), login);
-    let second = in_channel(pane("Fix the login race", AgentState::Working, 1), login);
-    let apart = in_channel(pane("Review the retry budget", AgentState::Idle, 2), login);
-    let elsewhere = in_channel(pane("Fix the login race", AgentState::Idle, 3), channel(0));
-    let alone = pane("Fix the login race", AgentState::Idle, 4);
+    let first = in_channel(
+        pane("Fix the login race", AgentState::Agent(Standing::Idle), 0),
+        login,
+    );
+    let second = in_channel(
+        pane(
+            "Fix the login race",
+            AgentState::Agent(Standing::Working),
+            1,
+        ),
+        login,
+    );
+    let apart = in_channel(
+        pane(
+            "Review the retry budget",
+            AgentState::Agent(Standing::Idle),
+            2,
+        ),
+        login,
+    );
+    let elsewhere = in_channel(
+        pane("Fix the login race", AgentState::Agent(Standing::Idle), 3),
+        channel(0),
+    );
+    let alone = pane("Fix the login race", AgentState::Agent(Standing::Idle), 4);
     let listed = sessions(&[
         first,
         second.clone(),
@@ -586,7 +732,7 @@ fn a_channels_panes_that_read_the_same_are_one_session() {
         ]
     );
     assert_eq!((listed[0].lead, listed[0].panes), (second.card, 2));
-    assert_eq!(listed[0].state, AgentState::Working);
+    assert_eq!(listed[0].state, AgentState::Agent(Standing::Working));
     assert_eq!((listed[1].lead, listed[1].panes), (apart.card, 1));
     assert_eq!((listed[3].lead, listed[3].panes), (alone.card, 1));
 }
@@ -596,8 +742,14 @@ fn a_channels_panes_that_read_the_same_are_one_session() {
 #[test]
 fn a_renamed_pane_is_listed_under_its_new_name() {
     let listed = channel(0);
-    let first = in_channel(pane("Conversation", AgentState::Idle, 0), listed);
-    let second = in_channel(pane("Conversation", AgentState::Idle, 1), listed);
+    let first = in_channel(
+        pane("Conversation", AgentState::Agent(Standing::Idle), 0),
+        listed,
+    );
+    let second = in_channel(
+        pane("Conversation", AgentState::Agent(Standing::Idle), 1),
+        listed,
+    );
     let row = (ProjectId::new(), WorktreeId::new());
     let mut state = State::default();
     state.set_agents(Agents::from([(row, vec![first, second.clone()])]));
@@ -615,8 +767,8 @@ fn a_renamed_pane_is_listed_under_its_new_name() {
 fn a_busy_checkout_folds_all_but_its_first_sessions() {
     let listed = |active: usize, idle: usize| {
         let agents: Vec<Agent> = (0..active)
-            .map(|n| pane("a", AgentState::Working, n))
-            .chain((0..idle).map(|n| pane("i", AgentState::Idle, n)))
+            .map(|n| pane("a", AgentState::Agent(Standing::Working), n))
+            .chain((0..idle).map(|n| pane("i", AgentState::Agent(Standing::Idle), n)))
             .collect();
         shown_sessions(&sessions(&agents))
     };
@@ -642,7 +794,13 @@ fn showing_all_of_a_checkouts_sessions_lists_every_one_and_folds_again() {
     state.set_agents(Agents::from([(
         row,
         (0..40)
-            .map(|n| pane(&format!("session {n}"), AgentState::Idle, n))
+            .map(|n| {
+                pane(
+                    &format!("session {n}"),
+                    AgentState::Agent(Standing::Idle),
+                    n,
+                )
+            })
             .collect(),
     )]));
     let shown = |state: &State| {
@@ -652,6 +810,7 @@ fn showing_all_of_a_checkouts_sessions_lists_every_one_and_folds_again() {
             editors: &[],
             device: None,
             current: None,
+            focused: true,
             modal_open: false,
             shortcuts: &crate::settings::KeyboardShortcuts::default(),
         };
@@ -699,7 +858,7 @@ fn a_renamed_pane_is_renamed_where_it_is_listed() {
             card,
             title: "New chat".into(),
             provider: None,
-            state: AgentState::Idle,
+            state: AgentState::Agent(Standing::Idle),
             channel: None,
             last_used: None,
             position: 0,
@@ -797,6 +956,7 @@ fn heading_names(project: &SidebarProject) -> Vec<String> {
         editors: &[],
         device: None,
         current: None,
+        focused: true,
         modal_open: false,
         shortcuts: &crate::settings::KeyboardShortcuts::default(),
     };
@@ -804,7 +964,16 @@ fn heading_names(project: &SidebarProject) -> Vec<String> {
 }
 
 /// The accessible names an element publishes, in tree order.
-fn names(mut element: Element<'_, Action>) -> Vec<String> {
+fn names(element: Element<'_, Action>) -> Vec<String> {
+    controls(element)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// The accessible names an element publishes, in tree order, and whether each
+/// is greyed.
+fn controls(mut element: Element<'_, Action>) -> Vec<(String, bool)> {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
 
@@ -823,8 +992,69 @@ fn names(mut element: Element<'_, Action>) -> Vec<String> {
         .root()
         .iter()
         .chain(nodes.children())
-        .filter_map(|node| node.node().label().map(ToOwned::to_owned))
+        .filter_map(|node| {
+            let node = node.node();
+            Some((node.label()?.to_owned(), node.is_disabled()))
+        })
         .collect()
+}
+
+/// A project on GitHub keeps its way to a pull request while GitHub's tool is
+/// missing or signed out: greyed, with the reason. One already known opens.
+#[test]
+fn a_refused_pull_request_says_why_unless_it_is_known() {
+    let mut cagents = project("cagents", vec![worktree("/src/cagents", "feature", 0)]);
+    let item = |project: &SidebarProject, device| {
+        let state = State::default();
+        let view = View {
+            state: &state,
+            projects: std::slice::from_ref(project),
+            editors: &[],
+            device,
+            current: None,
+            focused: true,
+            modal_open: false,
+            shortcuts: &crate::settings::KeyboardShortcuts::default(),
+        };
+        view.pull_request_item(project, &project.worktrees[0])
+            .and_then(|item| controls(item).into_iter().next())
+    };
+    let create = "Create pull request…";
+    assert_eq!(item(&cagents, None), None, "not before GitHub answers");
+
+    cagents.github_refusal = Some("Sign in with gh auth login");
+    assert_eq!(
+        item(&cagents, None),
+        Some((format!("{create}. Sign in with gh auth login"), true))
+    );
+    assert_eq!(
+        item(&cagents, Some("amd")),
+        Some((
+            format!("{create}. On amd: Sign in with gh auth login"),
+            true
+        ))
+    );
+
+    let known = crate::sidebar::SidebarPullRequest::new(
+        cagents.id,
+        31,
+        "Change 31".into(),
+        "https://github.com/acme/cagents/pull/31".parse().unwrap(),
+        "feature".into(),
+        None,
+        false,
+        crate::sidebar::CheckStatus::Pending,
+    );
+    cagents.worktrees[0].set_pull_request(known);
+    assert_eq!(
+        item(&cagents, None),
+        Some(("Open pull request".to_owned(), false))
+    );
+
+    cagents.worktrees[0].clear_pull_request();
+    cagents.github_refusal = None;
+    cagents.github_ready = true;
+    assert_eq!(item(&cagents, None), Some((create.to_owned(), false)));
 }
 
 /// The pane is where a project's pull requests are listed from: a GitHub
@@ -906,6 +1136,7 @@ fn a_folder_projects_root_is_a_row_that_opens_it() {
         editors: &[],
         device: None,
         current: Some((key.project_id, key.worktree_id)),
+        focused: true,
         modal_open: false,
         shortcuts: &crate::settings::KeyboardShortcuts::default(),
     };
@@ -957,6 +1188,49 @@ fn dismissing_a_row_menu_returns_to_what_opened_it() {
     }
 }
 
+/// The pull request filter's menu is one of the pane's menus: Escape closes
+/// it, it stays while the projects under it change, and opening another menu
+/// or the text filter takes over from it.
+#[test]
+fn escape_closes_the_pull_request_filters_menu_which_outlives_a_new_listing() {
+    let mut projects = vec![project(
+        "cagents",
+        vec![
+            worktree("/src/cagents", "main", 0),
+            worktree("/src/cagents-fix", "fix", 1),
+        ],
+    )];
+    let row = Menu::Worktree(projects[0].id, projects[0].worktrees[0].id);
+    let mut state = State::default();
+    state.refresh(1, &projects);
+
+    drop(state.update(Action::Menu(Some(Menu::PullRequests))));
+    projects[0].worktrees.pop();
+    state.refresh(2, &projects);
+    assert_eq!(
+        state.menu,
+        Some(Menu::PullRequests),
+        "a new listing leaves it open"
+    );
+    let opener = widget::Id::new(PULL_REQUESTS_CONTROL_ID);
+    assert!(matches!(
+        state.update(Action::Dismiss(opener.clone())),
+        Some(Effect::ReturnFocus(to)) if to == opener
+    ));
+    assert_eq!(state.menu, None);
+
+    for (takes_over, menu) in [
+        (Action::Menu(Some(row)), Some(row)),
+        (Action::RowMenu(row), Some(row)),
+        (Action::Filter(SearchEvent::Open), None),
+        (Action::PullRequests(PullRequestFilter::With), None),
+    ] {
+        drop(state.update(Action::Menu(Some(Menu::PullRequests))));
+        drop(state.update(takes_over));
+        assert_eq!(state.menu, menu);
+    }
+}
+
 /// A folder project's row has its own actions control, as a checkout's row
 /// does, so the keyboard reaches its menu from the row. Its menu and the
 /// heading's are apart: opening either opens only that one, and Escape
@@ -974,6 +1248,7 @@ fn a_folder_projects_row_opens_its_own_actions() {
             editors: &[],
             device: None,
             current: None,
+            focused: true,
             modal_open: false,
             shortcuts: &crate::settings::KeyboardShortcuts::default(),
         };
@@ -1015,4 +1290,69 @@ fn a_folder_projects_row_opens_its_own_actions() {
     missing[0].unreachable = Some("Missing folder".into());
     state.refresh(4, &missing);
     assert_eq!(state.menu, None, "the row's menu closes with the row");
+}
+
+/// A row that says why its worktree is still there reports it after a moment
+/// in the focused pane, so that the status bar stops saying it too. In a pane
+/// that isn't focused, or under a dialog, it reports nothing until it is.
+#[test]
+fn a_row_reports_that_it_has_shown_why_its_worktree_is_still_there() {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Size, mouse, window};
+
+    let mut kept = worktree("/src/repo/old", "old", 1);
+    kept.deletion = Some(RowDeletion::Failed {
+        reason: "It changed.".into(),
+        can_keep: true,
+        review: true,
+    });
+    let id = kept.id;
+    let projects = vec![project(
+        "repo",
+        vec![worktree("/src/repo", "main", 0), kept],
+    )];
+    let mut state = State::default();
+    state.refresh(1, &projects);
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut cache = Cache::new();
+    // The same widget tree, as the pane gains focus and a dialog opens over
+    // it and goes.
+    let start = std::time::Instant::now();
+    for (step, (focused, modal_open)) in [
+        (false, false),
+        (true, false),
+        (true, true),
+        (false, false),
+        (true, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut ui = UserInterface::build(
+            state.view(&projects, &[], None, None, modal_open, focused, &shortcuts),
+            Size::new(800.0, 600.0),
+            cache,
+            &mut renderer,
+        );
+        let mut frame = |seconds: u64| {
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[Event::Window(window::Event::RedrawRequested(
+                    start + std::time::Duration::from_secs(10 * step as u64 + seconds),
+                ))],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            messages.iter().any(
+                |message| matches!(message, Action::DeletionReasonShown(shown) if *shown == id),
+            )
+        };
+        assert!(!frame(0), "step {step}: not before a moment");
+        assert_eq!(frame(1), focused && !modal_open, "step {step}");
+        cache = ui.into_cache();
+    }
 }

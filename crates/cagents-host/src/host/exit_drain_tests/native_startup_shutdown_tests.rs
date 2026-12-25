@@ -608,6 +608,125 @@ fn private_install_shutdown(closed: bool) {
 }
 
 #[test]
+fn a_new_chat_whose_helper_is_killed_before_it_answers_starts_again_and_closes() {
+    killed_private_start(KilledAt::Creation);
+}
+
+#[test]
+fn a_new_chat_whose_helper_is_killed_before_its_installation_starts_again_and_closes() {
+    killed_private_start(KilledAt::Installation);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KilledAt {
+    /// As soon as it exists. Whatever it got to by then, the outcome is one.
+    Creation,
+    /// Held once it is recorded, before it is told to go on.
+    Installation,
+}
+
+fn killed_private_start(at: KilledAt) {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let thread = thread::current();
+    let Some(root) = private_runtime_case(thread.name().unwrap(), Some("retained-startup")) else {
+        return;
+    };
+    let paths = RuntimePaths::discover().unwrap();
+    let (host, completion, running) = run_host();
+    let proof = host.lock().unwrap().proof().clone();
+    let start = |source: &provider_chat::Session| {
+        let mut client = Rpc::connect(&paths.socket);
+        let requested = source.clone();
+        thread::spawn(move || {
+            client.request(ClientRequest::ChatStart {
+                session: requested,
+                source: None,
+                terminate_source: false,
+                execution_environment: Default::default(),
+            })
+        })
+    };
+    // A start of its own, whose helper is killed.
+    let killed = || {
+        let mut source = provider_chat::fresh_session(
+            Provider::Claude,
+            TerminalId::new(),
+            root.join("project"),
+            &crate::account::Account::system(Provider::Claude),
+        )
+        .unwrap();
+        source.proof = Some(proof.clone());
+        let observation = Observation::install(source.clone(), None);
+        let held = (at == KilledAt::Installation)
+            .then(|| super::super::chat::retained_actor::startup_install_fixture::arm(source.id));
+        let starting = start(&source);
+        let Event::Spawned(helper) = observation.events.recv_timeout(EVENTUALLY).unwrap() else {
+            panic!("expected the helper's creation");
+        };
+        let helper = helper.unwrap();
+        if let Some((arrived, _)) = &held {
+            arrived.recv_timeout(EVENTUALLY).unwrap();
+        }
+        assert_eq!(unsafe { libc::kill(helper.process.pid, libc::SIGKILL) }, 0);
+        let Event::Reaped(status) = observation.events.recv_timeout(EVENTUALLY).unwrap() else {
+            panic!("expected the helper's end");
+        };
+        assert_eq!(status.unwrap().code(), None);
+        // Its provider, if it got to start one, ends on its own.
+        wait_for(|| {
+            crate::chat::runtime::retained_actor_abandoned(&helper.process, &helper.process)
+                .unwrap()
+        });
+        if let Some((_, release)) = held {
+            release.send(()).unwrap();
+        }
+        starting.join().unwrap().unwrap_err();
+        let context = observation.context.get().unwrap().clone();
+        assert_eq!(context.killed_startup().unwrap().terminal, source.id);
+        assert!(
+            host.lock()
+                .unwrap()
+                .native_actor_startups
+                .contains_key(&source.id)
+        );
+        source
+    };
+
+    let again = killed();
+    assert!(matches!(
+        start(&again).join().unwrap().unwrap(),
+        ServerResponse::ChatAttached { .. }
+    ));
+    assert!(host.lock().unwrap().chats.contains_key(&again.id));
+
+    // Its first Close settles it.
+    let closed = killed();
+    super::super::chat::close_retained_native(&host, &closed).unwrap();
+    {
+        let state = host.lock().unwrap();
+        assert!(state.native_actor_startups.is_empty());
+        assert!(!state.chats.contains_key(&closed.id));
+    }
+
+    // One left alone doesn't keep the daemon from exiting.
+    let left = killed();
+    host.lock().unwrap().request_shutdown();
+    crate::daemon::wake();
+    completion.recv_timeout(EVENTUALLY).unwrap().unwrap();
+    running.join().unwrap();
+    assert!(
+        !host
+            .lock()
+            .unwrap()
+            .native_actor_startups
+            .contains_key(&left.id)
+    );
+    assert!(!root.join("prompts").exists());
+}
+
+#[test]
 fn ordinary_exit_retires_a_committed_replacement_of_a_history_reader() {
     committed_startup_shutdown(StartupCut::ReplacingHistory);
 }

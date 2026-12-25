@@ -45,7 +45,9 @@ fn manual_precheck_fixture() -> (
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }));
     (directory, host, handle, automation)
@@ -121,13 +123,29 @@ fn manual_precheck_claim_defers_only_its_own_recovery_until_worker_publication()
     let (_directory, host, handle, automation) = manual_precheck_fixture();
     let request = Uuid::new_v4();
     let (claim, launching) = handle
-        .claim_manual(automation.id, 1, request, None, true, 200)
+        .claim_manual(
+            automation.id,
+            1,
+            request,
+            None,
+            true,
+            &AccountRoute::Saved,
+            200,
+        )
         .unwrap();
     assert!(launching.is_some());
     // A concurrent retry reads the same durable receipt but must not take
     // away the original launch's custody when its own scope ends.
     let (retried, retry_launching) = handle
-        .claim_manual(automation.id, 1, request, None, true, 201)
+        .claim_manual(
+            automation.id,
+            1,
+            request,
+            None,
+            true,
+            &AccountRoute::Saved,
+            201,
+        )
         .unwrap();
     assert!(!retried.created);
     assert_eq!(retried.firing.id, claim.firing.id);
@@ -285,6 +303,7 @@ fn a_definition_that_can_no_longer_start_pauses_before_its_precheck() {
             Uuid::new_v4(),
             None,
             true,
+            &AccountRoute::Saved,
             200,
         )
         .unwrap();
@@ -312,11 +331,78 @@ fn a_definition_that_can_no_longer_start_pauses_before_its_precheck() {
     assert!(automation.next.is_none());
 }
 
+/// As when a system update takes a time zone away: that automation is paused
+/// and says why, and one due after it still has its turn.
+#[test]
+fn a_schedule_that_no_longer_resolves_pauses_only_its_own_automation() {
+    let (_directory, host, handle, broken) = manual_precheck_fixture();
+    let now = service::now().unwrap();
+    let registry = || handle.0.registry.lock().unwrap();
+    let mut definition = broken.definition.clone();
+    let due = overdue_daily_schedule(&mut definition, now);
+    let working = registry()
+        .create_automation(
+            definition.clone(),
+            now,
+            crate::automations::DirectoryIdentity {
+                device: 1,
+                inode: 1,
+            },
+        )
+        .unwrap();
+    definition.when.schedule_mut().unwrap().timezone = "Gone/Nowhere".into();
+    let broken = registry()
+        .create_automation(
+            definition,
+            now,
+            crate::automations::DirectoryIdentity {
+                device: 1,
+                inode: 1,
+            },
+        )
+        .unwrap();
+    for (automation, due_ms) in [(&broken, due.due_ms - 60_000), (&working, due.due_ms)] {
+        let due = crate::automations::Occurrence {
+            due_ms,
+            local: due.local.clone(),
+        };
+        registry()
+            .set_automation_enabled(automation.id, automation.revision, Some(due), true, now)
+            .unwrap();
+    }
+
+    handle.tick(&host).unwrap();
+
+    let paused = registry().automation(broken.id).unwrap();
+    assert!(!paused.enabled && paused.next.is_none());
+    let run = |id| {
+        let page = registry().automation_history(Some(id), None, 1).unwrap();
+        page.firings.into_iter().next().expect("a run")
+    };
+    let refused = run(broken.id);
+    assert_eq!(refused.state, FiringState::Failed);
+    assert!(refused.diagnostic.unwrap().contains("Gone/Nowhere"));
+    assert!(
+        !registry()
+            .pending_automation_notifications(100)
+            .unwrap()
+            .is_empty()
+    );
+    let next = registry().automation(working.id).unwrap();
+    assert!(
+        next.next.is_none_or(|next| next.due_ms > now),
+        "it had its turn"
+    );
+    run(working.id);
+}
+
 /// Only where runs are shown is recovered: a directory put in place of the
 /// approved one still waits for the person's review.
 #[test]
 fn a_replaced_directory_pauses_an_automation_whose_channel_is_gone() {
-    use crate::{model::ChannelId, model::ProjectKind, workspace_model::ModelEdit};
+    use crate::{
+        automations::StartProblem, model::ChannelId, model::ProjectKind, workspace_model::ModelEdit,
+    };
 
     let (directory, host, handle, automation) = manual_precheck_fixture();
     let target = directory.path().canonicalize().unwrap().join("target");
@@ -394,8 +480,9 @@ fn a_replaced_directory_pauses_an_automation_whose_channel_is_gone() {
     assert_eq!(firing.state, FiringState::Failed);
     assert_eq!(
         firing.diagnostic.as_deref(),
-        Some("Automation target was replaced; review and save its target again before running")
+        Some(StartProblem::FolderDifferent.why_paused())
     );
+    assert_eq!(firing.stopped_by, Some(StartProblem::FolderDifferent));
     assert_eq!(
         registry.agent_run(run).unwrap().state,
         crate::agent_execution::State::Failed
@@ -594,7 +681,15 @@ fn failed_or_panicked_manual_launch_does_not_hide_missing_cleanup_forever() {
         let (_directory, host, handle, automation) = manual_precheck_fixture();
         let attempted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let (_claim, _launching) = handle
-                .claim_manual(automation.id, 1, Uuid::new_v4(), None, true, 200)
+                .claim_manual(
+                    automation.id,
+                    1,
+                    Uuid::new_v4(),
+                    None,
+                    true,
+                    &AccountRoute::Saved,
+                    200,
+                )
                 .unwrap();
             if panic {
                 panic!("launch interrupted before owner publication");
@@ -674,7 +769,9 @@ fn proposal_inspection_does_not_wake_scheduler_but_a_new_decline_does() {
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }));
     host.services().set_automations(Some(handle.clone()));
@@ -729,6 +826,7 @@ fn proposal_inspection_does_not_wake_scheduler_but_a_new_decline_does() {
             visibility: None,
             session_mode: SessionMode::Fresh,
             reuse_minutes: None,
+            account_chosen: false,
             precheck: None,
         };
         proposals.push(
@@ -910,7 +1008,9 @@ fn idle_handle(
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }))
 }
@@ -955,6 +1055,7 @@ fn an_automation_answering_prompts_stays_on_when_it_cannot_start() {
                 visibility: None,
                 session_mode: SessionMode::Reuse,
                 reuse_minutes: None,
+                account_chosen: false,
                 precheck: None,
             },
         )
@@ -1044,6 +1145,7 @@ fn an_automation_answering_prompts_outlives_its_provider() {
             visibility: None,
             session_mode: SessionMode::Reuse,
             reuse_minutes: None,
+            account_chosen: false,
             precheck: None,
         };
         let automation = service::create(&host, definition.clone()).unwrap();
@@ -1171,7 +1273,9 @@ fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }));
     // Exercise both retire-on-idle and retain-for-reuse policies. Each uses
@@ -1195,6 +1299,7 @@ fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
                     visibility: None,
                     session_mode: mode,
                     reuse_minutes: None,
+                    account_chosen: false,
                     precheck: None,
                 },
             )
@@ -1442,7 +1547,9 @@ fn scheduler_retries_a_panicked_tick_and_stops() {
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }));
     let (reported, received) = std::sync::mpsc::channel();
@@ -1482,7 +1589,9 @@ fn empty_scheduler_waits_for_an_event_instead_of_a_fixed_tick() {
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }));
     let wake = handle.clone();
@@ -1533,7 +1642,9 @@ fn a_tick_with_nothing_scheduled_or_owned_sets_no_deadline() {
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }));
     assert_eq!(handle.tick(&host).unwrap(), None);
@@ -1603,7 +1714,9 @@ fn update_write_gate_defers_precheck_observation_without_blocking_scheduler_shut
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }));
     let gate = host.lock().unwrap().control_gate.clone();
@@ -1830,7 +1943,9 @@ fn stopped_notification_journal_keeps_no_run_receipt_and_scheduler_control_progr
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }));
     let control = host.lock().unwrap().control_gate.clone();
@@ -1878,3 +1993,99 @@ fn stopped_notification_journal_keeps_no_run_receipt_and_scheduler_control_progr
     );
 }
 include!("history_tests.rs");
+
+/// A run that waited before this daemon adopted it sends no observation that
+/// it does, and one that failed to show it isn't repeated.
+#[test]
+fn a_tick_shows_a_background_run_already_waiting() {
+    use crate::{
+        agent_execution::{HostedSession, Update},
+        automations::Visibility,
+        model::{BootId, CardId, HostIncarnation, HostSessionId, HostSessionProof, TerminalId},
+    };
+    let (_directory, host, handle, automation) = manual_precheck_fixture();
+    let registry = &handle.0.registry;
+    let (card, run) = {
+        let mut registry = registry.lock().unwrap();
+        let mut definition = automation.definition.clone();
+        definition.visibility = Some(Visibility::Headless);
+        definition.precheck = None;
+        let automation = registry
+            .edit_automation(
+                automation.id,
+                automation.revision,
+                definition,
+                110,
+                crate::automations::DirectoryIdentity {
+                    device: 1,
+                    inode: 1,
+                },
+            )
+            .unwrap();
+        let accepted = registry
+            .claim_automation(
+                automation.id,
+                automation.execution_revision,
+                None,
+                Trigger::Manual {
+                    request: Uuid::new_v4(),
+                },
+                None,
+                true,
+                None,
+                200,
+            )
+            .unwrap()
+            .accepted
+            .unwrap();
+        let mut session = crate::chat::fresh_session(
+            crate::agent::Provider::Claude,
+            TerminalId::new(),
+            accepted.agent.spec.target.directory.clone(),
+            &crate::account::Account::system(crate::agent::Provider::Claude),
+        )
+        .unwrap();
+        session.proof = Some(HostSessionProof {
+            host_session_id: HostSessionId::new("waiting-fixture"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new("host"),
+        });
+        registry
+            .bind_agent(accepted.agent.id, None, HostedSession::Chat(session))
+            .unwrap();
+        let started = registry
+            .update_agent_run(
+                accepted.run.id,
+                accepted.run.revision,
+                Update::Started {
+                    provider_key: "fixture-turn".into(),
+                },
+                210,
+            )
+            .unwrap();
+        registry
+            .update_agent_run(started.id, started.revision, Update::Waiting, 220)
+            .unwrap();
+        (CardId::from_uuid(accepted.agent.id.as_uuid()), started.id)
+    };
+    let panes = || {
+        registry
+            .lock()
+            .unwrap()
+            .pane_view(card)
+            .unwrap()
+            .map_or(0, |view| view.panes.len())
+    };
+    assert_eq!(panes(), 0);
+    handle.tick(&host).unwrap();
+    assert_eq!(panes(), 1);
+    handle.tick(&host).unwrap();
+    assert_eq!(panes(), 1);
+    assert!(
+        !registry
+            .lock()
+            .unwrap()
+            .show_waiting_automation_run(run)
+            .unwrap()
+    );
+}

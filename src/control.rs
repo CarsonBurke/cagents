@@ -104,7 +104,7 @@ const DEVICE_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How long a handshake with a device's daemon waits for its first answer,
 /// which crosses SSH and may start the daemon.
-pub(crate) const REMOTE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const REMOTE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The ordinary budget in force on this thread. A test that has to wait one
 /// out lowers it for its own threads with [`ordinary_budget::quick`]; nothing
 /// else can change it.
@@ -187,17 +187,15 @@ pub enum ControlError {
         expected: &'static str,
         actual: &'static str,
     },
-    /// A busy refusal reads as the daemon's own sentence, without the
-    /// rejected-with-a-code framing that makes it look like a fault: it is
-    /// a wait-and-retry (`is_daemon_busy`), and nothing was admitted. A
-    /// stopping daemon's refusal likewise says all there is.
-    #[error("{}", remote_display(*.code, .message, *.retryable))]
+    /// The daemon's own words. A request's code means nothing to a person, and
+    /// beside a wait-and-retry sentence it looks like a fault.
+    #[error("{}", remote_display(*.code, .message))]
     Remote {
         code: ProtocolErrorCode,
         message: String,
         retryable: bool,
     },
-    #[error("the daemon is dropping the connection ({code:?}): {message}")]
+    #[error("The background service closed the connection: {message}")]
     ConnectionRejected {
         code: ProtocolErrorCode,
         message: String,
@@ -218,7 +216,7 @@ pub enum ControlError {
     #[error("the daemon returned a terminal list page that does not follow the previous one")]
     StalledListPage,
     #[cfg(feature = "ui")]
-    #[error("the window could not keep up with workspace changes during a daemon request")]
+    #[error("the window could not keep up with changes while it waited for the background service")]
     WorkspaceObservationOverflow,
     #[cfg(feature = "ui")]
     #[error("the window could not keep up with terminal creations during a daemon request")]
@@ -265,19 +263,31 @@ impl<E> ChatCloseError<E> {
     }
 }
 
-pub fn remote_display(code: ProtocolErrorCode, message: &str, retryable: bool) -> String {
-    if Refusal::from_class(crate::terminal_ipc::FailureClass::new(code, retryable)).is_some()
+/// Whether a refusal is a stopping daemon's, which refuses nearly everything
+/// until its chats and terminals have closed.
+pub(crate) fn is_daemon_stopping(code: ProtocolErrorCode, message: &str) -> bool {
+    code == ProtocolErrorCode::TerminalUnavailable
+        && message.starts_with(crate::terminal_ipc::DAEMON_STOPPING)
+}
+
+/// Whether the daemon wrote this refusal for the person to act on. Its other
+/// answers may pass on a store, file or parse error in that error's own words.
+pub fn written_for_a_person(code: ProtocolErrorCode, message: &str, retryable: bool) -> bool {
+    Refusal::from_class(crate::terminal_ipc::FailureClass::new(code, retryable)).is_some()
         || crate::agent_execution::concurrency::LimitReached::recognize(message, retryable)
             .is_some()
-        || (code.legacy_code() == ProtocolErrorCode::TerminalUnavailable
-            && message.starts_with(crate::terminal_ipc::DAEMON_DRAINING))
-    {
-        message.to_owned()
+        || code == ProtocolErrorCode::DaemonShutdownCommitted
+        || is_daemon_stopping(code, message)
+        || crate::terminal_ipc::says_disk_is_full(message)
+}
+
+/// What the daemon said when it refused a request. The code it came with is
+/// for programs: the CLI's JSON details carry it.
+pub fn remote_display(code: ProtocolErrorCode, message: &str) -> String {
+    if message.trim().is_empty() {
+        format!("The background service refused the request without saying why ({code:?}).")
     } else {
-        format!(
-            "daemon rejected the request ({:?}): {message}",
-            code.legacy_code()
-        )
+        message.to_owned()
     }
 }
 
@@ -295,6 +305,23 @@ impl ControlError {
                     | io::ErrorKind::UnexpectedEof
             ),
             _ => false,
+        }
+    }
+
+    /// Whether one daemon is taking over from another: the one this connection
+    /// reached is stopping or gone, or is the next and has yet to finish. What
+    /// was asked can be asked again of the one that takes over.
+    pub fn is_daemon_changing(&self) -> bool {
+        match self {
+            Self::Connect(_) => true,
+            Self::NotSent(error) => error.is_daemon_changing(),
+            Self::Remote { code, message, .. } | Self::ConnectionRejected { code, message, .. } => {
+                *code == ProtocolErrorCode::DaemonShutdownCommitted
+                    || is_daemon_stopping(*code, message)
+                    || *code == ProtocolErrorCode::TerminalUnavailable
+                        && message == crate::terminal_ipc::DAEMON_TAKING_OVER
+            }
+            _ => self.is_connection_closed(),
         }
     }
 
@@ -320,9 +347,9 @@ impl ControlError {
     }
 
     /// The daemon's own sentence for a person; every other failure as it stands.
-    pub fn reason(self) -> String {
+    pub fn reason(&self) -> String {
         match self {
-            Self::Remote { message, .. } => message,
+            Self::Remote { message, .. } => message.clone(),
             other => other.to_string(),
         }
     }
@@ -357,7 +384,7 @@ impl From<ControlError> for RequestError {
     fn from(error: ControlError) -> Self {
         match error.refusal() {
             Some(refusal) => Self::Refused(refusal),
-            None => Self::Failed(error.to_string()),
+            None => Self::Failed(error.reason()),
         }
     }
 }
@@ -396,7 +423,7 @@ impl Refusal {
     pub fn cause(self) -> &'static str {
         use crate::account::remote::ListHeld;
         match self {
-            Self::Busy => "The cagents daemon was busy finishing another operation",
+            Self::Busy => "The background service was busy finishing another operation",
             Self::AccountList(ListHeld::Registry) => "Another window was saving the account list",
             Self::AccountList(ListHeld::Lifecycle) => {
                 "Another window was changing accounts, or an agent was starting on one"
@@ -577,6 +604,10 @@ pub struct ControlClient {
     /// A socket the next request carries in a descriptor frame right after
     /// its own frame: see [`Self::browser_relay`].
     attachment: Option<std::os::fd::OwnedFd>,
+    /// What closes this connection from here. Once cancelled, its end says
+    /// nothing about the daemon's health.
+    #[cfg(feature = "ui")]
+    given_up: Option<crate::process::CancellationToken>,
 }
 
 /// Sends a `SignDeviceChallenge` to this computer's daemon.
@@ -626,6 +657,30 @@ pub fn connect_control_socket(path: &Path, timeout: Duration) -> io::Result<Unix
 
 /// How long a window waits for the device to answer one device operation.
 pub const DEVICE_OPERATION_DEADLINE: Duration = Duration::from_secs(120);
+
+/// The same for archiving an account, which copies all of its saved chats and
+/// goes on once it has begun, whoever waits.
+const ACCOUNT_ARCHIVE_DEADLINE: Duration = Duration::from_secs(30 * 60);
+
+/// The same for the first part of a file, which the device sends only once it
+/// has read the whole file for its digest. A slow disk holding a video or a
+/// disk image needs far more than [`DEVICE_OPERATION_DEADLINE`], and a retry
+/// would start over. A device that is gone still ends the wait sooner: its
+/// connection closes.
+const FILE_DIGEST_DEADLINE: Duration = Duration::from_secs(30 * 60);
+
+/// How long to wait for the device to answer `operation`.
+fn device_operation_patience(operation: &crate::device_service::Operation) -> Duration {
+    use crate::account::remote::Operation as Account;
+    use crate::device_service::Operation;
+    match operation {
+        Operation::AccountLifecycle {
+            operation: Account::Archive { .. },
+        } => ACCOUNT_ARCHIVE_DEADLINE,
+        Operation::ReadFilePart(part) if part.offset == 0 => FILE_DIGEST_DEADLINE,
+        _ => DEVICE_OPERATION_DEADLINE,
+    }
+}
 
 /// What [`ControlClient::resident_terminals`] reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -717,7 +772,7 @@ impl ControlClient {
         read < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
     }
 
-    pub(crate) fn protocol(&self) -> u16 {
+    pub fn protocol(&self) -> u16 {
         self.protocol
     }
 
@@ -966,6 +1021,19 @@ impl ControlClient {
             .try_clone()
             .map(Hangup)
             .map_err(ControlError::Configure)
+    }
+
+    /// Closes this connection when `cancel` is cancelled, for as long as the
+    /// answer is held: the wait here ends, and the daemon learns that nobody
+    /// waits any more.
+    #[cfg(feature = "ui")]
+    pub(crate) fn hang_up_on<'token>(
+        &mut self,
+        cancel: &'token crate::process::CancellationToken,
+    ) -> Result<crate::process::CancellationWaker<'token>, ControlError> {
+        let connection = self.stream.try_clone().map_err(ControlError::Configure)?;
+        self.given_up = Some(cancel.clone());
+        Ok(cancel.hang_up(connection))
     }
 
     /// Subscribes this connection to the device's load and returns the latest
@@ -1555,7 +1623,7 @@ impl ControlClient {
             Some(terminal::ipc::named::ChatAnswerPendingReply) => Ok(()),
             None => Err(ControlError::Remote {
                 code: ProtocolErrorCode::InvalidRequest,
-                message: "This computer's cagents daemon can't take an answer outside its conversation; update it".into(),
+                message: "The cagents background service there can't take an answer outside its chat; update it".into(),
                 retryable: false,
             }),
         }
@@ -2676,7 +2744,7 @@ impl ControlClient {
         if self.protocol() < terminal::ipc::UNCONFIRMED_TERMINAL_CLEANUP {
             return Err(ControlError::Remote {
                 code: ProtocolErrorCode::InvalidRequest,
-                message: "This daemon predates leaving exited terminal processes running; restart the daemon after updating".into(),
+                message: "This background service predates leaving exited terminal processes running; restart it after updating".into(),
                 retryable: false,
             });
         }
@@ -3766,10 +3834,22 @@ impl ControlClient {
         &mut self,
         operation: crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, ControlError> {
+        let patience = device_operation_patience(&operation);
         self.device_operation_by(
             operation,
-            RequestDeadline::Request(Instant::now() + DEVICE_OPERATION_DEADLINE),
+            RequestDeadline::Request(Instant::now() + patience),
         )
+    }
+
+    /// [`Self::device_operation`] answered by `deadline`, or failed with a
+    /// timeout.
+    #[cfg(feature = "ui")]
+    pub(crate) fn device_operation_until(
+        &mut self,
+        operation: crate::device_service::Operation,
+        deadline: Instant,
+    ) -> Result<crate::device_service::Reply, ControlError> {
+        self.device_operation_by(operation, RequestDeadline::Request(deadline))
     }
 
     #[cfg(feature = "ui")]
@@ -3840,7 +3920,8 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + DEVICE_OPERATION_DEADLINE)
     }
 
-    #[cfg(feature = "ui")]
+    /// Where the computer that runs `terminal` keeps its output, or `None` from
+    /// a service too old to say.
     pub fn prepare_terminal_transcript(
         &mut self,
         terminal: TerminalId,
@@ -4038,7 +4119,12 @@ impl ControlClient {
                 error
             });
         #[cfg(feature = "ui")]
-        if !matches!(result, Err(ControlError::DeviceReadTimeout)) {
+        if !matches!(result, Err(ControlError::DeviceReadTimeout))
+            && !self
+                .given_up
+                .as_ref()
+                .is_some_and(crate::process::CancellationToken::is_cancelled)
+        {
             crate::daemon_health::request(&self.stream, &result, health_request);
         }
         result
@@ -4733,39 +4819,53 @@ impl Drop for StartPolicy {
 /// What the tray and the stop confirmation say when the daemon refused a
 /// stop, or the count before it, because it was busy: nothing was stopped
 /// and the same stop may be asked again.
-pub const STOP_REFUSED_BUSY: &str = "The cagents daemon was busy finishing another operation, so nothing was stopped. Try again in a moment.";
+pub const STOP_REFUSED_BUSY: &str = "The background service was busy finishing another operation, so nothing was stopped. Try again in a moment.";
+
+/// `count` of the chats and terminals a background service runs, together.
+pub fn chats_and_terminals(count: u64) -> String {
+    match count {
+        1 => "1 chat or terminal".to_owned(),
+        count => format!("{count} chats and terminals"),
+    }
+}
 
 /// One plain line about a shutdown outcome, for the tray menu and the stop
 /// confirmation, which have room for a sentence rather than the CLI's full
 /// account of what was and was not requested.
 pub fn shutdown_outcome_summary(outcome: &ShutdownOutcome) -> String {
-    let sessions = |count: u64| match count {
-        1 => "1 hosted session".to_owned(),
-        count => format!("{count} hosted sessions"),
-    };
     match *outcome {
         ShutdownOutcome::Accepted {
             live_terminals_before: 0,
             ..
-        } => "Stopping the daemon…".into(),
+        } => "Stopping the background service…".into(),
         ShutdownOutcome::Accepted {
             live_terminals_before,
             ..
-        } => format!("Stopping… {} will close", sessions(live_terminals_before)),
+        } => format!(
+            "Stopping… {} will close",
+            chats_and_terminals(live_terminals_before)
+        ),
         ShutdownOutcome::EmptyRequired { current_count }
         | ShutdownOutcome::ConfirmationRequired { current_count } => {
-            format!("Stop needs confirmation: {} open", sessions(current_count))
+            format!(
+                "Stop needs confirmation: {} open",
+                chats_and_terminals(current_count)
+            )
         }
         ShutdownOutcome::InventoryChanged { current_count } => format!(
-            "Not stopped: hosted sessions or background tasks changed ({} sessions now). Refresh and try again.",
-            current_count
+            "Not stopped: chats, terminals or background tasks changed ({} open now). Refresh and try again.",
+            chats_and_terminals(current_count)
         ),
         ShutdownOutcome::Expired => "Not stopped: the confirmation expired. Try again.".into(),
-        ShutdownOutcome::DaemonRestarted => "Not stopped: the daemon restarted. Try again.".into(),
+        ShutdownOutcome::DaemonRestarted => {
+            "Not stopped: the background service restarted. Try again.".into()
+        }
         ShutdownOutcome::InvalidCapability => {
             "Not stopped: the confirmation was not accepted. Try again.".into()
         }
-        ShutdownOutcome::AlreadyShuttingDown => "The daemon is already stopping…".into(),
+        ShutdownOutcome::AlreadyShuttingDown => {
+            "The background service is already stopping…".into()
+        }
     }
 }
 
@@ -4809,12 +4909,23 @@ pub fn repository_key(directory: &Path) -> Result<PathBuf, String> {
         return Err(format!("`{}` is not a directory", directory.display()));
     }
     let output = Command::new("git")
+        .args(cagents_repository::git_read::locating(directory))
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .current_dir(directory)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .output()
-        .map_err(|error| format!("could not run git: {error}"))?;
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                crate::git_requirement::missing().to_owned()
+            } else {
+                format!("could not run git: {error}")
+            }
+        })?;
+    if !output.status.success()
+        && crate::git_requirement::is_macos_stand_in(&String::from_utf8_lossy(&output.stderr))
+    {
+        return Err(crate::git_requirement::missing().to_owned());
+    }
     if !output.status.success() {
         // Named without a hint about which argument to correct: the same
         // derivation serves `channel --repository` and a positional `project`

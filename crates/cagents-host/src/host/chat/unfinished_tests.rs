@@ -3,7 +3,14 @@ use super::tests::{
     attached_command, completion_wake_host, completion_wake_record, direct_completion_actor,
 };
 use super::*;
-use crate::{agent::ActivityState, chat::Command, host::unfinished::Handle as Unfinished};
+use crate::{
+    agent::{
+        ActivityState,
+        standing::{Failure, Standing},
+    },
+    chat::Command,
+    host::unfinished::Handle as Unfinished,
+};
 use std::sync::Mutex;
 
 /// Waits, as on an approval, until its next line, then ends.
@@ -201,6 +208,16 @@ impl Helped {
         next
     }
 
+    /// What the daemon says the agent is doing.
+    fn standing(&self) -> Standing {
+        let standings = crate::host::agent_execution::standings(&self.host);
+        let [(id, standing)] = standings[..] else {
+            panic!("one agent is hosted: {standings:?}");
+        };
+        assert_eq!(id, self.source.id);
+        standing
+    }
+
     fn left(&self) -> Vec<(String, Option<String>)> {
         self.unfinished
             .chats(&self.host)
@@ -282,6 +299,100 @@ fn a_provider_that_ends_in_its_helper_unwatched_leaves_what_it_was_doing() {
         )]
     );
     assert_eq!(left(ActivityState::Idle, &[]), []);
+}
+
+/// A provider that has not come up reports itself idle, and one nobody can
+/// reach reports nothing.
+#[test]
+fn an_agent_is_idle_only_once_its_provider_is_up_and_says_so() {
+    let chat = Helped::new();
+    assert_eq!(chat.standing(), Standing::Idle);
+    chat.reports(|script| script.starting = true);
+    assert_eq!(chat.standing(), Standing::Starting);
+    chat.reports(|script| script.failure = Some("It could not sign in".into()));
+    assert_eq!(chat.standing(), Standing::Failed(Failure::Failed));
+
+    let chat = Helped::new();
+    chat.handle.fixture_lose_helper();
+    assert_eq!(chat.standing(), Standing::NotConnected);
+
+    let chat = Helped::new();
+    chat.works();
+    assert_eq!(chat.standing(), Standing::Working);
+    chat.handle.fixture_lose_helper();
+    assert_eq!(chat.standing(), Standing::Failed(Failure::Crashed));
+}
+
+/// What its provider said of a failure stays after the person settled it.
+#[test]
+fn a_settled_failure_leaves_an_agent_idle() {
+    let chat = Helped::new();
+    chat.reports(|script| {
+        script.turn = 1;
+        script.failure = Some("The provider refused the request".into());
+    });
+    crate::host::unfinished::failed(&chat.host, &chat.source);
+    assert_eq!(chat.standing(), Standing::Failed(Failure::Failed));
+    chat.unfinished.serve(
+        &chat.host,
+        chat::unfinished::Request::Settle(vec![chat.source.id]),
+    );
+    assert_eq!(chat.standing(), Standing::Idle);
+}
+
+#[test]
+fn an_agent_is_stopping_only_while_its_stopped_turn_runs() {
+    let chat = Helped::new();
+    chat.reports(|script| {
+        script.activity = Some(ActivityState::Working);
+        script.busy = true;
+        script.turn = 4;
+    });
+    assert_eq!(chat.standing(), Standing::Working);
+    crate::host::unfinished::stopping(&chat.host, Some(chat.source.id), &chat.handle, || Ok(()))
+        .unwrap();
+    assert_eq!(chat.standing(), Standing::Stopping);
+    // A subagent of its works on.
+    chat.reports(|script| script.busy = false);
+    assert_eq!(chat.standing(), Standing::Working);
+    chat.reports(|script| {
+        script.busy = true;
+        script.turn = 5;
+    });
+    assert_eq!(chat.standing(), Standing::Working);
+}
+
+/// A phone reads the list again only when told to, and a subagent that works
+/// on keeps the activity as it was.
+#[test]
+fn a_phone_is_told_when_a_stop_is_asked_and_when_the_stopped_turn_ends() {
+    use crate::terminal_ipc::MobileWatch;
+    let chat = Helped::new();
+    chat.reports(|script| {
+        script.activity = Some(ActivityState::Working);
+        script.busy = true;
+        script.turn = 4;
+    });
+    let _phone = chat.host.lock().unwrap().register_client(1);
+    chat.host.watch_mobile(1, MobileWatch::Sessions).unwrap();
+    let read = || {
+        chat.host
+            .watchers()
+            .mobile_snapshot_started(1, MobileWatch::Sessions)
+    };
+    let told = || chat.host.watchers().mobile_pending(1);
+    read();
+    assert!(!told());
+    crate::host::unfinished::stopping(&chat.host, Some(chat.source.id), &chat.handle, || Ok(()))
+        .unwrap();
+    assert!(told());
+    read();
+    chat.reports(|script| {
+        script.busy = false;
+        script.prompts += 1;
+    });
+    assert!(told());
+    assert_eq!(chat.standing(), Standing::Working);
 }
 
 /// A confirmation to stop the daemon can name what would be lost.

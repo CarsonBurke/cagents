@@ -1,6 +1,8 @@
 package dev.cagents.mobile.android.ui
 
 import android.app.Application
+import android.net.Uri
+import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -16,6 +18,7 @@ import dev.cagents.mobile.android.data.cleaned
 import dev.cagents.mobile.android.graph
 import dev.cagents.mobile.android.ssh.PhoneKey
 import dev.cagents.mobile.android.ssh.Replacement
+import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
 import kotlin.random.Random
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -27,23 +30,25 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** A short message for the person, and the web page it is about, if there is one to open. */
-data class ShortMessage(val text: String, val link: String? = null)
+/** A short message for the person, and the web page it is about, if there is one to open, or what [undo]es what it says was done. */
+data class ShortMessage(val text: String, val link: String? = null, val undo: (() -> Unit)? = null)
 
 data class PhoneKeyInfo(val openSsh: String, val fingerprint: String, val hardwareBacked: Boolean)
 
 /**
  * What the app shows across the computers it follows, and what is the
- * phone's own: which computer Projects and Work show, one Attention list,
- * pairing, and the key the phone signs in with. Each computer's own screens
+ * phone's own: which computer was used last, one Attention list, pairing, and the key the phone signs in with. Each computer's own screens
  * have a [MainViewModel], kept for as long as the computer is.
  */
 class AppViewModel(app: Application) : AndroidViewModel(app) {
@@ -67,7 +72,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.Main.immediate) { graph.computers.all.collect(::hold) }
     }
 
-    /** The computer Projects and Work show; null before any is set up. */
+    /** The computer used last, where a new chat starts out; null before any is set up. */
     val current: StateFlow<MainViewModel?> = combine(computers, graph.settings.computers) { all, saved -> shown(all, saved.current) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, shown(computers.value, graph.settings.computers.value.current))
 
@@ -86,6 +91,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     internal val attention: StateFlow<MergedAttention> = standings
         .map(MergedAttention::of)
         .stateIn(viewModelScope, SharingStarted.Eagerly, MergedAttention.of(standings.value))
+
+    /** The projects several of them have; see [LocalRepeatedProjects]. */
+    val repeated: StateFlow<Set<String>> = standings
+        .map { all -> repeatedProjects(all.map { one -> one.link.projects.orEmpty().map { it.name } }) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
+
+    private val workPrefs = app.getSharedPreferences("work", android.content.Context.MODE_PRIVATE)
+    private val _showsBranches = MutableStateFlow(workPrefs.getBoolean("branches", false))
+
+    /** Whether Work shows the branches no pull request names, rather than the pull requests. */
+    val showsBranches: StateFlow<Boolean> = _showsBranches.asStateFlow()
+
+    fun showBranches(show: Boolean) {
+        _showsBranches.value = show
+        workPrefs.edit().putBoolean("branches", show).apply()
+    }
+
+    private val _reading = MutableStateFlow(emptyMap<Destination, List<WorkPlace>>())
+
+    /**
+     * The work a destination's list showed when one of it was opened, in the
+     * list's order. It stays while the person goes through it, so what is
+     * merged or touched meanwhile moves nothing under them.
+     */
+    val reading: StateFlow<Map<Destination, List<WorkPlace>>> = _reading.asStateFlow()
+
+    fun read(from: Destination, places: List<WorkPlace>) = _reading.update { it + (from to places) }
 
     /** Has one [MainViewModel] for each of [links], and lets go of the rest. */
     private fun hold(links: List<ComputerLink>) {
@@ -115,8 +147,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() = held.forEach(::letGo)
 
-    /** Shows [computer]'s projects and work. */
-    fun show(computer: String) = graph.computers.update { all -> all.byId(computer)?.let { all.choosing(it.key) } ?: all }
+    /** A chat was started on [computer], where the next one starts out too. */
+    fun usedLast(computer: String) = graph.computers.update { all -> all.byId(computer)?.let { all.choosing(it.key) } ?: all }
 
     /** Calls [computer] [name] on this phone. */
     fun rename(computer: String, name: String) = graph.computers.update { all -> all.byId(computer)?.let { all.naming(it.key, name) } ?: all }
@@ -125,7 +157,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun unsent(computer: String): Int = byId(computer)?.unsent() ?: 0
 
     /** Takes [computer] off this phone, with everything kept for it. */
-    fun remove(computer: String) = graph.computers.update { all -> all.byId(computer)?.let { all.removing(it.key) } ?: all }
+    fun remove(computer: String) {
+        graph.computers.update { all -> all.byId(computer)?.let { all.removing(it.key) } ?: all }
+        forgetPictures(computer)
+    }
 
     /**
      * Saves how a computer is reached, as typed by hand: [computer] in a new
@@ -160,22 +195,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return all.saving(kept, known = old, show = computer == null)
     }
 
+    /** A message on its way from the sheet's [from] to another computer's. */
+    private class Handover(val from: NewWorkRun, val job: Job)
+
+    private var handovers = emptyList<Handover>()
+
     /**
-     * [target]'s sheet goes on with on [computer], with what was written in
-     * it, which stays here until it is kept there. Null when that computer is
-     * no longer on the phone.
+     * [target]'s sheet goes on with in [project] on [computer], with what was
+     * written in it, which stays here until it is kept there. Null when that
+     * computer is no longer on the phone.
      */
-    internal fun startOn(target: NewWorkTarget, computer: String): NewWorkTarget? {
+    internal fun startOn(target: NewWorkTarget, computer: String, project: String): NewWorkTarget? {
         val to = byId(computer) ?: return null
         val from = byId(target.computer)
-        val next = NewWorkTarget.of(to.projectToStartIn(), kind = target.kind, computer = computer)
+        val next = NewWorkTarget.of(project, computer = computer, about = target.about)
         val left = from?.newWork(target)
         val run = to.newWork(next)
-        viewModelScope.launch {
-            val text = left?.prompt.orEmpty()
-            if (text.isNotBlank() && run.take(text)) left?.handedOver()
+        // Back where a message hasn't left yet, it stays there.
+        handovers.filter { it.from === run }.forEach { it.job.cancel() }
+        val before = handovers.map { it.job }
+        val job = viewModelScope.launch {
+            // What is still on its way to the sheet left goes along too.
+            before.joinAll()
+            if (left != null) {
+                // A photo or file just chosen goes along.
+                snapshotFlow { left.attached.reading }.first { !it }
+                val written = left.written.isNotEmpty() || !left.attached.isEmpty
+                if (written && run.take(left.prompt, left.attached)) left.handedOver()
+            }
             from?.closeNewWork(target.sheet)
         }
+        handovers = handovers.filter { it.job.isActive } + listOfNotNull(left?.let { Handover(it, job) })
         return next
     }
 
@@ -197,15 +247,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         graph.conversationLinks.request(computer, session)
     }
 
+    /** [projectToBeginIn] on the computers that can start a chat now, [first] before the others, or on that one [alone]. */
+    internal fun projectToBeginIn(first: String, alone: Boolean = false): PlacedProject? = projectToBeginIn(
+        computers.value.filter { vm -> (!alone || vm.id == first) && vm.standing.value.run { link.canStartChat && !away } }
+            .map { vm -> vm.remote.value.let { OpenWork(vm.id, it.projects.orEmpty(), it.sessions.orEmpty()) } },
+        first,
+    )
+
     /**
-     * A new chat on [computer] whose first message has the words of [shared];
+     * A new chat whose first message has the words and files of [shared], on
+     * [computer] or on another where it has no project to start in;
      * null when the last one's message is still on its way there, or the
      * computer is no longer on the phone.
      */
     internal suspend fun startWithShared(shared: Shared, computer: String): NewWorkTarget? {
-        val vm = byId(computer) ?: return null
-        val target = NewWorkTarget.of(vm.projectToStartIn(), computer = computer)
-        if (!vm.newWork(target).take(shared.text)) return null
+        val used = byId(computer) ?: return null
+        val last = used.projectToStartIn()
+        val place = if (last != null) PlacedProject(computer, last) else projectToBeginIn(computer)
+        val vm = place?.let { byId(it.computer) } ?: used
+        val target = NewWorkTarget.of(place?.project, computer = vm.id)
+        val run = vm.newWork(target)
+        if (!run.take(shared.text)) return null
+        run.attached.addFiles(getApplication(), shared.files.map(Uri::parse), MAX_UPLOAD_IMAGES) { rest ->
+            // The app went first: the person says again where these go.
+            if (graph.sharedIn.offered.value == null) graph.sharedIn.offer(Shared(files = rest.map(Uri::toString)))
+        }
         graph.sharedIn.opens(target.sheet)
         graph.sharedIn.settled(shared)
         return target

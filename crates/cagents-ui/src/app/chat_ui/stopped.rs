@@ -225,10 +225,21 @@ impl Runtime {
         }
         if saved_history {
             return Stopped {
-                guidance: snapshot.read_only_reason.as_deref().map_or_else(
-                    || "Saved chat history is read-only.".into(),
-                    |reason| chat::ReadOnlyReason::from(reason).into(),
-                ),
+                guidance: match snapshot.read_only_reason.as_deref() {
+                    _ if resuming || (transitioning && self.idle_resume.is_some()) => {
+                        format!("Starting {provider} again on this chat…")
+                    }
+                    // Only that nothing runs it, which sending answers.
+                    Some(chat::ReadOnlyReason::NOT_STARTED) | None
+                        if self.sends_by_resuming_saved() =>
+                    {
+                        format!("{provider} stopped. Send a message to continue.")
+                    }
+                    Some(chat::ReadOnlyReason::NOT_STARTED) | None => {
+                        format!("{provider} stopped. The chat and your draft are kept.")
+                    }
+                    Some(reason) => chat::ReadOnlyReason::from(reason).into(),
+                },
                 primary: Some(("Resume chat", Press::ResumeSaved, enabled)),
                 secondary: None,
                 primary_labels: &[],
@@ -259,6 +270,8 @@ impl Runtime {
                     )
                 } else if snapshot.provider_parked {
                     format!("{provider} paused while idle. Send a message to resume.")
+                } else if self.can_send_after_idle_resume() {
+                    format!("{provider} stopped. Send a message to continue.")
                 } else {
                     format!("{provider} stopped. The chat and your draft are kept.")
                 },
@@ -303,10 +316,19 @@ impl Runtime {
             return self.disconnected_offer(rejoin, self.reconnect_enabled(transitioning));
         }
         if self.session.owns_codex_listener() {
+            // The notice above says how it ended, where that is known.
+            let ended = snapshot.error.as_deref().is_some_and(|error| {
+                error.starts_with(chat::failure::PROVIDER_EXITED)
+                    || error.starts_with(chat::failure::PROVIDER_OUT_OF_MEMORY)
+            });
             return Stopped {
-                guidance: format!(
-                    "This chat lost its link to the {provider} session, which may still be running in its terminal. Your draft is kept."
-                ),
+                guidance: if ended {
+                    format!("{provider} stopped. The chat and your draft are kept.")
+                } else {
+                    format!(
+                        "This chat lost its link to the {provider} session, which may still be running in its terminal. Your draft is kept."
+                    )
+                },
                 primary: Some(("Reconnect", Press::Reconnect, enabled)),
                 secondary: None,
                 primary_labels: &[],
@@ -322,6 +344,21 @@ impl Runtime {
             secondary: None,
             primary_labels: &[],
         }
+    }
+
+    /// Whether the notice over the composer says that the window is bringing
+    /// this chat back, so its connecting isn't said again above it.
+    pub(super) fn says_reconnecting(&self) -> bool {
+        self.disconnected
+            && self.rejoin.follows()
+            && self.start_blocked.is_none()
+            && !self.resumes_in_place()
+            && !self.shows_failed_connection()
+            && !self.closed_elsewhere
+            && self.view_refused.is_none()
+            && !self.capacity_refused()
+            && !self.identity_refused()
+            && self.auth_error().is_none()
     }
 
     /// What a card whose connection is lost offers while the window brings
@@ -469,7 +506,10 @@ impl Runtime {
                     .into(),
             ));
         }
-        if self.can_send_after_idle_resume() || self.sends_by_reconnecting() {
+        if self.can_send_after_idle_resume()
+            || self.sends_by_reconnecting()
+            || self.sends_by_resuming_saved()
+        {
             return None;
         }
         if self.snapshot.read_only_reason.is_some()
@@ -524,6 +564,24 @@ impl Runtime {
             && self.commands.only_reads_history()
     }
 
+    /// Whether sending resumes this saved chat first, as its Resume chat does,
+    /// and delivers the message once its provider is up.
+    pub(super) fn sends_by_resuming_saved(&self) -> bool {
+        self.has_connected_saved_history(&self.snapshot)
+            && !self.snapshot.history_loading
+            && self.session.launch.session_id.is_some()
+            && missing_folder(&self.snapshot).is_none()
+            && !self.terminal_handoff_stopped
+            && !self.closed_elsewhere
+            && !self.is_draft()
+            && self.start_blocked.is_none()
+            && !self.capacity_refused()
+            && self.auth_error().is_none()
+            && self.queued.is_none()
+            && self.followups.is_empty()
+            && self.commands.is_idle()
+    }
+
     /// Whether the pane's own line above the composer says this chat isn't
     /// connected and leaves the way back to the reader. It then discloses why
     /// under Details, which the transcript would only repeat.
@@ -540,6 +598,12 @@ impl Runtime {
             && self.auth_error().is_none()
     }
 
+    /// Whether that line says instead that the attempt the reader asked for
+    /// failed, and nothing of the window's own attempts.
+    fn shows_failed_connection(&self) -> bool {
+        self.connection_offer_stands() && self.connect == saved_view::Connect::Failed
+    }
+
     /// Whether that line has the conversation's own error to disclose, so
     /// the transcript leaves it out.
     pub(super) fn connection_offer_discloses_error(&self) -> bool {
@@ -553,7 +617,7 @@ impl Runtime {
                 self.failure_ui
                     .incidents
                     .iter()
-                    .find(|incident| incident.active_recovery)
+                    .find(|incident| incident.active_recovery && !incident.limits())
             })
             .flatten()
     }
@@ -577,10 +641,36 @@ impl Runtime {
                 "Restore the folder this chat ran in, press {label} above, then {then}."
             ));
         }
-        Some(if enabled {
-            format!("Press {label} above, then {then}.")
+        Some(match self.offer_waits_for() {
+            _ if enabled => format!("Press {label} above, then {then}."),
+            Some(first) => format!("{first}, press {label} above, then {then}."),
+            None => format!("When {label} above becomes available, press it, then {then}."),
+        })
+    }
+
+    /// What the stopped pane's buttons wait for, as the first step of the way
+    /// back to its provider.
+    fn offer_waits_for(&self) -> Option<&'static str> {
+        if self.choosing_attachments() {
+            Some("Finish or cancel the file chooser")
+        } else if self.attachment_inserts.count() > 0 {
+            Some("Once the attachments have loaded")
+        } else if !self.commands.only_reads_history() {
+            Some("Once the last thing you asked for has finished")
+        } else if !self.commands.is_idle() || self.snapshot.history_loading {
+            Some("Once the saved chat has loaded")
         } else {
-            format!("When {label} above becomes available, press it, then {then}.")
+            None
+        }
+    }
+
+    /// Why Resume, pressed on a saved chat, can't start it yet.
+    pub(super) fn resume_saved_refusal(&self) -> Option<String> {
+        let first = self.offer_waits_for()?;
+        Some(if self.choosing_attachments() {
+            format!("{first}, then try again.")
+        } else {
+            format!("{first}, try again.")
         })
     }
 
@@ -616,7 +706,7 @@ impl Runtime {
         // The notice stays against the composer it is about. A disconnected
         // card reads no live saved history.
         if self.disconnected {
-            if self.connection_offer_stands() && self.connect == saved_view::Connect::Failed {
+            if self.shows_failed_connection() {
                 return self.connection_failed_card(shown(stopped));
             }
             let enabled = self.reconnect_enabled(transitioning);
@@ -798,7 +888,7 @@ impl Runtime {
 mod tests {
     use super::*;
     use crate::agent::Provider;
-    use crate::app::chat_ui::tests::{chat_runtime, live_chat_for_provider};
+    use crate::app::chat_ui::tests::{chat_runtime, chat_runtime_mut, live_chat_for_provider};
     use crate::chat::Snapshot;
 
     fn attach_owned_codex_listener(runtime: &mut Runtime, root: &std::path::Path) {
@@ -880,5 +970,23 @@ mod tests {
             stopped.guidance
         );
         assert_eq!(stopped.primary, Some(("Reconnect", Press::Reconnect, true)));
+
+        // Once it is known to have quit, nothing says it may still be running.
+        for error in [
+            format!("{}exit status: 3", chat::failure::PROVIDER_EXITED),
+            format!(
+                "{} systemd-oomd ended it.",
+                chat::failure::PROVIDER_OUT_OF_MEMORY
+            ),
+        ] {
+            let runtime = chat_runtime_mut(&mut app, card);
+            Arc::make_mut(&mut runtime.snapshot).error = Some(error);
+            let stopped = runtime.stopped(false, false);
+            assert_eq!(
+                stopped.guidance,
+                "Codex stopped. The chat and your draft are kept."
+            );
+            assert_eq!(stopped.primary, Some(("Reconnect", Press::Reconnect, true)));
+        }
     }
 }

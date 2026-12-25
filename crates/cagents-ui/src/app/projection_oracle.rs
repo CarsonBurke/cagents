@@ -409,6 +409,7 @@ impl Cagents {
             || background_poll(message)
             || matches!(message, Message::ChatUi(action) if action.local_scope().is_some())
             || matches!(message, Message::TerminalFailure(action) if action.only_touches_probes())
+            || matches!(message, Message::FileSearch(_, action) if !action.shows_match())
             || matches!(
                 message,
                 Message::ReplicaCaptureDue(_)
@@ -449,18 +450,24 @@ impl Cagents {
                     | Message::RunCommand(
                         workspace_widget::GlobalShortcut::CommandPalette
                             | workspace_widget::GlobalShortcut::RunSavedCommand
+                            | workspace_widget::GlobalShortcut::QuickChat
                     )
+                    | Message::QuickChat(_)
                     | Message::ResumeConversation(
                         resume_ui::Action::Query(_)
                             | resume_ui::Action::Reach(_)
                             | resume_ui::Action::Point(..)
                             | resume_ui::Action::Scrolled { .. }
+                            | resume_ui::Action::Heard(..)
                     )
                     | Message::Repository(
                         RepositoryAction::EditorAction { .. }
+                            | RepositoryAction::EditLines { .. }
                             | RepositoryAction::ContextMenuAt { .. }
                             | RepositoryAction::ClipboardPasteRead { .. }
                             | RepositoryAction::DiffViewport { .. }
+                            | RepositoryAction::MeasureDiffWrap { .. }
+                            | RepositoryAction::DiffWrapMeasured { .. }
                             | RepositoryAction::DiskComparisonViewport { .. }
                             | RepositoryAction::Language {
                                 action: repository_widget::EditorLspAction::Hover(_)

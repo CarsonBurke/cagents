@@ -1,6 +1,7 @@
 //! Agents' sessions, names, schedules and settings.
 
 use super::*;
+use crate::host::agent_execution::{Started, Unnamed};
 
 pub(super) fn remove_name(
     host: &SharedHost,
@@ -66,10 +67,68 @@ pub(super) fn start(
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    let StartAgent {
-        mut authority,
+    let StartAgent { authority, request } = payload::<StartAgent>(frame)?;
+    let started = start_new(
+        host,
+        client_id,
+        stream,
+        authority,
+        &request,
+        &[],
+        Unnamed::Chosen,
+    )?;
+    reply::<StartAgent>(
+        frame,
+        proof,
+        StartAgentReply {
+            accepted: started.accepted,
+            replaced: started.replaced,
+        },
+        Vec::new(),
+    )
+}
+
+/// Starts a new agent whose first message carries images and files.
+pub(super) fn start_attached(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let StartAttached {
+        authority,
         request,
-    } = payload::<StartAgent>(frame)?;
+        attachments,
+    } = payload::<StartAttached>(frame)?;
+    let started = start_new(
+        host,
+        client_id,
+        stream,
+        authority,
+        &request,
+        &attachments,
+        Unnamed::Provider,
+    )?;
+    reply::<StartAttached>(
+        frame,
+        proof,
+        StartAttachedReply {
+            accepted: started.accepted,
+        },
+        Vec::new(),
+    )
+}
+
+fn start_new(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    mut authority: crate::agent_execution::Authority,
+    request: &crate::agent_execution::Submit,
+    attachments: &[crate::chat::Attachment],
+    unnamed: Unnamed,
+) -> Result<Started, ProtocolError> {
     // Tells the person typing in a shell from the agent whose terminal it
     // is, whose own mode bounds what it starts.
     if authority.presenter().is_none()
@@ -92,28 +151,20 @@ pub(super) fn start(
     let gate = control_gate(host);
     let mut shared = Some(gate.shared());
     admit_shared_request(host, client_id, &baseline)?;
-    let started = own_admission::spawn_agent(
+    own_admission::spawn_agent(
         host,
         client_id,
         &gate,
         &mut shared,
         &baseline,
         &authority,
-        &request,
+        request,
+        attachments,
         spec,
-        crate::host::agent_execution::Unnamed::Chosen,
+        unnamed,
         Some(stream),
     )
-    .map_err(WireFailure::reply)?;
-    reply::<StartAgent>(
-        frame,
-        proof,
-        StartAgentReply {
-            accepted: started.accepted,
-            replaced: started.replaced,
-        },
-        Vec::new(),
-    )
+    .map_err(WireFailure::reply)
 }
 
 pub(super) fn schedule(
@@ -172,6 +223,154 @@ pub(super) fn settings(
     let applied =
         crate::host::agent_execution::settings::change(host, &authority, agent, settings)?;
     reply::<AgentSettings>(frame, proof, applied, Vec::new())
+}
+
+pub(super) fn interrupt(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let InterruptAgent {
+        authority,
+        agent,
+        including_subagents,
+    } = payload::<InterruptAgent>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Admitted as the baseline interrupt is.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Agent {
+            authority: authority.clone(),
+            operation: crate::agent_execution::Operation::Control {
+                agent,
+                command: crate::agent_execution::Control::Interrupt {
+                    including_subagents,
+                },
+            },
+        },
+    )?;
+    let interrupted =
+        crate::host::agent_execution::interrupt(host, &authority, agent, including_subagents)
+            .map_err(|message| {
+                ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+            })?;
+    reply::<InterruptAgent>(frame, proof, interrupted, Vec::new())
+}
+
+/// Leaves a message as `Deliver` does, once however often its sender asks.
+pub(super) fn send_once(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::agent_execution::mailbox::Handed;
+    use crate::host::agent_execution::mailbox;
+    let SendOnce {
+        mut authority,
+        id,
+        outgoing,
+    } = payload::<SendOnce>(frame)?;
+    // Messages of cagents' own have IDs made from what they tell, which a
+    // sender could otherwise take first to keep one from being left.
+    if id.as_uuid().get_version_num() != 4 {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::InvalidRequest,
+            "A message's ID must be a random UUID",
+            false,
+        ));
+    }
+    // Tells the person typing in a shell from the agent whose terminal it
+    // is, who send as different senders.
+    if let Some(presenter) = host.client_standing().presenter(client_id) {
+        authority.presented_by(presenter);
+    }
+    let gate = control_gate(host);
+    let shared = gate.shared();
+    // Admitted as the baseline send is.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Agent {
+            authority: authority.clone(),
+            operation: crate::agent_execution::Operation::Deliver(outgoing.clone()),
+        },
+    )?;
+    let back = mailbox::device_reply(host, &authority, &outgoing, Some(id))
+        .map_err(agent_acceptance_refusal)?;
+    let handed = match back {
+        Some(reply) => Handed {
+            delivery: own_admission::carry_to_device(
+                host,
+                &gate,
+                Some(shared),
+                reply,
+                Some(stream),
+            )
+            .map_err(WireFailure::reply)?,
+            agent: None,
+        },
+        None => {
+            mailbox::hand_once(host, &authority, id, outgoing).map_err(agent_acceptance_refusal)?
+        }
+    };
+    reply::<SendOnce>(frame, proof, Recorded(handed), Vec::new())
+}
+
+pub(super) fn lost(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let AgentsLost { authority } = payload::<AgentsLost>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Admitted as the baseline listing of the caller's own agents is.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Agent {
+            authority: authority.clone(),
+            operation: crate::agent_execution::Operation::List,
+        },
+    )?;
+    let lost = crate::host::agent_execution::losses(host, &authority)
+        .map_err(|message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false))?;
+    reply::<AgentsLost>(frame, proof, AgentsLostReply(lost), Vec::new())
+}
+
+pub(super) fn standings(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::agent_execution::{Operation, directory::Scope};
+    let AgentStandings { authority } = payload::<AgentStandings>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Admitted as the listing of the same sessions is.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Agent {
+            authority,
+            operation: Operation::SessionsWithPlacement(Scope::All),
+        },
+    )?;
+    let standings = crate::host::agent_execution::standings(host)
+        .into_iter()
+        .map(|(session, standing)| AgentStanding {
+            session,
+            standing: standing.name().into(),
+        })
+        .collect();
+    reply::<AgentStandings>(frame, proof, AgentStandingsReply(standings), Vec::new())
 }
 
 pub(super) fn list_sessions(

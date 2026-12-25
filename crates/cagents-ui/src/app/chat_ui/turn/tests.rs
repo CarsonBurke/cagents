@@ -2154,6 +2154,8 @@ fn an_agents_report_folds_into_the_row_that_launched_it() {
         .find(|turn| turn.prose.iter().any(|placed| placed.index == at("l1")))
         .unwrap();
     assert_eq!(launched.reports, [(at("l1"), at("r1"))]);
+    // It draws no row, but what the lead had said by then ended a turn.
+    assert!(launched.handed_back, "{turns:#?}");
     // What the lead said after reading it is not more of its answer
     // before.
     assert!(

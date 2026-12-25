@@ -599,8 +599,8 @@ pub fn inventory_lines(resets: &[UsageReset], unread: bool, now_secs: i64) -> Ve
         .collect()
 }
 
-/// Grant lines for account info, whose fixed wire fields carry neither a
-/// hold nor a restriction. A reset that would refill nothing shows in the
+/// Grant lines for account info from a daemon that answers in fixed wire
+/// fields, which carry neither a hold nor a restriction. A reset that would refill nothing shows in the
 /// `windows` beside it; any other reason stays with the app.
 pub(super) fn wire_inventory_lines(
     resets: &[UsageReset],
@@ -630,7 +630,7 @@ pub(super) fn wire_inventory_lines(
 }
 
 /// Leads the detail of a reading whose resets could not all be read. The
-/// detail is all that account info's fixed wire fields carry of it.
+/// detail is all that account info carries of it.
 const UNREAD_DETAIL: &str = "Reset availability could not be refreshed";
 
 /// Why a reading with this `detail` could not read every reset, if so.
@@ -1255,7 +1255,7 @@ mod tests {
                 "1 Unknown scope reset · can't be used from cagents",
             ]
         );
-        // Account info carries neither holds nor restrictions.
+        // Account info's fixed fields carry neither holds nor restrictions.
         let wire: Vec<UsageReset> =
             postcard::from_bytes(&postcard::to_stdvec(grants.as_slice()).unwrap()).unwrap();
         let mut fable = window("weekly_scoped:Fable", WindowKind::Scoped);

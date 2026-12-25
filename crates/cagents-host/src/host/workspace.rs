@@ -1,8 +1,8 @@
 //! Workspace SQL owns its own serialized connection. HostState is borrowed only
 //! for resident admission, subscription and publication, never for layout SQL.
 use super::{
-    model::{ChatSourceEdit, DeltaApplied, EditError, Registry},
-    state::{ClientId, SharedHost},
+    model::{ChatSourceEdit, DeltaApplied, EditError, Registry, shows_resumed},
+    state::{ClientId, SharedHost, TerminalAgent},
 };
 use crate::{
     model::{CardId, CardKind, HostSessionProof, TerminalId, TerminalSession},
@@ -25,6 +25,7 @@ mod pane_move;
 #[cfg(test)]
 mod pending_tests;
 mod rename;
+mod strips;
 pub(super) mod terminal_metadata;
 #[cfg(test)]
 mod tests;
@@ -60,8 +61,15 @@ pub(super) use pane_move::before_transfer;
 pub(super) use pane_move::move_pane;
 pub(super) use rename::{remove_agent_name, rename};
 
+/// A store that has no room, or that another write holds, refused nothing
+/// about the request itself, so a window keeps its change and asks again.
 fn unavailable(message: impl Into<String>) -> ProtocolError {
-    ProtocolError::new(ProtocolErrorCode::Internal, message, false)
+    let message = message.into();
+    if crate::terminal_ipc::says_disk_is_full(&message) || message.ends_with("database is locked") {
+        ProtocolError::new(ProtocolErrorCode::StoreBusy, message, true)
+    } else {
+        ProtocolError::new(ProtocolErrorCode::Internal, message, false)
+    }
 }
 
 /// A title admission error stays structured until the request handler returns
@@ -308,6 +316,65 @@ pub(super) fn reopen_observed_project(
     Ok(applied.receipt)
 }
 
+/// The channel that takes the panes windows hold outside any channel, in the
+/// checkout `edit` creates one for. Applies `edit` only when there is none, so
+/// however many windows ask at once, they all get the same one: the writer
+/// is held from the look to the commit.
+///
+/// A window that saved such panes also seeds them into their worktree's strip,
+/// often before it can ask. So the strip's panes move here before the answer,
+/// and a window that seeds them again later changes nothing: each has a home.
+pub(super) fn checkout_channel(
+    host: &SharedHost,
+    origin: ClientId,
+    edit: ModelEdit,
+) -> Result<crate::terminal_ipc::named::CheckoutChannelReply, ProtocolError> {
+    use crate::terminal_ipc::named::CheckoutChannelReply;
+    let edit = edit
+        .canonicalized()
+        .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
+    let edit = super::agent_execution::terminals::attribute_names(host, origin, edit);
+    let creator = super::agent_execution::terminals::acting_for(host, origin);
+    let ModelEdit::CreateChannel {
+        id,
+        repository,
+        checkout,
+        ..
+    } = &edit
+    else {
+        unreachable!("only a channel's creation is asked for");
+    };
+    let writer = writer(host)?;
+    let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
+    let existing = registry
+        .checkout_channel(repository, checkout.as_deref())
+        .map_err(unavailable)?;
+    let reply = match existing {
+        Some(channel) => CheckoutChannelReply {
+            channel,
+            created: false,
+        },
+        None => {
+            let serving = host.proof().clone();
+            let applied =
+                apply_delta_guarded(&mut registry, &edit, Some(&serving), creator, |_, _| {
+                    Ok(((), None))
+                })?;
+            announce_applied_edit(host, origin, &edit, &applied);
+            CheckoutChannelReply {
+                channel: *id,
+                created: applied.changed,
+            }
+        }
+    };
+    // Each move takes its pane's agent gate, which comes before the writer.
+    drop(registry);
+    if creator.is_none() {
+        strips::move_into(host, origin, repository, checkout.as_deref(), reply.channel);
+    }
+    Ok(reply)
+}
+
 /// Commit and publish an edit, then run `then` before the writer is released,
 /// so it sees this edit and no later one.
 fn edit_then<T>(
@@ -353,10 +420,10 @@ fn commit_then_guarded<T, G>(
     guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
     then: impl FnOnce(&mut Registry, &DeltaApplied) -> Result<T, ProtocolError>,
 ) -> Result<(DeltaApplied, T), ProtocolError> {
-    // Classifying a named retained resume may read durable recovery records.
+    // Classifying a named resume may read durable recovery records.
     // Carry the checked pair into the transaction without repeating that read
     // while holding the workspace writer or HostState.
-    let retained_resume = retained_resume_update(&edit);
+    let resume = resume_update(&edit);
     // Transferring a canonical automation chat takes that pane over, so
     // serialize the transfer with decisions to stop the actor.
     // Agent gates must be acquired before the workspace writer.
@@ -379,7 +446,7 @@ fn commit_then_guarded<T, G>(
     let writer = writer(host)?;
     // Always acquire this mutex outside HostState. Retain it through
     // publication so concurrent layout requests publish in commit order.
-    let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
+    let mut registry = Registry::lock_syncing_late(&writer);
     // Use the usual source-update admission for the chat the transfer will save.
     let update = resumed.map(|(before, session)| {
         let ModelEdit::ChangeView {
@@ -428,7 +495,7 @@ fn commit_then_guarded<T, G>(
         super::chat::pane_start::validate_edit(host, &registry, admission)?;
     }
     let applied = if matches!(&edit, ModelEdit::SuggestConversationTitle { .. }) {
-        apply_title(host, &mut registry, &edit)?
+        apply_title(host, &mut registry, &edit, false)?
     } else if matches!(
         &edit,
         ModelEdit::ChangeView {
@@ -467,7 +534,7 @@ fn commit_then_guarded<T, G>(
             }
             Ok((Some((state, recovery)), None))
         })?
-    } else if let Some((source, successor)) = retained_resume {
+    } else if let Some((source, successor)) = resume {
         apply_delta_guarded(&mut registry, &edit, Some(&serving), None, |seen, sql| {
             let extra = guard(seen, sql)?;
             if seen {
@@ -480,7 +547,7 @@ fn commit_then_guarded<T, G>(
                 .chats
                 .get(&successor.id)
                 .is_some_and(|record| record.current_session() == *successor)
-                .then_some(ChatSourceEdit::RetainedResume {
+                .then_some(ChatSourceEdit::Resumed {
                     previous: source,
                     started: successor,
                 });
@@ -503,8 +570,10 @@ fn commit_then_guarded<T, G>(
         )?
     };
     announce_applied_edit(host, origin, &edit, &applied);
-    let then = then(&mut registry, &applied)?;
-    Ok((applied, then))
+    let then = then(&mut registry, &applied);
+    // Neither the host nor the registry waits for the disk, only the reply.
+    registry.settle().map_err(unavailable)?;
+    Ok((applied, then?))
 }
 
 /// Publish while the caller still holds the workspace writer so observers
@@ -548,9 +617,10 @@ fn announce_applied_edit(
     );
 }
 
-fn retained_resume_update(
-    edit: &ModelEdit,
-) -> Option<(&crate::chat::Session, &crate::chat::Session)> {
+/// The process a window saves over the one its pane showed, where both could
+/// run one conversation: resumed as it was, or on another account. Whether the
+/// daemon started the one from the other is for the transaction to prove.
+fn resume_update(edit: &ModelEdit) -> Option<(&crate::chat::Session, &crate::chat::Session)> {
     let ModelEdit::ChangeView {
         change: Change::Update { before, pane },
         ..
@@ -561,14 +631,21 @@ fn retained_resume_update(
     let (CardKind::Chat(source), CardKind::Chat(successor)) = (&before.kind, &pane.kind) else {
         return None;
     };
-    (source.id != successor.id && crate::chat::is_retained_resume_commit(source, successor))
-        .then_some((source, successor))
+    (source.id != successor.id
+        && (shows_resumed(source, successor)
+            || crate::chat::is_retained_resume_commit(source, successor)))
+    .then_some((source, successor))
 }
 
+/// Names a channel from its first chat, unless an agent in a terminal left of
+/// that chat names it. With `replaces`, the name shown is a terminal agent's
+/// that no longer leads, which the chat's takes the place of whatever its
+/// source.
 fn apply_title(
     host: &SharedHost,
     registry: &mut Registry,
     edit: &ModelEdit,
+    replaces: bool,
 ) -> Result<DeltaApplied, ProtocolError> {
     let ModelEdit::SuggestConversationTitle {
         id,
@@ -587,10 +664,29 @@ fn apply_title(
             let expected = Registry::title_conversation_at(sql, *id, *card, *expected_revision)
                 .map_err(TitleAdmission::from)?;
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let agent_leads =
+                expected
+                    .leading
+                    .iter()
+                    .any(|session| match state.terminal_agent(session) {
+                        TerminalAgent::Named(..) => true,
+                        TerminalAgent::Unknown => expected.titled,
+                        TerminalAgent::Absent | TerminalAgent::Unnamed => false,
+                    });
+            if agent_leads {
+                return Err(TitleAdmission(ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "An agent in a terminal left of this chat names the channel",
+                    false,
+                )));
+            }
             let provider_title_cleared = state
-                .validate_title_conversation(expected, title, *source)
+                .validate_title_conversation(expected.chat, title, *source)
                 .map_err(TitleAdmission)?;
-            Ok::<_, TitleAdmission>((state, provider_title_cleared))
+            Ok::<_, TitleAdmission>((
+                state,
+                provider_title_cleared || (replaces && !title.is_empty()),
+            ))
         })
         .map_err(|error| error.0)
 }

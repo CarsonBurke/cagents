@@ -14,19 +14,18 @@ impl Runtime {
 
     pub(in crate::app) fn restore_find_disclosures(&mut self) {
         self.restore_failure_find();
-        let mut collapsed = self.find_disclosure.restore(
-            &mut self.expanded,
-            self.unfolded.edit(),
-            &mut self.opened,
-        );
+        let mut collapsed =
+            self.find_disclosure
+                .restore(&mut self.expanded, &mut self.unfolded, &mut self.opened);
         // Restoring reads a child's disclosures before it writes them; an
         // absent child has nothing to restore, so give it no entry.
         let mut no_items = Revised::default();
+        let mut no_parts = Revised::default();
         let mut child_collapsed = Vec::new();
         for (child, mut disclosure) in self.child_find_disclosure.drain() {
             let restored = disclosure.restore(
                 self.child_expanded.get_mut(&child).unwrap_or(&mut no_items),
-                self.child_unfolded.entry(child.clone()).or_default(),
+                self.child_unfolded.get_mut(&child).unwrap_or(&mut no_parts),
                 &mut Revised::default(),
             );
             if self.selected_subagent.as_ref() == Some(&child) {
@@ -144,6 +143,19 @@ impl Runtime {
             self.forget_local_presentations();
         }
         let changed = self.visible.swap(visible, Ordering::Relaxed) != visible;
+        if changed && !visible {
+            self.find_navigation.reader_moved();
+        }
+        if changed
+            && !visible
+            && let Some(last) = self.snapshot.items.last()
+        {
+            self.scroll_memory.look_away(Some(scroll::Seen {
+                last: last.id.clone(),
+                token: ChangeToken::of(&last.content),
+                later: view::later_history(&self.snapshot),
+            }));
+        }
         let rewarmed = visible && self.warm.take().is_some();
         if !visible && changed && self.warm.is_none() && self.keeps_warm() {
             self.warm = Some(warm::stamp());
@@ -229,7 +241,41 @@ impl Runtime {
 
     /// Whether something here acts on the chat's metadata while it is hidden.
     pub(in crate::app) fn sends_while_hidden(&self) -> bool {
-        self.queued.is_some() || !self.followups.is_empty()
+        // A message asked back returns only on the provider's word, and what
+        // woke the chat goes once its provider is ready.
+        self.queued.is_some()
+            || !self.followups.is_empty()
+            || self.awaits_recall()
+            || self.idle_resume.is_some()
+            || self.send_under_way()
+    }
+
+    /// Whether a message the person sent is still in the composer because it
+    /// waits to go: for an account, for a look at what its start would use,
+    /// for an attachment or the last dictated words, or for its chat's
+    /// provider. It goes by itself wherever the chat is, but not without
+    /// this window. One edited while its provider comes up no longer goes.
+    pub(in crate::app) fn send_under_way(&self) -> bool {
+        self.send_waits
+            || self.draft_permission.checking_start.is_some()
+            || self.attachment_inserts.admission.has_pending_send()
+            || self.has_deferred_dictation_send()
+            || matches!(
+                self.idle_resume,
+                Some((_, IdleResumeAction::Submit { revision, .. })) if revision == self.revision
+            )
+    }
+
+    /// Takes what waits for the start `attempted` to have its provider up.
+    pub(in crate::app::chat_ui) fn take_idle_resume(
+        &mut self,
+        attempted: Target,
+    ) -> Option<IdleResumeAction> {
+        let (_, pending) = self
+            .idle_resume
+            .take_if(|(waits_for, _)| *waits_for == attempted)?;
+        let _ = self.present();
+        Some(pending)
     }
 
     /// Whether this chat's presentation stays in place while it is hidden.
@@ -369,6 +415,7 @@ impl Runtime {
         let bytes = self.snapshot.transcript_bytes();
         let cache_entries = self.cache.len();
         self.release_transcript_caches();
+        self.held_results = Default::default();
         self.logical_prose.release();
         Arc::make_mut(&mut self.snapshot).evict_transcript();
         self.prose_layout = Arc::default();
@@ -460,12 +507,12 @@ impl Runtime {
     }
 
     /// Whether the person has a message here for the conversation's next
-    /// turn: one lined up, one whose Send still waits for an account to go
-    /// to, or one they sent that nothing could take.
+    /// turn: one lined up that goes by itself, one whose Send still waits for
+    /// an account to go to, or one they sent that nothing could take.
     /// The daemon asks a conversation it is moving to another account to go
     /// on by itself only where they have none.
     pub(in crate::app::chat_ui) fn holds_messages(&self) -> bool {
-        !self.followups.is_empty()
+        (!self.followups_stopped && self.going_followups().next().is_some())
             || self.send_waits
             || (self.send_refused && self.composer_has_draft() && self.takes_no_send())
     }
@@ -543,7 +590,6 @@ impl Runtime {
     pub(in crate::app) fn close_footer_menus(&mut self) {
         self.composer_actions = false;
         self.branch_picker = false;
-        self.replaced_default = None;
     }
 
     /// How a picker opened from its own `control` closes: Escape returns
@@ -623,19 +669,40 @@ impl Runtime {
                 || (self.connected()
                     && self.snapshot.exited
                     && (self.snapshot.provider_parked
+                        || self.stopped_at_sign_in()
                         || self.session.native_continuity.is_retained_actor())))
+    }
+    /// Whether an ACP agent ended because its sign-in was refused. Its daemon
+    /// starts it again on the same conversation, or on an empty one where it
+    /// never got as far as naming it. A message it refused may be in neither;
+    /// see `keep_unanswered_over_restart`.
+    fn stopped_at_sign_in(&self) -> bool {
+        let provider = self.session.launch.provider;
+        provider.speaks_acp()
+            && self.session.terminal.is_none()
+            && self
+                .snapshot
+                .error
+                .as_deref()
+                .is_some_and(|error| chat::requires_sign_in(provider, error))
     }
     /// Whether this runtime still has a daemon connection to its own actor.
     pub(in crate::app) fn connected(&self) -> bool {
         self.handle().is_some() && !self.disconnected
     }
-    /// Whether a message of this window's has yet to reach the provider, so
-    /// that ending the conversation now would lose it.
+    /// Whether the daemon can hand this chat to its exact terminal: it is
+    /// connected, and the provider has named its session.
+    pub(in crate::app) fn connected_and_named(&self) -> bool {
+        self.connected()
+            && self
+                .handle()
+                .is_some_and(|handle| handle.snapshot().session_id.is_some())
+    }
+    /// Whether a message of this window's is on its way to the provider, so
+    /// that ending the conversation now would lose it. One that waits here
+    /// for its turn is not: it is kept with the chat.
     pub(in crate::app) fn message_on_its_way(&self) -> bool {
-        self.queued.is_some()
-            || !self.followups.is_empty()
-            || self.commands.unsent().next().is_some()
-            || self.followups_sending()
+        self.queued.is_some() || self.commands.unsent().next().is_some() || self.followups_sending()
     }
     /// Ownership can become durable after the initial attachment, including
     /// while the pane is hidden. Preserve that confirmed capability before
@@ -659,23 +726,27 @@ impl Runtime {
     /// An unsent draft is deliberately absent: `Cagents::chat_forget` stashes
     /// it and a returning runtime restores it, so typing a single character no
     /// longer makes the card impossible to leave. Attached files and managed
-    /// image receipts are stashed alongside it. An image with a malformed
-    /// receipt and half-entered request answers still need this runtime.
+    /// image receipts are stashed alongside it, and so are the messages that
+    /// wait here for their turn. An image with a malformed receipt and
+    /// half-entered request answers still need this runtime.
     pub(in crate::app) fn transition_blocker(&self) -> Option<&'static str> {
         if self.choosing_attachments() {
-            Some("Finish or cancel the file chooser before leaving the chat.")
+            Some("Finish or cancel the file chooser first.")
         } else if self.attachment_inserts.count() != 0 {
-            Some("Wait for the image attachment to finish before leaving the chat.")
+            Some("Wait for the image attachment to finish first.")
         } else if !self.commands.is_idle() {
-            Some("Wait for the pending chat command to finish before leaving the chat.")
+            Some("Wait for the pending chat command to finish first.")
         } else if self.queued.is_some() {
             Some(QUEUED_BLOCKER)
-        } else if !self.followups.is_empty() {
-            Some("Send or take back the queued follow-up before leaving the chat.")
         } else if self
             .attachments
             .iter()
             .chain(self.unsent_attachments())
+            .chain(
+                self.followups
+                    .iter()
+                    .flat_map(|followup| followup.attachments.iter()),
+            )
             .any(|attachment| {
                 attachment
                     .reference
@@ -683,29 +754,44 @@ impl Runtime {
                     .is_some_and(|reference| reference.validate().is_err())
             })
         {
-            Some("Send or remove the attached images before leaving the chat.")
+            Some("Send or remove the attached images first.")
         } else if self
             .answers
             .values()
             .any(|answers| answers.iter().any(|answer| !answer.is_empty()))
         {
-            Some("Submit or clear the answer you started before leaving the chat.")
+            Some("Submit or clear the answer you started first.")
         } else {
             None
         }
+    }
+    /// Whether a permission mode chosen here is still on its way to the
+    /// provider, so that a terminal could start in the one before it.
+    fn permission_blocker(&self) -> Option<&'static str> {
+        (self.connected() && self.commands.permission_mode_coming()).then_some(PERMISSION_BLOCKER)
+    }
+    /// Why this chat cannot be replaced by a terminal right now, where the
+    /// daemon has no conversation of it to hand over.
+    pub(in crate::app) fn local_return_blocker(&self) -> Option<&'static str> {
+        self.transition_blocker()
+            .or_else(|| self.permission_blocker())
     }
     /// Why this chat cannot give its conversation back to its terminal right
     /// now.
     ///
     /// A Codex thread keeps running across the handoff, with whatever command
     /// it was answering, so only a first message still waiting for its
-    /// conversation holds it back; the terminal would never send it.
+    /// conversation, or a queued one on its way, holds it back; the terminal
+    /// would never send it. So does a permission change on its way.
     pub(in crate::app) fn handoff_blocker(&self) -> Option<&'static str> {
+        if let Some(reason) = self.permission_blocker() {
+            return Some(reason);
+        }
         if self.session.launch.provider == Provider::Codex {
             if self.queued.is_some() {
                 Some(QUEUED_BLOCKER)
-            } else if !self.followups.is_empty() {
-                Some("Send or take back the queued follow-up before leaving the chat.")
+            } else if self.followups_sending() {
+                Some("Wait for the queued message to be sent first.")
             } else {
                 None
             }
@@ -715,10 +801,32 @@ impl Runtime {
     }
     /// Why this chat cannot survive the process restarting.
     ///
-    /// Composer text, attached files and managed image receipts are included
-    /// in the workspace snapshot flushed before an update. An image whose
-    /// receipt is malformed, answers and in-flight work still need a live UI.
+    /// Beside what [`Self::unfinished_blocker`] waits for, an attachment only
+    /// this window can still send to a device needs a live UI.
     pub(in crate::app) fn restart_blocker(&self) -> Option<&'static str> {
-        self.transition_blocker()
+        self.unfinished_blocker().or_else(|| {
+            self.attachment_inserts
+                .owes_device()
+                .then_some(UNSENT_ATTACHMENT_BLOCKER)
+        })
+    }
+    /// What is under way here that a restart would cut off.
+    ///
+    /// Composer text, attached files, managed image receipts and the messages
+    /// waiting for their turn are included in the workspace snapshot flushed
+    /// before the window goes. An image whose receipt is malformed, answers
+    /// and in-flight work still need a live UI, a message on its way out
+    /// would come back as an unsent draft, and the text of one on its way
+    /// back would be lost.
+    pub(in crate::app) fn unfinished_blocker(&self) -> Option<&'static str> {
+        self.transition_blocker().or_else(|| {
+            if self.send_under_way() {
+                Some("Wait for your message to be sent first.")
+            } else if self.text_returning() {
+                Some("Wait for the message you took back first.")
+            } else {
+                None
+            }
+        })
     }
 }

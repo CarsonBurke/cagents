@@ -1,6 +1,7 @@
 use super::fields::{self, Detail, Row as Fields};
 use super::format::listing_output;
 use super::*;
+use cagents::agent::standing::Standing;
 use cagents::agent_execution::{
     Authority, Operation, Reply,
     directory::{
@@ -88,21 +89,21 @@ fn whoami_human(
     );
     let human = match &directory.caller {
         Some(_) => listed.text,
-        None if peers.is_empty() => "Not running inside a cagents session".to_owned(),
-        None => format!("Not running inside a cagents session\n\n{}", listed.text),
+        None if peers.is_empty() => "Not running inside a cagents chat or terminal".to_owned(),
+        None => format!(
+            "Not running inside a cagents chat or terminal\n\n{}",
+            listed.text
+        ),
     };
     let mut steps = Vec::new();
     if left_out {
-        steps.push((
-            format!("{program} ls --limit 0"),
-            "lists every session here",
-        ));
+        steps.push((format!("{program} ls --limit 0"), "lists all of them here"));
     }
     steps.extend(conversing(program, peers.iter().copied()));
     if channel.is_some() {
         steps.push((
             format!("{program} ls --channel"),
-            "lists your channel, including ended sessions",
+            "lists your channel, including chats that ended",
         ));
     }
     with_hint(human, &steps, bounds.width)
@@ -211,7 +212,7 @@ fn watch_loop(
                 let secs = options.interval.as_secs();
                 writeln!(
                     writer,
-                    "\x1b[2J\x1b[HWatching sessions every {secs}s (Ctrl-C to stop)\n\n{frame}"
+                    "\x1b[2J\x1b[HWatching chats and terminals every {secs}s (Ctrl-C to stop)\n\n{frame}"
                 )
                 .and_then(|()| writer.flush())
             } else {
@@ -404,14 +405,11 @@ fn format_member_line(member: &Member) -> String {
         .session
         .provider
         .map_or("shell", |provider| provider.executable());
-    let state = if member.exited {
-        "exited".to_owned()
-    } else {
-        fields::word(member.session.state)
-            .as_str()
-            .unwrap_or("unknown")
-            .to_owned()
-    };
+    // A plain shell has no state to name.
+    let state = member
+        .state_label()
+        .map(|state| format!("{}  ", state.replace(' ', "_")))
+        .unwrap_or_default();
     let title = member
         .session
         .title
@@ -435,10 +433,10 @@ fn format_member_line(member: &Member) -> String {
     }
     extras.extend(left_going(member, now_ms()));
     if extras.is_empty() {
-        format!("{short}  {provider}  {state}  {title}")
+        format!("{short}  {provider}  {state}{title}")
     } else {
         format!(
-            "{short}  {provider}  {state}  {title}  [{}]",
+            "{short}  {provider}  {state}{title}  [{}]",
             extras.join(", ")
         )
     }
@@ -472,34 +470,30 @@ fn push_topology_node(
 
 fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> String {
     if topology.roots.is_empty() {
-        return "No sessions".to_owned();
+        return "No chats or terminals".to_owned();
     }
     let mut flags = vec![format!("{} delegated", topology.delegated_agents)];
     if topology.pending_requests > 0 {
         flags.push(format!("{} pending", topology.pending_requests));
     }
-    if topology.rate_limited_sessions > 0 {
-        flags.push(format!("{} limited", topology.rate_limited_sessions));
-    }
+    let states = counted(&[
+        (topology.active_sessions, "working", true),
+        (topology.waiting_sessions, "waiting", true),
+        (topology.rate_limited_sessions, "limited", false),
+        (topology.failed_sessions, "failed", false),
+        (topology.starting_sessions, "starting", false),
+        (topology.stopping_sessions, "stopping", false),
+        (topology.background_sessions, "background", false),
+        (topology.left_running_sessions, "left running", false),
+        (topology.scheduled_sessions, "scheduled", false),
+        (topology.idle_sessions, "idle", true),
+        (topology.unknown_sessions, "unknown", false),
+        (topology.shell_sessions, "shell", false),
+        (topology.exited_sessions, "exited", true),
+    ]);
     let mut lines = vec![format!(
-        "Sessions: {} total ({} working, {} waiting, {}{}{}{} idle, {} exited; {})",
+        "Chats and terminals: {} total ({states}; {})",
         topology.total_sessions,
-        topology.active_sessions,
-        topology.waiting_sessions,
-        match topology.background_sessions {
-            0 => String::new(),
-            count => format!("{count} background, "),
-        },
-        match topology.left_running_sessions {
-            0 => String::new(),
-            count => format!("{count} left running, "),
-        },
-        match topology.scheduled_sessions {
-            0 => String::new(),
-            count => format!("{count} scheduled, "),
-        },
-        topology.idle_sessions,
-        topology.exited_sessions,
         flags.join(", "),
     )];
     for root in &topology.roots {
@@ -522,41 +516,44 @@ fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> St
     lines.join("\n")
 }
 
+/// Each count with its word, leaving out those of none unless they are
+/// `always` said.
+fn counted(states: &[(usize, &str, bool)]) -> String {
+    states
+        .iter()
+        .filter(|(count, _, always)| *always || *count > 0)
+        .map(|(count, word, _)| format!("{count} {word}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn format_scope_summary(rollup: &cagents::agent_execution::topology::ScopeRollup) -> String {
-    let mut parts = vec![format!("{} sessions", rollup.total_sessions)];
-    let mut states = Vec::new();
-    if rollup.active_sessions > 0 {
-        states.push(format!("{} working", rollup.active_sessions));
-    }
-    if rollup.waiting_sessions > 0 {
-        states.push(format!("{} waiting", rollup.waiting_sessions));
-    }
-    if rollup.background_sessions > 0 {
-        states.push(format!("{} background", rollup.background_sessions));
-    }
-    if rollup.left_running_sessions > 0 {
-        states.push(format!("{} left running", rollup.left_running_sessions));
-    }
-    if rollup.scheduled_sessions > 0 {
-        states.push(format!("{} scheduled", rollup.scheduled_sessions));
-    }
-    if rollup.idle_sessions > 0 {
-        states.push(format!("{} idle", rollup.idle_sessions));
-    }
-    if rollup.exited_sessions > 0 {
-        states.push(format!("{} exited", rollup.exited_sessions));
-    }
+    let mut parts = vec![cagents::control::chats_and_terminals(
+        rollup.total_sessions as u64,
+    )];
+    let states = counted(&[
+        (rollup.active_sessions, "working", false),
+        (rollup.waiting_sessions, "waiting", false),
+        (rollup.rate_limited_sessions, "limited", false),
+        (rollup.failed_sessions, "failed", false),
+        (rollup.starting_sessions, "starting", false),
+        (rollup.stopping_sessions, "stopping", false),
+        (rollup.background_sessions, "background", false),
+        (rollup.left_running_sessions, "left running", false),
+        (rollup.scheduled_sessions, "scheduled", false),
+        (rollup.idle_sessions, "idle", false),
+        (rollup.unknown_sessions, "unknown", false),
+        (rollup.shell_sessions, "shell", false),
+        (rollup.exited_sessions, "exited", false),
+    ]);
     if !states.is_empty() {
-        parts.push(format!("({})", states.join(", ")));
+        parts.push(format!("({states})"));
     }
     if rollup.delegated_agents > 0 {
         parts.push(format!("{} delegated", rollup.delegated_agents));
     }
     if rollup.pending_requests > 0 {
         parts.push(format!("{} pending", rollup.pending_requests));
-    }
-    if rollup.rate_limited_sessions > 0 {
-        parts.push(format!("{} limited", rollup.rate_limited_sessions));
     }
     if rollup.total_context_tokens > 0 {
         let mut ctx = format!("ctx {}", format_tokens(rollup.total_context_tokens));
@@ -587,7 +584,7 @@ fn format_counted_breakdown(counts: &BTreeMap<String, usize>) -> String {
 
 fn rollup_human(report: &cagents::agent_execution::topology::RollupReport) -> String {
     if report.projects.is_empty() {
-        return "No sessions".to_owned();
+        return "No chats or terminals".to_owned();
     }
     let mut lines = vec![format!("Total: {}", format_scope_summary(&report.totals))];
     if !report.totals.providers.is_empty() {
@@ -655,8 +652,8 @@ struct Listing<'a> {
 /// permission prompts a listing left out; `None` when it left out none. It
 /// is short, since a hint breaks lines only between its steps.
 fn answerers_left_out(count: u32) -> Option<String> {
-    let sessions = if count == 1 { "session" } else { "sessions" };
-    (count > 0).then(|| format!("{count} permission-answering {sessions}"))
+    let agents = if count == 1 { "agent" } else { "agents" };
+    (count > 0).then(|| format!("{count} permission-answering {agents}"))
 }
 
 /// The sessions in scope that `bounds` has room for, those that need
@@ -727,7 +724,7 @@ fn sessions_human(
     {
         steps.push((
             format!("{program} channel move PANE --to CHANNEL"),
-            "moves a specific pane when several show a session",
+            "moves a specific pane when several show the same chat",
         ));
     }
     if let Some(everything) = &everything {
@@ -824,7 +821,7 @@ fn omitted_line(omitted: &[&Member]) -> Option<String> {
             "projects",
         ));
     }
-    super::budget::more(omitted.len(), ["session", "sessions"], &detail)
+    super::budget::more(omitted.len(), super::budget::CHATS_AND_TERMINALS, &detail)
 }
 
 /// A listed session as `--json` reports it: its directory entry, with its
@@ -1283,7 +1280,7 @@ fn members_human(
     let answerers = self::answerers_left_out(answerers_left_out)
         .map(|answerers| format!("also lists {answerers}"));
     if caller.is_none() && sessions.is_empty() {
-        let none = format!("No sessions in channel {channel}");
+        let none = format!("No chats or terminals in channel {channel}");
         return match &answerers {
             Some(answerers) => with_hint(
                 none,
@@ -1362,7 +1359,7 @@ impl<'a> From<&'a Member> for Row<'a> {
 
 /// What an agent that does nothing itself left running, or when it runs
 /// again, in the words every view says it.
-fn left_going(member: &Member, now: u64) -> Option<String> {
+pub(super) fn left_going(member: &Member, now: u64) -> Option<String> {
     member
         .background
         .as_ref()
@@ -1403,7 +1400,7 @@ pub(super) fn list_human<'a>(
     let rows: Vec<Row<'a>> = rows.into_iter().collect();
     let Some(first) = rows.first() else {
         return Listed {
-            text: "No live sessions".into(),
+            text: "No live chats or terminals".into(),
             accounts_left_out: false,
         };
     };
@@ -1501,7 +1498,7 @@ pub(super) fn list_human<'a>(
     for (cells, parts) in cells.iter_mut().zip(parts) {
         cells[4] = fitted(parts, room);
     }
-    let mut human = super::format::table_of(HEADERS, cells, kept, "No live sessions");
+    let mut human = super::format::table_of(HEADERS, cells, kept, "No live chats or terminals");
     if let Some(more) = more {
         human.push('\n');
         human.push_str(&more);
@@ -1950,7 +1947,11 @@ fn current_directory() -> Result<PathBuf, AppError> {
 }
 
 fn read(scope: Scope) -> Result<Sessions, AppError> {
-    read_with(&mut control_daemon_client()?, scope)
+    let mut client = control_daemon_client()?;
+    let mut directory = read_with(&mut client, scope)?;
+    let standings = standings(&mut client);
+    tell_standings(&mut directory.caller, &mut directory.sessions, &standings);
+    Ok(directory)
 }
 
 /// The sessions in `scope`, read over a connection the caller already has.
@@ -1979,10 +1980,18 @@ pub(super) fn read_with(client: &mut ControlClient, scope: Scope) -> Result<Sess
 /// out of every scope but all projects, without saying how many.
 fn read_listing(listed: Selection, answerers: bool) -> Result<(DaemonListing, u32), AppError> {
     let mut client = control_daemon_client()?;
-    if let Some(reply) = client
+    if let Some(mut reply) = client
         .session_listing(Authority::from_environment(), listed.clone(), answerers)
         .map_err(protocol_error)?
     {
+        let (caller, sessions) = match &mut reply.listing {
+            DaemonListing::Sessions(listing) => {
+                let read = &mut listing.context.sessions;
+                (&mut read.caller, &mut read.sessions)
+            }
+            DaemonListing::Members(members) => (&mut members.caller, &mut members.sessions),
+        };
+        tell_standings(caller, sessions, &standings(&mut client));
         return Ok((reply.listing, reply.answerers_left_out));
     }
     let operation = baseline_operation(listed, answerers)?;
@@ -1997,6 +2006,28 @@ fn read_listing(listed: Selection, answerers: bool) -> Result<(DaemonListing, u3
     Ok((listing, 0))
 }
 
+/// What the daemon says each agent is doing. A listing stands without it, in
+/// the words of a daemon that can't say. `client` has no use after this: a
+/// failed read may leave its reply behind.
+pub(super) fn standings(client: &mut ControlClient) -> BTreeMap<TerminalId, Standing> {
+    client
+        .agent_standings(Authority::from_environment())
+        .unwrap_or_else(|error| {
+            tracing::debug!(%error, "cannot read what each agent is doing");
+            BTreeMap::new()
+        })
+}
+
+pub(super) fn tell_standings(
+    caller: &mut Option<Member>,
+    sessions: &mut [Member],
+    standings: &BTreeMap<TerminalId, Standing>,
+) {
+    for member in caller.iter_mut().chain(sessions) {
+        member.standing = standings.get(&member.session.id).copied();
+    }
+}
+
 /// The read a daemon without [`Selection`] reads gives instead: it lists
 /// prompt-answering sessions only for every project, so it refuses a
 /// channel's.
@@ -2005,7 +2036,7 @@ fn baseline_operation(listed: Selection, answerers: bool) -> Result<Operation, A
         Selection::Scope(scope) => Ok(Operation::SessionsWithPlacement(scope)),
         Selection::Channel(_) if answerers => Err(AppError::new(
             "unsupported",
-            "The running cagents background service predates listing a channel's permission-answering sessions. Restart cagents to update it.",
+            "The running cagents background service predates listing a channel's permission-answering agents. Restart cagents to update it.",
         )),
         Selection::Channel(channel) => Ok(Operation::Members(channel)),
     }

@@ -51,18 +51,20 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * Opens the phone's files, to add those chosen to [watch]'s message with
- * room for [photoLimit] photos; [tell] says why it can't. It lives with the
- * screen, as [rememberPhotoSources] does.
+ * Opens the phone's files, to add those chosen to [attached] with
+ * room for [photoLimit] photos, after which it calls [onAdded]; [tell] says
+ * why it can't. It lives with the screen, as [rememberPhotoSources] does.
  */
 @Composable
-internal fun rememberFilePicker(watch: ConversationWatch, photoLimit: Int, tell: (String) -> Unit): () -> Unit {
+internal fun rememberFilePicker(attached: Attachments, photoLimit: Int, tell: (String) -> Unit, onAdded: () -> Unit): () -> Unit {
     val context = LocalContext.current
     val latestLimit by rememberUpdatedState(photoLimit)
+    val latestOnAdded by rememberUpdatedState(onAdded)
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        watch.attachFiles(context, uris, latestLimit)
+        attached.addFiles(context, uris, latestLimit)
+        if (uris.isNotEmpty()) latestOnAdded()
     }
-    return remember(watch) {
+    return remember(attached) {
         {
             runCatching { picker.launch(arrayOf("*/*")) }.onFailure { tell("This phone has no app to choose files with.") }
         }
@@ -100,8 +102,8 @@ internal val fileLimitNote = "Up to $MAX_UPLOAD_FILES files go with one message.
 internal fun FileStrip(files: List<DraftFile>, preparing: Int, removable: Boolean, onRemove: (DraftFile) -> Unit) {
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        contentPadding = PaddingValues(horizontal = 4.dp),
-        modifier = Modifier.padding(bottom = 8.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp),
+        modifier = Modifier.padding(top = 8.dp),
     ) {
         items(files, key = { it.id }) { file ->
             FileCard {
@@ -137,7 +139,7 @@ private fun FileCard(content: @Composable () -> Unit) {
 @Composable
 internal fun SendingFiles(sent: Float, onCancel: () -> Unit) {
     val percent = (sent * 100).toInt()
-    Row(Modifier.fillMaxWidth().padding(start = 12.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().padding(start = 14.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f).semantics(mergeDescendants = true) { contentDescription = "Sending files, $percent percent" }) {
             Text("Sending files… $percent%", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             LinearProgressIndicator(progress = { sent }, modifier = Modifier.fillMaxWidth().padding(top = 4.dp))

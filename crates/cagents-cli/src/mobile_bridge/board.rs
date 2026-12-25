@@ -21,7 +21,6 @@ use cagents_work_client::{
 use sha2::{Digest, Sha256};
 
 use cagents::{
-    agent::ActivityState,
     control::{ControlClient, ControlError},
     device_service::{Operation, Reply as DeviceReply},
     digest::hex,
@@ -36,7 +35,7 @@ use cagents::{
     unified_diff::unified,
     work::{
         Board, CheckState, Checks, Column, Forge, Item, Project, PullRequestState,
-        Request as WorkRequest, Response, Review, Scope,
+        Request as WorkRequest, Response, Review, Scope, Session,
         holders::Holders,
         next_step::{Going, Need, NextStep, next_step},
     },
@@ -80,6 +79,17 @@ fn holders(control: &mut ControlClient) -> Result<Option<Holders>, ControlError>
     }
 }
 
+/// `board` as the phone is told it, with what the daemon knows beside it.
+fn work(control: &mut ControlClient, mut board: Board) -> Result<api::Event, ControlError> {
+    let holders = holders(control)?;
+    cagents::work::tell_standings(&mut board, &overview::read_standings(control)?);
+    Ok(api::Event::Work(list(
+        &board,
+        holders.as_ref(),
+        now_unix_ms(),
+    )))
+}
+
 /// Has the daemon read every project and GitHub again, which its watchers
 /// then hear of.
 pub(super) fn refresh(control: &mut ControlClient) {
@@ -96,12 +106,7 @@ impl overview::Topic for Topic {
     fn open(&mut self, control: &mut ControlClient) -> Result<api::Event, Failure> {
         let (revision, board) = watch_work(control).map_err(daemon_lost)?;
         self.revision = revision;
-        let holders = holders(control).map_err(daemon_lost)?;
-        Ok(api::Event::Work(list(
-            &board,
-            holders.as_ref(),
-            now_unix_ms(),
-        )))
+        work(control, board).map_err(daemon_lost)
     }
 
     fn changed(&mut self, control: &mut ControlClient) -> Result<(), ControlError> {
@@ -113,12 +118,7 @@ impl overview::Topic for Topic {
 
     fn read(&mut self, control: &mut ControlClient) -> Result<api::Event, ControlError> {
         let board = self.board.take().expect("read follows a change");
-        let holders = holders(control)?;
-        Ok(api::Event::Work(list(
-            &board,
-            holders.as_ref(),
-            now_unix_ms(),
-        )))
+        work(control, board)
     }
 }
 
@@ -216,8 +216,17 @@ fn next(item: &Item, holders: &Holders, now_unix_ms: u64) -> Option<api::NextSte
         .pull_request
         .as_ref()
         .and_then(|pull_request| holders.sent_back(&item.project, pull_request.number));
-    let holder = holders.of(&item.project, &item.key);
-    let step = next_step(item, holder, sent_back, now_unix_ms)?;
+    let step = |holder| next_step(item, holder, sent_back, now_unix_ms);
+    let mut next = step(holders.still_on(&item.project, &item.key, now_unix_ms));
+    if let Some(NextStep::NeedsYou(
+        Need::ChangesRequested | Need::Conflicts | Need::ChecksFailed(_),
+    )) = next
+        && let Some(going @ NextStep::UnderWay(_)) = step(holders.of(&item.project, &item.key))
+    {
+        // An agent that went on is given these once it rests.
+        next = Some(going);
+    }
+    let step = next?;
     Some(api::NextStep {
         group: match step {
             NextStep::NeedsYou(_) => api::NextStepGroup::NeedsYou,
@@ -231,15 +240,15 @@ fn next(item: &Item, holders: &Holders, now_unix_ms: u64) -> Option<api::NextSte
 /// Whether what the phone is told of the item says by itself why it stands
 /// at `step`.
 fn says(item: &Item, step: &NextStep) -> bool {
-    let agent = |on: fn(ActivityState) -> bool| {
+    let agent = |on: fn(&Session) -> bool| {
         item.sessions
             .iter()
-            .any(|session| session.provider.is_some() && on(session.state))
+            .any(|session| session.provider.is_some() && on(session))
     };
     match step {
         // Its agent can work elsewhere than in its checkout.
-        NextStep::NeedsYou(Need::Answer) => agent(ActivityState::waits_on_user),
-        NextStep::UnderWay(Going::AtWork) => agent(ActivityState::goes_on),
+        NextStep::NeedsYou(Need::Answer) => agent(|session| session.state.waits_on_user()),
+        NextStep::UnderWay(Going::AtWork) => agent(Session::at_work),
         NextStep::NeedsYou(
             Need::ChangesRequested
             | Need::Conflicts
@@ -571,6 +580,28 @@ pub(super) fn unexpected(message: String) -> api::Error {
     unavailable(&message)
 }
 
+/// The item of `board` that the phone knows as `id`.
+fn listed<'a>(board: &'a Board, id: &str) -> Result<&'a Item, api::Error> {
+    board
+        .items
+        .iter()
+        .find(|item| item_id(item) == id)
+        .ok_or_else(|| not_found("This work is no longer on the computer."))
+}
+
+/// The pull request of the item of `board` that the phone knows as `id`.
+pub(super) fn pull_request_of(board: &Board, id: &str) -> Result<PullRequestKey, api::Error> {
+    pull_request_key(listed(board, id)?)
+}
+
+fn pull_request_key(item: &Item) -> Result<PullRequestKey, api::Error> {
+    let pull_request = item
+        .pull_request
+        .as_ref()
+        .ok_or_else(|| not_found("This branch has no pull request."))?;
+    PullRequestKey::from_url(&pull_request.url).map_err(|error| unavailable(&error))
+}
+
 pub(super) struct Reader<'a, R> {
     pub(super) item: &'a Item,
     pub(super) project: Option<&'a Project>,
@@ -584,11 +615,7 @@ impl<'a, R: Repository> Reader<'a, R> {
         id: &str,
         repository: &'a mut R,
     ) -> Result<Self, api::Error> {
-        let item = board
-            .items
-            .iter()
-            .find(|item| item_id(item) == id)
-            .ok_or_else(|| not_found("This work is no longer on the computer."))?;
+        let item = listed(board, id)?;
         let project = board
             .projects
             .iter()
@@ -607,16 +634,7 @@ impl<'a, R: Repository> Reader<'a, R> {
             .as_ref()
             .map(|worktree| worktree.path.clone())
             .or_else(|| self.project.and_then(|project| project.root.clone()))
-            .ok_or_else(|| unavailable("The project has no checkout on the computer to read."))
-    }
-
-    fn key(&self) -> Result<PullRequestKey, api::Error> {
-        let pull_request = self
-            .item
-            .pull_request
-            .as_ref()
-            .ok_or_else(|| not_found("This branch has no pull request."))?;
-        PullRequestKey::from_url(&pull_request.url).map_err(|error| unavailable(&error))
+            .ok_or_else(|| unavailable("The project has no folder on the computer to read."))
     }
 
     fn review(&mut self, operation: ReviewOperation) -> Result<ReviewAnswer, api::Error> {
@@ -635,7 +653,7 @@ impl<'a, R: Repository> Reader<'a, R> {
     }
 
     fn pull_request(&mut self) -> Result<Box<PullRequest>, api::Error> {
-        let key = self.key()?;
+        let key = pull_request_key(self.item)?;
         match self.review(ReviewOperation::PullRequest(key))? {
             ReviewAnswer::PullRequest(pull_request) => Ok(pull_request),
             _ => Err(unavailable("GitHub's answer isn't a pull request.")),
@@ -718,7 +736,7 @@ impl<'a, R: Repository> Reader<'a, R> {
     /// them: into refs of its own, leaving every branch and checkout alone.
     /// They end at `newer` instead when the computer has that beyond them.
     fn fetched_range(&mut self, newer: Option<Oid>) -> Result<WorkRange, api::Error> {
-        let repository = self.key()?.repository;
+        let repository = pull_request_key(self.item)?.repository;
         let pull_request = self.pull_request()?;
         let remote = match self.review(ReviewOperation::MatchRemote(repository))? {
             ReviewAnswer::MatchedRemote(Some(remote)) => remote,
@@ -774,8 +792,14 @@ impl<'a, R: Repository> Reader<'a, R> {
             .into_snapshot()
             .map_err(unexpected)?;
         match read {
+            // The phone commits everything, and would leave these out.
+            SnapshotRead::Changed { snapshot, .. } if snapshot.status.untracked_overflow => {
+                Err(unavailable(
+                    "This worktree has too many untracked files to list. Go on at the computer.",
+                ))
+            }
             SnapshotRead::Changed { snapshot, .. } => Ok(*snapshot),
-            SnapshotRead::Unchanged => Err(unavailable("The checkout wasn't read.")),
+            SnapshotRead::Unchanged => Err(unavailable("The worktree wasn't read.")),
         }
     }
 
@@ -804,14 +828,46 @@ impl<'a, R: Repository> Reader<'a, R> {
         from: Option<&str>,
         range: Range,
     ) -> Result<Sides, api::Error> {
-        let named =
-            |path| RepoPath::parse(path).map_err(|_| bad_request("Name the file as it is listed."));
+        let lossy = |name: &str| name.contains(char::REPLACEMENT_CHARACTER);
+        let (path, from) = if lossy(path) || from.is_some_and(lossy) {
+            self.listed(path, from, &range)?
+        } else {
+            let named = |path| {
+                RepoPath::parse(path).map_err(|_| bad_request("Name the file as it is listed."))
+            };
+            (named(path)?, from.map(named).transpose()?)
+        };
         let basis = DiffBasis::CommitToParent {
             oid: range.head,
             parent: Some(range.base),
         };
-        self.diff(basis, named(path)?, from.map(named).transpose()?)
-            .map(Sides::from)
+        self.diff(basis, path, from).map(Sides::from)
+    }
+
+    /// The file the commits of `range` changed that the phone lists as
+    /// `path`, renamed from `from`: a name that isn't UTF-8 is listed with
+    /// what stands in for the rest, which Git knows no file by.
+    fn listed(
+        &mut self,
+        path: &str,
+        from: Option<&str>,
+        range: &Range,
+    ) -> Result<(RepoPath, Option<RepoPath>), api::Error> {
+        let mut listed = self
+            .range(object(&range.base), object(&range.head))?
+            .into_iter()
+            .flat_map(|range| range.entries)
+            .filter(|entry| {
+                entry.path.display() == path
+                    && renamed_from(entry.kind, entry.old_path.as_ref()).as_deref() == from
+            });
+        match (listed.next(), listed.next()) {
+            (Some(entry), None) => Ok((entry.path, entry.old_path.filter(|_| from.is_some()))),
+            (Some(_), Some(_)) => Err(unavailable(
+                "More than one changed file is listed by this name. Read it on the computer.",
+            )),
+            (None, _) => Err(not_found("These commits don't change this file.")),
+        }
     }
 
     /// What is uncommitted in the file, staged or not, as one change.
@@ -923,13 +979,16 @@ fn work_changes(
             })
             .collect();
     }
+    let count = |files: usize| u32::try_from(files).unwrap_or(u32::MAX);
     let listed = changes.files.len() + uncommitted.len();
+    let more_uncommitted = uncommitted.len().saturating_sub(MAX_FILES);
     // What is only in the checkout exists nowhere else, so it is kept first.
     uncommitted.truncate(MAX_FILES);
     changes.files.truncate(MAX_FILES - uncommitted.len());
     changes.uncommitted = uncommitted;
     let left = listed - changes.files.len() - changes.uncommitted.len();
-    changes.more_files = u32::try_from(left).unwrap_or(u32::MAX);
+    changes.more_files = count(left);
+    changes.more_uncommitted = (left > 0).then(|| count(more_uncommitted));
     changes
 }
 
@@ -1046,6 +1105,7 @@ impl Sides {
         let patch = unified(&old, &new, "", MAX_COMPARED_BYTES);
         if patch.is_empty() {
             return Err(match (&self.old, &self.new) {
+                (DiffSide::Absent, DiffSide::Absent) => "This file is no longer there.".into(),
                 (DiffSide::Absent, _) | (_, DiffSide::Absent) => "This file is empty.".into(),
                 _ => "No line of this file changed.".into(),
             });

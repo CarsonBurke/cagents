@@ -4,7 +4,7 @@ use super::{FIELDS_HELP, PathBuf, Subcommand, parse_positive_seconds};
 use crate::{
     account::reference::AccountRef,
     agent::Provider,
-    model::{AgentId, ChannelId, RunId},
+    model::{AgentId, ChannelId},
 };
 
 // Parsed once per CLI invocation and dispatched at once, so boxing `Spawn` would only add indirection.
@@ -18,10 +18,10 @@ pub enum AgentCommand {
         #[arg(help = "The hosted agent ID")]
         agent_id: AgentId,
     },
-    /// Start a provider session on one prompt, accepted durably.
+    /// Start an agent on one prompt, accepted durably.
     #[command(
-        after_help = "Without --channel or --worktree, the agent joins the calling session's \
-        view, or the channel its lineage last belonged to when that view is missing or \
+        after_help = "Without --channel or --worktree, the agent joins the caller's channel \
+        or worktree, or the channel its lineage last belonged to when that is missing or \
         ambiguous. An agent for another project, or for a caller that never belonged to a \
         channel, gets a new channel."
     )]
@@ -31,7 +31,7 @@ pub enum AgentCommand {
         /// Unique lowercase handle among your open agents, such as reviewer.
         #[arg(long)]
         name: Option<String>,
-        /// claude, codex, agy, muse or omp; defaults to the calling session's,
+        /// claude, codex, agy, muse or omp; defaults to the caller's,
         /// or in your own shell to the default you set for new chats.
         #[arg(long, value_parser = parse_provider)]
         provider: Option<Provider>,
@@ -46,8 +46,8 @@ pub enum AgentCommand {
         /// Place the agent in this channel; the default is below.
         #[arg(long)]
         channel: Option<ChannelId>,
-        /// Place the agent among this open checkout's panes, the project
-        /// folder or a linked worktree, instead of a channel; also the working
+        /// Place the agent among the panes of the project's folder or of
+        /// this worktree, instead of a channel; also the working
         /// directory unless --directory names another.
         #[arg(long, conflicts_with = "channel")]
         worktree: Option<PathBuf>,
@@ -57,15 +57,15 @@ pub enum AgentCommand {
         )]
         account: Option<AccountRef>,
         #[arg(long, default_value = "chat", value_parser = ["chat", "terminal"])]
-        #[arg(help = "How the session is presented")]
+        #[arg(help = "Show the agent as a chat or in a terminal")]
         surface: String,
         #[arg(long)]
         #[arg(
-            help = "Provider model ID; omitted, your own command uses the default you set for new chats, if any, and otherwise the provider's. Claude: an alias the installed Claude Code resolves, such as fable, opus, sonnet or haiku, or a full ID such as claude-fable-5-2. Codex: an exact provider catalog ID. Antigravity: a model ID such as gemini-3.8-flash. Muse: a model ID such as muse-spark-1.2. Oh My Pi: provider/model. The chat model picker lists available IDs"
+            help = "Provider model ID; omitted, your own command uses the default you set for new chats, if any, and otherwise the provider's. Claude: an alias the installed Claude Code resolves, such as fable, opus, sonnet or haiku, or a full ID such as claude-fable-5-2. Codex: an exact provider catalog ID. Antigravity: a model ID such as gemini-3.8-flash. Muse: a model ID such as muse-spark-1.2. Oh My Pi: provider/model. The chat model picker lists available IDs. For Claude or Codex, one the agent's account doesn't list still starts, with a warning that names those it does"
         )]
         model: Option<String>,
         #[arg(long, value_name = "MODE")]
-        #[arg(help = "Permission policy. Claude Code: default, manual, auto, acceptEdits, plan, dontAsk or bypassPermissions. Codex: untrusted, on-failure, on-request or never, each optionally followed by /read-only, /workspace-write or /danger-full-access. Antigravity: default, acceptEdits, auto, plan or bypassPermissions. Muse: manual, auto, dontAsk or bypassPermissions, or its terminal's untrusted, on-request or never. Oh My Pi: always-ask, write or yolo. An agent's child gets no more than the agent's own mode; omitted, it gets that mode, or the nearest one its provider has within it. Your own command uses the default you set for new chats, or the provider's own configuration if you set none",
+        #[arg(help = "Permissions. Claude Code: default, manual, auto, acceptEdits, plan, dontAsk or bypassPermissions. Codex: untrusted, on-failure, on-request or never, each optionally followed by /read-only, /workspace-write or /danger-full-access. Antigravity: default, acceptEdits, auto, plan or bypassPermissions. Muse: manual, auto, dontAsk or bypassPermissions, or its terminal's untrusted, on-request or never. Oh My Pi: always-ask, write or yolo. An agent's child gets no more than the agent's own mode; omitted, it gets that mode, or the nearest one its provider has within it. Your own command uses the default you set for new chats, or the provider's own configuration if you set none",
             value_parser = permission_mode)]
         permission_mode: Option<String>,
         /// The provider's effort name, such as low or high; omitted, it goes
@@ -94,14 +94,18 @@ pub enum AgentCommand {
         prompt: PromptArgs,
         #[command(flatten)]
         settings: SettingsArgs,
-        /// Interrupt the current turn so this prompt runs when it stops;
-        /// prompts already waiting still run first.
+        /// Interrupt the current turn so this prompt runs when it stops,
+        /// ahead of prompts and messages already waiting, which keep their
+        /// order behind it. It fails, saying so, when nothing could be
+        /// stopped; the prompt then still goes first. To wait for it, use its
+        /// whole run ID: `wait AGENT` follows the last waiting run.
         #[arg(long)]
         interrupt: bool,
-        /// After inspecting the conversation, acknowledge the uncertain outcome
-        /// of this interrupted run and start a new run. Use the full run ID.
-        #[arg(long, value_name = "RUN_ID", conflicts_with = "interrupt")]
-        acknowledge_interrupted: Option<RunId>,
+        /// After inspecting the chat, acknowledge the uncertain outcome
+        /// of its interrupted run and start a new run. Takes the run's ID, or
+        /// at least four characters of it, as `agent list` shows it.
+        #[arg(long, value_name = "RUN", conflicts_with = "interrupt", value_parser = parse_run_prefix)]
+        acknowledge_interrupted: Option<String>,
         #[command(flatten)]
         retry: RetryArgs,
         #[command(flatten)]
@@ -131,7 +135,7 @@ pub enum AgentCommand {
     Wait {
         #[arg(required = true, value_name = "AGENT_OR_RUN")]
         #[arg(
-            help = "Agent handles or IDs wait for the standing run and any active turn. Run IDs wait for that run. Unique prefixes work."
+            help = "Agent handles or IDs wait for the agent's last waiting run, or its standing one, and any active turn. Run IDs wait for that run. Unique prefixes work, except of a run with others waiting behind it, which takes its whole ID."
         )]
         handles: Vec<String>,
         /// Return as soon as any of them is ready, rather than all.
@@ -163,6 +167,11 @@ pub enum AgentCommand {
         fields: Vec<String>,
     },
     /// Interrupt an owned agent's active run.
+    #[command(
+        after_help = "It also withdraws, unsent, the prompts you left waiting for the \
+        agent, and names them. Messages from others stay and run next. To stop the agent \
+        and tell it something else, use `agent send --interrupt`."
+    )]
     Interrupt {
         #[arg(help = "Agent handle, ID, or unique ID prefix")]
         agent: String,
@@ -198,21 +207,6 @@ pub enum AgentCommand {
         #[arg(long)]
         interrupted: bool,
     },
-    /// Show or change how many agent runs may be active at once.
-    #[command(
-        after_help = "A run holds a slot while it is accepted, running or waiting, and an \
-        interrupted run holds one until its owner acknowledges it or closes the agent. A caller \
-        is a session and its successors, or one automation; what you start yourself counts \
-        only toward the total. The background service applies a change at its next submission."
-    )]
-    Limits {
-        /// Runs one caller may hold at once.
-        #[arg(long, value_name = "N")]
-        per_caller: Option<usize>,
-        /// Runs you and every caller may hold together.
-        #[arg(long, value_name = "N")]
-        total: Option<usize>,
-    },
 }
 
 // A prompt given as an argument, in a file, or on standard input.
@@ -223,7 +217,7 @@ pub struct PromptArgs {
     /// The prompt, which may begin with `-`; a lone `-` reads standard input.
     #[arg(value_name = "PROMPT", allow_hyphen_values = true)]
     pub text: Option<String>,
-    /// Read the prompt from this file.
+    /// Read the prompt from this file, or from standard input for `-`.
     #[arg(long, value_name = "FILE", conflicts_with = "text")]
     pub prompt_file: Option<PathBuf>,
     /// Legacy named prompt; prefer the positional prompt or --prompt-file.
@@ -290,9 +284,23 @@ pub struct ShowArgs {
     /// Print a result whole rather than its last lines.
     #[arg(long, conflicts_with = "tail")]
     pub full: bool,
-    /// How many of a result's last lines to print.
+    /// How many of a result's last lines to print; pictures in earlier ones
+    /// are named too.
     #[arg(long, default_value_t = 20)]
     pub tail: usize,
+}
+
+/// A run ID, whole or shortened to at least four characters.
+fn parse_run_prefix(value: &str) -> Result<String, String> {
+    let prefix = value.to_ascii_lowercase();
+    let whole = "00000000-0000-0000-0000-000000000000";
+    let fits = prefix.len() >= 4
+        && prefix.len() <= whole.len()
+        && prefix.chars().zip(whole.chars()).all(|(given, place)| {
+            (place == '-') == (given == '-') && (given == '-' || given.is_ascii_hexdigit())
+        });
+    fits.then_some(prefix)
+        .ok_or_else(|| "give the run's ID, or at least four characters of it".into())
 }
 
 pub fn parse_provider(value: &str) -> Result<Provider, String> {
@@ -304,11 +312,12 @@ pub fn parse_provider(value: &str) -> Result<Provider, String> {
 
 impl PromptArgs {
     /// Whether the prompt is read from standard input. The legacy
-    /// `--prompt -` is the literal text `-`, and `--prompt-file -` a file
-    /// called `-`, as the CLI opens it.
+    /// `--prompt -` is the literal text `-`.
     #[cfg(any(test, feature = "ui", feature = "test-support"))]
     pub fn reads_stdin(&self) -> bool {
-        self.flag.is_none() && self.text.as_deref().is_some_and(standard_input)
+        self.flag.is_none()
+            && (self.text.as_deref().is_some_and(standard_input)
+                || self.prompt_file.as_deref().is_some_and(standard_input))
     }
 }
 /// The fields `agent list --fields` selects from.
@@ -319,7 +328,9 @@ pub const LIST_FIELDS: &[&str] = &[
     "model",
     "account",
     "state",
+    "taken_over",
     "run",
+    "stopped",
     "project",
     "directory",
     "channel",

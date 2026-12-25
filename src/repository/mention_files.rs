@@ -103,7 +103,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         cancellation: &CancellationToken,
     ) -> Result<MentionFilesRead, RepositoryError> {
         let command = self
-            .git_read(checkout, MENTION_FILES_ARGUMENTS)
+            .git_read_anywhere(checkout, MENTION_FILES_ARGUMENTS)
             .env("LC_ALL", "C")
             .output_limits(MAX_MENTION_FILES_BYTES, DEFAULT_STDERR_LIMIT);
         let output = match self.run_checked(&command, cancellation) {

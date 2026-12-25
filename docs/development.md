@@ -63,10 +63,11 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `test:cli`, `test:host`, `test:ui` | Test one lane, all targets by default, linting them as its check does ([feature boundaries](#feature-boundaries)) |
 | `test:contracts` | Test only the focused vendored-crate contract packages, which `test:ui` also tests |
 | `test` | The three lane test suites, one after another |
+| `budget:ui` | Fail when opening, switching, typing or streaming takes the window's thread more work than its [budget](performance.md#the-windows-budget) |
 | `test:lib` | Build one lane's library tests once and run the named ones; `--clippy` also lints the lane ([`scripts/test-lib`](#testing)) |
 | `test:scripts` | Verify and run every script contract suite CI runs, one `GROUP`, or a CI job's `--units` |
-| `fmt`, `fmt:check` | Format, or check the formatting of, Cargo roots and the Rust sources behind `include!` |
-| `ci` | What GitHub CI runs: `fmt:check`, `check:protocol`, `check:bundled` and `test:scripts`, but not its [Rust lanes](#rust-lanes-in-ci) |
+| `fmt`, `fmt:check` | Format, or check the formatting of, the Rust files changed since `origin/main`; `-- --all` takes the whole workspace |
+| `ci` | What GitHub CI runs: `fmt:check -- --all`, `check:protocol`, `check:bundled` and `test:scripts`, but not its [Rust lanes](#rust-lanes-in-ci) |
 | `install` | [Install your checkout](#installing-your-checkout) |
 | `package`, `package:smoke` | Build Linux packages; exercise package upgrades in a networkless root |
 | `release:build`, `release:verify` | [Build a release](releasing.md#building-a-release) from a tag; verify a bundle without publishing |
@@ -116,6 +117,21 @@ a HOST test build first builds shows its errors but not its warnings, which the
 tests' own build reports for what it compiles; `check:host` covers the daemon's
 whole build. Both the task and the sentinel judge a warning with
 `scripts/cargo_warnings.py`.
+
+A `test:*` lane task says how many tests ran, right after them and
+before the closing Clippy step:
+
+```
+cargo-lane: 27 tests ran: 27 passed, 0 failed (0 ignored, 4210 filtered out)
+```
+
+It exits 1 when a test name matches nothing, or a `--test` target has no tests in
+that lane, though Cargo calls both a pass, and says which name it was. Given
+several names, it catches one that matched nothing only while the output lists
+every test, so not under `--quiet`:
+`cargo-lane: FAILED, no test ran: wrong:: matches none; …`. `test:lib` refuses
+such a name before it runs anything. Quote the count when you report a test run;
+a pipe such as `| tail` hides the exit status.
 
 The development runner (`mise run dev`) and `scripts/native-evidence build`,
 on the build host or in your checkout with `--remote`, run their three
@@ -306,6 +322,19 @@ it before its lanes, so a leak fails before anything compiles, and the
 commit it checks. Run it on its own after adding a dependency or moving code
 between crates.
 
+It also checks that the test commands of one graph share one compile of the
+shared library. Cargo unifies features over the packages a command selects, so
+when `cagents-host` alone turns on a feature of `libc`, `test:host` and
+`test:lib -- terminal-host` compile the library, and everything between it and
+`libc`, once each, and an edit to it again for each. The root package's `host`
+and `ui` features therefore name what the packages above them turn on in crates
+the library uses, its `test-support` feature what its own dev-dependencies do,
+and `[workspace.dependencies]` every SQLite feature. `cagents-ui-kit` does the
+same for the UI's commands, which share one compile of the kit too. Nothing
+the root package depends on for its tests may depend on it either: a contract
+that needs such a package belongs to that package. The check compares the
+commands on Linux, where builds run, and its failure names the features to add.
+
 Cargo lints and tests only the packages a command selects, so every workspace
 member belongs to a `check:*` task, a `test:*` task, and a check and a test
 lane that runs on `main`, on GitHub or in the main build sentinel; `tests/mise_tasks.py` fails when a member is
@@ -335,28 +364,30 @@ downloaded or copied there with `env`, and dictates from
 `$CAGENTS_EVIDENCE_FIXTURE/dictation-input.wav` when that file exists.
 
 Without arguments, `check:cli`, `check:host` and `check:ui` check all targets,
-tests included, and `check` runs all three. Before it lands, a change needs to
-compile once in the lane it mainly changes; [`main`'s runs](#rust-lanes-in-ci)
-cover the rest. A lane's test task, without arguments, does the
+tests included, and `check` runs all three. Test targets and examples turn on
+their dev-dependencies' features, such as the shared library's `test-support`,
+for everything in their build, so code can compile there that the executables
+lack. Each of these therefore ends with the lane's `--lib --bins` alone, as they
+ship, in the build slot it already has. A reviewed change
+[lands without them](#landing-a-pull-request); [`main`'s runs](#rust-lanes-in-ci)
+compile and test it. A lane's test task, without arguments, does the
 same and runs the tests: the gate compiles `test` builds through Clippy's
 driver, so one build lints every target and makes the tests, and its warnings
-fail the task as the check's do. `test:host` and `test:ui` add the opt-in
+fail the task as the check's do. Once the tests pass, a second build checks
+`--lib --bins` as they ship. `test:host` and `test:ui` add the opt-in
 targets their checks add, the Codex qualification and the timing workloads,
 whose tests are ignored unless asked for. Every lane's test task passes
 `--no-fail-fast`, as the main test sentinel does, so one run reports every
 failing test target in the lane rather than stopping at the first. Run `test:cli`, `test:host` or
 `test:ui` in place of the matching check, not after it: the check would compile
-everything again, after another wait for the build host. A narrowed test task
-still checks the lane's library, binaries and examples afterwards.
+everything again. A narrowed test task ends with the same second build.
 On fw16, Clippy added about a fifth to a library's type checking and two fifths
 to its test harness's; a separate check costs that compile again plus another
 lease. Benchmarks, `test:lib` and the main build sentinel's tests build with
-rustc alone, and `CAGENTS_LINT_TESTS=0` does the same for any test build. A change to code the shared library compiles only
-for tests (`cfg(test)` or its `test-support` feature) should also run
-`mise run check:host -- --lib --bins`, main's `daemon` lane, which lints the
-library as the daemon ships it.
-Each task runs one `scripts/cargo-gate clippy --locked` command with its lane's
-features. `mise.toml` defines the package lists. The host and UI lanes include
+rustc alone, and `CAGENTS_LINT_TESTS=0` does the same for any test build.
+`mise run check:host -- --lib --bins` runs only the check of what ships, which is
+main's `daemon` lane.
+Each task runs `scripts/cargo-gate clippy --locked` with its lane's features. `mise.toml` defines the package lists. The host and UI lanes include
 `cagents-git-watch`. The daemon's Work board and ADE
 Git view link that package, while native chat uses only the shared filesystem
 revision probe. Run the watcher's unit tests on their own with the shared
@@ -403,10 +434,10 @@ artifacts in the same slot if Cargo still finds them fresh. A focused
 `test:lib` run can select different dependency features, including
 `test-support`, and compile a different shared-library harness.
 
-Run the affected checks once on the final head before review. A library built
+When you check a lane yourself, check what ships too. A library built
 only under `cfg(test)` can hide warnings in production code (#3006, fixed by
 #3035). A narrowed lane task such as `mise run test:ui -- --lib` follows a
-passing test run with Clippy on the lane's library, binaries and examples. Add
+passing test run with Clippy on the lane's libraries and executables. Add
 `--clippy` to `test:lib` for the same follow-up. It uses one build slot for the
 tests and lint on a build host, with separate memory admission for each compile.
 The regular all-target check still covers test targets outside that focused
@@ -419,10 +450,10 @@ library. `mise run check:ui` checks the shared library, the kit and the
 application.
 
 Changes to ceditor, to the kit, or to shared UI, editor, or notification public
-contracts also require the standalone editor check above. It is the lane that
-lints the kit as it ships: the application's tests enable the kit's
-`test-support` feature, and Cargo unifies it into every build `check:ui`
-makes. The workspace defaults select the shared library and CLI. Select the
+contracts also require the standalone editor check above. The application's
+tests enable the kit's `test-support` feature for the whole of the first build
+`check:ui` makes, so that build can't lint the kit as it ships; the second,
+of `--lib --bins`, does. The workspace defaults select the shared library and CLI. Select the
 application with `-p cagents-ui`, and run the ceditor check separately from the
 CLI, host, and UI checks.
 
@@ -716,13 +747,17 @@ instance lock they hold, so it also lists those built outside a checkout's
 An instance stops by itself 10 minutes after the session that started it ends:
 the agent's provider process for a hosted caller, otherwise the shell that ran
 the runner. The grace period is meant to leave an instance alone while its
-agent moves on to its next step. A restarted provider is a new process,
-though, so the instance doesn't pass to it: it still stops 10 minutes after the
-first one ended. Outside a cagents session the starter is the runner's parent
-process. A tool that runs each command in a shell of its own, as an agent in a
-plain terminal does, ends that shell as soon as the command returns, so its
-instance stops 10 minutes later; start it with `--keep` or `--ttl` instead. `CAGENTS_INSTANCE_GRACE_SECONDS` changes the 10 minutes for
-the instances a launch starts.
+agent moves on to its next step. A restarted provider is a new process, though,
+so the instance doesn't pass to it: it still stops 10 minutes after the first
+one ended. Outside a cagents session the starter is the process that ran the
+runner, or the one that ran mise if a mise task did. If that is a service
+manager such as `systemd --user`, because a service ran the runner or because
+the starter had already ended, the instance stops 10 minutes after it started.
+A tool that runs each command in a shell of its own, as an agent in a plain
+terminal does, ends that shell as soon as the command returns, so its instance
+stops 10 minutes later; start it with `--keep` or `--ttl` instead.
+`CAGENTS_INSTANCE_GRACE_SECONDS` changes the 10 minutes for the instances a
+launch starts.
 
 - `--keep` keeps it until someone stops it, so another agent or a person can
   go on using it. Use it when you start an instance for someone else, or
@@ -920,14 +955,12 @@ forecast that falls short shows. The extra shares overcommit the
 slice's `MemoryHigh`, below: where builds run in scopes, it throttles builds
 whose peaks coincide after all.
 
-The main sentinel tries background checks, bisection and tests at idle CPU
-priority with private Cargo jobs and opportunistic memory admission. On a
-busy host, these attempts can exit 124 and resume later. After half an hour of
-that for a check, or two deferrals for bisection and tests, the
-work joins the ordinary queue and uses the build slice's CPU weight and
-shared jobserver while holding shares.
-A check moves on to the newest commit until its first lane has run, and then
-resumes the same revision. Tests resume a pass with completed lanes on
+The main sentinel's check of a commit takes its place in the ordinary queue at
+once, since nothing else compiles what it does. It tries bisection and tests at
+idle CPU priority first, with private Cargo jobs and opportunistic memory
+admission. On a busy host, these attempts can exit 124 and resume later. After
+two such deferrals, the work joins the ordinary queue and uses the build slice's
+CPU weight and shared jobserver while holding shares. Tests resume a pass with completed lanes on
 its exact revision, including lanes that reported a code failure.
 I/O priority hints apply only on schedulers that honor them. Tests that
 have released their shares keep reduced CPU priority. Native Before builds
@@ -1061,14 +1094,16 @@ the single `cagents` crate is most of each.
 
 No CI runs on pull requests: `main` is built and tested after changes land, by
 [GitHub](#rust-lanes-in-ci) and by fw16, each doing what the other doesn't.
-GitHub lints and tests the `cli`, `editor`, `ui` and `host` lanes. fw16 checks
+GitHub lints and tests the `cli`, `editor`, `ui` and `host` lanes, and says
+sooner whether they compile. fw16 checks
 the lanes GitHub has no equal of, tests the engines, and builds the release
 bundles and the executables native evidence uses.
 
 | Checked on `main` | Where |
 | --- | --- |
 | `cli`, `editor`, `ui` and `host`: all targets with the opt-in test code, linted without warnings, and tested | GitHub |
-| `daemon`, `ui` and `transcript`: code as it ships, without test code's features | fw16 |
+| `cagents`, `ceditor`, `cagents-ui` and `cagentsd`: each as a release builds it, without test code's features | GitHub |
+| `daemon`, `ui` and `transcript`: libraries, and `cagentsd`, as they ship | fw16 |
 | `dictate` and `cef`: linted, and tested with their engines | fw16 |
 | Apple Silicon, as it ships and its test code | fw16 |
 | No lane resolves another's dependency graph | fw16 |
@@ -1080,8 +1115,7 @@ On fw16, `scripts/main-build-sentinel --repository /absolute/path/to/cagents`
 fetches main at most once every two minutes. It checks the newest commit
 GitHub's Rust workflow has started testing, so that both can vouch for the same
 one, or main's newest commit once the oldest unchecked one is an hour old.
-While builds leave it no slot, it gives way for up to half an hour, moving on to
-the newest such commit. A passing tip vouches for the commits merged before it: for one of them
+It gives way to no other build. A passing tip vouches for the commits merged before it: for one of them
 to hide a break, a later one would have to undo it. When the tip fails after a
 passing check, the sentinel bisects the first-parent commits in between for
 each lane the tip fails, checking only that lane, and comments on the issue
@@ -1092,9 +1126,13 @@ commands. See `LANES` in `scripts/main-build-sentinel` for the package selection
 The dictation and CEF lanes select their engines.
 
 GitHub's lanes check all targets at once, and test targets turn on features
-such as the shared library's `test-support` for the whole build. A warning in
-code that only those features use shows only in a build without them.
-The `daemon` lane therefore checks `--lib --bins` for the host packages, and
+such as the shared library's `test-support` for the whole build. Code that only
+those features have, or a warning in it, shows only in a build without them. So
+GitHub's `Rust compile` also checks each lane's executable with `cargo check --package
+PACKAGE --bin EXECUTABLE`, as a release selects it. It compiles the workspace's
+code without debug assertions, as a release does, so code that needs an item
+under `cfg(debug_assertions)` fails there. fw16 checks the libraries without test
+targets too, but with debug assertions. The `daemon` lane therefore checks `--lib --bins` for the host packages, and
 `mise run check:host -- --lib --bins` runs the same check locally. The `ui` lane
 checks the shared library with that feature alone, and the `transcript` lane checks the chat pane's rendering leaves with
 `-p cagents-ui-transcript --lib`. `scripts/test-lib ui-transcript --clippy`
@@ -1137,6 +1175,19 @@ compiled, the issue shows those rather than the log's tail. The failing lanes
 share one budget for those tails, at most 5,000 characters each, so the body
 stays under GitHub's limit when many lanes fail together; room a short tail
 doesn't use goes to the longer ones.
+
+A check whose status isn't Cargo's 0 or 101, such as the disk guard's refusal or
+a kill, says nothing about the code. The same goes for an isolation check that
+ends with anything but 0 or 1. The other lanes still run, and those that fail
+are reported. The tick then ends, before the tests, and opens the watcher error
+issue described below, which names each such lane and its status. Later ticks
+keep the answers they have and check only those lanes again, or a newer commit
+once there is one: what stopped them may be the commit's own scripts. A
+bisection then checks the lane at a commit it had an answer for. If that one
+answers, it passes over the stopped commit and tries another; its comment names those
+passed over where one of them may be the first to fail. If neither answers,
+as when the disk is full, it waits up to four hours, once for all of its lanes,
+before it passes over any.
 
 Once the newest checked commit compiles, the sentinel starts its release
 prebuild. The watcher starts another automatic test run at least an hour
@@ -1194,23 +1245,50 @@ as a possible cause in the issue. A recorded verdict or a change in the marker
 set starts a new count. Other outside-code stops preserve the count.
 
 The sentinel also reads GitHub's own runs on `main`, which test what landed but
-tell nobody when they fail. For each of the Rust, Script contracts, Script
-contracts, more, Mobile app and Deploy website to GitHub Pages workflows whose
-newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
-WORKFLOW failed**, with a link to the run, the jobs and steps that failed, their
-failed tests or errors, and the commits since the last run that passed. A later
+tell nobody when they fail. For each of the Rust, Rust compile, Script contracts,
+Script contracts, more, Mobile app, Deploy website to GitHub Pages and macOS behavior
+workflows whose newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
+WORKFLOW failed**, with a link to the run, the commits since the last run that
+passed, the jobs and steps that failed, and their failed tests or errors. Under
+`Likely (changed a file or test named below):` come first up to five of those
+commits that changed a file the compiler names or a line with a failed test's
+name, counted for each lane from the last commit that lane passed at. The issues on fw16's own checks
+and tests have them too. There are none when no commit did, as when a change
+elsewhere broke the test. Editing an issue notifies nobody, so an error or a
+failed test that turns up while the issue is open also gets one comment, with
+the commits likely to have caused it. A failure the issue has had before gets
+none unless its lane has passed on a later commit since, whichever run, lane or line it is in now; nor does one in a log without a
+verdict, unless it is a Python test. For
+Rust and Rust compile, whose lanes end up to half an hour apart, it does so once
+the first job fails, says that the run hasn't finished, and updates the issue as
+more jobs fail and when the run ends. What a run says before its end clears no
+lane and closes no issue. A later
 run that passes closes it; a cancelled or replaced run changes nothing, and
 neither does a push that a workflow doesn't run for, such as one that leaves the
-website alone. It reads at the start of a tick and after each lane, at most once
-in five minutes, with one conditional request that covers every workflow and one
-more for a failed run's jobs and each failed job's log. When GitHub limits
+website alone. It reads at the start of a tick and while a lane or a
+release's tests run, at most once
+in two minutes, with one conditional request that covers every workflow and one
+more for a failed run's jobs and each failed job's log. While a Rust or Rust
+compile run goes on, it also reads its jobs, as conditionally and as often, and
+the log of each that failed once. When GitHub limits
 requests, it waits as long as the answer says. What it last read is in
 `github-runs.json` in the state directory. See `scripts/github_runs.py`. The
 Rust workflow's issue lists each lane whose code failed, and `scripts/land-pr`
 [holds landings into those](#landing-a-pull-request). A lane stopped by
-something else, such as a full disk or a step that ran out of time, is named
-only in what the run said. It holds no landing unless its code had failed
-before: a lane that failed holds them until it passes.
+something else, such as a full disk or a step that ran out of time before any
+test had failed, is named only in what the run said. It holds no landing unless
+its code had failed before: a lane that failed holds them until it passes. Where
+the run the issue names hasn't judged a lane, the list has the commit the lane
+failed at, and a fix that landed after that commit counts. A lane whose tests
+did not compile says so. One that failed only for warnings is listed as
+`warnings only` and holds no landing, though the issue stays open until it
+passes; warnings in the code as it ships do hold them, as `Rust compile` can't
+tell those from an error without a file.
+
+When GitHub has said nothing for four hours, the sentinel opens **Main GitHub
+sentinel: no word on main**: either its runs could not be read, or no Rust run
+has ended since a commit that landed that long ago, as when the workflow is
+disabled or every run is cancelled. The next answer closes it.
 
 An error that stops the watcher itself opens a separate issue, **Main Rust
 build sentinel: watcher error**. The next completed tick comments and closes it.
@@ -1332,8 +1410,7 @@ sentinel's last report. Other successful commits need no GitHub API call.
 Notification failures retain the completed result for retry without rebuilding;
 rate limits defer attempts until the reset from `gh api rate_limit`. Other
 notification attempts wait at least two minutes. A main force-push resets the
-baseline to its new tip. This detects failures after merge; it does not replace
-checking an up-to-date branch before merge.
+baseline to its new tip.
 
 The offline regression uses disposable Git history and stand-ins for the gate
 and GitHub: `python3 -I -B tests/main_build_sentinel.py -v`. It does not compile
@@ -1353,8 +1430,8 @@ A release signs and publishes a bundle fw16 has already built and checked
 `cagents-prebuild` user service, makes those bundles. The sentinel starts the
 service, without waiting for it, before it runs a commit's tests and again at
 every tick. The service bundles the newest main commit that compiled. If that
-commit's tests fail, it looks for a passing first-parent commit of the same
-version. It skips versions already tagged on origin, as happens between a
+commit's tests or GitHub's Rust run of it fail, it looks for a passing
+first-parent commit of the same version. It skips versions already tagged on origin, as happens between a
 release and main's version bump. A request can still build an already released
 version with a passing or pending verdict. Each bundle is exactly what
 `scripts/build-release-linux` makes of the commit with the commit's own scripts,
@@ -1527,7 +1604,14 @@ the back. The build host also takes a waiting build out of the line when
 nothing has come from its caller for three minutes, as after a power cut.
 The gate of a native evidence build runs on the build host itself, and so
 leaves the line only once the connection to it closes. A build that already has
-its slot ends with its caller.
+its slot ends with its caller. If that is because the connection was lost, its
+place in line is kept in the same way, for 15 minutes from when the build host
+last heard from the caller or noticed the loss. The slot itself is free for
+another build only once the lost command has ended there. A build that finishes,
+fails or is cancelled keeps no place. One whose client is killed with SIGKILL
+does: the build host can't tell that from a lost connection. The host may not
+notice a loss while nothing passes through the connection. The checkout's next
+build then takes the place once the host has heard nothing for three minutes.
 
 A lane that [`scripts/merge-train`](#testing-ready-pull-requests-together) runs
 gets in line an hour before it came, because one run tests several finished
@@ -1541,11 +1625,20 @@ SSH probes the server every 15 seconds and gives up after four unanswered
 probes. The transfer deadline also covers a stuck local SSH proxy, including
 `tailscale nc`. The client stops and reaps the transport tree when its
 invoking process exits. Once a remote command begins, a lost connection
-fails the command so its effects cannot be replayed. Waiting for the build
-host to accept a lease keeps its separate admission budget and retry interval.
-Source and artifact transfers hold the slot on the build host until they exit.
-A delayed channel must still prove its exact lease before it starts. If a
-gate update refuses a command inside an older hold, finish that hold and
+fails the command, with status 255, so its effects cannot be replayed: a test,
+a program or an `exec` script may have done half of what it does, and only its
+caller knows whether that may happen twice. `check`, `clippy`, `build` and `doc`
+only compile. After a lost connection the client runs them again, up to three
+times, from the same place in line, and waits for the host first if it is away.
+It says so on standard error. It does not repeat a command that was killed on
+the build host while the connection stayed, as for its memory, nor any with
+`--fix`, in a slot that an enclosing `exec --hold` holds, after its admission
+budget has run out, or once any of the command's standard output was passed on,
+since a reader of Cargo's JSON messages would get them twice. Waiting for the
+build host to accept a lease keeps its separate admission budget and retry
+interval. Source and artifact transfers hold the slot on the build host until
+they exit. A delayed channel must still prove its exact lease before it starts.
+If a gate update refuses a command inside an older hold, finish that hold and
 start a new one.
 
 The host has build slots under
@@ -1871,7 +1964,7 @@ has since compiled something.
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `CAGENTS_UNIT_STORE` | `1` | `0` compiles everything. `verify` also compiles what the store has, and notes in `unit-store.jsonl` whether the outputs agree. |
-| `CAGENTS_UNIT_STORE_GIB` | `40` | Size at which units used longest ago go; a quarter of it below 80 GiB free. |
+| `CAGENTS_UNIT_STORE_GIB` | `40` | Size at which units of the repository's own crates used longest ago go. Crates from outside it, `vendor/` included, have 10 GiB of their own. Both are a quarter of that below 80 GiB free. |
 
 To turn it off for everyone on the build host, create a file named `off` in the store's
 directory.
@@ -2019,6 +2112,8 @@ It never touches:
 - a native-evidence task's `shots/`, its marker or its owner record;
 - other users' files;
 - anything reached through a symlink.
+
+A machine that sends its builds to another host runs no local build, so the guard above, its floor and its low-space run never act there. What fills its disk is the executables those builds bring back into each worktree's `target/`, which carry none of Cargo's markers. `scripts/cargo-offload` therefore lists the ones it brings into a linked worktree's own `target/` in that worktree's Git directory (`cagents-offloaded.json`), with each file's size, times and inode, and after a build that brought some back, at most every `CAGENTS_BUILD_PRUNE_INTERVAL_HOURS` per repository, starts `scripts/prune-build-dirs --offloaded` in the background. That removes a worktree's listed files together, only when no build has brought any back for 7 days, none was written or changed in that time, no build of the worktree is running and no process has anything open in the `target/`. Running such a program doesn't renew it; the next build brings it back. It never removes a file that isn't listed, such as `.check-format-cache` or an executable brought back before there were lists, or one that is no longer as it was listed, though the others go. It leaves alone the main checkout, a `target/` that Cargo itself built in or that is a symlink, and test harnesses in a separate build directory. Its schedule and removal records are in `cagents-offloaded/` in the repository's Git directory. Run `scripts/prune-build-dirs --offloaded "$(git rev-parse --path-format=absolute --git-common-dir)" --verbose` to see what it would remove.
 
 Up to 1 MiB of recent removal records go to `/var/tmp/cagents-prune-build-dirs-UID.tsv` (`CAGENTS_BUILD_PRUNE_STATE` sets the prefix). The pruner's explicit `--log FILE` option appends without rotating. The last two background runs' output goes to `.log` and `.log.1` beside it. Run `scripts/prune-build-dirs --verbose` without `--apply` to see what it would remove and why the rest stays. On the build host, gated builds take this path too. Builds offloaded from other hosts write only into the slots there, and the leases manage those. Cargo run without the gate is pruned only when a gated build next runs on that host. Remove worktrees you no longer need. Set `CAGENTS_BUILD_FREE_FLOOR_GIB` to change the floor, or `0` to disable the guard.
 
@@ -2689,14 +2784,32 @@ runs, so it also fails on a warning from the workspace's crates. The `host` lane
 runs the daemon's own unit tests beside its other test programs, which take about
 as long together. Those tests must not share a port, a fixed path or other machine
 state with another program's. The artifact described below has a log for each part,
-`test.log` and `test-others.log`.
+`test.log` and `test-others.log`. The workspace's crates compile through the build
+gate's compiler wrapper, `scripts/cargo-incremental-retry.py`, with its parallel
+frontend and its retry on one thread after a crash. The log then has a
+`cargo-gate:` note naming the crate. The tests' temporary files are on an ext4
+image in memory, where a sync costs nothing.
 
-Nothing runs on a pull request. A push to `main` runs all four lanes, unless it
-changes only guides, the website or the mobile clients, which no lane builds or
-reads; `tests/lane_reads.py` holds the workflow to that. One run goes at a time
-and always finishes. Pushes made meanwhile wait as one: GitHub keeps only the
-newest queued run, so it tests everything that landed since the last. A failure
-therefore belongs to one of the commits after the last run that passed.
+Nothing runs on a pull request. `main` is tested only at commits that compile:
+`.github/workflows/rust-compile.yml`, `Rust compile`, runs for every push to it,
+unless the push changes only guides, the website or the mobile clients, which no
+lane builds or reads; `tests/lane_reads.py` holds the workflow to that. When it
+passes, `Rust` runs all four lanes at the commit it checked. GitHub lists that run
+at `main`'s newest commit, so its title, `Rust at COMMIT`, names the one tested. Two
+runs go at a time, even and odd by number, so one compiles what landed while the
+other tests, and each always finishes. Commits that compile meanwhile wait: GitHub
+keeps only the newest queued run of each kind, so it tests everything that landed
+before it. A failure therefore belongs to one of the commits after the last run
+that passed. After a commit that doesn't compile, `Rust` has a run whose jobs were
+all skipped. Running `Rust compile` again for a commit starts the tests only while
+that commit is `main`'s newest, so that no older one is judged after a newer one.
+
+For each lane `Rust compile` checks and lints every target, then the executable as a
+release selects it, which its verdict calls `shipped`. It links no executable and
+runs no test, and has its own queue, so it doesn't wait for tests. When it fails,
+the issue "Main GitHub sentinel: Rust compile failed" names the errors and
+[holds landings](#landing-a-pull-request) into the lanes that fail, while `Rust` may
+still be testing an earlier commit. A pass doesn't say that the tests link or pass.
 
 A file under `scripts/` counts only for lanes that build Rust which uses it:
 `scripts/script_reads.py` finds the scripts Rust names as a whole string literal,
@@ -2731,8 +2844,20 @@ print `skipped: ` and the reason, and add its tool to the workflow.
 A failed job's summary names the compiler errors and failed tests. Its
 `rust-LANE-ATTEMPT` artifact, kept for three days, holds the whole logs and
 `verdict.json`, whose fields `scripts/rust-ci --help` describes. The jobs have a
-read-only token, no secrets and no cache. They wait only for a runner, which they
-share with releases, Pages and the script contracts.
+read-only token and no secrets. They wait only for a runner, which they share with
+releases, Pages and the script contracts.
+
+A lane starts from what `main`'s last run of it built, so Cargo compiles only what
+changed since. Each run of `main` keeps its target directory as an artifact for
+a day, `rust-warm-LANE`; a branch's run keeps none, so no branch can put
+anything into another's build. `Rust compile` keeps its own, `rust-warm-compile-LANE`. Cargo goes by the files' times, which a new checkout
+doesn't have: `scripts/warm_target.py` gives each file the time its content first
+appeared in that chain of runs. Cargo can't see a change to the machine's own
+libraries, or a `m/mod.rs` added beside `m.rs`, so once a day a run of `main` builds everything again. When the output
+is missing or can't be read, the lane does too; its "Start from main's build
+output" step says which it was. To rule the warm start out as the cause of a
+failure, delete the repository's `rust-warm-LANE` or `rust-warm-compile-LANE`
+artifacts and run the lane again.
 
 #### Script contracts
 
@@ -2740,12 +2865,13 @@ GitHub's script contracts run the Python suites listed in
 `scripts/script-contracts` on every push to `main`, and on no pull request. As
 with the Rust lanes, a started run finishes and one queued run covers every push
 made meanwhile. Every job checks out the pushed commit, so the suite list and
-the files it tests always come from the same tree. There are at most four jobs,
+the files it tests always come from the same tree. There are at most six jobs,
 since everything the account runs shares its 20 hosted runners. Each job works
 out the same plan and runs its own part, five suites at once. The first, in
 `script-contracts.yml`, also makes the source checks: it refuses missing,
-symlinked or unlisted suites and shell syntax errors, then checks formatting and
-the protocol contract, before its suites start. The other three are in
+symlinked or unlisted suites, scripts a suite loads undeclared and shell syntax
+errors, then checks formatting and the protocol contract, before its suites
+start. The others are in
 `script-contracts-more.yml`; one that the plan doesn't need ends as soon as it
 has planned.
 
@@ -2778,6 +2904,15 @@ lists or checks for, and a script it starts by a relative path other than as the
 program or its first operand, or without `subprocess`. `plan --base` leaves the
 suite out for a change to such a file alone. When a suite starts a script that loads another,
 declare both. `verify` refuses a glob that matches no file.
+
+`verify` also names the scripts that a suite loads undeclared, without running
+it, so you see most omissions in seconds. It follows the suite's imports and its
+calls to `scripts/script_loader.py`, `runpy.run_path` and
+`spec_from_file_location`, and then those of each script loaded, where the
+source spells the path out in one of the usual ways. In a loaded script it counts what loading runs: an
+import inside a function that loading doesn't call may never happen. Such an
+import, a path worked out as the suite runs and a file opened as data are found
+only by running the suite.
 
 Run the same steps locally:
 
@@ -2937,7 +3072,8 @@ Every integration test target is a binary of its own that links the workspace
 libraries, so each package keeps its contracts in one target, a directory
 whose `main.rs` declares one module per contract: `tests/shared_contracts` for
 the shared library, `crates/cagents-cli/tests/cli_contracts`,
-`crates/cagents-host/tests/host_contracts` and
+`crates/cagents-host/tests/host_contracts`,
+`crates/cagents-source-control/tests/source_control_contracts` and
 `crates/cagents-ui/tests/ui_contracts`. A shared library contract that belongs
 to some lanes says so with its own `#![cfg(...)]`, such as
 `#![cfg(feature = "host")]`, rather than with `required-features`, so each lane
@@ -2969,13 +3105,20 @@ Git implementation shared with the host lane. When changing repository
 mutations or pathspec handling, run the contract directly.
 
 ```sh
-mise run test:ui -- --test shared_contracts repository_scale_contract::
+mise run test:ui -- --test source_control_contracts repository_scale_contract::
 ```
 
 Run `mise run fmt:check` (`scripts/check-format`) after Rust edits, or
-`mise run fmt` to rewrite the same files. The check runs `cargo fmt --check` for
-Cargo roots and directly checks `src/modules.rs` and nested Rust-source
-`include!` fragments, which rustfmt does not discover through macro expansion.
+`mise run fmt` to rewrite the same files: those changed since the merge base with
+`origin/main`, committed or not, and new ones. Each is formatted alone, so a
+change to a `lib.rs` doesn't bring its whole crate. Vendored files are left out.
+Without an `origin/main`, or when the change touches the toolchain or rustfmt's
+configuration, the whole workspace is taken.
+
+`-- --all` takes the whole workspace, as GitHub does on `main`. It runs
+`cargo fmt --check` for Cargo roots and directly checks `src/modules.rs` and
+nested Rust-source `include!` fragments, which rustfmt does not discover through
+macro expansion.
 Both stages report their diagnostics and any failure makes the command fail;
 the check never rewrites source or formats vendored packages. When adding a
 Rust-source `include!`, update the explicit list in the script. Its lightweight
@@ -3101,6 +3244,13 @@ Exit zero confirms a readable snapshot; inspect `checks_state` to decide
 whether CI passed, failed or is pending.
 For GraphQL snapshots, the aggregate check state covers all contexts;
 `checks_complete=false` means the displayed context list stops at 100.
+A cancelled check that a later run of the same workflow, event and name
+replaced is left out. GitHub's own aggregate stays `FAILURE` over it, so when
+the list is complete `checks_state` says what the remaining checks come to.
+If they all passed it is `SUCCESS` only while `mergeStateStatus` is `CLEAN`,
+`HAS_HOOKS` or `UNSTABLE`; otherwise a required check may never have reported,
+and it is `PENDING`. `mergeStateStatus` is GitHub's own and can still say
+`UNSTABLE`.
 Passing checks are counted in `checks_passed` rather than listed: `checks`
 holds only the contexts that are running or have not passed, each with its
 name, state and link (`detailsUrl`, or `targetUrl` and `description`), and
@@ -3150,6 +3300,17 @@ own pages ignore them. A finished suite with check runs is judged by its runs,
 each the latest of its name, so a cancelled run that was rerun does not fail
 CI. Cache entries an earlier CLI paused until the GraphQL reset give way to
 this choice once their two-minute interval has passed.
+
+`cagents gh issue-status N... -R OWNER/REPO [--json]` says of many issues and
+pull requests at once whether each is finished, and by what
+([user guide](user-guide.md#check-which-issues-are-finished)). It asks 50 numbers
+a request through GraphQL, for one point, and shares its answers in the same
+private state directory: one file and one flight per repository and credential
+context, each number read at most every 120 seconds. It keeps to the host
+cooldowns above, but has no REST fallback, because REST needs a request or more
+per issue: while GraphQL is limited its numbers are `unknown` until `retry_at`.
+Exit 0 means that GitHub answered for every number, and 4 that at least one is
+unknown. The daemon can call the same read, `github::issue_status::read`.
 
 To clear bootstrap artifacts, first ensure no status command or builder is
 running. Remove the inactive `.worktrees/gh-pr-status-build` worktree (and any
@@ -3282,17 +3443,40 @@ Logs stay in `.git/merge-train/UNION/`. Offline coverage:
 
 ### Landing a pull request
 
-Land a PR once its reviewer agrees with the concept and the overall
-implementation. Smaller findings can follow in another PR. There is no CI to
-wait for: `main` is built and tested [after it lands](#watching-main-after-merges).
+Land a PR once an independent reviewer approves its exact final head, having read
+its Rust as the compiler would. Smaller findings can follow in another PR. There
+is no CI to wait for and no build to make: `main` is compiled and tested
+[after it lands](#watching-main-after-merges), and the author follows up there.
+Compile first, with one narrow check or test, only a data migration, a change that
+deletes or rewrites a person's data, one to a permission or security boundary, or
+one to shutdown or update.
 
 ```sh
-scripts/land-pr 1234 -R CarsonBurke/cagents
+scripts/land-pr 1234 -R CarsonBurke/cagents --expect-head FULL_SHA
 ```
 
-When approval applies to a specific commit, pass `--expect-head FULL_SHA`.
+Pass the head the reviewer approved.
 The helper refuses a different head and skips automatic branch updates so a
 conflict must be resolved and the resulting head reviewed before landing.
+
+To hold landings, for example while `main` doesn't compile, give the reason in a
+setting that all of this repository's worktrees share:
+
+```sh
+git config --local cagents.landingHold "ui-build: main's UI doesn't compile; only its repair lands"
+git config --local --unset-all cagents.landingHold   # let landings go on
+```
+
+Until it is cleared, the helper refuses every PR, in dry runs too, and prints the
+reason. It looks again before it updates the branch and before it merges. For a
+PR the reason lets through, pass the hold's name, which is what stands before the
+first colon: `--during-hold ui-build`. A later hold needs its own name.
+
+When a worktree's `scripts/` differs from `main`'s, the helper says so and runs
+`main`'s version on that worktree, so a repair to it reaches every worktree as it
+lands. Pass `--own-version` to try a change to the helper, or to land the repair
+when `main`'s version is broken. A copy from before this option always runs
+itself, so bring its worktree up to date with `origin/main` first.
 
 It squash-merges the PR pinned to the head it checked (a REST merge with
 `sha=`), so a push made meanwhile can't land unseen. The squash message is the PR
@@ -3325,6 +3509,32 @@ section of the user guide that no page in `website/lib/docs.js` shows, stops the
 website deploying. Run that script after renaming a heading; it needs none of the
 website's packages.
 
+It must not define a Rust item twice either. Two PRs that each add the same
+method, function, type, field or enum variant merge without a conflict, are each
+right alone, and stop `main` compiling. `scripts/rust_items.py` tells such names
+from the text of the changed files, in a second or two; the refusal says where
+both stand. It leaves out what a `cfg` other than `cfg(test)` may drop, methods
+of generic types, and those whose type it can't tell from others of the same
+name. If it is wrong, pass `--allow-same-name`.
+
+Three more checks run on the whole merged tree, unpacked below `/var/tmp` for a
+few seconds, since a change to one file can make another's list wrong:
+
+- `scripts/script-contracts verify`: every suite is listed, and every file it declares exists
+- `tests/fixture_home_guard.py Inventory`: every fixture is classified
+- `scripts/check-credential-guard`: no source names provider credentials or services
+
+A problem that `main` has too doesn't stop the landing, so a red `main` can be
+repaired in parts. For a new one, the refusal shows what the check says and which
+list to correct. A check can stop at its first failure, so mending that one may
+show another that `main` already had; it counts as new, and the landing is
+refused until the pull request mends it too. If the tree can't be unpacked, or a
+check takes over a minute, the landing goes on and says so. It also goes on,
+showing what the check says, when only `main`'s run of it can't finish. The lists are in files that pull requests edit,
+so what runs is the branch's own version of each check, with `--dry-run` too.
+Its environment has no tokens and an empty home directory, but it runs as you:
+read a branch before you try landing it.
+
 When GitHub refuses the merge because `main` moved while it was merging
 (`Base branch was modified`, HTTP 405), it reads the PR again after a short
 pause: a conflict now takes the conflict path above, and otherwise it merges
@@ -3332,9 +3542,10 @@ once more at the same head. If that merge finds the PR not mergeable, the
 conflict GitHub was still computing takes the conflict path too. A second
 `Base branch was modified` refusal stops the landing.
 
-Before anything else, it checks the two issues that list the lanes failing on
+Before anything else, it checks the three issues that list the lanes failing on
 `main`: **Main test sentinel: test failure** for those tested on fw16, and
-**Main GitHub sentinel: Rust failed** for GitHub's own run. From
+**Main GitHub sentinel: Rust failed** and **Main GitHub sentinel: Rust compile
+failed** for GitHub's own runs. From
 the PR's diff against its merge base with `main`, without asking GitHub, it
 works out which of the sentinel's lanes build something the PR changes. It
 resolves each lane's packages and features through the manifests at the PR's
@@ -3353,18 +3564,22 @@ directories, which is `build/`; the script's tests check both against every
 `include!`, every `CARGO_MANIFEST_DIR` path with literal parts and the scripts
 build scripts run. A PR that touches no lane reads nothing.
 
-Otherwise `scripts/gh-test-sentinel` reads both issues through the same shared
+Otherwise `scripts/gh-test-sentinel` reads them all through the same shared
 cache and REST cooldown as `scripts/gh-pr-status`. Every local caller shares
 one read of each per two minutes, after a search that finds its number
 once. If a touched lane is failing, the landing is refused (exit 5), naming the
-lanes, the failing commit and the issue. The lanes, not the issue's state,
+lanes, the failing commit and the issue, for every issue that holds it. The lanes, not the issue's state,
 decide, and the sentinel clears the list when every lane passes. Until
 that retest, a lane counts as fixed when a commit on `main` after the failing
-one, and in the PR's merge base, says it repairs the issue and
-touches that lane; the landing goes ahead with a note.
+one says it repairs the issue and touches that lane, whether or not the PR's
+branch has it; the landing goes ahead with a note. So does one that says `This
+reverts commit SHA` or `Reverts OWNER/REPO#N` of a commit the issue names as
+`Likely`; reverting another commit doesn't. A fix that was itself reverted since doesn't count. Where a lane of `Rust failed`
+only did not compile, what repairs `Rust compile failed` counts too: that run
+ends sooner, and the fix may land before the other issue opens.
 
 The landing also goes ahead when the PR description or one of its commits says,
-outside code, that it repairs the issue (`Repairs #3839`); a line
+outside code, that it repairs the issue (`Repairs #3839`) or reverts such a commit; a line
 only in the description is added to the squash message, so later landings see
 the fix. `--allow-red-main` lands a change that cannot make those failures
 worse. A sentinel that cannot be read, a report last read more than a day ago,
@@ -3460,7 +3675,7 @@ and saved seeds.
 Each task keeps everything in one directory outside Git ancestry. The
 default keeps the task under `~/.local/state/cev/`.
 
-Build before taking a native slot, and never wait for Cargo while holding one: other native sessions queue behind you. A `scripts/run-development` launch under that lock, whether an ancestor has it open or it runs in a nested niri session while the lock is held, won't compile or join the Cargo queue: Cargo may confirm the build is current, a compile fails naming the crate, and after `CAGENTS_NATIVE_LOCK_BUILD_SECONDS` (default 180) the launch gives up. `build` holds one of the build host's [shared slots](#building-on-another-host) for its three builds, even on the build host itself, so it reuses what that slot last compiled and leaves the build output there; the side's target gets only the three executables, about 0.6 GiB. A clean checkout of a main commit that the [main build sentinel](#watching-main-after-merges) has built takes its executables instead, without compiling, so build `before` from the newest `origin/main` tip it checked. Where the sentinel keeps them, a clean `before` checkout of a commit on main that nobody has built yet is compiled once for every task when its own tool lists the same build arguments. The running tool's gate compiles it, or a newer installed one, as for the sentinel's builds, so the commit's own `cargo-gate` and `cargo-lane` don't matter. Its executables join the sentinel's under `builds/`, which keeps the six most recently used (`CAGENTS_EVIDENCE_MAIN_BUILDS_KEPT`), and a task that asks for the same commit meanwhile says it is waiting for another task's build, then copies it. `--remote` says which commits are on main with `build --main`; otherwise the checkout's `origin/main` must contain it. Building a side again from an unchanged checkout, with the same tools, build arguments and compiler settings, compiles nothing and says the side is already built, so a retried `pair` goes straight to its sessions. A build that changes how Rust compiles, with `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_TARGET_*_RUSTFLAGS` or a `CARGO_PROFILE_*` setting as a measurement at another optimization level does, or with `GHOSTTY_VT_OPTIMIZE` or `GHOSTTY_VT_SYSTEM`, compiles both sides with them, since the sentinel's executables were built without them; through `--remote`, a revision or the integrated lane that the host compiles gets them too. `build SIDE CHECKOUT --executables DIR` copies a completed browserless build from another native-evidence `target-SIDE/dev-runtime` directory when the recorded Git revision and working tree match. The source build stays available to its original task. When `DIR` is an external staging directory, as in the remote route below, the command moves its executables into the new target. With `CAGENTS_BUILD_REMOTE=local` it builds a full Cargo target in the task instead. A session runs the real `scripts/run-development`, but until the harness reports it ready, shortly after its window appears, its `cargo` only accepts what `build` compiled, with the same arguments. Anything else ends the session at once with the reason and releases the lock, and `start` returns once that is done, so `build` can follow straight away. After that it is real Cargo, so a terminal or language server in the app works; one that runs Cargo before then ends the session. Real Cargo run from inside a ready session still holds the native lock while it works, so keep builds out of a session. A hand-written session needs the same care: prebuild, give the runner a private `CAGENTS_BUILD_LOCK` with `CAGENTS_BUILD_SLOTS=1`, close the lock descriptor in children (`9>&-`), bound its stop command with `timeout`, and run `niri-harness` without a mise shim, which re-executes itself forever under a private `XDG_DATA_HOME`.
+Build before taking a native slot, and never wait for Cargo while holding one: other native sessions queue behind you. A `scripts/run-development` launch under that lock, whether an ancestor has it open or it runs in a nested niri session while the lock is held, won't compile or join the Cargo queue: Cargo may confirm the build is current, a compile fails naming the crate, and after `CAGENTS_NATIVE_LOCK_BUILD_SECONDS` (default 180) the launch gives up. `build` holds one of the build host's [shared slots](#building-on-another-host) for its three builds, even on the build host itself, so it reuses what that slot last compiled and leaves the build output there; the side's target gets only the three executables, about 0.6 GiB. A clean checkout of a main commit that the [main build sentinel](#watching-main-after-merges) has built takes its executables instead, without compiling, so build `before` from the newest `origin/main` tip it checked. Where the sentinel keeps them, a clean `before` checkout of a commit on main that nobody has built yet is compiled once for every task when its own tool lists the same build arguments. The running tool's gate compiles it, or a newer installed one, as for the sentinel's builds, so the commit's own `cargo-gate` and `cargo-lane` don't matter. Its executables join the sentinel's under `builds/`, which keeps the six most recently used (`CAGENTS_EVIDENCE_MAIN_BUILDS_KEPT`), and a task that asks for the same commit meanwhile says it is waiting for another task's build, then copies it. `--remote` says which commits are on main with `build --main`; otherwise the checkout's `origin/main` must contain it. Building a side again from an unchanged checkout, with the same tools, build arguments and compiler settings, compiles nothing and says the side is already built, so a retried `pair` goes straight to its sessions. A second capture of the same After commit in another task compiles it again unless you name the task that built it, with `pair --after-from TASK`. A build that changes how Rust compiles, with `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_TARGET_*_RUSTFLAGS` or a `CARGO_PROFILE_*` setting as a measurement at another optimization level does, or with `GHOSTTY_VT_OPTIMIZE` or `GHOSTTY_VT_SYSTEM`, compiles both sides with them, since the sentinel's executables were built without them; through `--remote`, a revision or the integrated lane that the host compiles gets them too. `build SIDE CHECKOUT --executables DIR` copies a completed browserless build from another native-evidence `target-SIDE/dev-runtime` directory when the recorded Git revision and working tree match. The source build stays available to its original task. When `DIR` is an external staging directory, as in the remote route below, the command moves its executables into the new target. With `CAGENTS_BUILD_REMOTE=local` it builds a full Cargo target in the task instead. A session runs the real `scripts/run-development`, but until the harness reports it ready, shortly after its window appears, its `cargo` only accepts what `build` compiled, with the same arguments. Anything else ends the session at once with the reason and releases the lock, and `start` returns once that is done, so `build` can follow straight away. After that it is real Cargo, so a terminal or language server in the app works; one that runs Cargo before then ends the session. Real Cargo run from inside a ready session still holds the native lock while it works, so keep builds out of a session. A hand-written session needs the same care: prebuild, give the runner a private `CAGENTS_BUILD_LOCK` with `CAGENTS_BUILD_SLOTS=1`, close the lock descriptor in children (`9>&-`), bound its stop command with `timeout`, and run `niri-harness` without a mise shim, which re-executes itself forever under a private `XDG_DATA_HOME`.
 
 ```sh
 export CAGENTS_EVIDENCE_TASK=$HOME/.local/state/cev/pr1234-prs
@@ -3554,6 +3769,13 @@ harness, it provides:
   A window opened by a device switch or the app's new-window action appends
   to the log of the window it came from. `stop` ends all the windows and their
   fixture processes.
+- **Losing the graphics device.** A development build destroys its own
+  graphics device when it gets SIGUSR2, at the next frame it draws, and has to
+  replace it as after a driver reset. The driver and other applications don't
+  notice. In a session, send it to every window with
+  `nested sh -c "niri msg --json windows | jq '.[].pid' | sort -u | xargs kill -USR2"`,
+  then move the pointer or type so that a frame is drawn. The log says
+  `The graphics device was lost`, then `Graphics restored`.
 - **UI-only restart.** To measure restored chats while their providers keep
   running, close the app window normally, then run `relaunch` in the same
   session. It reuses the recorded executables through the development runner
@@ -3601,6 +3823,11 @@ harness, it provides:
   steps script run under `set -e`; that happens only where shots were edited,
   never on the host. `raw/` holds the unedited originals, so never publish
   from it.
+- **Earlier shots are named.** A `--remote` task keeps its shots from one
+  `pair` to the next, so several steps files can fill one comparison. `pair`
+  ends by naming the pictures it took and those from before it, which may show
+  a revision that has changed since. `pair --together` first moves the earlier
+  ones to the task's `earlier/`, except those you edited.
 - **Identities at shot time.** The native app replaces deliverable account
   addresses with aliases in evidence sessions. The same task uses the same
   aliases across launches and sides that support redaction. Fixture addresses
@@ -3861,8 +4088,9 @@ observe` to inspect the labels and coordinates or `drive --observer ocr
 observe` to check what the fallback reads.
 
 To capture a theme in a steps file, set `app_theme` in the fixture's
-settings.toml and relaunch the app, which reads it only at startup. The daemon
-and its terminals keep running across `relaunch`, which refuses while the app
+settings.toml. An open window takes the change at once; a build from before
+#1162, as a Before image may use, reads the file only at startup, so relaunch
+it. The daemon and its terminals keep running across `relaunch`, which refuses while the app
 window is open. Close the window, then give the app a moment to save its
 settings and exit before editing them, and wait for the new window before the
 next shot:
@@ -3935,8 +4163,8 @@ scripts/native-evidence stop
   build slot and target as `mise run dev` does, so what you already built for
   the change is reused while that slot is free; the three executables then go from here to the task,
   sent as differences from the task's previous ones. Any other revision builds
-  in a shared slot on the host. Capture the before side at the start of the
-  work, while the tip you capture it from is still among the six.
+  in a shared slot on the host. Take each side from one of those six commits
+  where one will do, and it compiles nothing.
 - **One After build for several tasks.** `pair --after SOURCE --after-from TASK`,
   or `build SIDE SOURCE --from TASK`, copies the executables that TASK's after
   side already holds on the host instead of compiling. It takes only a
@@ -4354,14 +4582,24 @@ longer waits must have ended its run; a run that still reads as waiting, with
 nothing left to answer, fails the rehearsal. The report's Notes say which
 happened to each.
 
+`--automation-work` creates an automation that is on, runs in the background
+and has one run waiting for the person to allow a command. After the update the
+automation must be set up as it was and still be on, and the run must succeed
+once `agent answer` answers it, or have ended. A run that was interrupted turns
+its automation off, so it fails the rehearsal. A branch is then
+marked for the steward queue on NEW. It must still be marked after
+`--restart-after-update`, and after `--go-back unconverted` once NEW runs
+again. A converted store has no place for the queue, so
+`--go-back converted` empties it.
+
 `--go-back` returns to OLD once the update has been checked. `--go-back
 converted` follows [Daemon](daemon.md#failure-and-rollback): it closes the
 windows, stops NEW's daemon, runs NEW's `daemon downgrade-store` with the
 schema OLD's store had, and selects OLD, which must then serve every seeded
-agent and channel. `--go-back unconverted` leaves the conversion out. It
-records what OLD's windows show, selects NEW again and requires everything to
-be back. All three options record what
-they found in `unfinished.json`.
+agent, channel and automation. `--go-back unconverted` leaves the conversion
+out and records what OLD's windows show. Either then selects NEW again and
+requires everything to be back. All these options record what they found in
+`unfinished.json`.
 
 `--permission-reviewer` rehearses the Permission reviewer becoming a built-in
 automation (#7964). Use it with a source that still has the reviewer's own
@@ -4656,4 +4894,16 @@ issue #4045. `mise run check:macos:LANE` type-checks a lane for
 `rust-toolchain.toml` channel). A check cannot link or run
 anything, so behavior, and anything that needs Apple's frameworks, still has
 to be verified on a real Mac.
+
+The "macOS behavior" workflow runs `scripts/test-macos` on one of GitHub's
+standard Apple Silicon runners, which are free for a public repository, each
+night on `main` and by hand:
+`gh workflow run macos.yml --ref BRANCH`. When the newest run on `main` failed,
+[an issue](#watching-main-after-merges) says so until one there passes, a run by hand
+included. It runs the libraries' tests, moves
+files to the Trash, detaches and reattaches a volume, and opens the window. The
+account can run five macOS jobs at once and releases need them, so don't start
+it for every pull request. The same script runs on any Mac:
+`scripts/test-macos system`, `daemon`, `ui` or `app`. A runner can't restart, sleep or be
+scrolled with a trackpad, so those still need a person at a Mac.
 

@@ -1,7 +1,7 @@
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier as _};
@@ -293,16 +293,16 @@ fn a_request_answered_before_its_wake_goes_sends_none() {
     assert_eq!(fixture.poll(&mut wakes, due + HOUR, false, ok).0, []);
 
     // When what was already shown is read meanwhile too, only the clear
-    // goes, at normal urgency.
+    // goes, at normal urgency and once more reading has had time to join it.
     let answered = fixture.record(Kind::Waiting);
     let later = due + HOUR;
     fixture.poll(&mut wakes, later, false, ok);
     fixture.journal.acknowledge(answered.id).unwrap();
     fixture.journal.acknowledge(shown.id).unwrap();
+    let read = later + URGENT_COALESCE;
+    assert_eq!(fixture.poll(&mut wakes, read, false, ok).0, []);
     assert_eq!(
-        fixture
-            .poll(&mut wakes, later + URGENT_COALESCE, false, ok)
-            .0,
+        fixture.poll(&mut wakes, read + QUIET_COALESCE, false, ok).0,
         [Wake::Clear]
     );
     assert_eq!(fixture.urgencies, [Urgency::Normal]);
@@ -540,30 +540,113 @@ fn a_pass_that_fails_partway_loses_no_wake() {
 }
 
 #[test]
-fn the_worker_keeps_reading_after_the_journal_fails_to_open() {
+fn a_pass_that_fails_while_a_wake_waits_keeps_it_and_the_news() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, false, ok);
+    let first = fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, false, ok);
+    let second = fixture.record(Kind::Waiting);
+    let due = start + URGENT_COALESCE;
+    assert!(
+        wakes
+            .poll(
+                due,
+                BEGAN,
+                &mut UnreadChecksFail(&mut fixture.journal),
+                std::slice::from_ref(&fixture.phone),
+                false,
+                &Watching::default(),
+                |_, _, _| panic!("nothing is sent from a failed pass"),
+            )
+            .is_err()
+    );
+    assert_eq!(fixture.poll(&mut wakes, due, false, ok).0, [Wake::Needs]);
+
+    // That wake was for both: reading either has something to clear.
+    for notice in [first, second] {
+        fixture.journal.acknowledge(notice.id).unwrap();
+    }
+    let read = due + MIN_INTERVAL;
+    fixture.poll(&mut wakes, read, false, ok);
+    assert_eq!(
+        fixture.poll(&mut wakes, read + QUIET_COALESCE, false, ok).0,
+        [Wake::Clear]
+    );
+}
+
+/// A computer under `root` with a phone registered for each of `seeds`.
+fn registered(root: &Path, seeds: &[u8]) -> (Paths, AuthorizedKeys) {
     use crate::mobile::{pairing::PublicKey, push::enrol};
 
-    let root = tempfile::tempdir().unwrap();
-    let keys = AuthorizedKeys::in_home(root.path());
-    let phone = PublicKey::ed25519(&[7; 32]);
-    keys.add_phone(&phone, "Phone", "/fixture/cagents daemon bridge --mobile")
-        .unwrap();
+    let keys = AuthorizedKeys::in_home(root);
     let paths = Paths {
-        settings: root.path().join("config/mobile-notify.json"),
-        enrolments: root.path().join("config/mobile-push.json"),
-        vapid: root.path().join("config/mobile-push-vapid.key"),
-        journal: root.path().join("agent-attention.sqlite3"),
+        settings: root.join("config/mobile-notify.json"),
+        enrolments: root.join("config/mobile-push.json"),
+        vapid: root.join("config/mobile-push-vapid.key"),
+        journal: root.join("agent-attention.sqlite3"),
     };
-    enrol(
-        &keys,
-        &paths.enrolments,
-        &phone,
-        Url::parse("https://fcm.googleapis.com/fcm/send/phone").unwrap(),
-        P256DH,
-        AUTH,
-        0,
-    )
-    .unwrap();
+    for seed in seeds {
+        let phone = PublicKey::ed25519(&[*seed; 32]);
+        keys.add_phone(&phone, "Phone", "/fixture/cagents daemon bridge --mobile")
+            .unwrap();
+        enrol(
+            &keys,
+            &paths.enrolments,
+            &phone,
+            Url::parse("https://fcm.googleapis.com/fcm/send/phone").unwrap(),
+            P256DH,
+            AUTH,
+            0,
+        )
+        .unwrap();
+    }
+    (paths, keys)
+}
+
+#[test]
+fn a_stopping_worker_wakes_no_further_phone_and_leaves_it_to_the_next_daemon() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, keys) = registered(root.path(), &[7, 8]);
+    let owed = root.path().join("phone-wakes.json");
+    let mut journal = Journal::open(&paths.journal).unwrap();
+    let (stop, stopping) = bounded(1);
+    let (sent, woken) = crossbeam_channel::unbounded();
+    let worker = thread::spawn(move || {
+        run(
+            &paths,
+            &keys,
+            stopping,
+            Duration::from_millis(20),
+            |_| Watching::default(),
+            |phone, _, _| {
+                // The daemon is told to stop during the first request.
+                let _ = stop.try_send(());
+                let _ = sent.send(phone.phone.clone());
+                Ok(())
+            },
+        );
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let first = loop {
+        record(&mut journal, Kind::Waiting);
+        if let Ok(phone) = woken.recv_timeout(Duration::from_millis(500)) {
+            break phone;
+        }
+        assert!(Instant::now() < deadline, "no phone was woken");
+    };
+    worker.join().unwrap();
+    assert_eq!(woken.try_iter().count(), 0);
+    let left = Owed::load(&owed).unwrap().phones;
+    assert_eq!(left.len(), 1);
+    assert!(!left.contains_key(&first));
+}
+
+#[test]
+fn the_worker_keeps_reading_after_the_journal_fails_to_open() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, keys) = registered(root.path(), &[7]);
     let journal_path = paths.journal.clone();
     let (stop, stopping) = bounded(1);
     let (sent, woken) = crossbeam_channel::unbounded();
@@ -708,6 +791,22 @@ fn the_push_services_answers_are_read_as_failures() {
             "Retry-After: 90\r\n",
             Failure::Later(Duration::from_secs(90)),
         ),
+        // The computer's clock says 1,000 seconds past the epoch.
+        (
+            "503 Service Unavailable",
+            "Retry-After: Thu, 01 Jan 1970 00:18:40 GMT\r\n",
+            Failure::Later(Duration::from_secs(120)),
+        ),
+        (
+            "429 Too Many Requests",
+            "Retry-After: Thu, 01 Jan 1970 00:10:00 GMT\r\n",
+            Failure::Later(Duration::ZERO),
+        ),
+        (
+            "429 Too Many Requests",
+            "Retry-After: soon\r\n",
+            Failure::Later(Duration::from_secs(60)),
+        ),
         ("401 Unauthorized", "", Failure::Unauthorized),
         ("403 Forbidden", "", Failure::Unauthorized),
         ("400 Bad Request", "", Failure::Refused),
@@ -787,6 +886,81 @@ fn an_agent_asking_soon_after_a_close_carries_its_clear() {
             .0,
         []
     );
+}
+
+#[test]
+fn a_request_answered_in_time_leaves_the_quiet_wake_it_joined_its_own_time() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, true, ok);
+    fixture.record(Kind::Succeeded);
+    fixture.poll(&mut wakes, start, true, ok);
+    let asked = start + Duration::from_secs(5);
+    let waiting = fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, asked, true, ok);
+    fixture.journal.acknowledge(waiting.id).unwrap();
+    assert_eq!(
+        fixture
+            .poll(&mut wakes, asked + URGENT_COALESCE, true, ok)
+            .0,
+        []
+    );
+
+    // The next request gathers its own burst, and takes the other along.
+    let again = asked + Duration::from_secs(10);
+    fixture.record(Kind::Waiting);
+    assert_eq!(fixture.poll(&mut wakes, again, true, ok).0, []);
+    assert_eq!(
+        fixture
+            .poll(&mut wakes, again + URGENT_COALESCE, true, ok)
+            .0,
+        [Wake::Needs]
+    );
+
+    // With no further request, the finished agent's goes at its own time.
+    let later = again + HOUR;
+    fixture.record(Kind::Succeeded);
+    fixture.poll(&mut wakes, later, true, ok);
+    let waiting = fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, later, true, ok);
+    fixture.journal.acknowledge(waiting.id).unwrap();
+    let early = later + QUIET_COALESCE - Duration::from_secs(1);
+    assert_eq!(fixture.poll(&mut wakes, early, true, ok).0, []);
+    assert_eq!(
+        fixture.poll(&mut wakes, later + QUIET_COALESCE, true, ok).0,
+        [Wake::Done]
+    );
+}
+
+/// The push service has been unreachable for most of an hour when another
+/// agent asks, whether or not the first request was answered meanwhile.
+#[test]
+fn a_request_joining_a_failing_wake_is_tried_for_its_own_hour() {
+    for answered in [false, true] {
+        let mut fixture = Fixture::new();
+        let mut wakes = Wakes::default();
+        let start = Instant::now();
+        fixture.poll(&mut wakes, start, false, ok);
+        let first = fixture.record(Kind::Waiting);
+        fixture.poll(&mut wakes, start, false, ok);
+        let down = |_| Err(Failure::Retry);
+        let tried = fixture.poll(&mut wakes, start + URGENT_COALESCE, false, down);
+        assert_eq!(tried.0, [Wake::Needs]);
+
+        if answered {
+            fixture.journal.acknowledge(first.id).unwrap();
+        }
+        fixture.record(Kind::Waiting);
+        let joined = start + HOUR - Duration::from_secs(60);
+        fixture.poll(&mut wakes, joined, false, down);
+        let attempts = fail_for_two_hours(&mut fixture, &mut wakes, joined, false);
+        let last = *attempts.last().unwrap();
+        assert!(
+            last > HOUR / 2 && last < HOUR,
+            "answered {answered}: {attempts:?}"
+        );
+    }
 }
 
 const PHONE: &str = "SHA256:phone";

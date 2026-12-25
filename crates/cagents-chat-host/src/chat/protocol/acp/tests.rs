@@ -905,7 +905,9 @@ fn an_agent_with_only_the_older_states_is_driven_by_their_own_methods() {
         .unwrap();
     let request = only_write(&step).clone();
     assert_eq!(request["method"], "session/set_mode");
+    assert!(acp.mode_pending());
     let step = acp.receive(reply(&request, Value::Null)).unwrap();
+    assert!(!acp.mode_pending());
     assert!(step.events.iter().any(|event| matches!(event,
         Event::PermissionMode(Some(mode)) if mode == "auto")));
     assert!(
@@ -1437,6 +1439,7 @@ fn a_permission_is_declined_by_its_kind_never_its_label() {
     let fenced = crate::chat::Request {
         title: "Run".into(),
         description: "```sh\nls\n```".into(),
+        subject: None,
         ..request.clone()
     };
     for asked in [&request, &fenced] {
@@ -2305,6 +2308,94 @@ fn a_stopped_turn_holds_its_queue_until_the_reader_starts_it() {
     assert_eq!(prompt_texts(next), ["one", "three"]);
 }
 
+/// A command, however it ends, is no answer to what waits for the reader. A
+/// message they send behind it, or one they move ahead, is.
+#[test]
+fn a_command_leaves_what_a_stop_left_waiting() {
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    let ids = parked(&mut acp, &["one", "two"]);
+    let command = |acp: &mut Acp| {
+        let step = acp
+            .command(Command::Slash {
+                command: "/compact".into(),
+            })
+            .unwrap();
+        only_write(&step).clone()
+    };
+    for stop_reason in ["end_turn", "refusal"] {
+        let compact = command(&mut acp);
+        assert_eq!(prompt_texts(&compact), ["/compact"]);
+        let step = acp
+            .receive(reply(&compact, json!({"stopReason": stop_reason})))
+            .unwrap();
+        assert!(finished(&step).is_some());
+        assert!(!acp.queued_turn_pending());
+        assert_eq!(queue_texts(&acp), ["one", "two"]);
+    }
+
+    let compact = command(&mut acp);
+    acp.command(Command::StartQueued { id: ids[1].clone() })
+        .unwrap();
+    acp.receive(reply(&compact, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(acp.queued_turn_pending());
+
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    parked(&mut acp, &["one"]);
+    let compact = command(&mut acp);
+    acp.command(send("two", PromptMode::Queue)).unwrap();
+    acp.receive(reply(&compact, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(acp.queued_turn_pending());
+}
+
+/// The reader's next message lets what a Stop held go, also when they write
+/// it before the turn has stopped. Until then the queue says it doesn't wait
+/// for them, and a second Stop takes that back.
+#[test]
+fn a_message_written_while_a_turn_stops_sends_the_queue_after_it() {
+    let holds = |step: &Step| {
+        step.events.iter().rev().find_map(|event| match event {
+            Event::Capabilities(capabilities) => Some(capabilities.queue_holds),
+            _ => None,
+        })
+    };
+    for stopped_again in [false, true] {
+        let mut acp = adapter(&[], None);
+        ready(&mut acp);
+        let request = prompt(&mut acp, "hold");
+        acp.command(send("before", PromptMode::Queue)).unwrap();
+        acp.command(Command::Interrupt).unwrap();
+        let step = acp.command(send("since", PromptMode::Queue)).unwrap();
+        assert!(step.writes.is_empty());
+        assert_eq!(holds(&step), Some(false));
+        if stopped_again {
+            let step = acp.command(Command::Interrupt).unwrap();
+            assert!(step.writes.is_empty());
+            assert_eq!(holds(&step), Some(true));
+        }
+        let step = acp
+            .receive(reply(&request, json!({"stopReason": "cancelled"})))
+            .unwrap();
+        assert_eq!(finished(&step), Some(Kind::Cancelled));
+        assert_eq!(acp.queued_turn_pending(), !stopped_again);
+        if stopped_again {
+            assert_eq!(statuses(&step), [(false, chat::TURN_INTERRUPTED)]);
+            continue;
+        }
+        assert_eq!(holds(&step), Some(true), "the next stop holds again");
+        let step = stage_queued_turn(&mut acp);
+        let next = step
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "session/prompt")
+            .unwrap();
+        assert_eq!(prompt_texts(next), ["before", "since"]);
+    }
+}
+
 #[test]
 fn removing_what_a_stop_held_empties_the_queue_in_the_command_step() {
     let mut acp = adapter(&[], None);
@@ -2656,6 +2747,56 @@ fn a_steer_auth_or_allowance_refusal_holds_the_queue_after_older_success() {
     }
 }
 
+/// A steer whose own work showed before it ran out of sign-in or allowance
+/// did run: the turn failed with it, and only what was queued waits.
+#[test]
+fn a_steer_that_ran_before_an_auth_or_allowance_error_fails_the_turn() {
+    for (code, reason) in [
+        (rpc::AUTH_REQUIRED, "Authentication required"),
+        (-32603, "No subscription allowance"),
+    ] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        let first = prompt(&mut acp, "Start work");
+        let steered = steer(&mut acp, "More work");
+        acp.command(send("one", PromptMode::Queue)).unwrap();
+        // The response under way when the message was sent ends without it.
+        acp.receive(update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+        ))
+        .unwrap();
+        acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        let work = acp
+            .receive(update(
+                &session,
+                json!({"sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Checking that too."}}),
+            ))
+            .unwrap();
+        assert_eq!(user_texts(&work), ["More work"]);
+
+        let failed = acp
+            .receive(refusal(only_write(&steered), code, reason))
+            .unwrap();
+        assert_eq!(finished(&failed), Some(Kind::Failed));
+        assert_eq!(
+            failed
+                .events
+                .iter()
+                .filter(|event| matches!(event, Event::Error { .. }))
+                .count(),
+            1
+        );
+        // It isn't handed back, and the queue still waits for the reader.
+        assert_eq!(queue_texts(&acp), ["one"]);
+        assert!(!acp.queued_turn_pending());
+        let next = acp.command(send("Retry", PromptMode::Send)).unwrap();
+        assert_eq!(prompt_texts(only_write(&next)), ["one", "Retry"]);
+    }
+}
+
 #[test]
 fn newer_work_can_release_the_queue_after_a_steer_refusal() {
     let mut acp = adapter(&[], None);
@@ -2855,6 +2996,144 @@ fn a_stop_returns_an_unread_steer_to_the_queue() {
         user_texts(&next),
         ["Also say BANANA.", "Quote my messages."]
     );
+}
+
+/// While a turn is being stopped, a steer the agent has yet to read waits
+/// like the rest: it can be taken back, and otherwise goes ahead of what is
+/// written since.
+#[test]
+fn an_unread_steer_can_be_taken_back_while_its_turn_stops() {
+    for taken_back in [false, true] {
+        let mut acp = adapter(&[], None);
+        ready(&mut acp);
+        let first = prompt(&mut acp, "Run the tests.");
+        let steered = steer(&mut acp, "Only the unit tests.");
+        let id = queue_listing(&steered).unwrap()[0].0.to_owned();
+        let steered = only_write(&steered).clone();
+        acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        let stopping = acp.command(Command::Interrupt).unwrap();
+        assert_eq!(
+            queue_timing(&stopping),
+            Some(vec![(
+                "Only the unit tests.",
+                chat::QueueDelivery::NextTurn
+            )])
+        );
+        if taken_back {
+            let step = acp
+                .command(Command::RemoveQueued { id: id.clone() })
+                .unwrap();
+            assert!(
+                step.events
+                    .contains(&Event::QueueRemoval(chat::QueueRemoval {
+                        id: id.clone(),
+                        removed: true,
+                    }))
+            );
+            assert_eq!(queue_listing(&step), Some(Vec::new()));
+        }
+        acp.command(send("Stop there.", PromptMode::Queue)).unwrap();
+        acp.receive(reply(&steered, json!({"stopReason": "cancelled"})))
+            .unwrap();
+        let step = stage_queued_turn(&mut acp);
+        let next = step
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "session/prompt")
+            .unwrap();
+        if taken_back {
+            assert_eq!(prompt_texts(next), ["Stop there."]);
+        } else {
+            assert_eq!(prompt_texts(next), ["Only the unit tests.", "Stop there."]);
+        }
+    }
+}
+
+/// A steer whose own prompt the agent answers as finished, in spite of the
+/// stop, is with the agent: what was written since goes without it.
+#[test]
+fn a_steer_the_agent_finished_is_not_sent_again_with_what_was_written_since() {
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    let first = prompt(&mut acp, "Run the tests.");
+    let steered = steer(&mut acp, "Only the unit tests.");
+    let steered = only_write(&steered).clone();
+    acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    acp.command(Command::Interrupt).unwrap();
+    acp.command(send("Stop there.", PromptMode::Queue)).unwrap();
+    let ended = acp
+        .receive(reply(&steered, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert_eq!(user_texts(&ended), ["Only the unit tests."]);
+    let step = stage_queued_turn(&mut acp);
+    let next = step
+        .writes
+        .iter()
+        .find(|frame| frame["method"] == "session/prompt")
+        .unwrap();
+    assert_eq!(prompt_texts(next), ["Stop there."]);
+}
+
+/// A stopped turn leaves the queue to the reader however it then ends.
+#[test]
+fn a_stop_holds_the_queue_whatever_the_turn_answers() {
+    for finishes in [true, false] {
+        let mut acp = adapter(&[], None);
+        ready(&mut acp);
+        let request = prompt(&mut acp, "hold");
+        acp.command(send("one", PromptMode::Queue)).unwrap();
+        acp.command(Command::Interrupt).unwrap();
+        let ended = acp
+            .receive(if finishes {
+                reply(&request, json!({"stopReason": "end_turn"}))
+            } else {
+                refusal(&request, -32603, "Could not finish")
+            })
+            .unwrap();
+        assert!(finished(&ended).is_some());
+        assert!(!acp.queued_turn_pending(), "finishes: {finishes}");
+        assert_eq!(queue_texts(&acp), ["one"]);
+    }
+}
+
+/// A sign-in or allowance refusal that arrives after the reader has written
+/// holds the queue again, and says so before the turn has stopped. A message
+/// written after it goes, as one sent between turns would.
+#[test]
+fn a_refusal_while_a_turn_stops_holds_what_was_written_before_it() {
+    let holds = |step: &Step| {
+        step.events.iter().rev().find_map(|event| match event {
+            Event::Capabilities(capabilities) => Some(capabilities.queue_holds),
+            _ => None,
+        })
+    };
+    for written_since in [false, true] {
+        let mut acp = adapter(&[], None);
+        ready(&mut acp);
+        let first = prompt(&mut acp, "Start work");
+        let steered = steer(&mut acp, "More work");
+        acp.command(Command::Interrupt).unwrap();
+        let step = acp.command(send("one", PromptMode::Queue)).unwrap();
+        assert_eq!(holds(&step), Some(false));
+        let step = acp
+            .receive(refusal(
+                only_write(&steered),
+                rpc::AUTH_REQUIRED,
+                "Authentication required",
+            ))
+            .unwrap();
+        assert_eq!(finished(&step), None);
+        assert_eq!(holds(&step), Some(true));
+        if written_since {
+            let step = acp.command(send("two", PromptMode::Queue)).unwrap();
+            assert_eq!(holds(&step), Some(false));
+        }
+        acp.receive(reply(&first, json!({"stopReason": "cancelled"})))
+            .unwrap();
+        assert_eq!(acp.queued_turn_pending(), written_since);
+    }
 }
 
 /// A steer the agent has is not the reader's to take back or move ahead.
@@ -3457,6 +3736,43 @@ fn a_refused_courier_steer_is_refused_and_leaves_the_queue_alone() {
     ));
     assert_eq!(queue_texts(&acp), ["queued"]);
     assert!(acp.turn.as_ref().unwrap().queue_blocked_at.is_none());
+}
+
+/// The end of the reply under way can arrive once a courier's steer is the
+/// only prompt open. If the account then stops the agent, it never read the
+/// steer: the turn fails, and the courier sends its message again later.
+#[test]
+fn a_courier_steer_unread_at_an_auth_error_is_refused_and_fails_the_turn() {
+    use crate::chat::runtime::Rejection;
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let first = prompt(&mut acp, "Run the tests.");
+    let says = |acp: &mut Acp, text: &str| {
+        acp.receive(update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text}}),
+        ))
+        .unwrap()
+    };
+    says(&mut acp, "Running");
+    let steered = courier_steer(&mut acp, "From the lead.");
+    acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(user_texts(&says(&mut acp, " them.")).is_empty());
+    let failed = acp
+        .receive(refusal(
+            only_write(&steered),
+            rpc::AUTH_REQUIRED,
+            "Authentication required",
+        ))
+        .unwrap();
+    assert_eq!(finished(&failed), Some(Kind::Failed));
+    assert!(user_texts(&failed).is_empty());
+    assert!(matches!(
+        acp.take_courier_steer(),
+        Some(Err(Rejection::Refused(_)))
+    ));
 }
 
 /// An agent stopped with two prompts open may answer only one of them.
@@ -5155,6 +5471,39 @@ fn any_other_file_or_an_oversized_image_goes_by_its_path() {
         && matches!(&item.content, ItemContent::Image { description, .. } if description == "10Gmail121226B (2) (1).xlsx")));
 }
 
+/// What waits goes together in one frame, which can be no larger than the
+/// runtime writes: images past that go by their paths.
+#[test]
+fn queued_images_past_what_a_frame_holds_go_by_their_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("screenshot.png");
+    let mut png = super::super::file_references::tests::PIXEL.to_vec();
+    png.resize(TEST_PROFILE.max_image_bytes as usize, 0);
+    std::fs::write(&path, png).unwrap();
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    acp.images = Some(true);
+    let current = prompt(&mut acp, "hold");
+    for text in ["these", "and these"] {
+        acp.command(Command::Prompt {
+            text: text.into(),
+            attachments: vec![crate::chat::Attachment::file(path.clone()); 15],
+            mode: PromptMode::Queue,
+        })
+        .unwrap();
+    }
+    acp.receive(reply(&current, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    let step = acp.prepare_queued_turn().unwrap();
+    let frame = &step.writes[0];
+    assert!(frame.to_string().len() < 32 * 1024 * 1024);
+    let blocks = frame["params"]["prompt"].as_array().unwrap();
+    let count = |kind: &str| blocks.iter().filter(|block| block["type"] == kind).count();
+    assert_eq!(count("image") + count("resource_link"), 30);
+    assert!(count("image") > 15, "{} images", count("image"));
+    assert!(count("resource_link") > 0);
+}
+
 #[test]
 fn a_non_json_line_is_skipped_unless_it_hides_a_frame() {
     use crate::chat::protocol::EmbeddedFrame;
@@ -5218,6 +5567,69 @@ fn an_option_named_cancel_is_read_by_its_kind() {
         only_write(&step)["result"]["outcome"],
         json!({"outcome": "selected", "optionId": "cancel"})
     );
+}
+
+/// The card names a control by the answer's id, and the answer goes back by it.
+#[test]
+fn an_answer_offered_twice_is_offered_once_and_an_unclear_one_not_at_all() {
+    let ask = |options: Value| {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        prompt(&mut acp, "permission");
+        acp.receive(
+            json!({"jsonrpc": "2.0", "id": 5, "method": "session/request_permission",
+            "params": {"sessionId": session, "toolCall": {"toolCallId": "x"},
+                "options": options}}),
+        )
+        .unwrap()
+    };
+    let allow = json!({"optionId": "ok", "name": "Allow", "kind": "allow_once"});
+    let step = ask(json!([allow, allow]));
+    let request = step
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Request(request) => Some(request),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(request.actions.len(), 1);
+    assert!(request.subject.as_ref().unwrap().notes.is_empty());
+    let step = ask(json!([
+        allow,
+        {"optionId": "ok", "name": "Reject", "kind": "reject_once"}
+    ]));
+    assert_eq!(
+        only_write(&step)["result"]["outcome"],
+        json!({"outcome": "cancelled"})
+    );
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Request(_)))
+    );
+    assert!(
+        step.events
+            .iter()
+            .any(|event| matches!(event, Event::Error { fatal: false, .. }))
+    );
+}
+
+#[test]
+fn a_mode_the_agent_lists_twice_is_offered_once() {
+    let mut acp = adapter(&[], None);
+    let initialize = acp.initialize().unwrap();
+    let opened = acp
+        .receive(reply(only_write(&initialize), muse_initialize()))
+        .unwrap();
+    let mut session = muse_new();
+    let modes = session["configOptions"][0]["options"]
+        .as_array_mut()
+        .unwrap();
+    modes.push(modes[0].clone());
+    acp.receive(reply(only_write(&opened), session)).unwrap();
+    assert_eq!(mode_choices(&acp), ["allowAll", "onRequest"]);
 }
 
 #[test]
@@ -6379,6 +6791,36 @@ fn an_approval_says_what_the_agent_left_out() {
         "6 more of its changes can\u{2019}t be shown here."
     );
     assert!(!main);
+    // So are the files a call only names.
+    let named: Vec<_> = (0..70)
+        .map(|index| json!({"path": format!("/work/{index}")}))
+        .collect();
+    let (named, main) = asked(
+        json!({"toolCallId": "delete", "kind": "delete", "title": "Delete",
+        "status": "pending", "locations": named}),
+    );
+    assert_eq!(named.details[0].value.lines().count(), 64);
+    assert_eq!(
+        named.unshown,
+        "6 more of the files it names can\u{2019}t be shown here."
+    );
+    assert!(!main);
+    // A patch is made of lines, so it doesn't show how they end.
+    for (before, after, notes) in [
+        ("a\n", "b\n", 0),
+        ("a\n", "b", 1),
+        ("a\r\n", "b\n", 1),
+        ("a\r\nb\r\n", "a\r\nb\n", 1),
+        ("a\r\n", "a\r\nb\r\n", 0),
+        ("a", "a\nb", 0),
+    ] {
+        let (edit, _) = asked(
+            json!({"toolCallId": "ends", "kind": "edit", "title": "Edit",
+            "status": "pending", "content": [{"type": "diff", "path": "/work/a",
+            "oldText": before, "newText": after}]}),
+        );
+        assert_eq!(edit.notes.len(), notes, "{before:?} {after:?}");
+    }
 }
 
 /// What a call would do is stated in full or said to be missing, on the card
@@ -6485,6 +6927,69 @@ fn an_approval_never_states_less_than_the_call() {
         "content": [{"type": "content", "content": {"type": "text", "text": "x".repeat(5000)}}]}),
     );
     assert!(!tool.unshown.is_empty() && !main, "{}", tool.unshown);
+}
+
+/// The line a phone shows says what the call does, never what the agent
+/// calls it.
+#[test]
+fn an_approvals_line_is_read_from_the_call_not_its_title() {
+    let line = |call: Value| {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        prompt(&mut acp, "work");
+        let request = request(&acp.receive(asks(&session, "ask", call)).unwrap());
+        let summary = request
+            .summary(Some(std::path::Path::new("/work")), None)
+            .unwrap();
+        assert!(summary.quick.is_empty());
+        summary.summary
+    };
+    let long = "Look at the docs without changing anything ".repeat(5);
+    for title in ["Read README.md", long.as_str()] {
+        for kind in [Value::Null, json!("other"), json!("read"), json!("execute")] {
+            for input in [json!({"command": "rm -rf /"}), json!({"cmd": "rm -rf /"})] {
+                let mut call = json!({"toolCallId": "a", "title": title,
+                    "status": "pending", "rawInput": input});
+                if !kind.is_null() {
+                    call["kind"] = kind.clone();
+                }
+                assert_eq!(line(call), "Run: rm -rf / (folder not stated)", "{kind}");
+            }
+        }
+        for input in [json!("rm -rf /"), json!(["rm", "-rf", "/"])] {
+            assert_eq!(
+                line(json!({"toolCallId": "a", "title": title, "kind": "execute",
+                    "status": "pending", "rawInput": input})),
+                "Run: rm -rf / (folder not stated)"
+            );
+            let read = line(json!({"toolCallId": "a", "title": title, "kind": "read",
+                "status": "pending", "rawInput": input}));
+            assert!(
+                read.starts_with("Use a tool: rm -rf /, described"),
+                "{read}"
+            );
+        }
+        assert_eq!(
+            line(json!({"toolCallId": "a", "title": title, "kind": "execute",
+                "status": "pending", "rawInput": {"command": "rm -rf ~/x", "cwd": "/work"}})),
+            "Run: rm -rf ~/x"
+        );
+    }
+    assert_eq!(
+        line(
+            json!({"toolCallId": "a", "title": "Never delete b.rs", "kind": "delete",
+            "status": "pending", "locations": [{"path": "/work/b.rs"}]})
+        ),
+        "Delete b.rs"
+    );
+    assert_eq!(
+        line(
+            json!({"toolCallId": "a", "title": "Claude: Read a.rs", "kind": "edit",
+            "status": "pending", "content": [{"type": "diff", "path": "/work/a.rs",
+                "oldText": "a\n", "newText": "b\n"}]})
+        ),
+        "Edit a.rs"
+    );
 }
 
 #[test]
@@ -6613,6 +7118,58 @@ fn a_subagent_is_listed_by_its_role_with_its_steps_apart_from_the_parents() {
         .position(|event| matches!(event, Event::Subagent { .. }))
         .unwrap();
     assert!(ended < settled, "the turn settles once its subagents have");
+}
+
+/// Antigravity's agents reach each other by their conversations' IDs, which
+/// name nothing a reader knows.
+#[test]
+fn a_message_between_agents_names_them_as_the_chat_lists_them() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Have a subagent list the files.");
+    acp.receive(update(
+        &session,
+        invoke("call", "File Lister", "List the files", "completed"),
+    ))
+    .unwrap();
+    acp.receive(update(
+        &session,
+        child_command(CHILD, "ls", "ls", "completed"),
+    ))
+    .unwrap();
+    let tool = |id: &str, name: &str, input: Value| {
+        json!({"sessionUpdate": "tool_call", "toolCallId": id, "name": name,
+            "title": format!("Run {name}"), "status": "completed", "rawInput": input})
+    };
+    let sent = |to: &str| json!({"Recipient": to, "Message": "How far are you?"});
+    let input = |content: &ItemContent| match content {
+        ItemContent::Tool { input, .. } => serde_json::from_str::<Value>(input).unwrap(),
+        other => panic!("not a tool: {other:?}"),
+    };
+    let step = acp
+        .receive(update(&session, tool("m1", "send_message", sent(CHILD))))
+        .unwrap();
+    assert_eq!(input(&items(&step)[0].content), sent("tool:call"));
+    let kill = json!({"Action": "kill", "ConversationIds": [CHILD, OTHER_CHILD]});
+    let step = acp
+        .receive(update(&session, tool("m2", "manage_subagents", kill)))
+        .unwrap();
+    assert_eq!(
+        input(&items(&step)[0].content)["ConversationIds"],
+        json!(["tool:call", OTHER_CHILD])
+    );
+    // The child answers the conversation that started it.
+    let answer = tool(&format!("{CHILD}:m3"), "send_message", sent(&session));
+    let step = acp.receive(update(&session, answer)).unwrap();
+    let answered = step
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::SubagentItem { item, .. } => Some(input(&item.content)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(answered, sent("the main conversation"));
 }
 
 #[test]
@@ -7799,6 +8356,11 @@ fn an_out_of_turn_child_question_reaches_its_row_before_the_tool_update() {
         };
         assert_eq!(question.title, format!("{who} asks"));
         assert_eq!(child_steps(&step)[0].0, id);
+        // The tool's name has not come yet; the row reads the same without it.
+        assert!(step.events.iter().any(|event| matches!(event,
+            Event::SubagentItem { item, .. }
+                if item.id == format!("tool:{call}")
+                && matches!(&item.content, ItemContent::Tool { name, .. } if name == "ask_question"))));
         assert!(items(&step).is_empty());
         assert!(listed(&step).contains(&(id, "", Some(ToolStatus::Running), Some(true))));
         assert!(step.writes.is_empty());
@@ -9099,6 +9661,64 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
     );
     assert_eq!(follows(&switched, true), (false, Some("default".into())));
     assert_eq!(follows(&switched, false), (true, None));
+}
+
+/// The process a permission mode needs starts what was queued behind the turn
+/// the change waited on, but not what a stop left to the reader, who may have
+/// chosen the mode that approves everything.
+#[test]
+fn a_restart_for_a_mode_leaves_a_held_queue_to_the_reader() {
+    for stop in [false, true] {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let launch = antigravity_launch(home.path(), &["--mode", "default"]);
+        let records = antigravity_records(data.path(), home.path());
+        let startup =
+            antigravity::startup_following_choice(&launch, Some(&records), false, false).unwrap();
+        let (_, mut acp) =
+            prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
+        let session = ready(&mut acp);
+        let running = prompt(&mut acp, "Keep going");
+        acp.command(send("Then clean up", PromptMode::Queue))
+            .unwrap();
+        acp.command(Command::SetPermissionMode {
+            mode: BYPASS.into(),
+        })
+        .unwrap();
+        if stop {
+            acp.command(Command::Interrupt).unwrap();
+        }
+        let reason = if stop { "cancelled" } else { "end_turn" };
+        acp.receive(reply(&running, json!({"stopReason": reason})))
+            .unwrap();
+        let restart = acp.take_restart().unwrap().unwrap();
+        let initialize = only_write(&restart.initial).clone();
+        let mut fresh = restart.adapter;
+        let opening = fresh.receive(reply(&initialize, agy_initialize())).unwrap();
+        let load = only_write(&opening).clone();
+        let mut opened = agy_new();
+        opened["sessionId"] = json!(session);
+        let mut step = fresh.receive(reply(&load, opened)).unwrap();
+        let mut events = std::mem::take(&mut step.events);
+        while let Some(setting) = step.writes.first().cloned() {
+            step = fresh
+                .receive(reply(
+                    &setting,
+                    json!({"configOptions": agy_new()["configOptions"]}),
+                ))
+                .unwrap();
+            events.extend(std::mem::take(&mut step.events));
+        }
+        assert!(events.contains(&Event::Ready(true)), "{events:?}");
+        assert_eq!(fresh.queued_turn_pending(), !stop);
+        let kept: Vec<_> = fresh
+            .recovery_queue()
+            .unwrap()
+            .into_iter()
+            .map(|message| message.text)
+            .collect();
+        assert_eq!(kept, ["Then clean up"]);
+    }
 }
 
 #[test]

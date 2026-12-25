@@ -48,6 +48,9 @@ const CLOSE_TIMEOUT: Duration = crate::chat::TERMINATE_GRACE
     .saturating_mul(2)
     .saturating_add(Duration::from_secs(15));
 const MAX_FRAME: usize = 16 << 20;
+/// How long a server may take to end after its socket closed. One still
+/// running by then only lost its connection.
+const SERVER_EXIT_GRACE: Duration = Duration::from_millis(500);
 // This status is emitted only after the helper's owned descendants have all
 // been reaped. Signals, panics and ordinary setup exits are not cleanup proof.
 const CLEANUP_PROVED: i32 = 73;
@@ -348,6 +351,16 @@ impl Holder {
             }
         }
         stops
+    }
+
+    /// How this holder's server ended, or `None` while it runs on.
+    pub(in crate::chat) fn provider_exit(&self) -> Option<super::ProviderExit> {
+        let server = self
+            .identity
+            .server_process
+            .as_ref()
+            .unwrap_or(self.server());
+        super::exit::of(&self.identity.record, server, SERVER_EXIT_GRACE)
     }
 
     pub(in crate::chat) fn memory_exit(&self) -> bool {
@@ -1322,6 +1335,7 @@ struct Residence {
     recovery: Recovery,
     child: Server,
     child_events: ChildEvents,
+    exit: super::exit::Watch,
     released: Option<super::cleanup::ReceiptKind>,
     _working_directory: Option<std::fs::File>,
     provider_pidfd: crate::pinned_process::PinnedProcess,
@@ -1388,8 +1402,11 @@ impl Residence {
                 .map_err(|error| {
                     format!("Cannot create private Codex temporary directory: {error}")
                 })?;
+        let (exit, stderr) = super::exit::Watch::new();
         let mut command = spawn.command();
-        command.envs(TEMP_ENV_KEYS.map(|key| (key, temp.path())));
+        command
+            .envs(TEMP_ENV_KEYS.map(|key| (key, temp.path())))
+            .stderr(stderr);
         let child = match crate::daemon::owned_children::OwnedChildren::spawn(command) {
             Ok(child) => Server(child),
             Err(error) => {
@@ -1398,25 +1415,18 @@ impl Residence {
         };
         on_spawn();
         temp.launched();
-        let build = registry::BuildIdentity::current(Kind::Native);
+        let mut build = registry::BuildIdentity::current(Kind::Native);
+        build.capabilities.push(super::exit::CAPABILITY.into());
         #[cfg(target_os = "linux")]
-        let build = {
-            let mut build = build;
-            if holder_releases_codex_helpers() {
-                build.capabilities.push(CODEX_HELPER_SPARE.into());
-                build.capabilities.push(CODEX_TIMED_PARK.into());
-            }
-            build
-        };
+        if holder_releases_codex_helpers() {
+            build.capabilities.push(CODEX_HELPER_SPARE.into());
+            build.capabilities.push(CODEX_TIMED_PARK.into());
+        }
         #[cfg(target_os = "macos")]
-        let build = {
-            let mut build = build;
-            build.capabilities.push(super::cleanup::SCOPED_SPARE.into());
-            build
-                .capabilities
-                .push(super::cleanup::UPDATE_RELEASE.into());
-            build
-        };
+        build.capabilities.extend([
+            super::cleanup::SCOPED_SPARE.into(),
+            super::cleanup::UPDATE_RELEASE.into(),
+        ]);
         let record = Record {
             version: 4,
             build: Some(build),
@@ -1450,6 +1460,7 @@ impl Residence {
             },
             child,
             child_events,
+            exit,
             released: None,
             #[cfg(target_os = "macos")]
             update_server: None,
@@ -1667,9 +1678,18 @@ impl Residence {
         }
     }
 
+    /// Waits for a message on `fd`, reaping tools and noting how the provider
+    /// ended meanwhile.
+    fn wait(&self, fd: RawFd) -> io::Result<()> {
+        wait_for_control(fd, &self.child, &self.child_events, || {
+            self.exit
+                .observe(&self.child, &self.record, &self.directory);
+        })
+    }
+
     fn attend(&mut self, control: UnixStream) -> bool {
         loop {
-            if wait_for_control(control.as_raw_fd(), &self.child, &self.child_events).is_err() {
+            if self.wait(control.as_raw_fd()).is_err() {
                 return self.recovery.is_durable();
             }
             let request = match receive(&control, TIMEOUT) {
@@ -1810,6 +1830,7 @@ impl Residence {
                                 let watched = process.clone();
                                 self.recovery.confirm(thread, identity, process)?;
                                 self.child.watch_server(watched);
+                                self.exit.confirmed(&self.record, &self.directory);
                                 self.provider_pidfd = pidfd;
                                 self.keep_commands_apart();
                                 Ok(())
@@ -1909,13 +1930,7 @@ impl Residence {
 
     fn orphan(&mut self) -> bool {
         loop {
-            if wait_for_control(
-                self.listener.socket.as_raw_fd(),
-                &self.child,
-                &self.child_events,
-            )
-            .is_err()
-            {
+            if self.wait(self.listener.socket.as_raw_fd()).is_err() {
                 return false;
             }
             let (control, _) = match crate::descriptor::accept(&self.listener.socket) {
@@ -2081,9 +2096,12 @@ fn wait_for_control(
     fd: RawFd,
     children: &crate::daemon::owned_children::OwnedChildren,
     child_events: &ChildEvents,
+    mut reaped: impl FnMut(),
 ) -> io::Result<()> {
     wait_for_control_with_reaper(fd, child_events, children.descendant_events(), || {
-        children.reap_exited_descendants()
+        let result = children.reap_exited_descendants();
+        reaped();
+        result
     })
 }
 

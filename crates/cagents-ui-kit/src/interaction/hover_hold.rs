@@ -396,12 +396,12 @@ impl<Message> Widget<Message, Theme, Renderer> for Region<'_, Message> {
     }
 }
 
-/// What a [`held_row`] or [`hold_extent`] holds of its own geometry.
+/// What a [`held_row`] holds of its own geometry.
 #[derive(Debug, Default)]
 struct Geometry {
     /// Whether the pointer was over the row at its last pointer event.
     over: bool,
-    /// The children's widths, or the content's, when the pointer came over.
+    /// The children's widths when the pointer came over.
     widths: Option<Vec<f32>>,
     /// Which children are drawn narrower than they would like while held,
     /// and so are clipped to their held width.
@@ -769,13 +769,14 @@ impl<Message> Widget<Message, Theme, Renderer> for HeldRow<'_, Message> {
     }
 }
 
-/// `content`, kept at least as wide as it has been since the pointer came
-/// over it, until the pointer leaves.
+/// `content`, the whole content of a horizontal scrollable, kept wide enough
+/// for the scrollable to stay scrolled where it is until the pointer leaves
+/// the content.
 ///
-/// For the content of a horizontally scrolling strip: a tab closed near the
-/// end of a scrolled strip would otherwise shorten the content, the strip
-/// would clamp its offset, and every tab would slide under the pointer. The
-/// strip keeps the room instead, and settles once the pointer leaves.
+/// A tab closed near the end of a scrolled strip would otherwise shorten the
+/// content, the strip would clamp its offset, and every tab would slide under
+/// the pointer. The strip keeps just the room its offset needs instead, and
+/// settles once the pointer leaves.
 pub fn hold_extent<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
@@ -788,12 +789,17 @@ struct Extent<'a, Message> {
     content: Element<'a, Message>,
 }
 
+/// What a [`hold_extent`]'s scrollable shows of it while the pointer is over
+/// it: how far it is scrolled, and how wide it is.
+#[derive(Debug, Default)]
+struct Shown(Option<(f32, f32)>);
+
 impl<Message> Widget<Message, Theme, Renderer> for Extent<'_, Message> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<Geometry>()
+        tree::Tag::of::<Shown>()
     }
     fn state(&self) -> tree::State {
-        tree::State::new(Geometry::default())
+        tree::State::new(Shown::default())
     }
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
@@ -817,13 +823,19 @@ impl<Message> Widget<Message, Theme, Renderer> for Extent<'_, Message> {
             .content
             .as_widget_mut()
             .layout(&mut tree.children[0], renderer, limits);
-        let geometry = tree.state.downcast_mut::<Geometry>();
         let size = child.size();
-        let width = match geometry.widths.as_deref() {
-            Some([held]) if geometry.over => size.width.max(*held),
-            _ => size.width,
+        let width = match tree.state.downcast_ref::<Shown>().0 {
+            Some((offset, viewport)) => {
+                // A scrollable of a fixed width passes it down, and may have
+                // changed it since it was last seen.
+                let viewport = match limits.min().width {
+                    fixed if fixed > 0.0 => fixed,
+                    _ => viewport,
+                };
+                size.width.max(offset + viewport)
+            }
+            None => size.width,
         };
-        geometry.widths = geometry.over.then(|| vec![width]);
         layout::Node::with_children(Size::new(width, size.height), vec![child])
     }
     fn operate(
@@ -849,16 +861,22 @@ impl<Message> Widget<Message, Theme, Renderer> for Extent<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        let geometry = tree.state.downcast_mut::<Geometry>();
-        let was_over = geometry.over;
-        geometry.track(event, cursor, layout.bounds(), shell);
-        if !was_over && geometry.over {
-            geometry.widths = Some(vec![layout.bounds().width]);
+        let shown = &mut tree.state.downcast_mut::<Shown>().0;
+        let bounds = layout.bounds();
+        let child = first_child(layout);
+        let over = if moves_pointer(event) {
+            !matches!(event, Event::Mouse(mouse::Event::CursorLeft)) && cursor.is_over(bounds)
+        } else {
+            shown.is_some()
+        };
+        *shown = over.then_some((viewport.x - bounds.x, viewport.width));
+        if !over && bounds.width > child.bounds().width {
+            shell.invalidate_layout();
         }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
-            first_child(layout),
+            child,
             cursor,
             renderer,
             clipboard,
@@ -1178,38 +1196,60 @@ mod tests {
     }
 
     #[test]
-    fn a_held_extent_keeps_the_room_a_strip_had() {
-        let content = |width: f32| -> Element<'static, ()> {
-            hold_extent(widget::Space::new().width(width).height(20))
+    fn a_held_extent_keeps_a_strip_scrolled_where_it_is() {
+        use cosmic::iced::advanced::widget::operation::scrollable;
+        // A strip 100 px wide, with its content's width.
+        let strip = |content: f32| -> Element<'static, ()> {
+            widget::scrollable::horizontal(hold_extent(
+                widget::Space::new().width(content).height(20),
+            ))
+            .id(Id::new("strip"))
+            .width(100)
+            .height(20)
+            .into()
         };
-        let size = |element: &mut Element<'_, ()>, tree: &mut Tree| {
-            let renderer = headless_renderer();
-            element
+        let extent = |element: &mut Element<'_, ()>, tree: &mut Tree| {
+            let limits = layout::Limits::new(Size::ZERO, Size::new(200.0, 100.0));
+            let node = element
                 .as_widget_mut()
-                .layout(
-                    tree,
-                    &renderer,
-                    &layout::Limits::new(Size::ZERO, Size::new(400.0, 100.0)),
-                )
-                .size()
-                .width
+                .layout(tree, &headless_renderer(), &limits);
+            node.children()[0].size().width
         };
-        let mut element = content(180.0);
-        let mut tree = Tree::new(element.as_widget());
-        assert_eq!(size(&mut element, &mut tree), 180.0);
-        run(&mut element, &mut tree, &[moved(170.0, 10.0)]);
-        let mut element = content(120.0);
-        tree.diff(element.as_widget_mut());
-        assert_eq!(
-            size(&mut element, &mut tree),
-            180.0,
-            "a close keeps the room"
-        );
-        run(&mut element, &mut tree, &[moved(170.0, 60.0)]);
-        assert_eq!(
-            size(&mut element, &mut tree),
-            120.0,
-            "and settles once left"
-        );
+        // Scrolled to its end, halfway and not at all.
+        for (offset, held) in [(80.0, 180.0), (40.0, 140.0), (0.0, 120.0)] {
+            let mut element = strip(180.0);
+            let mut tree = Tree::new(element.as_widget());
+            let renderer = headless_renderer();
+            let limits = layout::Limits::new(Size::ZERO, Size::new(200.0, 100.0));
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            element.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut scrollable::scroll_to::<()>(
+                    Id::new("strip"),
+                    scrollable::AbsoluteOffset {
+                        x: Some(offset),
+                        y: None,
+                    },
+                ),
+            );
+            run(&mut element, &mut tree, &[moved(50.0, 10.0)]);
+            let mut element = strip(120.0);
+            tree.diff(element.as_widget_mut());
+            assert_eq!(
+                extent(&mut element, &mut tree),
+                held,
+                "a close keeps the room an offset of {offset} needs"
+            );
+            run(&mut element, &mut tree, &[moved(50.0, 60.0)]);
+            assert_eq!(
+                extent(&mut element, &mut tree),
+                120.0,
+                "and settles once left"
+            );
+        }
     }
 }

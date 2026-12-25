@@ -246,3 +246,18 @@ fn a_series_last_measured_working_is_still_forgotten_with_age() {
     assert!(workload.prune(None, T + HOUR + RETENTION_MS + 1));
     assert!(workload.accounts.is_empty());
 }
+
+#[test]
+fn delegation_is_known_for_each_account_that_worked_and_over_all() {
+    let mut workload = Workload::default();
+    assert_eq!(workload.delegation(), Delegation::default());
+    for (key, worked, delegated) in [("a", HOUR, 8 * HOUR), ("b", 3 * HOUR, 0)] {
+        let series = workload.accounts.entry(key.to_owned()).or_default();
+        series.advance(T, T + 3 * HOUR, worked, delegated, None, Load::default());
+    }
+    let delegation = workload.delegation();
+    assert_eq!(delegation.on("a"), Some(8.0));
+    assert_eq!(delegation.on("b"), Some(0.0));
+    assert_eq!(delegation.on("c"), None);
+    assert_eq!(delegation.overall, Some(2.0));
+}

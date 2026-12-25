@@ -4,13 +4,13 @@ use cagents::{
     process::ProcessExecutor,
     repository::{
         CancellationToken, CommitOutcome, CommitRequest, DiffBasis, Discarded, MutationFailure,
-        MutationOutcome, OperationKind, PathSelection, PushOutcome, PushRequest, RepoPath,
+        MutationOutcome, Oid, OperationKind, PathSelection, PushOutcome, PushRequest, RepoPath,
         RepositoryError, RepositoryId, RepositoryService, RepositorySnapshot, SavedDiscard,
         StageRequest, UnstageRequest,
     },
     settings::{self, AppSettings, AppTheme},
 };
-use cagents_source_control::{HistoryMutations, Index, upstream};
+use cagents_source_control::{CommitAll, HistoryMutations, Index, commit_all, upstream};
 use cagents_ui_kit::settings_widgets::{Setting, field as settings_field, group as settings_group};
 use cagents_ui_kit::{
     design,
@@ -21,7 +21,8 @@ use cagents_ui_kit::{
     lsp::{LspDocumentId, LspEvent, LspManager, LspPosition},
     pull_request_review::{self, ReviewSource},
     repository_widget::{
-        self, CompletionTarget, HunkStaging, LspIntent, RepositoryAction, RepositoryRuntime,
+        self, ClosingSave, CompletionTarget, HunkStaging, LspIntent, RepositoryAction,
+        RepositoryFile, RepositoryRuntime, UnsavedText,
     },
     sidebar::{
         self, ActiveWorktreeKey, FileCommand, FileSearch, FolderListing, MutationKind,
@@ -85,6 +86,9 @@ pub struct Flags {
     pub launch_requests: Option<async_channel::Receiver<crate::launch::Handoff>>,
     /// Why this editor runs apart from the one that keeps the saved tabs.
     pub launch_notice: Option<String>,
+    /// Keeps worktree cleanup away from the folders of these paths, before
+    /// any of them opens.
+    pub protect_folders: fn(&[PathBuf]) -> std::io::Result<()>,
     /// The size, in logical pixels, and maximized state main opened the
     /// window with; see [`opening_window`].
     pub window: (iced::Size, bool),
@@ -254,28 +258,23 @@ impl<E: ProcessExecutor> OpenBatch<E> {
         };
         let token = CancellationToken::default();
         // A repository can appear between tabs, even for the same directory.
-        // Failed discovery still permits editing an ordinary directory.
-        let repository_root = self
-            .git
-            .discover_worktree_root(&directory, &token)
-            .ok()
-            .flatten();
-        let snapshot = repository_root
-            .as_ref()
-            .map(|root| {
-                if let Some(snapshot) = self.snapshots.get(root) {
-                    return Ok(Arc::clone(snapshot));
-                }
-                let snapshot = Arc::new(
-                    self.git
-                        .snapshot(root, &token)
-                        .map_err(|error| error.to_string())?,
-                );
-                self.snapshots.insert(root.clone(), Arc::clone(&snapshot));
-                Ok::<_, String>(snapshot)
-            })
-            .transpose()?;
-        let root = repository_root.unwrap_or(directory);
+        // One that can't be found or read still permits editing an ordinary
+        // directory.
+        let repository = if is_directory {
+            self.git.discover_worktree_root(&directory, &token)
+        } else {
+            self.git.discover_file_worktree_root(&directory, &token)
+        }
+        .ok()
+        .flatten()
+        .and_then(|root| {
+            let snapshot = self.snapshot(&root, &token)?;
+            Some((root, snapshot))
+        });
+        let (root, snapshot) = match repository {
+            Some((root, snapshot)) => (root, Some(snapshot)),
+            None => (directory, None),
+        };
         let file = (!is_directory)
             .then(|| path.strip_prefix(&root).map(Path::to_path_buf))
             .transpose()
@@ -287,6 +286,29 @@ impl<E: ProcessExecutor> OpenBatch<E> {
             language: None,
             symlinks,
         })
+    }
+
+    /// The repository at `root`, or `None` when Git can't read it.
+    fn snapshot(
+        &mut self,
+        root: &Path,
+        token: &CancellationToken,
+    ) -> Option<Arc<RepositorySnapshot>> {
+        if let Some(snapshot) = self.snapshots.get(root) {
+            return Some(Arc::clone(snapshot));
+        }
+        match self.git.snapshot(root, token) {
+            Ok(snapshot) => {
+                let snapshot = Arc::new(snapshot);
+                self.snapshots
+                    .insert(root.to_path_buf(), Arc::clone(&snapshot));
+                Some(snapshot)
+            }
+            Err(error) => {
+                tracing::warn!(root = %root.display(), %error, "opening a folder without its repository");
+                None
+            }
+        }
     }
 
     fn restore(&mut self, paths: Vec<crate::preferences::StartupPath>) -> Vec<RestoredTab> {
@@ -302,6 +324,44 @@ impl<E: ProcessExecutor> OpenBatch<E> {
             })
             .collect()
     }
+}
+
+/// Adds a line to the window's notices, keeping the ones not yet read. One
+/// already waiting to be read isn't repeated.
+fn add_notice(notices: &mut Option<String>, added: String) {
+    *notices = Some(match notices.take() {
+        Some(previous) if format!("\n{previous}\n").contains(&format!("\n{added}\n")) => previous,
+        Some(previous) => format!("{previous}\n{added}"),
+        None => added,
+    });
+}
+
+/// What can say that its own notice no longer holds. Each has one notice at a
+/// time, which only it replaces or takes back.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum NoticeSource {
+    /// Reading the repository at this worktree.
+    Repository(PathBuf),
+    /// Git actions in this worktree.
+    Git(PathBuf),
+    /// The review alert being opened.
+    RequestedReview,
+    /// The connection review alerts arrive over.
+    ReviewWatch,
+    /// Passing on the review requests this window found.
+    ReviewReport,
+    /// The shortcut being typed in Settings.
+    Shortcut,
+    /// Copying an image: that it worked, or why not.
+    ImageCopy,
+    /// Showing a file in the file manager: that it worked, or why not.
+    FileReveal,
+}
+
+struct SourcedNotice {
+    text: String,
+    /// Kept once dismissed, so a condition that lasts isn't told again.
+    dismissed: bool,
 }
 
 /// A saved tab, reopened at startup.
@@ -438,12 +498,20 @@ struct Tab {
     open_buffer_path: Option<PathBuf>,
     /// Closing waits on the save started for it, and finishes when it lands.
     close_when_saved: bool,
+    /// Back or Forward to this tab's folder waits on the save started for
+    /// it: the step to take, and the selection it was asked for from, which
+    /// any later choice of a file or tab supersedes.
+    leaving_for_folder: Option<(Direction, u64)>,
+    /// The reader chose to discard this tab's edits as the window closes.
+    /// They go once every tab is settled, since cancelling a later question
+    /// keeps the window.
+    discard_on_exit: bool,
     /// The open file was deleted from the sidebar while it held unsaved
     /// edits: saving offers a new file rather than recreating it.
     deleted: bool,
     /// Unsaved edits of a file renamed from the sidebar, to put over it once
     /// it opens under its new name, which is the first field.
-    carried_text: Option<(PathBuf, String)>,
+    carried_text: Option<(PathBuf, UnsavedText)>,
     /// Sidebar row to return keyboard focus to once an async tree refresh
     /// reflects a completed file operation.
     pending_sidebar_focus: Option<file_operations::PendingSidebarFocus>,
@@ -580,6 +648,8 @@ pub enum Message {
     CloseTab(CardId),
     CloseWindow,
     SaveClose,
+    /// As `SaveClose`, over a file its prompt showed to be newer.
+    OverwriteClose,
     DiscardClose,
     ConfirmClose,
     CancelClose,
@@ -614,7 +684,7 @@ pub enum Message {
     ReviewRequests(pull_request_review::request_ui::monitor::Action),
     Notification(notification_ui::Action),
     StartupWindowOpened,
-    Snapshot(CardId, Result<RepositorySnapshot, String>),
+    Snapshot(CardId, Box<Result<RepositorySnapshot, String>>),
     Mutation(CardId, Result<MutationOutcome, String>),
     /// A Continue or Skip, with the draft it was submitted with.
     Stepped(CardId, String, Result<MutationOutcome, String>),
@@ -624,6 +694,8 @@ pub enum Message {
     Discarded(CardId, Vec<RepoPath>, Result<Discarded, String>),
     /// Undoing the discard this names finished.
     DiscardUndone(CardId, SavedDiscard, Result<Discarded, String>),
+    /// The last commit's message, for a tab's draft that is to amend it.
+    AmendedMessageRead(CardId, SidebarAction),
     Committed(CardId, String, Result<CommitOutcome, String>),
     Pushed(CardId, Result<PushOutcome, String>),
     FileNameChanged(String),
@@ -656,6 +728,7 @@ pub enum Message {
         result: Result<quick_open::Listing, String>,
     },
     AutoSave(bool),
+    AutoClose(bool),
     WrapLines(bool),
     WrapProse(bool),
     LineHeightChanged(String),
@@ -775,6 +848,8 @@ impl crate::preferences::EditorShortcuts {
             next_unviewed: self.chord(EditorShortcut::ReviewNextUnviewed),
             next_change: self.chord(EditorShortcut::ReviewNextChange),
             previous_change: self.chord(EditorShortcut::ReviewPreviousChange),
+            // The editor has no changed-file stepping to bind.
+            ..Default::default()
         }
     }
 
@@ -1014,7 +1089,7 @@ impl Editor {
         for (shortcut, action) in [
             (
                 EditorShortcut::ReviewToggleViewed,
-                pull_request_review::Action::ToggleViewedAndAdvance,
+                pull_request_review::Action::MarkViewedAndAdvance,
             ),
             (
                 EditorShortcut::ReviewNextFile,
@@ -1047,10 +1122,22 @@ impl Editor {
                         .active
                         .and_then(|card| self.tab(card))
                         .is_some_and(|tab| tab.git && tab.review.is_open());
-                return reviewing
-                    .then_some(self.active)
-                    .flatten()
-                    .map(|card| self.update(Message::PullRequestReview(card, action)));
+                let card = self.active.filter(|_| reviewing)?;
+                // Held down it would go on through files nobody has read.
+                let forward = match shortcut {
+                    EditorShortcut::ReviewNextChange => Some(true),
+                    EditorShortcut::ReviewPreviousChange => Some(false),
+                    _ => None,
+                };
+                if matches!(event, keyboard::Event::KeyPressed { repeat: true, .. })
+                    && forward.is_some_and(|forward| {
+                        self.tab(card)
+                            .is_some_and(|tab| tab.review.goes_past_changes(&tab.runtime, forward))
+                    })
+                {
+                    return Some(Task::none());
+                }
+                return Some(self.update(Message::PullRequestReview(card, action)));
             }
         }
         // Fixed chords, after the configurable ones so a binding wins. A text
@@ -1129,6 +1216,7 @@ pub struct Editor {
     /// Tells a palette's folder walk from an earlier palette's.
     quick_open_generation: u64,
     notice: Option<String>,
+    sourced_notices: BTreeMap<NoticeSource, SourcedNotice>,
     clipboard_read_failed: bool,
     /// The newest copy to the clipboard, so an image still being encoded
     /// doesn't replace what was copied after it.
@@ -1153,8 +1241,8 @@ pub struct Editor {
     operation_recovery: cagents_ui_kit::operation_recovery::Shared,
     restoring_session: bool,
     saved_session: crate::preferences::Session,
-    /// Whether this editor reopens and saves the saved tabs; see
-    /// [`Flags::owns_session`].
+    /// Whether this editor reopens and saves the saved tabs: it was opened
+    /// to, as [`Flags::owns_session`] says, and could when it started.
     owns_session: bool,
     launch_requests: Option<async_channel::Receiver<crate::launch::Handoff>>,
     /// Identifiers for external handoffs whose targets are resolving off the
@@ -1219,6 +1307,11 @@ struct PreferenceLanes {
     /// How many Reset all actions a successful settings write has carried to
     /// disk.
     resets_written: u64,
+    /// The shortcuts this editor last read or wrote successfully, for the
+    /// same comparison.
+    shortcuts_base: crate::preferences::EditorShortcuts,
+    /// [`Self::resets_written`] for the shortcuts.
+    shortcut_resets_written: u64,
 }
 
 impl PreferenceLanes {
@@ -1254,6 +1347,21 @@ impl PreferenceLanes {
         self.settings_base = settings;
         Ok(())
     }
+
+    /// Writes the shortcuts changed since the last write that succeeded, or
+    /// all of them while a Reset all has yet to reach the file.
+    fn write_shortcuts(
+        &mut self,
+        path: &Path,
+        shortcuts: crate::preferences::EditorShortcuts,
+        resets: u64,
+    ) -> Result<(), String> {
+        let base = (self.shortcut_resets_written >= resets).then_some(&self.shortcuts_base);
+        crate::preferences::save_shortcuts(path, base, &shortcuts)?;
+        self.shortcut_resets_written = resets;
+        self.shortcuts_base = shortcuts;
+        Ok(())
+    }
 }
 
 /// One capture of settings.toml.
@@ -1281,7 +1389,11 @@ enum PreferenceWrite {
         settings: SettingsWrite,
         enabled: bool,
     },
-    Shortcuts(crate::preferences::EditorShortcuts),
+    Shortcuts {
+        shortcuts: crate::preferences::EditorShortcuts,
+        /// As [`SettingsWrite::resets`].
+        resets: u64,
+    },
     Session(crate::preferences::Session),
 }
 
@@ -1290,7 +1402,7 @@ impl PreferenceWrite {
         match self {
             Self::Settings(_) => PreferenceFile::Settings,
             Self::Assistance { .. } => PreferenceFile::Assistance,
-            Self::Shortcuts(_) => PreferenceFile::Shortcuts,
+            Self::Shortcuts { .. } => PreferenceFile::Shortcuts,
             Self::Session(_) => PreferenceFile::Session,
         }
     }
@@ -1325,8 +1437,8 @@ impl PreferenceSave {
                 lanes.write_settings(&self.path, self.generation, settings)?;
                 crate::preferences::save_language_server_assistance(&self.path, enabled)
             }
-            PreferenceWrite::Shortcuts(shortcuts) => {
-                crate::preferences::save_shortcuts(&self.path, &shortcuts)
+            PreferenceWrite::Shortcuts { shortcuts, resets } => {
+                lanes.write_shortcuts(&self.path, shortcuts, resets)
             }
             PreferenceWrite::Session(session) => {
                 crate::preferences::save_session(&self.path, &session)
@@ -1361,24 +1473,6 @@ fn preference_task(save: PreferenceSave) -> Task<Message> {
             .and_then(|result| result);
         Message::SettingsSaved(result)
     })
-}
-
-/// Whether an event is the fixed Ctrl+Space completion request.
-///
-/// The space bar has no `Named` variant in this toolkit, and a modifier-held
-/// press usually carries no text, so the logical `Character(" ")` arm this
-/// used to rely on alone could never fire. The physical code is the reliable
-/// signal; the character form stays for backends that do report the text.
-fn is_completion_chord(
-    key: &keyboard::Key,
-    physical_key: keyboard::key::Physical,
-    modifiers: keyboard::Modifiers,
-) -> bool {
-    modifiers.control()
-        && (matches!(
-            physical_key,
-            keyboard::key::Physical::Code(keyboard::key::Code::Space)
-        ) || matches!(key, keyboard::Key::Character(value) if value == " "))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1651,6 +1745,7 @@ fn create_new_file(path: &Path, text: &str) -> Result<(), String> {
 fn review_panel<'a>(
     review: &'a pull_request_review::State,
     modal_open: bool,
+    room: cagents_ui_kit::repository_widget::CommentRoom,
     chords: &cagents_ui_kit::shortcut_hints::EditorChords,
 ) -> Element<'a, pull_request_review::Action> {
     if !review.is_open() {
@@ -1661,7 +1756,7 @@ fn review_panel<'a>(
         design::horizontal_rule(),
         review.summary(modal_open),
         review.notice(modal_open),
-        review.file_list(modal_open, chords),
+        review.file_list(modal_open, room, chords),
     ];
     widget::column::with_children(rows)
         .spacing(0)
@@ -1750,6 +1845,13 @@ fn overlay_over_backdrop(placed: Element<'_, Message>, dismiss: Message) -> Elem
     cagents_ui_kit::interaction::layer(backdrop, placed)
 }
 
+/// Git for something that changes a checkout, whose hooks and filters find
+/// what a terminal's do. May wait for the shell, so not on the thread that draws.
+fn changing_git() -> RepositoryService {
+    cagents::account::probe::ask_shell();
+    RepositoryService::system("git")
+}
+
 mod actions;
 mod application;
 
@@ -1792,6 +1894,8 @@ impl Editor {
                         self.settings.editor_wrap(),
                         self.settings.editor_syntax_theme,
                         Message::AutoSave,
+                        self.settings.editor_auto_close,
+                        Message::AutoClose,
                         Message::WrapLines,
                         Message::WrapProse,
                         Message::SyntaxTheme,

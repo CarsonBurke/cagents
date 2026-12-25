@@ -1267,8 +1267,8 @@ impl AutomationState {
             }
             None => Self {
                 icon: Icon::Repeat,
-                faint: "not scheduled".into(),
-                full: "Nothing scheduled".into(),
+                faint: "no set time".into(),
+                full: "Starts on an event, not at a set time".into(),
             },
         }
     }

@@ -73,7 +73,7 @@ pub(super) fn verify_candidate(
         Err(UpdateError::Cancelled) => return Err(UpdateError::Cancelled),
         Err(error) => {
             return Err(invalid(format!(
-                "cagents {} could not present its first window frame: {error}. The current version and its saved workspace are still available.",
+                "cagents {} could not present its first window frame: {error}. The current version and your saved windows are still there.",
                 job.version
             )));
         }
@@ -273,6 +273,27 @@ pub(super) fn has_restore_failure(state: &Path, id: &str) -> bool {
     }
 }
 
+/// The windows this installation's last update closed and may still open
+/// again, now or when somebody retries it.
+pub(crate) fn slots_to_reopen() -> Result<Vec<String>, UpdateError> {
+    match locate(&crate::process::current_executable()?) {
+        Ok(layout) => slots_to_reopen_in(&state_dir(&layout.prefix)?),
+        // Such a build has no updates.
+        Err(UpdateError::UnsupportedInstallation) => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn slots_to_reopen_in(state: &Path) -> Result<Vec<String>, UpdateError> {
+    let Some(job) = read_job(state)?.filter(|job| job.phase != UpdatePhase::Complete) else {
+        return Ok(Vec::new());
+    };
+    if !state.join(artifact(&job.id)).try_exists()? {
+        return Ok(Vec::new());
+    }
+    Ok(load(state, &job.id)?.slots)
+}
+
 fn load(state: &Path, id: &str) -> Result<SavedWindows, UpdateError> {
     if uuid::Uuid::parse_str(id)
         .ok()
@@ -378,7 +399,7 @@ pub(super) fn reopen_failure(
 
 pub(super) fn unrecorded_reopen_failure(error: impl std::fmt::Display) -> UpdateError {
     invalid(format!(
-        "Some saved windows did not reopen: {error}. Once the installation is unlocked, run `cagents ui` to reopen the saved workspace."
+        "Some saved windows did not reopen: {error}. Once the installation is unlocked, run `cagents ui` to reopen them."
     ))
 }
 
@@ -577,7 +598,7 @@ pub fn reopen(id: &str) -> Result<Option<String>, UpdateError> {
         || retained.is_some_and(|proof| census.source.as_ref() != Some(proof))
     {
         return Err(invalid(
-            "The saved windows and daemon inventory belong to different updates",
+            "The saved windows and background service inventory belong to different updates",
         ));
     }
     let confirm_owner = || installed::confirm_window_retry_daemon_ready(&daemon, retained, timeout);

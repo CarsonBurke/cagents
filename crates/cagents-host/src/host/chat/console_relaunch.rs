@@ -20,11 +20,11 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(super) fn fail_after_for_test(point: &'static str) {
+pub(in crate::host) fn fail_after_for_test(point: &'static str) {
     FAIL_AFTER.with(|slot| slot.set(Some(point)));
 }
 
-pub(super) fn checkpoint(_point: &'static str) -> Result<(), String> {
+pub(in crate::host) fn checkpoint(_point: &'static str) -> Result<(), String> {
     #[cfg(test)]
     if FAIL_AFTER.with(|slot| {
         slot.get() == Some(_point) && {
@@ -175,10 +175,34 @@ pub(super) fn close_attached(
     }
 }
 
+/// Ends the console that a daemon opened for `agent` in the conversation `id`,
+/// and that no helper has: it was gone before it could pair the two. The next
+/// console takes the same ID, so it opens only once this one is proved ended.
+pub(in crate::host) fn end_unpaired(
+    host: &SharedHost,
+    id: TerminalId,
+    agent: crate::model::AgentId,
+) -> Result<(), String> {
+    let (left, proof) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let left = state.terminals.get(&id).is_some_and(|terminal| {
+            crate::agent_execution::console_agent(&terminal.session.launch) == Some(agent)
+        }) && state
+            .chats
+            .get(&id)
+            .is_some_and(|chat| chat.paired_terminal.is_none());
+        (left, state.proof().clone())
+    };
+    if left && let Some(closed) = close_attached(host, id, &proof)? {
+        closed.retire(host);
+    }
+    Ok(())
+}
+
 /// Ends the console of `source`, whose helper died with no resident here to
 /// name that console's worker, or refuses while nothing proves it ended.
 ///
-/// Of a console with no worker here, only the relaunch record can tell: it is
+/// Of a console that was being replaced, the relaunch record can tell: it is
 /// written once the original has proved its release, and names a replacement.
 pub(super) fn close_orphaned(
     host: &SharedHost,
@@ -216,7 +240,15 @@ pub(super) fn close_orphaned(
         })
     };
     let Some(relaunch) = relaunch else {
-        return unproved();
+        // Nothing was replacing it, so it went with its daemon or was killed:
+        // no holder has it, and no process of it is left.
+        return match require_ended(host, terminal) {
+            Ok(()) => Ok(None),
+            Err(error) => {
+                tracing::warn!(terminal = %terminal.id, %error, "a console can still run, so its agent stays open");
+                unproved()
+            }
+        };
     };
     // A replacement publishes its holder before the record can name it.
     let socket = holder::socket(&holder::directory()?, terminal.id);
@@ -270,7 +302,7 @@ pub(in crate::host) fn require_ended(
             .terminals
             .get(&console.id)
             .and_then(|record| record.handle.holder_identity().cloned());
-        (state.is_live(&console.id), view)
+        (state.terminal_is_live(&console.id), view)
     };
     // It exits by itself once its daemon is gone, which can be a moment ago.
     let exited = view.is_some_and(|view| view.root.exits_within(CONSOLE_EXIT));
@@ -285,50 +317,59 @@ pub(in crate::host) fn require_ended(
             close_proof::NOTHING_STARTED
         ));
     }
-    let unchecked = || {
-        format!(
-            "cagents couldn't check whether this agent's console still runs, {}. In a moment, {AGAIN}",
-            close_proof::NOTHING_STARTED
-        )
-    };
-    let holder = close_proof::holder_of_kind(
-        console.id,
-        crate::daemon::holder_registry::Kind::Terminal,
-    )
-    .map_err(|error| {
-        tracing::warn!(%error, terminal = %console.id, "cannot read the holder record of an agent's console");
-        unchecked()
-    })?;
-    if let Some(pid) = holder {
-        return Err(format!(
-            "This agent's console still runs in process {pid}, {}. Stop that process, then {AGAIN}",
-            close_proof::NOTHING_STARTED
-        ));
-    }
-    match surviving_process(
-        console,
-        std::process::id(),
-        std::path::Path::new("/proc"),
-        &[],
-    ) {
-        Ok(None) => Ok(()),
-        Ok(Some(survivor)) => Err(close_proof::survivor_refusal(
-            &survivor,
-            close_proof::NOTHING_STARTED,
-            AGAIN,
-        )),
-        // Others can hide their environment, but a console never does, and
-        // what a process was started with can be read all the same.
-        Err(ScanError::Unreadable(processes))
-            if !processes
-                .iter()
-                .any(|process| may_be_console(process.pid, agent)) =>
-        {
-            Ok(())
+    let look = || -> Result<Result<(), String>, String> {
+        let holder = close_proof::holder_of_kind(
+            console.id,
+            crate::daemon::holder_registry::Kind::Terminal,
+        )?;
+        if let Some(pid) = holder {
+            return Ok(Err(format!(
+                "This agent's console still runs in process {pid}, {}. Stop that process, then {AGAIN}",
+                close_proof::NOTHING_STARTED
+            )));
         }
-        Err(error) => {
-            tracing::warn!(%error, terminal = %console.id, "cannot rule out an agent's console");
-            Err(unchecked())
+        match surviving_process(
+            console,
+            std::process::id(),
+            std::path::Path::new("/proc"),
+            &[],
+        ) {
+            Ok(None) => Ok(Ok(())),
+            Ok(Some(survivor)) => Ok(Err(close_proof::survivor_refusal(
+                &survivor,
+                close_proof::NOTHING_STARTED,
+                AGAIN,
+            ))),
+            // Others can hide their environment, but a console never does, and
+            // what a process was started with can be read all the same.
+            Err(ScanError::Unreadable(processes))
+                if !processes
+                    .iter()
+                    .any(|process| may_be_console(process.pid, agent)) =>
+            {
+                Ok(Ok(()))
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    };
+    // A process on its way out can't be read for a moment, and neither can the
+    // record its holder is removing, so what couldn't be told is looked at
+    // again. What was told stands.
+    let deadline = std::time::Instant::now() + CONSOLE_EXIT;
+    loop {
+        match look() {
+            Ok(told) => return told,
+            Err(error) if std::time::Instant::now() >= deadline => {
+                tracing::warn!(%error, terminal = %console.id, "cannot rule out an agent's console");
+                return Err(format!(
+                    "cagents couldn't check whether this agent's console still runs, {}. In a moment, {AGAIN}",
+                    close_proof::NOTHING_STARTED
+                ));
+            }
+            Err(error) => {
+                tracing::debug!(%error, terminal = %console.id, "looking again for an agent's console");
+                std::thread::sleep(CONSOLE_EXIT / 20);
+            }
         }
     }
 }
@@ -409,7 +450,7 @@ pub(super) fn prepare(
             }
             let agent_id = crate::agent_execution::console_agent(&terminal.launch)
                 .ok_or("The retained view is not an agent console")?;
-            let (agent, ownership) = {
+            let (mut agent, ownership) = {
                 let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
                 (
                     registry.agent(agent_id)?,
@@ -424,7 +465,7 @@ pub(super) fn prepare(
                 || agent
                     .console
                     .as_ref()
-                    .is_none_or(|old| old.id != terminal.id || old.launch != terminal.launch)
+                    .is_some_and(|old| old.id != terminal.id || old.launch != terminal.launch)
                 || ownership.owner() != &identity.record
             {
                 return Err("The retained view does not own this agent's console".into());
@@ -442,6 +483,15 @@ pub(super) fn prepare(
             for registered in [owned, ownership.source().clone()] {
                 handle.recognize_retained_sources(&[source.clone(), registered.clone()])?;
                 sources.push(registered);
+            }
+            // Its daemon paired this console with the helper, and died before
+            // it could save that the agent has it.
+            if agent.console.is_none() {
+                let bound = agent.session.clone().expect("checked provider binding");
+                agent = registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .bind_agent_console(agent_id, &bound, (**terminal).clone())?;
             }
             let (worker, options, aliases) = {
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());

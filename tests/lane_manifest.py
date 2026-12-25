@@ -68,6 +68,9 @@ class LaneManifestTests(unittest.TestCase):
         isolation = load_script("check_lane_isolation_manifest", "scripts/check-lane-isolation")
         test_lib = load_script("test_lib_manifest", "scripts/test-lib")
         self.assertLessEqual(set(isolation.FORBIDDEN), set(lanes))
+        for group, (lane_names, library_names) in isolation.SHARED_LIBRARY.items():
+            self.assertLessEqual(set(lane_names), set(lanes), group)
+            self.assertLessEqual({*library_names, isolation.OWN_TESTS[group]}, set(test_lib.LANES), group)
         self.assertEqual(set(test_lib.LANES), set(test_lib.CHECKED_AS))
         self.assertLessEqual(set(test_lib.CHECKED_AS.values()), set(lanes))
         for lane_name, (package, manifest_path, _features) in test_lib.LANES.items():

@@ -133,7 +133,9 @@ fn validate_private_file(metadata: &fs::Metadata) -> io::Result<()> {
         || metadata.mode() & 0o077 != 0
         || metadata.nlink() != 1
     {
-        return Err(io::Error::other("invalid daemon admission lease"));
+        return Err(io::Error::other(
+            "invalid background service admission lease",
+        ));
     }
     Ok(())
 }
@@ -142,7 +144,7 @@ fn validate_private_file(metadata: &fs::Metadata) -> io::Result<()> {
 fn compatible_window(window: &VerifiedWindow) -> io::Result<()> {
     if !window.still_owns_lease()? {
         return Err(io::Error::other(
-            "window ownership changed during daemon admission",
+            "window ownership changed during background service admission",
         ));
     }
     let before = window.lease.metadata()?;
@@ -172,7 +174,7 @@ fn compatible_window(window: &VerifiedWindow) -> io::Result<()> {
     }
     if capability.protocol != crate::terminal_ipc::PROTOCOL_VERSION {
         return Err(io::Error::other(format!(
-            "live window requires daemon protocol {}; this daemon provides {}; finish the reviewed window handoff first",
+            "live window requires background service protocol {}; this background service provides {}; finish the reviewed window handoff first",
             capability.protocol,
             crate::terminal_ipc::PROTOCOL_VERSION,
         )));
@@ -358,7 +360,7 @@ pub struct DaemonStillStarting {
 
 impl std::fmt::Display for DaemonStillStarting {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("the cagents daemon is still starting")?;
+        formatter.write_str("the cagents background service is still starting")?;
         // A caller that does not wait has nothing worth counting.
         if self.waited >= Duration::from_secs(1) {
             write!(formatter, " after {} seconds", self.waited.as_secs())?;
@@ -415,7 +417,7 @@ fn validate_fence_inode(file: &File) -> io::Result<fs::Metadata> {
     let expected = fs::symlink_metadata(fence_path()?)?;
     if !expected.is_file() || actual.dev() != expected.dev() || actual.ino() != expected.ino() {
         return Err(io::Error::other(
-            "daemon inherited a different launch fence",
+            "background service inherited a different launch fence",
         ));
     }
     Ok(actual)
@@ -428,7 +430,7 @@ fn validate_fence(file: &File) -> io::Result<()> {
     let actual = validate_fence_inode(file)?;
     if !holds_flock(file, actual.ino())? {
         return Err(io::Error::other(
-            "daemon inherited an unheld launch fence description",
+            "background service inherited an unheld launch fence description",
         ));
     }
     Ok(())
@@ -468,7 +470,9 @@ fn inherited_fence() -> io::Result<Option<(File, i32)>> {
     use std::os::fd::BorrowedFd;
     let descriptor = if let Some(value) = env::var_os(DAEMON_FENCE_ENV) {
         if value != "198" {
-            return Err(io::Error::other("invalid daemon launch fence descriptor"));
+            return Err(io::Error::other(
+                "invalid background service launch fence descriptor",
+            ));
         }
         DAEMON_FENCE_FD
     } else if env::var_os(INSTALL_GUARD_ENV).is_some() {
@@ -619,7 +623,7 @@ fn upgrade_fence(file: &File) -> io::Result<()> {
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == -1 {
         return Err(io::Error::new(
             io::Error::last_os_error().kind(),
-            "daemon launch fence upgrade failed; recovery cancelled",
+            "background service launch fence upgrade failed; recovery cancelled",
         ));
     }
     Ok(())
@@ -631,7 +635,9 @@ fn admit_windows(runtime: &Path) -> io::Result<OwnedLock> {
         &runtime.join(APPLICATION_LOCK_FILE),
         libc::LOCK_SH | libc::LOCK_NB,
     )
-    .map_err(|_| io::Error::other("an unknown legacy window owns this daemon runtime"))?;
+    .map_err(|_| {
+        io::Error::other("an unknown legacy window owns this background service runtime")
+    })?;
     for window in verified_window_lease_owners_in(runtime, Path::new("/proc"))? {
         compatible_window(&window)?;
     }
@@ -848,7 +854,7 @@ mod tests {
         assert!(!is_update_in_progress(&error));
         assert_eq!(
             error.to_string(),
-            "the cagents daemon is still starting; try again in a moment, or run `cagents daemon status` to see what it is doing"
+            "the cagents background service is still starting; try again in a moment, or run `cagents daemon status` to see what it is doing"
         );
     }
 
@@ -1095,7 +1101,7 @@ mod tests {
                 .err()
                 .unwrap()
                 .to_string()
-                .contains("requires daemon protocol")
+                .contains("requires background service protocol")
         );
         capability.protocol = crate::terminal_ipc::PROTOCOL_VERSION;
         capability.owner.started_ticks += 1;

@@ -260,7 +260,7 @@ fn cli_can_check_and_close_a_terminal_during_shutdown() {
     assert_eq!(stop.exit_code, Some(1), "{stop:?}");
     let stderr = String::from_utf8(stop.stderr).unwrap();
     assert!(
-        stderr.contains("The daemon is already shutting down. It is waiting for its session processes to exit. Run `cagents daemon status` to check progress."),
+        stderr.contains("The background service is stopping. It's waiting for its chats and terminals to close. Run `cagents daemon status` to check progress."),
         "{stderr}"
     );
     let close = close.unwrap();

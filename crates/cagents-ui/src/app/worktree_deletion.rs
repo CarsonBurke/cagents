@@ -5,9 +5,10 @@ use super::*;
 use crate::{
     device_service::{WorktreeDeletionError, worktree_removal::CheckoutIdentity},
     model::WorktreeId,
-    repository::RemovedWorktree,
+    persistence::StateStore,
+    repository::{RemovedWorktree, WorktreeLockStatus},
     worktree_cleanup::{WORKTREE_CHANGED, is_worktree_changed},
-    worktree_content::Verdict,
+    worktree_content::{Blocker, Verdict},
     worktree_deletion::{Confirmed, Content, Reply, Request, Review, SessionKind},
 };
 
@@ -27,11 +28,16 @@ async fn in_turn<T: Send + 'static>(
     tokio::task::spawn_blocking(work).await
 }
 
-/// [`review`], in its turn.
-pub(super) async fn reviewed(subject: Subject) -> Answer {
-    in_turn(&REVIEWS, move || review(&subject))
-        .await
-        .unwrap_or_else(|error| Answer::unknown(&error.to_string()))
+/// [`review`], in its turn. `creations` holds this window's worktree
+/// creations, one of which may have stopped before unlocking its worktree.
+pub(super) async fn reviewed(subject: Subject, creations: Option<Arc<StateStore>>) -> Answer {
+    in_turn(&REVIEWS, move || {
+        review_unlocked(&subject, review, |subject| {
+            creations.is_some_and(|store| clear_abandoned_lock(subject, &store))
+        })
+    })
+    .await
+    .unwrap_or_else(|error| Answer::unknown(&error.to_string()))
 }
 
 /// [`delete`], in its turn, with `after` on what it deleted.
@@ -234,7 +240,6 @@ pub(super) enum BranchOutcome {
 /// Where a finished deletion saved a worktree's unsaved work, and what it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Saved {
-    files: bool,
     /// Commits no branch holds, which the snapshot's first parent keeps.
     commits: bool,
     /// `None` when the answer that named it was lost.
@@ -249,11 +254,57 @@ impl Saved {
         };
         let files = inspection.staged + inspection.modified + inspection.untracked > 0;
         (files || unreachable).then_some(Self {
-            files,
             commits: unreachable,
             refname,
         })
     }
+}
+
+/// `review`s the worktree, and again if a lock stopped that and `clear_lock`
+/// removed it.
+fn review_unlocked(
+    subject: &Subject,
+    review: impl Fn(&Subject) -> Answer,
+    clear_lock: impl FnOnce(&Subject) -> bool,
+) -> Answer {
+    let answer = review(subject);
+    let locked = answer
+        .review()
+        .and_then(Review::inspection)
+        .is_some_and(|inspection| matches!(inspection.verdict, Verdict::Blocked(Blocker::Locked)));
+    if locked && clear_lock(subject) {
+        review(subject)
+    } else {
+        answer
+    }
+}
+
+/// Unlocks the worktree if a creation in `store` locked it and stopped
+/// before unlocking it. Any other lock stays. Blocks.
+fn clear_abandoned_lock(subject: &Subject, store: &StateStore) -> bool {
+    // A device's worktree is not in a repository Git can open here.
+    if subject.device_main.is_some() {
+        return false;
+    }
+    let git = RepositoryService::system("git");
+    let cancellation = CancellationToken::new();
+    let (repository, path) = (&subject.repository, &subject.path);
+    let cleared = match git.classify_worktree_lock(store, repository, path, &cancellation) {
+        Ok(WorktreeLockStatus::Stale(creation)) => {
+            git.unlock_stale_worktree(store, repository, path, creation, &cancellation)
+        }
+        Ok(_) => return false,
+        Err(error) => Err(error),
+    };
+    cleared
+        .inspect_err(|error| {
+            tracing::warn!(
+                worktree = %path.display(),
+                %error,
+                "could not clear the lock an interrupted creation left"
+            );
+        })
+        .is_ok()
 }
 
 /// Asks the daemon what deleting the worktree would lose. Blocks.
@@ -446,13 +497,18 @@ pub(super) struct Consequences {
 }
 
 /// The branch that can go with the worktree: every commit on it is also
-/// somewhere else.
+/// somewhere else. One that landed on itself, as the default branch does on
+/// its remote, is what work lands on and stays.
 pub(super) fn landed_branch(review: &Review) -> Option<&str> {
-    review
+    let inspection = review
         .inspection()
-        .filter(|inspection| inspection.verdict == Verdict::Landed)?
-        .branch
-        .as_deref()
+        .filter(|inspection| inspection.verdict == Verdict::Landed)?;
+    inspection.branch.as_deref().filter(|branch| {
+        inspection
+            .landed_in
+            .as_deref()
+            .is_none_or(|landed| !crate::repository::is_ref_of_branch(landed, branch))
+    })
 }
 
 /// Whether the branch goes too unless the person says otherwise: its pull
@@ -461,8 +517,17 @@ pub(super) fn deletes_branch_by_default(review: &Review) -> bool {
     review.merged_pull_request.is_some() && landed_branch(review).is_some()
 }
 
-/// `branch_offered` leaves the branch to the control that asks about it.
-pub(super) fn consequences(review: &Review, branch_offered: bool) -> Consequences {
+/// Where a worktree's consequences are told.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Telling {
+    /// In the question about it alone, which keeps what stays to one line.
+    /// `branch_offered` leaves the branch to the control that asks about it.
+    Alone { branch_offered: bool },
+    /// In a group's list, which tells the worktrees apart.
+    Listed,
+}
+
+pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
     let mut said = Consequences::default();
     let inspection = match &review.content {
         Content::Inspected(inspection) => inspection,
@@ -491,39 +556,73 @@ pub(super) fn consequences(review: &Review, branch_offered: bool) -> Consequence
             },
         )
         .flatten();
-    let unpushed = review
-        .unpushed
-        .filter(|commits| *commits > 0 && landed.is_none())
-        .map(|commits| count(commits as usize, "commit", "commits"));
-    said.kept
-        .extend(match (&inspection.branch, landed, unpushed) {
-            (Some(_), Some(landed), _) if branch_offered => Some(format!("Its work is {landed}.")),
-            (Some(branch), Some(landed), _) => Some(format!(
-                "Its work is {landed}. The branch {branch} is kept."
-            )),
-            (Some(branch), None, Some(commits)) => Some(format!(
-                "The branch {branch} is kept, with {commits} not pushed."
-            )),
-            (Some(branch), None, None) => Some(format!("The branch {branch} is kept.")),
-            (None, Some(landed), _) => Some(format!("Its work is {landed}.")),
-            (None, None, _) => None,
-        });
-    if let Verdict::Unsaved { unreachable, .. } = inspection.verdict {
-        let mut saved = [
-            (inspection.staged, "staged change", "staged changes"),
-            (inspection.modified, "changed file", "changed files"),
-            (inspection.untracked, "new file", "new files"),
-        ]
-        .into_iter()
-        .filter(|(n, _, _)| *n > 0)
-        .map(|(n, one, many)| count(n as usize, one, many))
-        .collect::<Vec<_>>();
-        if unreachable {
-            saved.push("commits that are on no branch".to_owned());
+    match telling {
+        Telling::Alone { branch_offered } => {
+            // What a snapshot keeps that the branch doesn't.
+            let saved = match inspection.verdict {
+                Verdict::Unsaved { unreachable, .. } => {
+                    let changes =
+                        inspection.staged + inspection.modified + inspection.untracked > 0;
+                    match (changes, unreachable) {
+                        (true, true) => Some("changes and commits that are on no branch"),
+                        (true, false) => Some("changes"),
+                        (false, true) => Some("commits that are on no branch"),
+                        (false, false) => None,
+                    }
+                }
+                _ => None,
+            };
+            // One line for all that stays.
+            said.kept.extend(match (&inspection.branch, landed, saved) {
+                // Why it is offered; the control beside this asks about the
+                // branch.
+                (Some(_), Some(landed), None) if branch_offered => {
+                    Some(format!("Its work is {landed}."))
+                }
+                (Some(branch), _, Some(saved)) => Some(format!(
+                    "The branch {branch} is kept, and the {saved} are saved in a Git snapshot."
+                )),
+                (Some(branch), _, None) => Some(format!("The branch {branch} is kept.")),
+                (None, _, Some(saved)) => Some(format!("The {saved} are saved in a Git snapshot.")),
+                (None, Some(landed), None) => Some(format!("Its work is {landed}.")),
+                (None, None, None) => None,
+            });
         }
-        if !saved.is_empty() {
+        Telling::Listed => {
+            let unpushed = review
+                .unpushed
+                .filter(|commits| *commits > 0 && landed.is_none())
+                .map(|commits| count(commits as usize, "commit", "commits"));
             said.kept
-                .push(format!("Saved in a Git snapshot first: {}.", listed(saved)));
+                .extend(match (&inspection.branch, landed, unpushed) {
+                    (Some(branch), Some(landed), _) => Some(format!(
+                        "Its work is {landed}. The branch {branch} is kept."
+                    )),
+                    (Some(branch), None, Some(commits)) => Some(format!(
+                        "The branch {branch} is kept, with {commits} not pushed."
+                    )),
+                    (Some(branch), None, None) => Some(format!("The branch {branch} is kept.")),
+                    (None, Some(landed), _) => Some(format!("Its work is {landed}.")),
+                    (None, None, _) => None,
+                });
+            if let Verdict::Unsaved { unreachable, .. } = inspection.verdict {
+                let mut saved = [
+                    (inspection.staged, "staged change", "staged changes"),
+                    (inspection.modified, "changed file", "changed files"),
+                    (inspection.untracked, "new file", "new files"),
+                ]
+                .into_iter()
+                .filter(|(n, _, _)| *n > 0)
+                .map(|(n, one, many)| count(n as usize, one, many))
+                .collect::<Vec<_>>();
+                if unreachable {
+                    saved.push("commits that are on no branch".to_owned());
+                }
+                if !saved.is_empty() {
+                    said.kept
+                        .push(format!("Saved in a Git snapshot first: {}.", listed(saved)));
+                }
+            }
         }
     }
     let names = |all: &[String]| named(&all.iter().map(String::as_str).collect::<Vec<_>>(), 0);
@@ -553,18 +652,12 @@ pub(super) fn consequences(review: &Review, branch_offered: bool) -> Consequence
 /// fill again.
 fn notable_ignored(inspection: &crate::worktree_content::Inspection) -> Option<String> {
     let disposable = crate::repository::default_disposable_ignored_directories();
-    let notable = inspection
-        .ignored
-        .iter()
-        .filter(|entry| {
-            let name = Path::new(&entry.path).file_name();
-            !(entry.directory
-                && name.is_some_and(|name| disposable.iter().any(|other| name == other.as_str())))
-        })
-        .map(|entry| entry.path.as_str())
-        .collect::<Vec<_>>();
     // Only the first entries are listed; what the rest are is unknown.
-    let unlisted = (inspection.ignored_total as usize).saturating_sub(inspection.ignored.len());
+    let (notable, unlisted) = crate::repository::ignored_beyond(
+        &disposable,
+        &inspection.ignored,
+        inspection.ignored_total,
+    );
     if notable.is_empty() && unlisted > 0 {
         return Some(format!(
             "{} will be lost.",
@@ -663,6 +756,8 @@ pub(super) fn stopped_agents(names: &[&str], working: usize) -> Option<String> {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct ClosedSessions {
     pub(super) closed: Option<String>,
+    /// Whether terminals are among them, whose programs stop with them.
+    pub(super) terminals: bool,
     /// The agents among them it stops in the middle of a turn.
     pub(super) stopped: Option<String>,
 }
@@ -727,6 +822,7 @@ impl Cagents {
         ClosedSessions {
             closed: (!parts.is_empty())
                 .then(|| format!("This closes {} in {place}.", listed(parts))),
+            terminals: terminals > 0,
             stopped: stopped_agents(&names, working.len()),
         }
     }
@@ -777,7 +873,7 @@ pub(super) fn report(saved: &[(String, Saved)], branch: &BranchOutcome) -> Trans
         BranchOutcome::Deleted => "Worktree and branch deleted",
     };
     let message = match saved {
-        [] if *branch == BranchOutcome::Kept => format!("{deleted}; branch retained."),
+        [] if *branch == BranchOutcome::Kept => format!("{deleted}; branch kept."),
         [] => format!("{deleted}."),
         [(label, one)] => format!(
             "{deleted}. Unsaved {} from {label} {} in a Git snapshot.",
@@ -805,23 +901,21 @@ pub(super) fn with_retrieval(
             .collect::<String>();
         (!lines.is_empty()).then(|| format!("{heading}{lines}"))
     };
+    // The snapshots are on the computer this window shows, which these commands
+    // have to reach from wherever they are run. A device's name may start with a
+    // dash.
+    let program = crate::device::selected().map_or_else(
+        || "cagents".to_owned(),
+        |device| format!("cagents --device={}", device.name),
+    );
     let details = [
+        lines("To bring a worktree back with its work, run:", &|saved| {
+            let refname = saved.refname.as_ref()?;
+            let name = refname.rsplit('/').next().unwrap_or(refname);
+            Some(format!("{program} work restore {name}"))
+        }),
         lines(
-            "To get commits back, run this in the repository with a new branch name:",
-            &|saved| {
-                let refname = saved.refname.as_ref().filter(|_| saved.commits)?;
-                Some(format!("git branch NAME {refname}^1"))
-            },
-        ),
-        lines(
-            "To get changes back, run this in a checkout of their branch:",
-            &|saved| {
-                let refname = saved.refname.as_ref().filter(|_| saved.files)?;
-                Some(format!("git stash apply --index {refname}"))
-            },
-        ),
-        lines(
-            "To find these snapshots, run cagents work snapshots:",
+            &format!("To find these snapshots, run {program} work snapshots:"),
             &|saved| {
                 saved
                     .refname

@@ -186,13 +186,31 @@ impl LogicalRanges {
             chunk,
         }
     }
-    /// Whether both name the same ranges of the same prepared outline.
+    /// These ranges and then `next`'s, for a row that draws several blocks.
+    pub fn and(self, next: Self) -> Self {
+        if next.range.is_empty() {
+            return self;
+        }
+        if self.range.is_empty() {
+            return next;
+        }
+        let both: std::sync::Arc<[_]> = self.iter().chain(next.iter()).collect();
+        let range = 0..both.len();
+        Self::shared(both, range, false)
+    }
+    /// Whether both name the same ranges, which those of the same prepared
+    /// outline show without reading them.
     fn same(&self, other: &Self) -> bool {
-        let source = match (&self.source, &other.source) {
-            (Some(left), Some(right)) => std::sync::Arc::ptr_eq(left, right),
+        if self.chunk != other.chunk {
+            return false;
+        }
+        match (&self.source, &other.source) {
+            (Some(left), Some(right)) => {
+                (self.range == other.range && std::sync::Arc::ptr_eq(left, right))
+                    || left[self.range.clone()] == right[other.range.clone()]
+            }
             (left, right) => left.is_none() && right.is_none(),
-        };
-        source && self.range == other.range && self.chunk == other.chunk
+        }
     }
     pub fn iter(&self) -> impl Iterator<Item = LogicalRange> + '_ {
         self.source.as_deref().unwrap_or(&[])[self.range.clone()]
@@ -1388,12 +1406,17 @@ fn record_height(
     }
 }
 
-/// Whether `event` is a button or finger going down or up.
+/// Whether `event` is a button or finger going down or up, or ends a press
+/// whose release goes elsewhere.
 fn is_press_or_release(event: &Event) -> bool {
     use iced::touch;
     matches!(
         event,
-        Event::Mouse(mouse::Event::ButtonPressed(_) | mouse::Event::ButtonReleased(_))
+        Event::Mouse(
+            mouse::Event::ButtonPressed(_)
+                | mouse::Event::ButtonReleased(_)
+                | mouse::Event::CursorLeft
+        ) | Event::Window(iced::window::Event::Unfocused)
             | Event::Touch(
                 touch::Event::FingerPressed { .. }
                     | touch::Event::FingerLifted { .. }
@@ -1985,9 +2008,9 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
             (redraw.before)();
         }
         let state = tree.state.downcast_mut::<State>();
-        // A row out of view has only a press or its release to hear of, by
-        // which its controls give up the keyboard and the press they were
-        // held by. It is never the pointer's, wherever its place falls.
+        // A row out of view has only a press or its end to hear of, by which
+        // its controls give up the keyboard and the press they were held by.
+        // It is never the pointer's, wherever its place falls.
         let reaches_all = is_press_or_release(event);
         let cursor_over = |shown: bool| {
             if shown {

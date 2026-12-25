@@ -80,6 +80,11 @@ pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<Stri
     }
 }
 
+/// What a run says whose agent was closed during its turn, where nothing else
+/// says why.
+pub const CLOSED_UNREPORTED: &str =
+    "The agent was closed before its provider reported a final result";
+
 /// How the daemon begins refusing a follow-up run for an agent that a usage
 /// limit stops until a known reset; the CLI reports it as `agent_limited`.
 pub const LIMITED_REFUSAL: &str = "This agent is stopped by a usage limit";
@@ -97,6 +102,10 @@ pub const OUTCOME_UNKNOWN: &str = "Outcome unknown: ";
 /// How the daemon begins reporting a follow-up whose run the agent took and
 /// that has since ended. Retrying its key reports the same run.
 pub const ENDED: &str = "Ended: ";
+/// How the daemon ends reporting that an interrupting follow-up stopped
+/// nothing, or can't tell whether it did. Its run is accepted, so there is
+/// nothing to retry.
+pub const WAITS_NEXT: &str = "waits, unsent, and goes ahead of the other waiting prompts once the agent's current work ends; don't send it again";
 pub const AUTHORITY_ENV: &str = "CAGENTS_AGENT_AUTHORITY";
 /// Ephemeral launcher proof for a console waiting for daemon startup. It is
 /// never a capability, durable launch recipe, or permission to send a prompt.
@@ -469,6 +478,25 @@ impl Submit {
         .filter(|title| !title.trim().is_empty())
         .unwrap_or(&self.prompt)
     }
+}
+
+/// The most images and files a new agent's first message carries.
+pub const MAX_START_ATTACHMENTS: usize = 32;
+
+/// Why `attachments` can't go with a new agent's first message.
+pub fn check_start_attachments(attachments: &[chat::Attachment]) -> Result<(), String> {
+    if attachments.len() > MAX_START_ATTACHMENTS {
+        return Err(format!(
+            "A first message carries at most {MAX_START_ATTACHMENTS} images and files"
+        ));
+    }
+    if attachments
+        .iter()
+        .any(|attachment| !attachment.path.is_absolute())
+    {
+        return Err("Name each attached file by its absolute path".into());
+    }
+    Ok(())
 }
 
 /// Prefixes the idempotency key of the run an agent takes a message as, so
@@ -936,6 +964,46 @@ pub struct Run {
     pub result: ResultSummary,
 }
 
+/// How many times a run that was cut off goes on by itself, where each cut
+/// came within a day of the last.
+pub const MOST_CUTS: u32 = 3;
+
+/// A run whose turn ended with its process, because cagents or the computer
+/// stopped, and that cagents has go on without anyone asking. It is kept with
+/// what the run left, not sent: [`Run`] reaches older programs in a form that
+/// takes no new fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CutOff {
+    /// Which time this is, of [`MOST_CUTS`].
+    pub times: u32,
+    /// When it went on. `None` while it has yet to.
+    pub went_on_ms: Option<u64>,
+    /// Whether the computer went down under it, without being shut down.
+    pub went_down: bool,
+}
+
+#[cfg(feature = "host")]
+impl CutOff {
+    /// Whether the run has yet to go on.
+    pub fn is_pending(&self) -> bool {
+        self.went_on_ms.is_none()
+    }
+
+    /// That the run was cut off and cagents had it go on without being asked.
+    pub fn said(&self, calendar: &crate::moment::Calendar) -> String {
+        let attempt = format!("attempt {} of {MOST_CUTS}", self.times);
+        match self.went_on_ms.and_then(crate::moment::timestamp_ms) {
+            Some(at) => format!(
+                "It was cut off, and cagents had it go on by itself at {} ({attempt}).",
+                calendar.dated(at)
+            ),
+            None => format!(
+                "It was cut off, and cagents has it go on by itself as soon as it can ({attempt})."
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Accepted {
     pub agent: Agent,
@@ -1113,6 +1181,29 @@ pub struct AppliedSettings {
     pub busy: bool,
 }
 
+/// What [`crate::terminal_ipc::named::InterruptAgent`] did to the runs that
+/// waited behind the one it stopped.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Interrupted {
+    /// The owner's own waiting prompts, withdrawn unsent.
+    pub withdrawn: Vec<RunId>,
+    /// The earliest message another session sent that still waits; it runs
+    /// next.
+    pub next: Option<RunId>,
+}
+
+/// The diagnostic of a run accepted while every agent slot was taken. It
+/// waits, unsent, holding none, and the diagnostic goes once it takes one. The
+/// daemon knows such a run by exactly this text.
+pub const WAITS_FOR_SLOT: &str =
+    "Not sent yet: no agent slot is free for its owner. It starts once one is.";
+
+/// How the diagnostic of an interrupted run begins once a person took its
+/// agent over, in what its owner reads: nothing else tells the owner that the
+/// run's work may go on, or be done, without them. A CLI knows such a run by
+/// this text.
+pub const TAKEN_OVER_AFTER_INTERRUPTION: &str = "A person took this agent over and may have had it carry on with this work. Check its chat before starting the work again.";
+
 /// What became of a prompt accepted for an existing agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Start {
@@ -1120,7 +1211,8 @@ pub enum Start {
     /// ended, so its conversation was reopened to take the prompt.
     Sent { resumed: bool },
     /// It waits, unsent, until the agent's current work ends: the named run,
-    /// or a turn no run started, such as one a background task woke.
+    /// or a turn no run started, such as one a background task woke. A run
+    /// behind nothing whose diagnostic is [`WAITS_FOR_SLOT`] waits for that.
     Queued { behind: Option<RunId> },
 }
 
@@ -1397,7 +1489,7 @@ mod tests {
             "check-expiry · Check expiry alerts"
         );
         let label = agent_label(&"界".repeat(100), Some(&"界".repeat(300)));
-        assert_eq!(label.chars().count(), 60 + 1 + 3 + 80);
+        assert_eq!(label.chars().count(), 60 + 1 + 3 + 36 + 1);
         assert!(!label.chars().any(char::is_control));
     }
 

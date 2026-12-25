@@ -177,9 +177,23 @@ pub fn command_stop_text(item: &super::Item) -> Option<&str> {
 }
 /// Opens the runtime's report of a provider process that exited on its own.
 pub const PROVIDER_EXITED: &str = "Provider exited with ";
+/// Leads, in such a report, the end of what the provider printed as errors.
+pub const PRINTED_ERRORS: &str = "\nProvider stderr (last 16 KiB): ";
+/// Opens the runtime's report of a connection it lost to a provider still
+/// running. What it failed with follows on lines of its own.
+pub const CONNECTION_LOST: &str = "The connection to this chat's agent was lost, and it may still be working. Check what it did before you continue.";
 
 /// The exact Oh My Pi request was refused before it accepted the prompt.
 pub const OMP_PROMPT_REFUSED: &str = "Oh My Pi refused the prompt.";
+
+/// A Stop made Oh My Pi drop the exact message before reading it.
+pub const OMP_PROMPT_STOPPED: &str = "The turn was stopped before Oh My Pi got this message.";
+
+/// Whether `reason` says Oh My Pi certainly doesn't have the message, so it
+/// goes back to whoever wrote it.
+pub fn omp_prompt_returned(reason: &str) -> bool {
+    reason.starts_with(OMP_PROMPT_REFUSED) || reason == OMP_PROMPT_STOPPED
+}
 
 /// Daemon refusals for cache reads when the requester's chat view changes.
 pub mod cache_read {
@@ -231,12 +245,14 @@ pub fn is_notice(message: &str) -> bool {
 }
 
 /// Whether `message` answers one send and leaves the conversation as it
-/// was: a [`DeliveryOutcome`] that does, or an [`account_switch_refused`]
-/// report. The next attempt, whether the reader's or an automatic one,
-/// replaces it.
+/// was: a [`DeliveryOutcome`] that does, an [`account_switch_refused`]
+/// report, or the daemon's word that it had no room to store the message
+/// ([`DISK_FULL`](crate::terminal_ipc::DISK_FULL)). The next attempt, whether
+/// the reader's or an automatic one, replaces it.
 pub fn answers_one_send(message: &str) -> bool {
     DeliveryOutcome::parse(message).is_some_and(|outcome| outcome.notice)
         || account_switch_refusal_reason(message).is_some()
+        || message.trim() == crate::terminal_ipc::DISK_FULL
 }
 
 /// What a send's notice says when its automatic account switch was refused
@@ -245,6 +261,11 @@ pub fn answers_one_send(message: &str) -> bool {
 /// reason varies, so it follows in [`account_switch_refused`] and the notice
 /// keeps it under Details.
 pub const ACCOUNT_SWITCH_REFUSED: &str = "Your message wasn't sent. This conversation's account can't be used right now, and cagents couldn't move the conversation to another account.";
+/// The daemon's refusal of an account switch asked for from a state the
+/// conversation has since moved on from. Nothing closed. What followed may be
+/// only the end of a turn's own reporting, such as its final usage, so whoever
+/// asked may look again and ask from what it finds.
+pub const ACCOUNT_SWITCH_OUTDATED: &str = "The conversation changed just before it could move to another account, so it was left as it was.";
 /// The next step under [`ACCOUNT_SWITCH_REFUSED`]: the message is still in the
 /// composer, and whether sending again can help depends on the reason.
 pub const ACCOUNT_SWITCH_REFUSED_ACTION: &str = "Check the details before sending again.";
@@ -299,9 +320,128 @@ pub fn not_installed_provider(message: &str) -> Option<Provider> {
     Provider::from_program(program).filter(|provider| provider.label() == name)
 }
 
-/// What a runtime exit report says happened to the provider, in words: the
-/// signal or status itself stays in the details.
-fn exit_summary(name: &str, message: &str) -> String {
+/// How many of a provider's last lines can say why it ended. Errors before
+/// them are ones it carried on after.
+const LAST_LINES: usize = 8;
+
+/// The last lines a runtime exit report holds of what the provider printed
+/// as errors. None for one ended by a signal from outside, which nothing it
+/// printed explains.
+fn last_words(report: &str) -> Vec<String> {
+    let Some((head, printed)) = report
+        .strip_prefix(PROVIDER_EXITED)
+        .and_then(|report| report.split_once(PRINTED_ERRORS))
+    else {
+        return Vec::new();
+    };
+    if [
+        "(SIGKILL)",
+        "(SIGTERM)",
+        "(SIGINT)",
+        "(SIGHUP)",
+        "(SIGQUIT)",
+    ]
+    .iter()
+    .any(|signal| head.lines().next().unwrap_or_default().contains(signal))
+    {
+        return Vec::new();
+    }
+    // Bounded work: a listing reads this each time it is drawn.
+    let mut start = printed.len().saturating_sub(4096);
+    while !printed.is_char_boundary(start) {
+        start += 1;
+    }
+    last_said(crate::process::readable_lines(&printed.as_bytes()[start..]))
+}
+
+/// The last of `lines` that can say why a provider ended.
+fn last_said(lines: impl Iterator<Item = String>) -> Vec<String> {
+    let mut lines: Vec<_> = lines
+        .filter_map(|line| said_line(&line).map(str::to_owned))
+        .collect();
+    lines.drain(..lines.len().saturating_sub(LAST_LINES));
+    lines
+}
+
+/// Why a provider ended, by the `lines` it printed as errors: one bounded
+/// line, or `None` when they give no reason.
+pub fn printed_reason(lines: impl Iterator<Item = String>) -> Option<String> {
+    stated_reason(&last_said(lines))
+}
+
+/// What a printed line says, without the time and level a log leads it with.
+/// `None` for one that gives no reason: a log line below an error, a stack
+/// frame, a hint about traces, the runtime's version, or a line without words.
+fn said_line(line: &str) -> Option<&str> {
+    let line = line.trim();
+    if !line.contains(char::is_alphanumeric)
+        || line.starts_with("at ")
+        || line.starts_with("note: ")
+        || line.starts_with("Node.js v")
+        || line.starts_with("Bun v")
+    {
+        return None;
+    }
+    // `2026-01-02T03:04:05.678Z ERROR codex_core: it failed`
+    let logged = line
+        .split_once(char::is_whitespace)
+        .filter(|(time, _)| time.starts_with(|c: char| c.is_ascii_digit()) && time.contains(':'))
+        .map_or(line, |(_, logged)| logged.trim_start());
+    match logged.split_once(char::is_whitespace) {
+        Some(("ERROR", said)) => Some(said.trim_start()),
+        Some(("WARN" | "INFO" | "DEBUG" | "TRACE", _)) => None,
+        _ => Some(line),
+    }
+}
+
+/// The one of `lines` that best says why the provider ended, in one bounded
+/// line: the last that names an error, else the last.
+fn stated_reason(lines: &[String]) -> Option<String> {
+    const LIMIT: usize = 160;
+    let named = lines.iter().rposition(|line| {
+        let line = line.to_ascii_lowercase();
+        ["error", "fatal", "panicked at", "panic(", "panic: "]
+            .iter()
+            .any(|word| line.contains(word))
+    });
+    let mut at = named.or(lines.len().checked_sub(1))?;
+    // A Rust panic says where it happened on a line of its own first.
+    if lines[at].contains("panicked at") && lines[at].ends_with(':') && at + 1 < lines.len() {
+        at += 1;
+    }
+    let line = lines[at].trim_end_matches(['.', ':']);
+    Some(match line.char_indices().nth(LIMIT) {
+        Some((cut, _)) => format!("{}\u{2026}", line[..cut].trim_end()),
+        None => line.to_owned(),
+    })
+}
+
+/// Whether an agent's command line didn't know something it was started with:
+/// what cagents passes, when the agent is too old, or an option of the
+/// person's own.
+fn refuses_an_argument(line: &str) -> bool {
+    [
+        "error: unknown option",
+        "error: unexpected argument",
+        "error: unrecognized subcommand",
+    ]
+    .iter()
+    .any(|refusal| line.starts_with(refusal))
+}
+
+/// What a runtime exit report says happened to the provider, in words, with
+/// the reason it gave last, if it gave one. The signal itself stays in the
+/// details.
+fn exit_summary(name: &str, message: &str, last_words: &[String]) -> String {
+    let mut summary = exit_outcome(name, message);
+    if let Some(reason) = stated_reason(last_words) {
+        summary.push_str(": ");
+        summary.push_str(&reason);
+    }
+    summary
+}
+
+fn exit_outcome(name: &str, message: &str) -> String {
     let status = message
         .find(PROVIDER_EXITED)
         .and_then(|at| message[at + PROVIDER_EXITED.len()..].lines().next())
@@ -342,9 +482,14 @@ pub struct Failure<'a> {
     pub action: &'static str,
     pub reset: Option<String>,
     /// The provider's own reason, where the summary stands in for words the
-    /// reader needs to see as well: why a login has no allowance.
+    /// reader needs to see as well: why a login has no allowance, or what a
+    /// failure known only by its code is about.
     pub reason: Option<&'a str>,
     pub details: &'a str,
+}
+
+fn bounded_prefix(text: &str) -> String {
+    text.chars().take(8192).collect()
 }
 
 impl<'a> Failure<'a> {
@@ -356,14 +501,35 @@ impl<'a> Failure<'a> {
         // An adapter's report is classified by what it repeats, as the item
         // carrying the same text is, so the two read as one failure. Its code
         // decides only what the text leaves open.
-        let (code, text) = match claude_error_parts(message) {
-            Some((code, body)) if !body.trim().is_empty() => (Some(code), body),
+        let codex = (provider == Provider::Codex)
+            .then(|| codex_error_parts(message))
+            .flatten();
+        let (reported_kind, text) = match (codex, claude_error_parts(message)) {
+            (Some((code, body)), _) => (Some(code.kind()), body),
+            (None, Some((code, body))) if !body.trim().is_empty() => (
+                (code == "rate_limit").then_some(FailureKind::AccountLimit),
+                body,
+            ),
             _ => (None, message),
         };
-        let reported_kind = code
-            .filter(|code| *code == "rate_limit")
-            .map(|_| FailureKind::AccountLimit);
-        let prefix: String = text.chars().take(8192).collect();
+        // The runtime's words carry on with what the connection failed with,
+        // which is no failure of the reader's network.
+        if text.starts_with(CONNECTION_LOST) {
+            return None;
+        }
+        let last_words = last_words(text);
+        let prefix: String = if text.starts_with(PROVIDER_EXITED) {
+            // How it ended and what it said last, not what the connection to
+            // it said meanwhile, nor errors it had carried on after.
+            let mut said = bounded_prefix(text.lines().next().unwrap_or_default());
+            for line in &last_words {
+                said.push('\n');
+                said.push_str(line);
+            }
+            said
+        } else {
+            bounded_prefix(text)
+        };
         let (structured_kind, signal) = match classification_signal(&prefix) {
             Some(classified) => classified,
             None => (Some(reported_kind?), Cow::Borrowed("")),
@@ -426,6 +592,8 @@ impl<'a> Failure<'a> {
         } else if contains(&[
             "overloaded_error",
             "provider is at capacity",
+            // "Selected model is at capacity. Please try a different model."
+            "model is at capacity",
             "server is overloaded",
             "temporarily overloaded",
         ]) {
@@ -436,7 +604,22 @@ impl<'a> Failure<'a> {
             "network is unreachable",
             "connection timed out",
             "websocket connection closed",
-        ]) {
+            // Claude Code's own words once it has stopped trying. Those that
+            // go on with a colon are about certificates, which no later
+            // attempt gets past, except for a network that wants a sign-in.
+            "unable to connect to api. ",
+            "unable to connect to api (",
+            "unable to connect to api: sign in to network",
+            "api error: connection error",
+            "api error: request timed out",
+            // Codex's.
+            "error sending request for url",
+            "stream closed before response.completed",
+        ]) || lower
+            .trim_end()
+            .trim_end_matches('.')
+            .ends_with("unable to connect to api")
+        {
             FailureKind::Connection
         } else if contains(&[
             "request was interrupted",
@@ -522,10 +705,14 @@ impl<'a> Failure<'a> {
                 "The agent was told the command failed.",
             ),
             (FailureKind::Exited, _) => (
-                exit_summary(program, &signal),
+                exit_summary(program, &signal, &last_words),
                 // The stopped chat's controls offer what fits, Resume or Try
                 // again, and the notice's details hold what it reported.
-                "",
+                if last_words.iter().any(|line| refuses_an_argument(line)) {
+                    "It may be too old for cagents, or was given an option it doesn't know. Update it or remove the option, then try again."
+                } else {
+                    ""
+                },
             ),
             (FailureKind::Unresponsive, _) => (
                 if timed_out == Some(true) {
@@ -566,9 +753,14 @@ impl<'a> Failure<'a> {
             // are one failure.
             None => Cow::Borrowed(text),
         };
-        let reason = (kind == FailureKind::NoAllowance)
-            .then(|| super::no_allowance_reason(provider, text.trim_start()))
-            .flatten();
+        let reason = if codex.is_some() {
+            // Words that didn't tell the kind say something it doesn't.
+            Some(text.trim())
+        } else {
+            (kind == FailureKind::NoAllowance)
+                .then(|| super::no_allowance_reason(provider, text.trim_start()))
+                .flatten()
+        };
         Some(Self {
             kind,
             key,
@@ -619,10 +811,64 @@ pub fn claude_error_parts(message: &str) -> Option<(&str, &str)> {
     .then_some((code, body))
 }
 
+/// What the code of a Codex error says for certain, whatever its words do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexErrorCode {
+    /// The account's allowance is spent.
+    UsageLimit,
+    Overloaded,
+    /// Codex's own sign-in was refused.
+    Unauthorized,
+}
+
+impl CodexErrorCode {
+    const ALL: [Self; 3] = [Self::UsageLimit, Self::Overloaded, Self::Unauthorized];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::UsageLimit => "usage_limit",
+            Self::Overloaded => "overloaded",
+            Self::Unauthorized => "unauthorized",
+        }
+    }
+
+    fn kind(self) -> FailureKind {
+        match self {
+            Self::UsageLimit => FailureKind::AccountLimit,
+            Self::Overloaded => FailureKind::Capacity,
+            Self::Unauthorized => FailureKind::Authentication,
+        }
+    }
+}
+
+/// How the Codex adapter reports an error whose words leave its kind open: its
+/// code, then `body`. Words that say it already are the whole report, so a
+/// code never speaks over them.
+pub fn codex_error_report(code: CodexErrorCode, body: String) -> String {
+    if body.trim().is_empty() || Failure::parse(Provider::Codex, &body).is_some() {
+        body
+    } else {
+        format!("Codex: {}\n{body}", code.as_str())
+    }
+}
+
+/// The code and words of a [`codex_error_report`].
+pub fn codex_error_parts(message: &str) -> Option<(CodexErrorCode, &str)> {
+    let (name, body) = message.strip_prefix("Codex: ")?.split_once('\n')?;
+    let code = CodexErrorCode::ALL
+        .into_iter()
+        .find(|code| code.as_str() == name)?;
+    (!body.trim().is_empty()).then_some((code, body))
+}
+
 /// What a failure says in the provider's own words, without the envelope a
-/// [`claude_error_report`] adds around them. The report and the transcript
-/// item it repeats are one failure, so this is what identifies it.
+/// [`claude_error_report`] or a [`codex_error_report`] adds around them. The
+/// report and the transcript item it repeats are one failure, so this is what
+/// identifies it.
 pub fn reported_text(message: &str) -> &str {
+    if let Some((_, body)) = codex_error_parts(message) {
+        return body;
+    }
     match claude_error_parts(message) {
         Some((_, body)) if !body.trim().is_empty() => body,
         _ => message,
@@ -697,7 +943,12 @@ pub fn connection_cause(provider: Provider, message: &str) -> Cow<'_, str> {
         return "Codex can't be reached for this chat.".into();
     }
     if let Some(failure) = Failure::parse(provider, message) {
-        return format!("{}.", failure.summary).into();
+        let end = if failure.summary.ends_with('\u{2026}') {
+            ""
+        } else {
+            "."
+        };
+        return format!("{}{end}", failure.summary).into();
     }
     const OURS: &[&str] = &[
         "actor",
@@ -887,7 +1138,7 @@ fn limit_action(limit: &str) -> &'static str {
 }
 
 /// Whether a reached limit's `name` is a model's rather than an account's.
-pub(crate) fn model_limit(name: &str) -> bool {
+pub fn model_limit(name: &str) -> bool {
     name.starts_with(|character: char| character.is_ascii_uppercase())
 }
 
@@ -895,6 +1146,14 @@ pub(crate) fn model_limit(name: &str) -> bool {
 /// account quota, without naming a model.
 pub fn account_wide_limit(summary: &str) -> bool {
     reached_limit_name(summary).is_some_and(|name| !model_limit(name))
+}
+
+/// The name of the limit a classified usage-limit `summary` says was reached,
+/// such as "weekly" or "Opus", where it says more than that usage ran out.
+/// The summary may go on with when it resets.
+pub fn named_limit(summary: &str) -> Option<&str> {
+    let reached = summary.split_once(" · ").map_or(summary, |(name, _)| name);
+    reached_limit_name(reached).filter(|name| *name != "usage")
 }
 
 /// The name of the limit a classified usage-limit `summary` says was reached.
@@ -1016,6 +1275,20 @@ macro_rules! delivery_notice {
 pub const COMMAND_UNACKNOWLEDGED: &str =
     "Provider command acknowledgement timed out; do not retry blindly";
 
+/// A request other than a message that the background service took and did
+/// not answer in time.
+pub const REQUEST_UNACKNOWLEDGED: &str =
+    "Chat request acknowledgement timed out; do not retry blindly";
+
+/// Whether a command that failed with `reason` may have been carried out all
+/// the same: its answer was lost, rather than a refusal given.
+pub fn unacknowledged(reason: &str) -> bool {
+    [COMMAND_UNACKNOWLEDGED, REQUEST_UNACKNOWLEDGED]
+        .iter()
+        .any(|lost| reason.ends_with(lost))
+        || DeliveryOutcome::parse(reason).is_some_and(|outcome| outcome.unknown)
+}
+
 /// Each outcome names whether the request may have gone through (`unknown`)
 /// or certainly did not (`refused`), and whether it answers one `send` or
 /// describes the `conversation`.
@@ -1093,7 +1366,7 @@ delivery_outcomes! {
     refused send RETIRING_INPUT: "Claude is still finishing earlier requests, so this was not sent.",
         "Try again in a moment.";
     /// An input too large for one protocol frame.
-    refused send OVERSIZED_INPUT: "This is too large to send to Claude, so it was not sent.",
+    refused send OVERSIZED_INPUT: "This is too large, so it was not sent.",
         "Shorten it or split it into smaller messages.";
     /// A request from a window the conversation stopped serving, as when it
     /// restarted and the window has not reconnected to the new one yet.
@@ -1266,6 +1539,17 @@ mod tests {
         // Text quoting the report is not one.
         assert_eq!(not_installed_provider(&format!("Earlier: {report}")), None);
         assert!(!is_notice(&report));
+    }
+
+    /// The message stays in the composer, and the answer above it is as
+    /// finished as it was.
+    #[test]
+    fn a_full_disk_refuses_the_send_and_not_the_conversation() {
+        use crate::terminal_ipc::DISK_FULL;
+        assert!(answers_one_send(DISK_FULL) && is_notice(DISK_FULL));
+        // A tool that found no room failed in the conversation.
+        assert!(!is_notice("No space left on device (os error 28)"));
+        assert!(!is_notice(&format!("Claude said: {DISK_FULL}")));
     }
 
     /// A refused switch's report keeps the daemon's reason after its summary,
@@ -1660,6 +1944,23 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_names_the_limit_where_it_is_more_than_usage() {
+        for (summary, name, model) in [
+            (
+                "Claude weekly limit reached · resets Nov 8, 8am (America/Vancouver)",
+                Some("weekly"),
+                false,
+            ),
+            ("Claude Fable 5.2 limit reached", Some("Fable 5.2"), true),
+            ("Codex usage limit reached · resets 3pm", None, false),
+            ("Claude isn't signed in", None, false),
+        ] {
+            assert_eq!(named_limit(summary), name, "{summary}");
+            assert_eq!(name.is_some_and(model_limit), model, "{summary}");
+        }
+    }
+
+    #[test]
     fn distinct_or_unproved_incidents_and_unrelated_http_failures_stay_distinct() {
         let a = Failure::parse(Provider::Claude, "quota exceeded: account A").unwrap();
         let b = Failure::parse(Provider::Claude, "quota exceeded: account B").unwrap();
@@ -1705,6 +2006,46 @@ mod tests {
         assert!(failure.reset.is_none());
         assert_eq!(failure.details.len(), raw.len());
         assert!(failure.summary.len() < 256);
+    }
+
+    #[test]
+    fn a_provider_that_reaches_no_network_reads_as_a_lost_connection() {
+        for (provider, raw) in [
+            (Provider::Claude, "API Error: Unable to connect to API"),
+            (
+                Provider::Claude,
+                "API Error: Unable to connect to API (ConnectionRefused)",
+            ),
+            (
+                Provider::Claude,
+                "Unable to connect to API. Check your internet connection",
+            ),
+            (Provider::Claude, "API Error: Connection error."),
+            (Provider::Claude, "API Error: Request timed out."),
+            (
+                Provider::Codex,
+                "stream disconnected before completion: error sending request for url (https://example.com/responses)",
+            ),
+            (
+                Provider::Codex,
+                "stream disconnected before completion: stream closed before response.completed",
+            ),
+        ] {
+            let failure = Failure::parse(provider, raw).expect(raw);
+            assert_eq!(failure.kind, FailureKind::Connection, "{raw}");
+        }
+        // Trying again gets past no certificate.
+        assert!(
+            Failure::parse(
+                Provider::Claude,
+                "API Error: Unable to connect to API: SSL certificate has been revoked",
+            )
+            .is_none()
+        );
+        // Another program's words about another host.
+        assert!(
+            Failure::parse(Provider::Claude, "gh: unable to connect to api.example.com",).is_none()
+        );
     }
 
     #[test]
@@ -2017,6 +2358,148 @@ mod tests {
     }
 
     #[test]
+    fn an_exit_says_what_the_agent_printed_last() {
+        let summary = |status: &str, printed: &str| {
+            let report = format!("{PROVIDER_EXITED}{status}{PRINTED_ERRORS}{printed}");
+            let failure = Failure::parse(Provider::Codex, &report).unwrap();
+            assert_eq!(failure.kind, FailureKind::Exited, "{report}");
+            assert_eq!(failure.details, report);
+            assert!(!failure.summary.contains('\n'));
+            failure.summary
+        };
+        for (printed, reason) in [
+            (
+                "Error: config.toml is invalid.",
+                "Error: config.toml is invalid",
+            ),
+            // An error outranks what is printed after it.
+            (
+                "error: no such model\nshutting down",
+                "error: no such model",
+            ),
+            ("going down", "going down"),
+            // As a build before the output was cleaned recorded it.
+            (
+                "\u{1b}[31m2026-01-02T03:04:05.678Z ERROR\u{1b}[0m codex_core: disk is full\n2026-01-02T03:04:06Z  INFO codex: error count 1",
+                "codex_core: disk is full",
+            ),
+            (
+                "thread 'main' panicked at src/main.rs:1:2:\nindex out of bounds\nnote: run with `RUST_BACKTRACE=1`",
+                "index out of bounds",
+            ),
+            (
+                "Error: spawn ENOENT\n    at Process.onexit (node:internal/child_process:1:2)\n\nNode.js v22.1.0",
+                "Error: spawn ENOENT",
+            ),
+            (
+                "thread 'main' panicked at src/main.rs:1:2:\nindex out of bounds\nstack backtrace:\n   1: core::panicking::panic_fmt\n   2: core::panic::location\nnote: Some details are omitted",
+                "index out of bounds",
+            ),
+            // Claude Code's runtime closes with its own version.
+            ("it can't go on\n\nBun v1.5.0 (Linux x64)", "it can't go on"),
+            (
+                "Bun v1.5.0 (6a65ecb61) Linux x64\npanic(main thread): Segmentation fault at address 0x0\noh no: Bun has crashed",
+                "panic(main thread): Segmentation fault at address 0x0",
+            ),
+        ] {
+            assert_eq!(
+                summary("exit status: 3", printed),
+                format!("Codex quit unexpectedly with code 3: {reason}")
+            );
+        }
+        assert_eq!(
+            summary(
+                "signal: 6 (SIGABRT) (core dumped)",
+                "fatal runtime error: stack overflow"
+            ),
+            "Codex crashed: fatal runtime error: stack overflow"
+        );
+        // Nothing it printed explains being stopped from outside, and what
+        // did isn't guessed.
+        for (signal, summarized) in [
+            ("signal: 9 (SIGKILL)", "Codex was force-stopped"),
+            ("signal: 15 (SIGTERM)", "Codex was stopped"),
+        ] {
+            assert_eq!(summary(signal, "ERROR you are not logged in"), summarized);
+        }
+        assert_eq!(
+            summary("exit status: 1", "2026-01-02T03:04:06Z WARN codex: slow"),
+            "Codex quit unexpectedly with code 1"
+        );
+        let long = summary("exit status: 1", &"\u{e9}".repeat(20_000));
+        assert!(long.ends_with('\u{2026}') && long.chars().count() < 220);
+        assert!(
+            !connection_cause(
+                Provider::Codex,
+                &format!(
+                    "{PROVIDER_EXITED}exit status: 1{PRINTED_ERRORS}{}",
+                    "x".repeat(900)
+                )
+            )
+            .ends_with('.')
+        );
+    }
+
+    #[test]
+    fn an_agent_that_refuses_an_argument_may_need_an_update() {
+        for (printed, dated) in [
+            ("error: unknown option '--thinking-display'", true),
+            (
+                "error: unexpected argument '--listen' found\n\nUsage: codex [OPTIONS]",
+                true,
+            ),
+            ("error: unrecognized subcommand 'app-server'", true),
+            ("error: no such model", false),
+        ] {
+            let report = format!("{PROVIDER_EXITED}exit status: 2{PRINTED_ERRORS}{printed}");
+            let failure = Failure::parse(Provider::Codex, &report).unwrap();
+            assert_eq!(failure.kind, FailureKind::Exited, "{report}");
+            assert_eq!(failure.action.contains("Update it"), dated, "{report}");
+            assert!(dated || failure.action.is_empty(), "{report}");
+        }
+    }
+
+    /// What the connection said as the agent ended isn't why it ended, and
+    /// neither is an error the agent carried on after.
+    #[test]
+    fn an_exit_is_not_mistaken_for_an_earlier_or_lesser_failure() {
+        let reset = "Codex WebSocket read: IO error: Connection reset by peer (os error 104)";
+        let report = format!("{PROVIDER_EXITED}signal: 9 (SIGKILL)\n{reset}");
+        let failure = Failure::parse(Provider::Codex, &report).unwrap();
+        assert_eq!(failure.kind, FailureKind::Exited);
+        assert_eq!(failure.summary, "Codex was force-stopped");
+        let earlier = format!(
+            "{PROVIDER_EXITED}exit status: 1{PRINTED_ERRORS}ERROR quota exceeded\n{}",
+            "carrying on\n".repeat(20)
+        );
+        assert_eq!(
+            Failure::parse(Provider::Codex, &earlier).unwrap().kind,
+            FailureKind::Exited
+        );
+        let last =
+            format!("{PROVIDER_EXITED}exit status: 1\n{reset}{PRINTED_ERRORS}ERROR Not logged in");
+        assert_eq!(
+            Failure::parse(Provider::Codex, &last).unwrap().kind,
+            FailureKind::Authentication
+        );
+    }
+
+    #[test]
+    fn a_lost_connection_says_what_to_do_rather_than_how_it_failed() {
+        let report = format!(
+            "{CONNECTION_LOST}\nCodex WebSocket read: IO error: Connection reset by peer (os error 104)"
+        );
+        assert!(Failure::parse(Provider::Codex, &report).is_none());
+        for said in [
+            headline(&report),
+            summary(Provider::Codex, &report),
+            connection_cause(Provider::Codex, &report),
+        ] {
+            assert_eq!(said, CONNECTION_LOST);
+        }
+    }
+
+    #[test]
     fn an_exit_whose_output_names_its_cause_keeps_that_cause() {
         let limit = "Provider exited with exit status: 1. Last ignored output: You've hit your limit · resets 3pm";
         assert_eq!(
@@ -2168,6 +2651,58 @@ mod tests {
         assert_eq!(
             Failure::parse(Provider::Claude, &truncated).map(|failure| failure.kind),
             Some(FailureKind::AccountLimit)
+        );
+    }
+
+    #[test]
+    fn a_codex_code_decides_only_what_the_words_leave_open() {
+        for (code, words, kind) in [
+            (
+                CodexErrorCode::UsageLimit,
+                "Your workspace is out of credits. Add credits to continue.",
+                FailureKind::AccountLimit,
+            ),
+            (
+                CodexErrorCode::Overloaded,
+                "Flex capacity unavailable.",
+                FailureKind::Capacity,
+            ),
+            (
+                CodexErrorCode::Unauthorized,
+                "Your session has ended.",
+                FailureKind::Authentication,
+            ),
+        ] {
+            assert!(Failure::parse(Provider::Codex, words).is_none(), "{words}");
+            let report = codex_error_report(code, words.into());
+            let failure = Failure::parse(Provider::Codex, &report).unwrap();
+            assert_eq!(failure.kind, kind);
+            assert_eq!(failure.reason, Some(words));
+            assert_eq!(failure.key, words);
+            assert_eq!(reported_text(&report), words);
+            assert_eq!(headline(&report), headline(words));
+            assert_eq!(
+                super::super::requires_sign_in(Provider::Codex, &report),
+                code == CodexErrorCode::Unauthorized
+            );
+            // Only Codex's adapter writes these.
+            assert!(Failure::parse(Provider::Claude, &report).is_none());
+        }
+        // Clear words stand, whatever the code.
+        for words in [
+            "Selected model is at capacity. Please try a different model.",
+            "You've hit your usage limit. Try again later.",
+            "",
+        ] {
+            assert_eq!(
+                codex_error_report(CodexErrorCode::Unauthorized, words.into()),
+                words
+            );
+        }
+        // Prose that opens the same way is no report.
+        assert_eq!(
+            reported_text("Codex: something\nelse"),
+            "Codex: something\nelse"
         );
     }
 }

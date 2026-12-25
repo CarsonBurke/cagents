@@ -363,7 +363,7 @@ impl Actor {
                         (false, _) => format!(" ({interrupt_error})"),
                     };
                     return Err(format!(
-                        "Provider interruption was not confirmed within 30 seconds{reason}; backend work may still be active. Inspect exact provider session before recovery"
+                        "The agent didn't confirm that it stopped within 30 seconds, so it may still be working. Check what it did before you continue.{reason}"
                     ));
                 }
             }
@@ -463,8 +463,8 @@ impl Actor {
             if consumed != 0 {
                 self.output.drain(..consumed);
             }
-            if self.output.len() > FRAME_LIMIT {
-                return Err("Provider stdout frame exceeds 32 MiB".into());
+            if self.output.len() > READ_LIMIT {
+                return Err("Provider stdout frame exceeds 128 MiB".into());
             }
             // A complete reply already in the buffer can still settle its
             // outcome, even if it takes another pass to reach it.
@@ -807,7 +807,7 @@ impl Actor {
             // continuous stream of short frames could otherwise keep an
             // outcome waiting indefinitely.
             if !frames_ready && (fds[1].revents != 0 || (provider_exited && stdout.limit() != 0)) {
-                let available = buffer.len().min(FRAME_LIMIT + 1 - self.output.len());
+                let available = buffer.len().min(READ_LIMIT + 1 - self.output.len());
                 match stdout.read(&mut buffer[..available]) {
                     Ok(0) => stdout.set_limit(0),
                     Ok(n) => {
@@ -1022,7 +1022,7 @@ impl Actor {
                 &command,
                 ActorCommand::Provider {
                     run: None,
-                    command: Command::Prompt { .. },
+                    command: Command::Prompt { .. } | Command::Slash { .. },
                     ..
                 }
             );
@@ -1245,7 +1245,9 @@ impl Actor {
                     written = courier_written;
                     let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                     let refusal = match entry {
-                        CourierEntry::Prompt => (!accepts_courier(&state)).then_some(COURIER_BUSY),
+                        CourierEntry::Prompt => (!accepts_courier(&state)
+                            || self.adapter.stop_unconfirmed())
+                        .then_some(COURIER_BUSY),
                         // Steered into a turn that answers a correlated run,
                         // a message would change the reply its caller waits
                         // for.
@@ -1309,10 +1311,15 @@ impl Actor {
                         }
                         ActorCommand::InterruptTurn { generation } => {
                             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                            if active_parent_turn(&state) != Some(generation)
-                                || self.execution.active().is_some()
-                            {
-                                let _ = reply.send(Ok(()));
+                            let turn = active_parent_turn(&state);
+                            if turn != Some(generation) || self.execution.active().is_some() {
+                                // With no turn under way there is nothing left
+                                // to stop. Another one isn't the caller's.
+                                let _ = if turn.is_none() {
+                                    reply.send(Ok(()))
+                                } else {
+                                    refuse(ANOTHER_TURN.into())
+                                };
                                 continue;
                             }
                             false
@@ -1417,6 +1424,12 @@ impl Actor {
             } else {
                 None
             };
+            let command = if interactive_prompt {
+                let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                meets_turn(&state, self.adapter.stop_unconfirmed(), command)
+            } else {
+                command
+            };
             // A prompt made during a turn steers or queues into it; only one
             // made between turns starts a turn, and only that one may say the
             // conversation is waiting for it over what the provider last said.
@@ -1439,7 +1452,9 @@ impl Actor {
             if run.is_some() {
                 let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 if matches!(&command, Command::Prompt { .. })
-                    && (!accepts_prompt(&state) || self.adapter.compaction_pending())
+                    && (!accepts_prompt(&state)
+                        || self.adapter.compaction_pending()
+                        || self.adapter.stop_unconfirmed())
                 {
                     let _ = refuse(RUN_BUSY.into());
                     continue;
@@ -1498,11 +1513,17 @@ impl Actor {
             } else {
                 match run {
                     Some(run) => self.adapter.command_for_run(run, command),
+                    None if matches!(command, Command::Interrupt) => {
+                        self.adapter.interrupt_for_daemon()
+                    }
                     None => self.adapter.command(command),
                 }
             };
             match prepared {
                 Ok(step) => {
+                    // A message only given to the provider's queue has
+                    // started nothing that would end again.
+                    let starts_turn = starts_turn && !step.prompt_queued;
                     let prompt_request = match &step.prompt_acknowledgement {
                         Some(PromptAcknowledgement::Pending(request)) if interactive_prompt => {
                             Some(request.clone())
@@ -1599,6 +1620,10 @@ impl Actor {
                             .unwrap_or_else(|p| p.into_inner())
                             .history_failed();
                         self.apply(Event::HistoryError(message.clone()));
+                    } else if scoped_interrupt {
+                        // Whoever asked is told that nothing was stopped; the
+                        // conversation goes on as it was.
+                        tracing::debug!(%message, "the provider stopped no turn for a follow-up");
                     } else if courier_steer {
                         // The courier delivers the messages after the turn
                         // instead; the conversation has nothing to show.
@@ -1674,6 +1699,16 @@ impl Actor {
             && !crate::process::clock::since_boot().is_ok_and(|now| now < expires_at)
         {
             decline("Idle provider retirement expired".into())
+        } else if matches!(
+            request.mode,
+            // A retained chat's switch that leaves nothing running is a
+            // default close.
+            IdleClose::AccountSwitch(_) | IdleClose::Default
+        ) && self.adapter.mode_pending()
+        {
+            // The conversation goes on in the mode it shows. The answer
+            // changes that, and the switch can be asked for from there.
+            Ok(IdleCloseOutcome::Changed)
         } else if state.generation == request.generation
             && retirement
             && self.native_holder.is_some()
@@ -1801,6 +1836,10 @@ impl Actor {
             || !self.output.is_empty()
             || self.adapter.compaction_pending()
             || self.adapter.first_model_pending()
+            // Closed now, the provider could go on with what was stopped the
+            // next time it opens the conversation. A turn under way keeps it
+            // open by itself.
+            || (self.adapter.stop_unconfirmed() && !state.busy)
         {
             UpdateReadiness::Unready
         } else if state.holds_work() {
@@ -1834,7 +1873,7 @@ impl Actor {
         let ended = loop {
             match stdout.read(&mut buffer) {
                 Ok(0) => break true,
-                Ok(read) if self.output.len() + read <= FRAME_LIMIT => {
+                Ok(read) if self.output.len() + read <= READ_LIMIT => {
                     self.output.extend_from_slice(&buffer[..read]);
                 }
                 Ok(_) => break false,
@@ -2038,6 +2077,7 @@ impl Actor {
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
+            prompt_queued: false,
             // Its messages begin the turn it starts, as follow-ups would.
             follow_ups: _,
             held_prompt: Some(HeldPrompt::Turn(request)),
@@ -2359,14 +2399,18 @@ impl Actor {
         if let Some(mut append) = step.history_append {
             let lookup = recognize_prompts(self.messages.as_deref(), append.items.iter_mut());
             self.receipt_retries.observe_lookup(lookup, Instant::now());
-            let result = self
-                .store
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .append_history(append);
+            let result = {
+                let store = self.store.clone();
+                let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
+                let result = store.append_history(append);
+                if result.is_ok() {
+                    // As in `store_event`.
+                    self.touch();
+                }
+                result
+            };
             match result {
                 Ok(warnings) => {
-                    self.touch();
                     step.events
                         .extend(warnings.into_iter().map(|message| Event::Error {
                             message,
@@ -2397,11 +2441,11 @@ impl Actor {
             if matches!(event, Event::TurnStartConfirmed) {
                 if !suppress_current_notification {
                     self.resident_dirty = true;
-                    let generation = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .turn_generation;
+                    let generation = {
+                        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                        state.turn_confirmed = true;
+                        state.turn_generation
+                    };
                     (self.notify)(Update::TurnStarted { generation });
                 }
                 continue;
@@ -2525,12 +2569,7 @@ impl Actor {
                     let lookup = recognize_event(self.messages.as_deref(), &mut event);
                     self.receipt_retries.observe_lookup(lookup, Instant::now());
                 }
-                match self
-                    .store
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .apply(event)
-                {
+                match self.store_event(event, suppress_current_notification) {
                     Ok(events) => Some(events),
                     Err(error) => {
                         frame_error = Some(error);
@@ -2539,9 +2578,6 @@ impl Actor {
                 }
             };
             if let Some(events) = events {
-                if events.is_empty() || suppress_current_notification {
-                    self.touch();
-                }
                 for event in events {
                     // Preserve history and independently identified children
                     // and requests. Old parent-turn scalar metadata cannot
@@ -2631,15 +2667,27 @@ impl Actor {
         if let Some((reply, outcome)) = courier_answer {
             let _ = reply.send(outcome);
         }
-        if let Some(PromptAcknowledgement::Settled { request, result }) =
-            step.prompt_acknowledgement
-            && let Some(index) = self
+        for (request, result) in step
+            .prompt_acknowledgement
+            .map_or_else(Vec::new, PromptAcknowledgement::settled)
+        {
+            if let Some(index) = self
                 .prompt_replies
                 .iter()
                 .position(|(pending, _)| *pending == request)
-            && let Some((_, reply)) = self.prompt_replies.remove(index)
-        {
-            let _ = reply.send(result.map_err(Rejection::Refused));
+                && let Some((_, reply)) = self.prompt_replies.remove(index)
+            {
+                let _ = reply.send(result.map_err(|reason| {
+                    // The adapter may be unable to tell what became of it.
+                    if crate::chat::failure::DeliveryOutcome::parse(&reason)
+                        .is_some_and(|outcome| outcome.unknown)
+                    {
+                        Rejection::Unacknowledged(reason)
+                    } else {
+                        Rejection::Refused(reason)
+                    }
+                }));
+            }
         }
         if self.first_model_reply.is_some()
             && !self.adapter.first_model_pending()
@@ -2691,15 +2739,26 @@ impl Actor {
     /// to the transcript: kept in the store, as the provider's items are, so
     /// it outlives the resident window.
     pub(super) fn record_note(&mut self, item: super::super::Item) -> Result<(), String> {
-        let events = self
-            .store
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .apply(Event::Item(item))?;
-        for event in events {
+        for event in self.store_event(Event::Item(item), false)? {
             self.apply_with_attention(event, None, true);
         }
+        // The provider may say nothing for a while that would publish it.
+        self.publish_activity();
         Ok(())
+    }
+    /// Has the store take `event`, and returns what is left of it for the
+    /// resident state. A change the store alone keeps, or any if `touch`,
+    /// raises the generation before the store can be read again: one reader
+    /// would otherwise take the change as part of the old generation, and
+    /// another already there would never be sent it.
+    fn store_event(&mut self, event: Event, touch: bool) -> Result<Vec<Event>, String> {
+        let store = self.store.clone();
+        let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
+        let events = store.apply(event)?;
+        if touch || events.is_empty() {
+            self.touch();
+        }
+        Ok(events)
     }
     pub(super) fn apply_with_attention(
         &mut self,
@@ -2773,6 +2832,11 @@ impl Actor {
                 self.pending_scheduled_turn = false;
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 state.parent_turn_active = false;
+                // An outcome can come late, for a turn before this one, so
+                // only the turn settling says that it ended.
+                if matches!(event, Event::TurnSettled) {
+                    end_confirmed_turn(&mut state);
+                }
                 if let Event::TurnFinished { outcome, .. } = &event
                     && record_turn_outcome(&mut state, *outcome)
                 {
@@ -2906,28 +2970,20 @@ impl Actor {
     }
 
     pub(super) fn account_projection(&mut self, state: &mut Snapshot) -> bool {
-        // Only metadata is resident independently of the disk-backed window.
-        let items = std::mem::take(&mut state.items);
-        let child_items: Vec<_> = state
-            .subagents
-            .iter_mut()
-            .map(|agent| std::mem::take(&mut agent.items))
-            .collect();
-        // Owned edit summaries have their own item/byte budgets; they do not
-        // count toward the provider's request/model identity budget.
-        let file_changes = std::mem::take(&mut state.file_changes);
-        let mut counter = ByteCounter(0);
-        let _ = serde_json::to_writer(&mut counter, state);
-        state.file_changes = file_changes;
-        state.items = items;
-        for (agent, items) in state.subagents.iter_mut().zip(child_items) {
-            agent.items = items;
+        self.retained = presentation_bytes(state);
+        if self.retained > STATE_LIMIT && trim_presentation(state, self.retained - TRIMMED_STATE) {
+            let trimmed = presentation_bytes(state);
+            tracing::warn!(
+                bytes = self.retained,
+                trimmed,
+                "Shortened a chat's refused calls and queue preview"
+            );
+            self.retained = trimmed;
         }
         let error_changed = self.published_error != state.error;
         if error_changed {
             self.published_error.clone_from(&state.error);
         }
-        self.retained = counter.0;
         state.generation = state.generation.saturating_add(1);
         self.dirty = true;
         error_changed
@@ -2966,6 +3022,7 @@ impl Actor {
     pub(super) fn courier_may_steer(&self, state: &Snapshot) -> bool {
         accepts_courier_steer(state)
             && !self.adapter.compaction_pending()
+            && !self.adapter.stop_unconfirmed()
             && !self.stop.load(Ordering::Acquire)
             && self.adapter.courier_steers()
             && self.execution.active().is_none()
@@ -3013,9 +3070,9 @@ impl Actor {
         self.waiting_fingerprint = waiting_fingerprint;
         let became_ready = state.ready && !self.ready;
         self.ready = state.ready;
-        let compacting = self.adapter.compaction_pending();
-        self.compaction_pending.store(compacting, Ordering::Release);
-        let prompt_available = !compacting
+        let held = self.adapter.compaction_pending() || self.adapter.stop_unconfirmed();
+        self.compaction_pending.store(held, Ordering::Release);
+        let prompt_available = !held
             && !self.adapter.first_model_pending()
             && accepts_prompt(&state)
             && !self.stop.load(Ordering::Acquire);
@@ -3131,5 +3188,108 @@ impl Actor {
             self.idle_frame_buffer_capacity
                 .store(self.output.capacity(), Ordering::Release);
         }
+    }
+}
+
+/// What trimming aims for. It counts text before encoding, which can come to a
+/// little more, and leaves room for what follows.
+const TRIMMED_STATE: usize = STATE_LIMIT - 64 * 1024;
+
+/// How much a chat keeps in memory besides its transcript, which is on disk.
+fn presentation_bytes(state: &mut Snapshot) -> usize {
+    let items = std::mem::take(&mut state.items);
+    let child_items: Vec<_> = state
+        .subagents
+        .iter_mut()
+        .map(|agent| std::mem::take(&mut agent.items))
+        .collect();
+    // Owned edit summaries have their own item/byte budgets; they do not
+    // count toward the provider's request/model identity budget.
+    let file_changes = std::mem::take(&mut state.file_changes);
+    let mut counter = ByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, &*state);
+    state.file_changes = file_changes;
+    state.items = items;
+    for (agent, items) in state.subagents.iter_mut().zip(child_items) {
+        agent.items = items;
+    }
+    counter.0
+}
+
+/// Drops at least `excess` bytes of what a chat can do without, if it has that
+/// much, and says whether it dropped any: first the inputs of refused calls,
+/// oldest first, then the ends of long queued messages. The adapter keeps the
+/// messages themselves.
+fn trim_presentation(state: &mut Snapshot, excess: usize) -> bool {
+    const QUEUED_BYTES: usize = 1024;
+    let mut dropped = 0;
+    for denial in &mut state.permission_denials {
+        if dropped >= excess {
+            return true;
+        }
+        dropped += denial.tool_input.take().map_or(0, |input| input.len());
+    }
+    for message in state.queued_messages.iter_mut().rev() {
+        if dropped >= excess {
+            break;
+        }
+        if message.text.len() > QUEUED_BYTES {
+            let end = message.text.floor_char_boundary(QUEUED_BYTES);
+            let before = message.text.len();
+            message.text.truncate(end);
+            message.text.push_str(crate::chat::QueuedMessage::CUT);
+            dropped += before.saturating_sub(message.text.len());
+            message.editable = false;
+        }
+    }
+    dropped > 0
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+    use crate::chat::{PermissionDenial, QueuedMessage};
+
+    #[test]
+    fn a_chat_with_many_refused_calls_and_queued_messages_stays_within_its_limit() {
+        let input = |byte: &str| Some(byte.repeat(PermissionDenial::INPUT_LIMIT));
+        let mut state = Snapshot {
+            permission_denials: (0..PermissionDenial::LIMIT)
+                .map(|index| PermissionDenial {
+                    tool_use_id: format!("call-{index}"),
+                    tool_name: "Write".into(),
+                    tool_input: input("x"),
+                    reason: "Not allowed".into(),
+                    reason_type: None,
+                    agent_id: None,
+                })
+                .collect(),
+            ..Snapshot::default()
+        };
+        let excess = presentation_bytes(&mut state) - TRIMMED_STATE;
+        assert!(trim_presentation(&mut state, excess));
+        assert!(presentation_bytes(&mut state) <= STATE_LIMIT);
+        // Every refusal is still listed, and the newest can be tried again.
+        assert_eq!(state.permission_denials.len(), PermissionDenial::LIMIT);
+        assert!(state.permission_denials[0].tool_input.is_none());
+        assert_eq!(
+            state.permission_denials.last().unwrap().tool_input,
+            input("x")
+        );
+
+        state.queued_messages = (0..QueuedMessage::LIMIT)
+            .map(|index| {
+                QueuedMessage::new(format!("{index}"), "y".repeat(QueuedMessage::PREVIEW_BYTES))
+            })
+            .collect();
+        let excess = presentation_bytes(&mut state) - TRIMMED_STATE;
+        assert!(trim_presentation(&mut state, excess));
+        assert!(presentation_bytes(&mut state) <= STATE_LIMIT);
+        assert_eq!(state.queued_messages.len(), QueuedMessage::LIMIT);
+        // What runs next is still whole; a shortened one can't be edited.
+        assert!(state.queued_messages[0].editable);
+        assert!(!state.queued_messages.last().unwrap().editable);
+
+        assert!(!trim_presentation(&mut Snapshot::default(), 1));
     }
 }

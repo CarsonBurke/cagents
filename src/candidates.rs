@@ -1,6 +1,7 @@
 //! Wire types for daemon-owned candidates. Reads never start an agent.
 
 pub mod items;
+pub mod steward;
 
 use std::path::PathBuf;
 

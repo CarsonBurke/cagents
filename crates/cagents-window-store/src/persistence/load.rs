@@ -521,6 +521,18 @@ pub(super) fn load_workspace_manifest_connection(
         .map(|value| from_json("workspace prompts held for an update", &value))
         .transpose()?
         .unwrap_or_default(),
+        chat_reader_held: metadata(
+            connection,
+            &format!("workspace:{id}:navigation:chat_reader_held"),
+        )?
+        .and_then(|value| {
+            from_json("workspace messages held for the reader", &value)
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "left held messages this build cannot read in their drafts");
+                })
+                .ok()
+        })
+        .unwrap_or_default(),
         chat_unconfirmed: metadata(
             connection,
             &format!("workspace:{id}:navigation:chat_unconfirmed"),

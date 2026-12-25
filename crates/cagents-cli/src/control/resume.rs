@@ -27,7 +27,7 @@ pub(super) fn resume(arguments: ResumeArgs) -> Result<CommandOutput, AppError> {
             if !listing && arguments.limit.is_some() {
                 return Err(AppError::new(
                     "resume",
-                    "--limit limits a listing, and a resume resumes every stopped session in scope; add --list to list them",
+                    "--limit limits a listing, and a resume resumes every stopped chat in scope; add --list to list them",
                 ));
             }
             let scope = scope.unwrap_or(Scope::Sessions(Sessions::All));
@@ -177,9 +177,9 @@ fn listed_human(
     let width = super::budget::line_width();
     let mut lines = Vec::new();
     match found.sessions.len() {
-        0 => lines.push("No stopped sessions to resume.".to_owned()),
-        1 => lines.push("1 stopped session can be resumed:".to_owned()),
-        count => lines.push(format!("{count} stopped sessions can be resumed:")),
+        0 => lines.push("No stopped chats to resume.".to_owned()),
+        1 => lines.push("1 stopped chat can be resumed:".to_owned()),
+        count => lines.push(format!("{count} stopped chats can be resumed:")),
     }
     let shown = super::budget::rows(limit).min(found.sessions.len());
     for stopped in &found.sessions[..shown] {
@@ -198,7 +198,7 @@ fn listed_human(
     }
     lines.extend(super::budget::more(
         found.sessions.len() - shown,
-        ["stopped session", "stopped sessions"],
+        ["stopped chat", "stopped chats"],
         "",
     ));
     // Set apart from the line counting those left out of the page.
@@ -301,7 +301,7 @@ fn row(result: &Outcome) -> Value {
 
 fn human(results: &[Outcome], program: &str) -> String {
     if results.is_empty() {
-        return "No stopped sessions to resume.".into();
+        return "No stopped chats to resume.".into();
     }
     let mut lines = Vec::new();
     for result in results {
@@ -320,7 +320,7 @@ fn human(results: &[Outcome], program: &str) -> String {
                     format!("Already running: {name}")
                 } else if resumed.starting {
                     format!(
-                        "Resumed {name}; its provider is still starting, and `{program} ls --all` shows it once it is ready. Should it stop instead, `{program} resume --list` says why"
+                        "Resumed {name}; its agent is still starting, and `{program} ls --all` shows it once it is ready. Should it stop instead, `{program} resume --list` says why"
                     )
                 } else {
                     format!("Resumed {name}")
@@ -413,10 +413,7 @@ mod tests {
             "Antigravity sign-in needs attention"
         );
         let text = listed_human(&found, "--all", "cagents --device desktop", None);
-        assert!(
-            text.starts_with("1 stopped session can be resumed:"),
-            "{text}"
-        );
+        assert!(text.starts_with("1 stopped chat can be resumed:"), "{text}");
         assert!(
             text.contains(&format!("{id}  Antigravity, Fix the build")),
             "{text}"
@@ -444,7 +441,7 @@ mod tests {
         };
         let text = listed_human(&many, "--all", "cagents", None);
         assert_eq!(text.lines().count(), 1 + 2 * 20 + 2, "{text}");
-        assert!(text.contains("\n+30 more stopped sessions\n"), "{text}");
+        assert!(text.contains("\n+30 more stopped chats\n"), "{text}");
         assert!(
             text.contains("`cagents resume --list --all --limit 0` lists them all"),
             "{text}"
@@ -461,7 +458,7 @@ mod tests {
         assert_eq!(limited["stopped"].as_array().unwrap().len(), 5);
         assert_eq!(limited["omitted"], 45);
         let empty = listed_human(&StoppedSessions::default(), "--all", "cagents", None);
-        assert_eq!(empty, "No stopped sessions to resume.");
+        assert_eq!(empty, "No stopped chats to resume.");
     }
 
     #[test]
@@ -509,6 +506,6 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("cagents send SESSION"), "{text}");
-        assert_eq!(human(&[], "cagents"), "No stopped sessions to resume.");
+        assert_eq!(human(&[], "cagents"), "No stopped chats to resume.");
     }
 }

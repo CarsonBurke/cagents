@@ -139,6 +139,44 @@ fn native_agents_receive_the_graphical_session_terminals_do() {
 
 #[cfg(feature = "host")]
 #[test]
+fn a_chat_gets_the_settings_claude_documents_under_other_names() {
+    for name in ["DISABLE_TELEMETRY", "MCP_TIMEOUT", "OTEL_METRICS_EXPORTER"] {
+        for persistable in [false, true] {
+            assert!(fresh_environment_key(
+                Provider::Claude,
+                name,
+                "1",
+                persistable
+            ));
+            assert!(!fresh_environment_key(
+                Provider::Codex,
+                name,
+                "1",
+                persistable
+            ));
+        }
+    }
+    for name in ["MCP_CLIENT_SECRET", "DEBUG", "MY_API_KEY"] {
+        assert!(!fresh_environment_key(Provider::Claude, name, "1", false));
+    }
+    // A key in the telemetry headers reaches Claude and is never saved, and
+    // where telemetry goes doesn't keep a terminal from becoming a chat.
+    let (durable, execution) = native_environment_parts(
+        b"OTEL_EXPORTER_OTLP_ENDPOINT=https://otel.test\0OTEL_EXPORTER_OTLP_HEADERS=k=v\0",
+        Provider::Claude,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    assert!(execution.contains_key("OTEL_EXPORTER_OTLP_HEADERS"));
+    assert_eq!(
+        durable.into_keys().collect::<Vec<_>>(),
+        ["OTEL_EXPORTER_OTLP_ENDPOINT"]
+    );
+}
+
+#[cfg(feature = "host")]
+#[test]
 fn a_parent_session_is_neither_recorded_nor_carried_into_a_native_conversation() {
     for provider in Provider::ALL {
         for name in [
@@ -2311,7 +2349,7 @@ fn foreground_launcher_recovers_the_native_childs_exact_identity() {
     let deadline = Instant::now() + Duration::from_secs(2);
     let recipe = loop {
         let pid = child.0.id() as libc::pid_t;
-        let (observation, _) = foreground_observation(pid, &base, &[]);
+        let (observation, ..) = foreground_observation(pid, &base, &[]);
         if let Some(recipe) = observation.hint.as_deref().and_then(recipe_from_hint) {
             let agent = foreground_agent(pid).expect("the foreground agent is inspectable");
             assert_eq!(agent.provider, Provider::Codex);
@@ -2331,5 +2369,7 @@ fn foreground_launcher_recovers_the_native_childs_exact_identity() {
         directory.path().canonicalize().unwrap()
     );
     drop(child);
-    assert!(foreground_observation(0, &base, &[]).0.hint.is_none());
+    let (observation, _, no_agent) = foreground_observation(0, &base, &[]);
+    assert!(observation.hint.is_none());
+    assert!(!no_agent, "nothing could be read");
 }

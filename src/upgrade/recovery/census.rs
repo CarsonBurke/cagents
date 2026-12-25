@@ -142,13 +142,16 @@ impl SnapshotCapture {
             .any(|identity| identity.is_empty() || identity.len() > 1024)
         {
             return Err(
-                "The captured conversation identity is invalid; the source was not prepared".into(),
+                "The captured chat identity is invalid; the source was not prepared".into(),
             );
         }
         if let (Some(known), Some(captured)) = (&source.launch.session_id, &snapshot.session_id)
             && known != captured
         {
-            return Err("The captured conversation changed from its reviewed identity; the source was not prepared".into());
+            return Err(
+                "The captured chat changed from its reviewed identity; the source was not prepared"
+                    .into(),
+            );
         }
         super::super::floor::retain_reader_fields(&mut snapshot);
         let continuation = super::super::floor::paused_continuation(&source);
@@ -156,7 +159,7 @@ impl SnapshotCapture {
             source,
             snapshot,
             limitation: Some(format!(
-                "Paused after an incomplete update. This page was captured before preparation; later output may remain in the provider's conversation storage. The original provider could not be reattached, and no replacement was started. {continuation}"
+                "Paused after an incomplete update. This page was captured before preparation; later output may remain in the provider's own storage. The original provider could not be reattached, and no replacement was started. {continuation}"
             )),
         };
         self.pages
@@ -435,8 +438,7 @@ impl Census {
             })
         {
             return Err(
-                "Recovery preparation requires one exact captured page per source conversation"
-                    .into(),
+                "Recovery preparation requires one exact captured page per source chat".into(),
             );
         }
         Ok(())
@@ -492,7 +494,7 @@ impl Census {
             .iter()
             .any(|work| work.is_empty() || !chats.contains(&work.id) || !working.insert(work.id))
         {
-            return Err("Recovery capture records work for a conversation it does not hold".into());
+            return Err("Recovery capture records work for a chat it does not hold".into());
         }
         encoded_size(self, SNAPSHOT_LIMIT)?;
         encoded_size(&self.record(source), SNAPSHOT_LIMIT)?;

@@ -83,11 +83,24 @@ pub fn prune_saved_transcripts<G>(
     transcripts.and_then(|status| outcomes.map(|()| status))
 }
 
+/// The stops updates made, which their providers record as they would the
+/// person's own.
+fn turns_stopped_by_updates() -> HashSet<String> {
+    saved::root().map_or_else(HashSet::new, |root| {
+        crate::update::stopped_turns::load(&root)
+    })
+}
+
 /// The step that shows context a hook added for the model, whichever
 /// provider ran the hook.
 pub(crate) const HOOK_CONTEXT: &str = "Hook context";
 /// The name of the step that replaces a conversation's context with a summary.
 pub(crate) const COMPACT_CONTEXT: &str = "Compact context";
+
+/// Why a follow-up doesn't stop a turn: the stop could reach the message
+/// instead, which starts by itself.
+pub const PERSON_QUEUED: &str =
+    "a message the person queued goes next, and stopping now could stop that instead";
 
 /// What a failed call says when the model named a tool its harness doesn't
 /// have, in place of the harness's reply to the model. Nothing ran, and the
@@ -240,6 +253,21 @@ pub trait LaunchCleanup: Send + Sync {
     fn startup_reaped(&self) -> bool {
         false
     }
+
+    /// The helper owning the startup, once it was reaped without saying how it
+    /// ended.
+    fn killed_startup(&self) -> Option<KilledStartup> {
+        None
+    }
+}
+
+/// A helper that was reaped without the exit by which it says how its startup
+/// ended. No further report of it can come.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KilledStartup {
+    pub terminal: crate::model::TerminalId,
+    /// Unknown when it was gone before its creation could be read.
+    pub helper: Option<crate::daemon::holder_registry::Process>,
 }
 
 #[derive(Default)]
@@ -437,6 +465,16 @@ impl ExecutionContext {
             .owner
             .as_ref()
             .is_some_and(|owner| owner.startup_reaped())
+    }
+
+    /// The startup's helper, once nothing more can come from it.
+    pub fn killed_startup(&self) -> Option<KilledStartup> {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .owner
+            .as_ref()
+            .and_then(|owner| owner.killed_startup())
     }
 
     pub fn remember_startup_census(
@@ -680,6 +718,9 @@ pub struct Step {
     /// A provider reply for one exact interactive submission, separate from
     /// the output and lifecycle of whichever turn is currently running.
     pub prompt_acknowledgement: Option<PromptAcknowledgement>,
+    /// The prompt only went to the provider's queue, so no turn begins until
+    /// the provider says one did.
+    pub prompt_queued: bool,
     /// The reader's messages in these events that the reader queued for
     /// after the turn under way, by item ID, where the provider takes them
     /// into the same run. Each begins an exchange of its own rather than
@@ -726,6 +767,16 @@ impl Step {
             })
             && text
     }
+
+    /// Adds the answer to one submission to those the step already gives.
+    pub(in crate::chat) fn settle_prompt(&mut self, request: String, result: Result<(), String>) {
+        let mut settled = self
+            .prompt_acknowledgement
+            .take()
+            .map_or_else(Vec::new, PromptAcknowledgement::settled);
+        settled.push((request, result));
+        self.prompt_acknowledgement = Some(PromptAcknowledgement::SettledTogether(settled));
+    }
 }
 
 #[derive(Debug)]
@@ -735,6 +786,19 @@ pub enum PromptAcknowledgement {
         request: String,
         result: Result<(), String>,
     },
+    /// Several submissions that one frame answers for.
+    SettledTogether(Vec<(String, Result<(), String>)>),
+}
+
+impl PromptAcknowledgement {
+    /// Each submission this answers, with its result.
+    pub(in crate::chat) fn settled(self) -> Vec<(String, Result<(), String>)> {
+        match self {
+            Self::Pending(_) => Vec::new(),
+            Self::Settled { request, result } => vec![(request, result)],
+            Self::SettledTogether(settled) => settled,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -930,6 +994,10 @@ pub trait Adapter: Send {
     /// Maintain the saved receipt for a turn whose outcome the provider
     /// could not confirm. An idle unknown outcome supplies its finish time.
     fn maintain_turn_outcome(&mut self, _unknown: Option<super::UnknownTurnOutcome>) {}
+    /// Settles whether the conversation's project is trusted, for providers
+    /// that take it with the conversation rather than as a launch option.
+    /// Called before [`Self::initialize`].
+    fn trust_project(&mut self, _trust: crate::project_trust::CodexTrust) {}
     fn initialize(&mut self) -> Result<Step, String>;
     /// Preserve resource failures during history preparation without treating
     /// malformed initialization data as an invitation to repeat it.
@@ -964,6 +1032,11 @@ pub trait Adapter: Send {
     fn control_pending(&self) -> bool {
         false
     }
+    /// A permission mode was asked for that the provider hasn't answered, so
+    /// the one shown isn't the last one chosen.
+    fn mode_pending(&self) -> bool {
+        false
+    }
     /// The first pending outcome that can settle without another frame.
     fn outcome_deadline(&self) -> Option<Instant> {
         None
@@ -994,11 +1067,19 @@ pub trait Adapter: Send {
         self.command(Command::Interrupt)
     }
 
-    /// Called after the actor checks the observed parent turn. A provider
-    /// that can start independent turns needs a turn-addressed stop on the
-    /// wire, since it may have advanced before the actor sees that event.
+    /// The daemon's own interrupt, for an update. Closing a chat sends
+    /// [`Command::Interrupt`] itself.
+    fn interrupt_for_daemon(&mut self) -> Result<Step, String> {
+        self.command(Command::Interrupt)
+    }
+
+    /// Stops the parent turn the actor has just checked, for a prompt that is
+    /// to go next. A provider that starts turns of its own may have advanced
+    /// before the actor sees that event, so its adapter refuses whenever a
+    /// message the person queued could be the turn the stop reaches. The
+    /// error says why nothing was stopped.
     fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
-        Ok(Step::default())
+        Err("its provider can't stop the turn for another prompt".into())
     }
 
     /// The actor has checked that this exact run still owns an execution.
@@ -1038,6 +1119,12 @@ pub trait Adapter: Send {
     /// A compaction request can be in flight before the provider reports
     /// itself busy. The actor must not admit courier work in that gap.
     fn compaction_pending(&self) -> bool {
+        false
+    }
+    /// The provider has yet to answer a stop that can still reach a turn it
+    /// began by itself. What is sent meanwhile could join that turn and end
+    /// with it, so it waits.
+    fn stop_unconfirmed(&self) -> bool {
         false
     }
     /// Whether the provider says it is compacting the conversation now, by
@@ -1299,6 +1386,15 @@ pub fn create_for_start(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter
     create_for_start_following(launch, true)
 }
 
+/// Prepares a Claude conversation for a helper that serves it. The adapter
+/// says how to start it and which conversation it is, and shows no history.
+pub fn create_unread_claude(
+    launch: &Launch,
+    settings: Option<claude::ResumeSettings>,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
+    claude::create_unread(launch, settings).map(|created| pinned(launch, created))
+}
+
 /// Starts `launch`, where an Antigravity conversation `follows_choice` of a
 /// mode the person chose for it after it started, over its launch's.
 fn create_for_start_following(
@@ -1419,15 +1515,24 @@ pub fn create_history(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>)
     create_history_for_start(launch).map_err(|error| error.to_string())
 }
 
+/// A reader of about the last `bytes` of a saved Claude conversation. It fails
+/// rather than show a page that needs anything earlier; [`create_history`]
+/// reads those.
+pub fn create_claude_history_ending(
+    launch: &Launch,
+    bytes: u64,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    claude::create_history_ending(launch, bytes).map_err(|error| error.to_string())
+}
+
 pub fn create_history_for_start(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
     match launch.provider {
         crate::agent::Provider::Claude => claude::create_history_for_start(launch),
-        crate::agent::Provider::Codex => codex::create_history_for_start(
-            launch,
-            "Saved conversation history is read-only; no provider was started.",
-        ),
+        crate::agent::Provider::Codex => {
+            codex::create_history_for_start(launch, crate::chat::ReadOnlyReason::NOT_STARTED)
+        }
         // An ACP agent replays a conversation only to the process serving it,
         // and keeps no history cagents could read without starting one.
         _ => {

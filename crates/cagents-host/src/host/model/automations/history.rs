@@ -321,7 +321,8 @@ pub(super) fn prune_candidates_sql(scoped: bool) -> String {
           JOIN automation_revisions r ON r.automation=f.automation AND r.revision=f.revision
           WHERE {firing_scope}
             AND {ELIGIBLE}
-        ) WHERE rank>?3 OR deleted_ms<?2"
+        ) WHERE rank>?3 AND id NOT IN (SELECT firing FROM automation_sign_in_waits)
+          OR deleted_ms<?2"
     )
 }
 

@@ -11,6 +11,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -26,7 +27,6 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
@@ -46,6 +46,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -64,11 +65,12 @@ import kotlinx.coroutines.withContext
 @Stable
 internal class PhotoSources(val takePhoto: () -> Unit, val choosePhotos: () -> Unit)
 
-/** [watch]'s [PhotoSources], adding to a message of at most [limit] photos; [tell] says why one can't. */
+/** The [PhotoSources] adding to [attached], in a message of at most [limit] photos, after which it calls [onAdded]; [tell] says why one can't. */
 @Composable
-internal fun rememberPhotoSources(watch: ConversationWatch, limit: Int, tell: (String) -> Unit): PhotoSources {
+internal fun rememberPhotoSources(attached: Attachments, limit: Int, tell: (String) -> Unit, onAdded: () -> Unit): PhotoSources {
     val context = LocalContext.current
     val latestLimit by rememberUpdatedState(limit)
+    val latestOnAdded by rememberUpdatedState(onAdded)
     // Where the camera writes the photo it takes, kept across the app being ended while it is open.
     var shot by rememberSaveable { mutableStateOf<String?>(null) }
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { taken ->
@@ -76,7 +78,8 @@ internal fun rememberPhotoSources(watch: ConversationWatch, limit: Int, tell: (S
         shot = null
         val file = File(path)
         if (taken && file.length() > 0) {
-            watch.attach(context, listOf(cameraUri(context, file)), latestLimit) { file.delete() }
+            attached.addPhotos(context, listOf(cameraUri(context, file)), latestLimit) { file.delete() }
+            latestOnAdded()
         } else {
             file.delete()
         }
@@ -102,13 +105,17 @@ internal fun rememberPhotoSources(watch: ConversationWatch, limit: Int, tell: (S
         }
     }
     val one = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) watch.attach(context, listOf(uri), latestLimit)
+        if (uri != null) {
+            attached.addPhotos(context, listOf(uri), latestLimit)
+            latestOnAdded()
+        }
     }
     val pickUpTo = remember { PickUpTo() }
     val several = rememberLauncherForActivityResult(pickUpTo) { uris ->
-        watch.attach(context, uris, latestLimit)
+        attached.addPhotos(context, uris, latestLimit)
+        if (uris.isNotEmpty()) latestOnAdded()
     }
-    return remember(watch) {
+    return remember(attached) {
         PhotoSources(
             takePhoto = {
                 if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
@@ -120,7 +127,7 @@ internal fun rememberPhotoSources(watch: ConversationWatch, limit: Int, tell: (S
             choosePhotos = {
                 val request = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                 // Where only one goes, a new one takes the place of the one there.
-                val room = if (latestLimit == 1) 1 else latestLimit - watch.images.size - watch.preparing
+                val room = if (latestLimit == 1) 1 else latestLimit - attached.images.size - attached.preparing
                 when {
                     room <= 0 -> tell(photoLimitNote(latestLimit))
                     room == 1 -> one.launch(request)
@@ -172,17 +179,20 @@ private const val CAMERA_DIR = "camera"
 internal fun PhotoStrip(images: List<ImageAttachment>, preparing: Int, removable: Boolean, onRemove: (ImageAttachment) -> Unit) {
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        contentPadding = PaddingValues(horizontal = 4.dp),
-        modifier = Modifier.padding(bottom = 8.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp),
+        modifier = Modifier.padding(top = 8.dp),
     ) {
         items(images) { image ->
             Box(Modifier.size(THUMBNAIL + 8.dp)) {
                 Thumbnail(image, Modifier.align(Alignment.BottomStart))
                 if (removable) {
                     // A small mark on the corner, with the touch target the full size.
-                    IconButton(onClick = { onRemove(image) }, modifier = Modifier.align(Alignment.TopEnd).padding(0.dp).size(32.dp)) {
+                    Box(
+                        Modifier.align(Alignment.TopEnd).size(48.dp).clickable(role = Role.Button) { onRemove(image) },
+                        contentAlignment = Alignment.TopEnd,
+                    ) {
                         Surface(shape = CircleShape, color = MaterialTheme.colorScheme.inverseSurface, contentColor = MaterialTheme.colorScheme.inverseOnSurface) {
-                            Icon(Icons.Outlined.Close, "Remove ${image.name}", Modifier.padding(2.dp).size(14.dp))
+                            Icon(Icons.Outlined.Close, "Remove ${image.name}", Modifier.padding(3.dp).size(16.dp))
                         }
                     }
                 }

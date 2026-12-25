@@ -397,7 +397,7 @@ impl AlreadyRecovered {
         paused_chats: &[TerminalId],
     ) -> Result<(), String> {
         if !serving.is_complete() {
-            return Err("Recovery archival requires the serving daemon proof".into());
+            return Err("Recovery archival requires the serving background service proof".into());
         }
         let current = match classify_retained_prepared(&self.checkpoint_path, &self.daemon_binary)?
         {
@@ -437,8 +437,7 @@ impl AlreadyRecovered {
                 })
             {
                 return Err(
-                    "Recovery archival found a changed or duplicate original conversation owner"
-                        .into(),
+                    "Recovery archival found a changed or duplicate original chat owner".into(),
                 );
             }
         }

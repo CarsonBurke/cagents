@@ -9,11 +9,10 @@ use std::{
     fmt::Write,
 };
 
-/// The tab stays open through the update, and Resume conversation in the
+/// The tab stays open through the update, and Resume chat in the
 /// new tab (+) menu only returns to an open tab, so the tab is where its
 /// conversation reopens or says why it can't.
-const CHAT_RECOVERY: &str =
-    "Open its tab; if the conversation doesn't reopen, the tab says what to do";
+const CHAT_RECOVERY: &str = "Open its tab; if the chat doesn't reopen, the tab says what to do";
 
 /// Reconcile observations before grouping: a pane has exactly one outcome.
 #[derive(Debug, PartialEq, Eq)]
@@ -214,16 +213,16 @@ pub(super) struct Review {
     notices: Vec<String>,
 }
 
-impl From<&Preview> for Review {
-    fn from(preview: &Preview) -> Self {
-        let mut notices = preview.labels.details.notices.clone();
-        notices.extend(
-            preview
-                .stopped_windows
-                .iter()
-                .map(|window| recovery_detail(&window.reason, &window.recovery)),
-        );
-        notices.extend(preview.editors.iter().filter_map(|editor| {
+/// What to know of the saved workspace and the editors beside its panes.
+fn workspace_notices(preview: &Preview) -> Vec<String> {
+    let mut notices = preview.labels.details.notices.clone();
+    notices.extend(
+        preview
+            .stopped_windows
+            .iter()
+            .map(|window| recovery_detail(&window.reason, &window.recovery)),
+    );
+    notices.extend(preview.editors.iter().filter_map(|editor| {
             let relation = match editor.protocol {
                 Some(protocol) if protocol == preview.candidate.protocol => return None,
                 Some(protocol) if protocol > preview.candidate.protocol => "a newer",
@@ -239,7 +238,14 @@ impl From<&Preview> for Review {
                 name = editor.name
             ))
         }));
+    notices
+}
+
+impl From<&Preview> for Review {
+    fn from(preview: &Preview) -> Self {
+        let mut notices = workspace_notices(preview);
         let sessions = if let Some(daemon) = &preview.daemon {
+            notices.extend(daemon.task_wait_notice());
             notices.extend(daemon.review_notices());
             daemon
                 .sessions
@@ -258,6 +264,66 @@ impl From<&Preview> for Review {
             sessions,
             notices,
         }
+    }
+}
+
+/// A pane the update stops, or finds stopped, and leaves for the person to
+/// reopen: what it is called and how it comes back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recovery {
+    pub id: crate::model::TerminalId,
+    pub label: String,
+    /// Why it stops and what to do then, after what holds it now, if anything.
+    pub detail: String,
+    /// Whether that is all there is to say of it: it isn't at work.
+    pub paused: bool,
+}
+
+impl Preview {
+    /// The panes that need a hand after the update, in the review's order and
+    /// words, whether or not the daemon still holds a session for them.
+    pub fn recoveries(&self) -> Vec<Recovery> {
+        let stopped: BTreeMap<_, _> = self.stopped.iter().map(|pane| (pane.pane, pane)).collect();
+        items(self)
+            .into_iter()
+            .filter_map(|item| {
+                let (detail, paused) = match (stopped.get(&item.id), item.outcome) {
+                    // The terminal's review only says that stopping the service
+                    // ends it. It still comes back paused afterwards.
+                    (Some(pane), Outcome::Stops) if item.detail.is_empty() => {
+                        (pane.recovery_notice(), true)
+                    }
+                    (_, Outcome::Paused) => (sentence(&item.detail), true),
+                    (Some(_), _) => (sentence(&item.detail), false),
+                    (None, _) => return None,
+                };
+                Some(Recovery {
+                    id: item.id,
+                    label: item.label,
+                    detail,
+                    paused,
+                })
+            })
+            .collect()
+    }
+
+    /// What the review calls `session`: the name its pane has in the sidebar
+    /// where one shows it, which tells untitled chats of a project apart.
+    pub fn session_name(&self, session: &super::impact::SessionImpact) -> String {
+        self.labels
+            .names
+            .get(&session.id)
+            .map_or_else(|| session.title.clone(), |name| name.as_str().to_owned())
+    }
+
+    /// What the review says beside its panes, except how long it waits for
+    /// tasks, which [`super::impact::DaemonImpact::task_wait_notice`] has.
+    pub fn notices(&self) -> Vec<String> {
+        let mut notices = workspace_notices(self);
+        if let Some(daemon) = &self.daemon {
+            notices.extend(daemon.review_notices());
+        }
+        notices.iter().map(|notice| sentence(notice)).collect()
     }
 }
 
@@ -288,12 +354,12 @@ pub fn render_review(preview: &Preview) -> String {
         (
             Outcome::Resumes,
             "Resumes",
-            "restart on their recorded conversation".into(),
+            "restart on their recorded chat".into(),
         ),
         (
             Outcome::Unchanged,
             "Unchanged",
-            "ended conversations, drafts and inactive panes stay as they are".into(),
+            "ended chats, drafts and inactive panes stay as they are".into(),
         ),
         (
             Outcome::Working,
@@ -308,7 +374,7 @@ pub fn render_review(preview: &Preview) -> String {
         (
             Outcome::Interrupted,
             "Interrupted and resumed",
-            "stop their current turn, then restart on the same conversation".into(),
+            "stop their current turn, then restart on the same chat".into(),
         ),
         (
             Outcome::Paused,
@@ -441,7 +507,7 @@ pub(super) fn render_review_changes(previous: &Preview, current: &Preview) -> St
         let detail = if item.detail.is_empty() {
             match item.outcome {
                 Outcome::KeepsRunning => "keeps working",
-                Outcome::Resumes => "restarts on its recorded conversation",
+                Outcome::Resumes => "restarts on its recorded chat",
                 Outcome::Working => "finishing its turn; the update waits",
                 Outcome::Delivering => {
                     "input sent to it has yet to reach its program; the update waits"
@@ -571,6 +637,21 @@ fn clause(reason: &str) -> String {
 pub(super) fn recovery_detail(reason: &str, recovery: &str) -> String {
     let reason = clause(reason);
     format!("{reason}. {recovery}")
+}
+
+/// `detail`, which may begin as the clause after a pane's name and end
+/// without a full stop, by itself.
+pub(super) fn sentence(detail: &str) -> String {
+    let mut chars = detail.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let end = if detail.ends_with(['.', '!', '?', '…']) {
+        ""
+    } else {
+        "."
+    };
+    format!("{}{}{end}", first.to_uppercase(), chars.as_str())
 }
 
 fn group(output: &mut String, name: &str, count: usize, description: &str, members: &[String]) {
@@ -827,7 +908,7 @@ mod tests {
         let output = render_review(&preview);
         assert!(
             output.contains(
-                "stops this agent’s current turn; after the update it carries on from where it stopped, where its conversation can, then takes the prompts queued behind it, in order"
+                "stops this agent’s current turn; after the update it carries on from where it stopped, where its chat can, then takes the prompts queued behind it, in order"
             ),
             "{output}"
         );
@@ -984,7 +1065,7 @@ mod tests {
             )),
             "{review}"
         );
-        assert!(review.contains("  Unchanged (2)           ended conversations, drafts and inactive panes stay as they are\n"), "{review}");
+        assert!(review.contains("  Unchanged (2)           ended chats, drafts and inactive panes stay as they are\n"), "{review}");
         assert!(
             review.contains("  Working now (1)         finishing their work; the update waits\n"),
             "{review}"
@@ -997,7 +1078,7 @@ mod tests {
         );
         assert!(
             review
-                .contains("    parser · General · beta: its conversation could not be confirmed. Open its tab; if the conversation doesn't reopen, the tab says what to do\n"),
+                .contains("    parser · General · beta: its conversation could not be confirmed. Open its tab; if the chat doesn't reopen, the tab says what to do\n"),
             "{review}"
         );
         assert!(
@@ -1325,6 +1406,7 @@ mod tests {
             let review = render_review(&preview);
             assert!(review.contains(expected), "{review}");
             assert!(review.contains("then interrupts its turn"), "{review}");
+            assert!(review.contains("gives up"), "{review}");
         }
     }
 
@@ -1416,7 +1498,7 @@ mod tests {
             ),
             "{review}"
         );
-        assert!(review.contains("    chat · beta: its conversation could not be confirmed. Open its tab; if the conversation doesn't reopen, the tab says what to do"), "{review}");
+        assert!(review.contains("    chat · beta: its conversation could not be confirmed. Open its tab; if the chat doesn't reopen, the tab says what to do"), "{review}");
         assert!(review.contains("    terminal · beta: its terminal could not be matched. Press Reconnect in the pane to check the saved terminal"), "{review}");
         assert!(!review.contains("Keep running ("), "{review}");
     }
@@ -1553,7 +1635,7 @@ mod tests {
             "{review}"
         );
         assert!(
-            review.contains("Wait for starting sessions to finish opening."),
+            review.contains("Chats and terminals are still starting. Wait for them to finish opening before updating."),
             "{review}"
         );
         assert!(review.contains("try the update again"), "{review}");

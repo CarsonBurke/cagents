@@ -138,6 +138,16 @@ fn editor_text(composer: &text_editor::Content) -> crate::editor_history::Excerp
     attachment_draft::excerpt(composer, 0, composer.line_count().saturating_sub(1))
 }
 
+/// Puts the caret at a byte of the text `composer` holds, on the line the
+/// editor has it on: a lone carriage return begins one too.
+pub(super) fn move_caret_to(composer: &mut text_editor::Content, offset: usize) {
+    let position = editor_text(composer).position(offset);
+    composer.move_to(text_editor::Cursor {
+        position,
+        selection: None,
+    });
+}
+
 /// Keeps placement on the original draft as an automatic queue receipt adds text.
 pub(super) fn keep_selection_after_insert(
     old: &text_editor::Content,
@@ -377,7 +387,10 @@ impl Runtime {
     /// Whether the unsent draft holds anything worth keeping: text other
     /// than whitespace, or an attachment.
     pub(super) fn has_unsent_words_or_attachments(&self) -> bool {
-        !self.unsent_attachments().is_empty() || !self.unsent_text().trim().is_empty()
+        !self.unsent_attachments().is_empty()
+            || self.attachment_inserts.owes_device()
+            || !self.unsent_text().trim().is_empty()
+            || !self.history.set_aside().is_empty()
     }
 
     pub(super) fn pending_admission_view(
@@ -387,14 +400,17 @@ impl Runtime {
     ) -> Element<'_, Message> {
         let fenced = matches!(pending, PendingPane::Fenced);
         let card = self.target.card;
-        let text = self.unsent_text();
+        // What waits in the queue is shown with it, as the next pane sends it.
+        let (text, attachments) = self.persistent_draft();
         // Files and images wait with the text; their names say they were kept.
-        let attached = self
-            .unsent_attachments()
+        let attached = attachments
             .iter()
             .map(Attachment::label)
             .collect::<Vec<_>>();
         let mut children = Vec::new();
+        // What was just tried here, answered where the composer will be read
+        // once the pane is open, and so ahead of what the pane says of itself.
+        children.extend(self.composer_note_view(None, false));
         // Why the pane waits leads: an update restore the daemon is still
         // running or holds, when that is the reason, above the draft it kept.
         if let PendingPane::Waiting { held, retry } = pending {
@@ -555,7 +571,9 @@ impl Cagents {
                 let mut client = crate::control::ControlClient::connect(&socket)
                     .map_err(|error| chat::StartFailure::retry(error.to_string()))?;
                 if client.proof() != &proof {
-                    return Err("The workspace observer's background service changed".into());
+                    return Err(
+                        "The background service changed while your projects were loading".into(),
+                    );
                 }
                 if !matches!(
                     client.workspace_registry_identity(),
@@ -565,14 +583,14 @@ impl Cagents {
                         ..
                     })
                 ) {
-                    return Err("The workspace is no longer reopening".into());
+                    return Err("Your projects are no longer loading".into());
                 }
                 let resolved = client
                     .resolve_existing_chat(source.clone())
                     .map_err(|error| chat::StartFailure::retry(error.to_string()))?
                     .ok_or("Update this device's background service to rejoin the saved chat.")?;
                 if !exact_reopening_successor(&source, &resolved, &proof) {
-                    return Err("The retained actor no longer matches the saved pane".into());
+                    return Err("The running chat no longer matches the saved pane".into());
                 }
                 // The attachment obtains its own resolution grant for this
                 // exact pair. A different daemon or actor cannot use it.
@@ -663,15 +681,7 @@ impl Cagents {
         // It may have asked since it was attached.
         runtime.follow_waiting(activity.state);
         runtime.refresh();
-        let reconnected_requests = runtime.snapshot.requests.clone();
-        let reconnected_hydrated = runtime.is_hydrated_live();
         self.decision_inbox.clear_disconnected(replacement_id);
-        self.decision_inbox.note_reconnected(
-            card,
-            replacement_id,
-            &reconnected_requests,
-            reconnected_hydrated,
-        );
         self.sync_decision_inbox_summary();
         self.lifecycle.remove(card);
         self.set_residency(card, Residency::Hot);
@@ -942,7 +952,7 @@ impl Cagents {
         let receipt = self
             .session
             .as_ref()
-            .ok_or_else(|| ChatRebindError::Failed("Session storage is unavailable".into()))
+            .ok_or_else(|| ChatRebindError::Failed("cagents can't save right now".into()))
             .and_then(|writer| writer.rebind_authenticated_chat_upgrade(target.card, recovery));
         cosmic::task::future(async move {
             Message::ChatUi(Action::ReopeningCommitted(
@@ -1130,7 +1140,8 @@ impl Cagents {
             .remove(&target.card);
         self.install_chat_session(target.card, session);
         self.persist();
-        Task::none()
+        // An idle conversation reports no change that would send its queue.
+        self.dispatch_queued(target)
     }
 
     fn restore_reopening_saved_queue(
@@ -1223,11 +1234,45 @@ impl Cagents {
         }
     }
 
+    /// Whether the chat `card`, which awaits admission, is on its way: not a
+    /// copy, not fenced, and not waiting for the reader to try again.
+    pub(in crate::app) fn chat_opens_by_itself(&self, card: CardId) -> bool {
+        matches!(
+            self.pending_pane(card),
+            PendingPane::Waiting { retry: false, .. }
+        )
+    }
+
+    /// Has the answers stashed from the chat `card` follow its conversation to
+    /// `session`, which goes on with it.
+    pub(in crate::app) fn carry_unsent_answers(&mut self, card: CardId, session: &chat::Session) {
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) {
+            for answer in &mut self.chat_ui.unsent_answers {
+                if answer.chat == runtime.session.id {
+                    answer.chat = session.id;
+                }
+            }
+        }
+    }
+
     /// Stashes what the chat `card` shows and takes away its runtime, so the
     /// pane reopens as `session` with the same draft, attachments, queued
     /// prompts and model, and with its caret and selection where they were.
     pub(in crate::app) fn stash_for_reopen(&mut self, card: CardId, session: &chat::Session) {
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
+            && !session.is_unstarted()
+        {
+            let held = runtime.take_held_prompts();
+            if !held.is_empty() {
+                self.chat_ui
+                    .held_for_update
+                    .entry(card)
+                    .or_default()
+                    .extend(held);
+            }
+        }
         self.stash_unsent_chat(card);
+        self.carry_unsent_answers(card, session);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.remove(&card)
             && let Some(draft) = self.chat_ui.drafts.get(&card)
             && let Some(selection) = RecoveredDraftSelection::capture(&runtime, session, draft)
@@ -1255,6 +1300,11 @@ impl Cagents {
             visible,
             self.settings.syntax_theme(),
         );
+        // What waited in its queue waits on, for the conversation to open. A
+        // copy kept here never opens it, and has only a composer.
+        if self.durable.local_only_cards.contains(&card) {
+            self.draft_saved_queue(card);
+        }
         self.restore_saved_draft(card, &mut runtime);
         runtime.update_wait = self.chat_ui.update_recovery.wait;
         // Deliberately no provider connection, draft skill discovery, retirement,
@@ -1300,7 +1350,7 @@ impl Cagents {
                 Ok(receipt) => tokio::task::spawn_blocking(move || {
                     receipt
                         .recv()
-                        .map_err(|error| format!("Session writer disconnected: {error}"))?
+                        .map_err(|error| format!("Saving stopped: {error}"))?
                 })
                 .await
                 .map_err(|error| error.to_string())
@@ -1543,12 +1593,18 @@ impl Cagents {
             && !same_source
             && matches!(&pane.kind, CardKind::Chat(session) if same_conversation(session, &runtime.session)
                 || self.workspace_model.chat_pane_keeps_draft(pane.id, &runtime.session, session));
+        // What waited for the old conversation's turn must not go to another.
+        // What is already on its way is kept as unconfirmed instead.
+        if !same_source && !same_conversation && !runtime.followups_sending() {
+            runtime.return_followups();
+        }
         // The copy can only be read and copied, so only text and attachments
         // earn one, and messages the old conversation may have. A model choice alone stays bound to its own draft and is
         // not offered to the replacement, and whitespace is not text.
         if !same_source
             && !same_conversation
             && (runtime.has_unsent_words_or_attachments()
+                || !runtime.followups.is_empty()
                 || !runtime.commands.unconfirmed().is_empty())
         {
             let retained = CardId::new();
@@ -1589,12 +1645,11 @@ impl Cagents {
             saved_copy = Some(retained);
             let position = self.workspace.order().position(|id| id == pane.id);
             if let Some(index) = position {
-                let card = WorkspaceCard::new(
+                let card = WorkspaceCard::from_saved(
                     retained,
-                    local_card.title,
-                    CardWidth::Fraction(local_card.width_fraction),
-                )
-                .expect("saved pane is valid");
+                    &local_card.title,
+                    local_card.width_fraction,
+                );
                 let update = self
                     .workspace
                     .add_card(card, index + 1, false)
@@ -1643,7 +1698,8 @@ impl Cagents {
                 .drafts
                 .get(&pane.id)
                 .is_some_and(|draft| !draft.trim().is_empty())
-                || self.chat_ui.draft_attachments.contains_key(&pane.id);
+                || self.chat_ui.draft_attachments.contains_key(&pane.id)
+                || self.chat_ui.held_for_update.contains_key(&pane.id);
             let notice = if saved_copy.is_some() {
                 "Could not reconnect this chat. Your draft is in the pane beside it. Retry to reconnect."
             } else if kept_here {

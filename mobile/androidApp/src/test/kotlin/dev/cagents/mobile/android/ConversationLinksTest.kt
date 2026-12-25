@@ -34,6 +34,16 @@ class ConversationLinksTest {
     }
 
     @Test
+    fun aNotificationThatNamesNoAgentAsksForWhatWaits() {
+        val links = links()
+        links.requestAttention("workstation")
+        assertEquals(ConversationLinks.Requested("workstation", null), links.requested.value)
+        links.opened(ConversationLinks.Requested("workstation", null))
+        links.requestAttention("removed")
+        assertNull(links.requested.value)
+    }
+
+    @Test
     fun aBlankSessionAsksForNothing() {
         val links = links()
         links.request("workstation", " ")

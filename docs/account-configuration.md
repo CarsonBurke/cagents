@@ -2,7 +2,7 @@
 
 cagents uses the accounts you are already signed in to in `claude`, `codex` and
 other agents. You can add more for Claude, Codex and Antigravity, and choose one for
-each new conversation.
+each new chat.
 
 ## Add an account or sign in
 
@@ -28,14 +28,15 @@ Existing system and linked homes are left unchanged.
 cagents account list
 cagents account info --json
 cagents account info --provider codex --json
-cagents account info --account codex/system --refresh --json
+cagents account info codex/system --refresh --json
 ```
 
-`account list` gives one row per account with its plan, what is left of the
-window that limits it most, and when that window resets. `account info` gives
+`account list` gives one row per active account, and `--archived` adds the
+archived ones, each marked as such. A row has the account's plan, what is left
+of the window that limits it most, and when that window resets. `account info` gives
 every window, reset inventory and extra usage. Both read account registry
 metadata and the usage observations the selected daemon already has. Neither
-signs in, inspects credential files, starts a provider conversation, or probes
+signs in, inspects credential files, starts a provider chat, or probes
 providers by default. OMP allowances come from its bounded, read-only
 `usage_history` query. The human output gives times relative to now, with the
 local time of each reset; `--json` uses the normal stable CLI envelope and
@@ -45,6 +46,16 @@ allowance windows, credits, source, observation time, age, and stale/reset
 indicators. Reset inventory includes each grant's scope, count, expiry where
 reported, and whether it can be used now.
 
+`--refresh` needs one account, named by email, label or ID, and reuses that
+provider CLI's isolated usage probe. It requests usage, without submitting a paid model turn.
+A busy or failed probe retains the previous observation and reports the reason.
+OMP uses its recorded usage and does not support this probe flag. Account IDs
+are distinct from email addresses: two homes can report the same email without
+becoming the same configured account. A changed observed login is reported
+separately from the registered identity.
+
+### How the figures are worked out
+
 Claude plan badges prefer the profile's reported display name. A matching-family
 reported tier adds its multiplier, such as Max 5x or Max 20x. A legacy Max tier
 never renames Ultra or another reported plan. Without a display name, badges
@@ -52,14 +63,6 @@ use the CLI subscription label and any matching reported tier. Unknown plans
 retain their names; there is no plan table. The raw rate-limit tier is also
 available in details and tooltips. Allowances use reported usage windows,
 without converting a plan name or multiplier into hours of model work.
-
-`--refresh` requires one explicit `--account` ID and reuses that provider CLI's
-isolated usage probe. It requests usage, without submitting a paid model turn.
-A busy or failed probe retains the previous observation and reports the reason.
-OMP uses its recorded usage and does not support this probe flag. Account IDs
-are distinct from email addresses: two homes can report the same email without
-becoming the same configured account. A changed observed login is reported
-separately from the registered identity.
 
 Inside a live cagents session, the report includes the caller's latest reported
 context occupancy and the account selected by the session's captured execution
@@ -84,27 +87,8 @@ resets and stale observations remain marked, without assuming a renewed
 allowance. Extra usage retains the provider's direct balance where available;
 derived monetary remaining amounts require identical currency and exponent
 for the reported limit and usage. Unlimited, missing, or incompatible values
-remain unknown. Conversation token counts and API-equivalent cost estimates
+remain unknown. Chat token counts and API-equivalent cost estimates
 are never converted into subscription plan allowance.
-
-## Investigating sign-in changes
-
-```sh
-cagents account login-history
-cagents account login-history --account claude/system --json
-```
-
-The timeline keeps up to 32 changes per account on this installation. Use
-`account list --ids` to find a particular account. A login loss follows a
-confirmed sign-in. If the first useful reading is signed out, the timeline
-shows when sign-in was first required. Times refer to cagents' observations.
-
-For Claude and Codex, sign-out entries include the direct provider processes
-cagents recorded for that home around the observation. The process list can
-include chats, provider terminals and usage probes. Providers started from
-inside a shell, processes launched outside cagents and attached servers are
-outside this record. The command reads local diagnostics without starting a
-daemon or a provider.
 
 ## Using a usage reset
 
@@ -137,13 +121,15 @@ reaching a limit. A reset with no recognized limits reads "can't be used from
 cagents".
 If cagents couldn't read a reset, it reads "couldn't be checked", with the
 reason. It may still be usable: select **Check again** in the app, or run
-`cagents account info --account ACCOUNT --refresh`. cagents checks again
+`cagents account info ACCOUNT --refresh`. cagents checks again
 before spending and never spends a reset it couldn't read.
 Spending a reset cannot be undone.
 A hosted agent may spend a reset when you ask it to, using the full account
 ID and `--yes`. It must select the scope if the available grants differ. The
 daemon records the authenticated agent lineage and, when local, its session
-with the reset attempt. Account linking, default changes, and removal require
+with the reset attempt. A provider can take a few minutes to show a refill it
+has confirmed; the result then says so, with the command that reads the account
+again. Account linking, default changes, and removal require
 your own system terminal.
 
 Each attempt has an idempotency key. If the result is uncertain, cagents reads
@@ -187,7 +173,7 @@ The daemon checks the current registry revision and refuses removed, archived,
 wrong-provider and known conflicting accounts. A concurrent edit requires a
 fresh explicit command; the CLI does not retry a failed preference write.
 Agent-authenticated callers cannot change defaults. Omp chooses its own accounts
-and accepts only `automatic`. Existing conversations keep their recorded account.
+and accepts only `automatic`. Existing chats keep their recorded account.
 
 New installations use **Automatic** for each provider. Add each subscription
 once with its provider's browser or device-code sign-in. Thereafter the CLI
@@ -208,27 +194,45 @@ handoff; after it finishes, cagents verifies the account before accepting its
 new identity. This explicit re-login intent belongs to the window that started
 it; reopening a window does not authorize an unexpected change of identity.
 
-Automatic routes each new conversation by capacity when it starts. New native
+Automatic routes each new chat by capacity when it starts. New native
 chats, unpinned CLI agent launches and commands ask the daemon, which counts
-every conversation it hosts and every launch it has just routed. Among the
+every chat it hosts and every launch it has just routed. Among the
 provider's accounts with a recent successful quota report, it treats an account
-as safe when the work already on it and the new conversation are unlikely to
+as safe when the work already on it and the new chat are unlikely to
 exhaust it before its reset. Among safe accounts, it chooses the one whose
 allowance would otherwise expire unused; when every account is at risk, it
-chooses the one where running out stalls the least work. Unknown, stale,
-conflicting and archived accounts are excluded, and the account the draft shows
-stays the choice wherever evidence for another is lacking. Where some of these
-accounts' own model lists have the model asked for, the ones whose lists leave
-it out are passed over; an account that hasn't listed its models lately is
-still considered. Choosing an account
-reserves it for that conversation until the daemon hosts it, so chats sent
+chooses the one where running out stalls the least work. For a chat, accounts
+whose usage is unknown or stale are excluded; conflicting and archived ones
+always are. The account the draft shows stays the choice wherever evidence for
+another is lacking. Where some of these accounts' own model lists have the model
+asked for, the ones whose lists leave it out are passed over; an account that
+hasn't listed its models lately is still considered. Choosing an account
+reserves it for that chat until the daemon hosts it, so chats sent
 together spread across accounts instead of all starting on the one that looked
 emptiest. A chat sent in a device window, or to a daemon that predates this
 routing, starts on the account its draft shows.
 
+Agents and commands arrive many at a time and nobody watches them, so they also
+spread. An account whose agents, with the subagents they run, will use up its
+session or week before it resets gets no more of them while another has room. An
+agent that has yet to start counts for as many subagents as agents have run so
+far, and for ten minutes after its start for no fewer than that. An account last
+read too long ago is read again first, though a scheduled run starts without
+waiting for that. If it can't be read, it takes agents only once
+the accounts with a current reading are full, by what it last had left. One that
+was used up then, or has refused work since, comes last until it is read again
+or its reset has passed. One that was never read takes new agents only as the
+first choice, and moves on to no agent.
+
+The same choice is made when an agent moves on at a usage limit. It waits there
+if every other account it may use is used up or was never read, or if a reset is
+due within half an hour and only old readings show room elsewhere. An account
+named for an agent, its project or an automation is kept, and a default is used
+until it runs out. Resets that a person can use are neither used nor counted.
+
 How fast work draws on an allowance starts from a conservative estimate. The
-daemon measures how long each account's conversations work between usage
-readings and refines the estimate for windows every conversation on the
+daemon measures how long each account's chats work between usage
+readings and refines the estimate for windows every chat on the
 account spends from. Each time it compares accounts, it records what it
 expected each one to spend before its window resets. Once a window has reset,
 `cagents account forecasts` shows how often accounts that were expected to run
@@ -237,31 +241,33 @@ and the rates learned for each account. Use `--json` for the full report.
 
 A model chosen for a draft stays chosen when the draft moves to an account that
 doesn't list it, and the composer says so; a model only remembered from an
-earlier chat gives way to that account's default. When the conversation's
+earlier chat gives way to that account's default. If the started chat turns out
+not to offer the model you chose, or doesn't switch to it, your message isn't
+sent on another one: it goes back to the composer with the reason. When the chat's
 account is out and every account with usage left lacks the model, the message
 isn't sent, and the composer says to choose another model.
 
-A started conversation keeps its account until the provider reports that its
+A started chat keeps its account until the provider reports that its
 allowance is exhausted or its login needs attention; see below. Shell
 terminals for Claude and Codex, whose homes are environment variables, keep
 using the current account until its provider reports it exhausted, then open
 on the eligible account with the most reported allowance left.
 
-Selecting an account in a chat pins that conversation, even if it was already
+Selecting an account in a chat pins that chat, even if it was already
 using that account. Selecting an account for a project keeps the project's work
 on it. A provider's default is where new work starts first. While it is
-exhausted or signed out, conversations, agents, commands and shell terminals
+exhausted or signed out, chats, agents, commands and shell terminals
 start on another account, and on the default again once it has usage. The
 Accounts pane and the status bar show which account they start on meanwhile. An
 automation is saved with the default. Choose **Automatic** in Settings →
-Accounts to have cagents compare every account for each new conversation; clear
-a project choice to inherit the provider's. Existing saved conversations retain
+Accounts to have cagents compare every account for each new chat; clear
+a project choice to inherit the provider's. Existing saved chats retain
 their previous account.
 
 While the account of a Claude or Codex chat is exhausted or signed out, its
 next message moves it to another, unless that account was chosen for the chat
-or its project. The composer's footer names the account in use. An agent's
-conversation is a chat too, and naming an account at its launch chooses it. A
+or its project. The composer's footer names the account in use. The same
+goes for a chat an agent starts, where naming an account chooses it. A
 chat saved before cagents recorded that choice may move if Automatic chose its
 account or it is on the provider's default.
 
@@ -277,23 +283,45 @@ the move would cancel it.
 Sending a message or closing the chat keeps it from being asked to finish, and
 once it works again Stop stops it as usual. The message goes to an account with
 usage left, and takes the chat there. With none left it stays in the composer,
-and the chat waits for you to send it. A message you lined up before the
-account ran out follows the finished turn. If the chat's process has already ended
-by then, the chat still arrives under the other account and waits for you
-there, or is closed there; a message sent in that moment is refused and stays
-in the composer. The chat does not return to an account before that account's usage
+and the chat waits for you to send it. A message you lined up before the account
+ran out comes instead of the stopped turn too. If the window holding that
+message hasn't sent it within five minutes, or no window is open, the chat is
+asked to finish the stopped turn first. If the chat's process has already ended
+by then, the chat still arrives under the other account and waits for you there,
+or is closed there; a message sent in that moment is refused and stays in the
+composer. The chat does not return to an account before that account's usage
 does.
+
+A chat whose sign-in ran out during a turn never moves by itself. Beside **Sign
+in again** it offers **Continue on** another account that has usage left, or
+**Choose another account** where there are several. The chat moves there and
+finishes the turn, and the line in it says that the last account is signed out.
+Subagents that shared the sign-in are stopped, since they can't work on either.
+While it is on its way, **Cancel** calls that off.
+If your message never reached the agent's saved history, it is put back in the
+composer for you to send, ahead of anything you typed meanwhile. So is every
+other one refused since the last answer. If cagents can't tell, it puts the
+message back too and asks you to check first. Once you have
+signed in again in cagents, the chat stays where it is. If you signed in
+elsewhere, that holds from when cagents next reads the account.
 
 With no account left to move to, the chat waits for the first that is back and
 then goes on by itself, moving there if it isn't the one it has. The line above
 the composer says when: "Every Claude account is out of usage. Continues by
 itself today at 17:00, when Work resets." A chat whose account was chosen waits
 for that one alone. Where no reset is known, the line says so, and cagents
-reads the accounts' usage every quarter of an hour.
+reads the accounts' usage every quarter of an hour. While the line is there, the
+chat doesn't also say in its transcript that it ran out; the line's **Details**
+hold what the provider said. A reset time is shown only while it is still to
+come.
 
+- **Continue on** an account by name, or **Choose another account** where there
+  are several, is offered when the chat keeps its account and another has usage.
+  The chat moves there, keeps that account from then on, and goes on.
 - **Try now** has it go on at once, on an account with room or else on the one
   it has, whatever cagents last read of that one's usage. If the account is
-  still out, the chat waits again.
+  still out, the chat waits again. What you have lined up goes after the turn
+  this finishes, as it does after **Continue on**.
 - **Don't continue** keeps it stopped, also after a restart, until you press
   **Continue by itself again** or, once usage is back, **Start now**. Stop does
   the same.
@@ -318,25 +346,25 @@ An agent's run goes on the same way and stays the same run, so whoever waits
 for it gets its real result, hours later if need be. It fails with the limit
 that stopped it when limits have stopped it five times, each within ten minutes
 of the last, when its usage was back for more than a day before it could go on,
-or when you move or reopen its conversation yourself before it goes on.
+or when you move or reopen its chat yourself before it goes on.
 
 Codex can refuse a turn at the limit before it begins. An agent's run is then
-sent again whole, since the conversation never had its prompt. Your own chat
+sent again whole, since the chat never had its prompt. Your own chat
 waits for you to send the message again.
 
-The daemon fences the exact idle actor, transfers only that conversation's
+The daemon fences the exact idle actor, transfers only that chat's
 transcript to the alternate home, and requires the provider to confirm the same
-conversation before saving the change and sending the untouched message. Busy
-conversations, queued work, approvals and other live owners prevent switching.
+chat before saving the change and sending the untouched message. Busy
+chats, queued work, approvals and other live owners prevent switching.
 A background subagent that is still running, or waiting on its own background
-work, also prevents it: the message stays unsent, and the conversation names
+work, also prevents it: the message stays unsent, and the chat names
 the subagent to stop first, from its row in the inspector's Agents section or
 its transcript's header. A failed or partially executed turn is never replayed.
 Missing, divergent or unsupported history pauses the switch and preserves the
-unsent message and original saved conversation. Omp handles its own account
+unsent message and original saved chat. Omp handles its own account
 rotation. Shell terminals retain their launch homes for their lifetime.
 
-A Claude conversation takes along the directory Claude keeps beside its
+A Claude chat takes along the directory Claude keeps beside its
 transcript too, which holds its subagents, so you can still open them on the
 new account. If both accounts went on with the same subagent, the newer
 transcript is used, and the older one is kept beside it with `.replaced-` and
@@ -349,22 +377,33 @@ Remote Codex sign-in uses its device-code flow, so browser consent can finish
 on the desktop without forwarding localhost callbacks. Adding, linking and
 removing managed accounts operates on the daemon's device. Linked paths are
 entered as device paths. `~/` expands to the device user's home. Close panes,
-hosted terminals, conversations, and sign-in sessions using the account before
+hosted terminals, chats, and sign-in sessions using the account before
 forgetting or archiving it. The selected daemon also checks its saved panes
-and retained conversations. Linked homes are forgotten with their files
+and retained chats. Linked homes are forgotten with their files
 and sign-in intact. Pending sign-ins survive a window restart and are verified on the
 device before joining its account list.
 
 New Claude homes receive a one-time copy of `settings.json` and user-scoped
 `mcpServers`. This preserves hooks, permissions, status-line settings and MCP
 definitions while allowing Claude to replace its settings file normally.
+The copy goes without any API key, `apiKeyHelper`, token or cloud provider the
+settings set, because Claude would charge the new account's work to it instead of
+to the plan you sign in to. It also goes without `ANTHROPIC_BASE_URL` and
+`ANTHROPIC_CUSTOM_HEADERS`, which would send the new sign-in to that address, and
+without `customHeadersHelper`, `forceLoginGatewayUrl`, `forceLoginOrgUUID` and a
+`forceLoginMethod` other than `claudeai`. Your
+own file isn't changed, and cagents says what was left out when the sign-in opens.
+To use a key or a gateway in an account, add it to that account's `settings.json`.
+Every other variable in `env` is copied, proxy addresses such as `HTTPS_PROXY`
+included. Settings that aren't valid JSON can't be copied, so cagents asks you to
+correct them first, before it makes the account.
 Subsequent edits are independent, except that new native chats in managed Claude
 homes use the current system `permissions.defaultMode`, rather than the copied
 account default. Explicit chat or agent permission choices and project settings
-take precedence. Existing conversations keep their selected mode; linked Claude
+take precedence. Existing chats keep their selected mode; linked Claude
 homes keep their own defaults. Instructions and extension directories remain
 linked. Provider login data and project trust state are not copied. User-authored
-settings and MCP definitions can themselves include environment values or headers;
+settings and MCP definitions can themselves include other environment values or headers;
 those configuration values remain in the private local account home.
 
 Claude sessions that cagents starts keep their subagents' prompt cache for an
@@ -387,12 +426,24 @@ malformed MCP configuration stops account creation with an error rather than
 silently creating an account with different tool configuration.
 
 New Codex homes share `config.toml` by default. This includes model and MCP
-configuration, but also `forced_login_method` and `cli_auth_credentials_store`.
-Editing a shared file affects every account linked to it. In **Add account**, select
-**Give new Codex accounts their own config copy** before starting either Codex
+configuration, but also `cli_auth_credentials_store`.
+Editing a shared file affects every account linked to it. That includes a model
+provider or address you add later, which then takes the work of those accounts
+too. In **Add account**, select
+**Keep a separate Codex configuration** before starting either Codex
 sign-in flow to create an independent copy instead. This does not alter existing
-accounts. A copied file initially retains the same login settings; it can then be
-edited independently.
+accounts. The copy can then be edited independently.
+
+If your `config.toml`, or a profile in it, sets `model_provider`, `openai_base_url` or
+`chatgpt_base_url`, or if `forced_login_method` is `api`, a new account always gets
+its own copy. The copy goes without those settings and `model_providers`, so work
+goes to the account you sign in to, and without the file's comments. cagents says so
+when the sign-in opens. Later edits to your file don't reach that copy. Your file and
+the accounts you already have don't change. If your file can't be read or isn't valid
+TOML, cagents asks you to correct it before it makes the account.
+
+An account added on another device follows the cagents version there. An older one
+still copies keys and gateways, or links them, without saying so.
 
 The shared configuration does not merge Codex's login stores. Codex 0.157.1 derives
 its keyring entry from the SHA-256 digest of the canonical `CODEX_HOME` path.
@@ -407,12 +458,74 @@ Provider references checked against the installed CLI versions:
 - [Claude prompt cache lifetimes](https://code.claude.com/docs/en/prompt-caching#choose-the-ttl-yourself)
 - [Codex 0.157.1 keyring storage implementation](https://github.com/openai/codex/blob/rust-v0.157.1/codex-rs/login/src/auth/storage.rs)
 
+## Variables cagents removes
+
+An added Claude or Codex account uses its home's stored login. Cagents removes
+inherited credential overrides from its account probes, sign-in commands, new chats
+and terminals, and keeps them removed on resume and daemon upgrade. Only variable
+names are saved.
+
+For Claude, the removed variables are `ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`,
+`CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `CLAUDE_CODE_OAUTH_SCOPES`,
+`CLAUDE_CODE_USE_ANTHROPIC_AWS`, `CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`,
+`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_MANTLE`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `ANTHROPIC_PROFILE`,
+`ANTHROPIC_FEDERATION_RULE_ID`, and `ANTHROPIC_ORGANIZATION_ID`. These select
+credentials ahead of a stored `/login` according to Claude's
+[authentication precedence](https://code.claude.com/docs/en/iam#authentication-precedence)
+and [environment reference](https://code.claude.com/docs/en/env-vars).
+The refresh-token pair also bypasses browser account selection during sign-in.
+
+For Codex, the removed variables are `OPENAI_API_KEY`, `CODEX_API_KEY`,
+`CODEX_ACCESS_TOKEN`, `OPENAI_FEDERATION_RULE_ID`, `OPENAI_IDENTITY_TOKEN_FILE`,
+and `OPENAI_WORKLOAD_IDENTITY_CONTEXT`. Codex's
+[authentication implementation](https://github.com/openai/codex/blob/7b7d934408e6df20950a7a2501a669650279ab06/codex-rs/login/src/auth/manager.rs)
+checks supported process tokens before persistent credentials; its
+[workload identity implementation](https://github.com/openai/codex/blob/7b7d934408e6df20950a7a2501a669650279ab06/codex-rs/login/src/auth/workload_identity.rs)
+selects process authentication using the federation markers. `OPENAI_API_KEY`
+is also removed for provider/version compatibility.
+
+A saved launch that names a managed home inside this installation's account
+directory is protected in the same way when it starts again. One for a linked
+directory that was saved before this protection needs an explicit account selection
+to record it. Provider settings files, credential helpers and administrator policies
+stay as you set them.
+
+## The provider's own login
+
+The provider's own login, such as **Codex's own login**, uses the home the
+provider CLI uses outside cagents:
+`CLAUDE_CONFIG_DIR` or `CODEX_HOME` as cagents was started with, otherwise
+`~/.claude` or `~/.codex`. A home cagents itself selected is never taken for it.
+Every cagents terminal and chat exports its account's home, and one on
+a managed or linked account also lists that home in `CAGENTS_ACCOUNT_HOMES`.
+The one exception is Claude's default home: unless cagents was started with
+`CLAUDE_CONFIG_DIR`, a terminal, chat or sign-in on Claude Code's own
+login leaves `CLAUDE_CONFIG_DIR` unset, as your own shell does, whichever
+cagents process starts it. Claude Code keeps who a login is in `~/.claude.json`,
+and an explicit `CLAUDE_CONFIG_DIR=~/.claude` moves that record to
+`~/.claude/.claude.json` instead, although history and credentials stay in
+`~/.claude` either way. If you set it yourself, cagents keeps it and uses that
+record too. Its chats and terminals then list it in
+`CAGENTS_SYSTEM_HOMES`, so a cagents window, daemon or command started from
+them keeps it as well, provided the cagents daemon was started with the same
+setting; restart the daemon after changing it. Earlier versions of cagents
+exported it for every launch, so their chats kept a second record;
+chats saved then still resume with the setting they started with, and
+can rewrite that record.
+A cagents window, daemon, or `cagents` command started from a cagents terminal
+or chat - by you or by an agent - ignores a variable that still holds
+the listed home, any path inside a cagents `accounts/<provider>/<id>`
+directory, or a `CLAUDE_CONFIG_DIR` naming `~/.claude` that an earlier version
+exported, when deciding the system default. A daemon started before this
+protection keeps its environment until it restarts.
+
 ## Antigravity's sign-in
 
 Antigravity (`agy`) keeps its OAuth sign-in in the desktop keyring by default.
 On Linux the login keyring stays locked until someone logs in graphically. A
 cagents daemon started at boot, or one on a headless machine, could reach the
-keyring over D-Bus but not unlock it. Every Antigravity conversation it started
+keyring over D-Bus but not unlock it. Every Antigravity chat it started
 or resumed then failed with **Antigravity sign-in needs attention**, while
 Claude and Codex, which keep their logins in files, kept working.
 
@@ -421,8 +534,8 @@ starts, and Antigravity then keeps its sign-in in
 `antigravity-cli/antigravity-oauth-token` within the selected Antigravity home.
 The system home is `~/.gemini`. Every path sets the variable:
 
-- new conversations and agents
-- conversations resumed or restored after a daemon upgrade, including recipes
+- new chats and agents
+- chats resumed or restored after a daemon upgrade, including recipes
   saved before this change or that set the variable differently
 - account checks, whose own data directory links to that file, since
   Antigravity reads its sign-in only from the directory it runs with
@@ -445,22 +558,22 @@ link and asks for the code, or the address of the page Google shows next. It
 needs no browser on the machine itself, so it also works on a device reached
 over `ssh` or `--device`.
 
-Until you do, Antigravity conversations ask you to sign in, even on a desktop
+Until you do, Antigravity chats ask you to sign in, even on a desktop
 whose keyring is unlocked. The prompt says that agents in cagents read the
 sign-in from a file, not the keyring. Once signed in, choose **Resume chat** on
-the prompt of a conversation that is still running, and your next message uses
+the prompt of a chat that is still running, and your next message uses
 the new sign-in.
 
 Antigravity 1.5.18 is the first version known to support the variable. Version
 1.5.15 does not; 1.5.16 and 1.5.17 were not checked. An older Antigravity still
-uses the keyring. A conversation's sign-in prompt then says **Antigravity
+uses the keyring. A chat's sign-in prompt then says **Antigravity
 needs an update to sign in**, and the account status names the version: run
-`agy update`, then sign in from cagents and start a new chat. A conversation
+`agy update`, then sign in from cagents and start a new chat. A chat
 whose older Antigravity is still running can't read the new sign-in, so it
 offers no **Resume chat**.
 
 This applies on macOS too, where a headless or SSH-only Mac leaves the login
-Keychain locked in the same way. A conversation or terminal whose Antigravity
+Keychain locked in the same way. A chat or terminal whose Antigravity
 was already running when the daemon was upgraded keeps the environment it
 started with until its Antigravity starts again.
 
@@ -497,7 +610,7 @@ and offers to copy it into a new chat on another available account.
 
 Use `cagents account remove agy/ACCOUNT-ID --yes` to forget a linked or managed
 Antigravity account and keep its files. To resume the saved chat, relink the
-original home shown in the chat, then retry. The conversation history stays
+original home shown in the chat, then retry. The chat history stays
 in its original home.
 
 The registry uses a newer format while it contains separate Antigravity
@@ -542,7 +655,7 @@ such setting.
 
 ## When the account list is lost
 
-Each added account keeps its login and conversation history in its own home
+Each added account keeps its login and chat history in its own home
 under `~/.local/share/cagents/accounts/`. The account list in
 `~/.config/cagents/accounts.toml` only names those homes, so a reset or
 replaced configuration directory can lose the list while every home is intact.
@@ -558,14 +671,14 @@ cagents --device fw16 account restore codex ACCOUNT-UUID
 The selected daemon asks the provider CLI to check that home's sign-in. If
 the provider confirms it, the account returns under its original ID. When
 the sign-in matches the system account or another listed account, the home
-returns as archived and its saved conversations can still resume. A failed
+returns as archived and its saved chats can still resume. A failed
 sign-in check leaves the account unlisted. Homes from cancelled sign-ins
 and parked removals are ineligible for recovery.
 
-Resuming a saved conversation on its own missing account requests the same
-check. If recovery succeeds, the conversation continues on that account. If
+Resuming a saved chat on its own missing account requests the same
+check. If recovery succeeds, the chat continues on that account. If
 the provider reports that it is signed out or the home is gone, the
-conversation shows the reason and offers another account.
+chat shows the reason and offers another account.
 
 ## Registering an existing account home from the CLI
 
@@ -621,6 +734,12 @@ is uncertain, inspect the account list before retrying.
 
 ## Archiving a managed account
 
+In the app, open the account's menu in the Accounts pane and choose **Remove
+account…**. It counts the saved chats and asks whether to copy them to another
+account of the same provider. The account then appears under **Archived**, where
+**Restore** lists it again and **Sign out** finishes a sign-out that was
+interrupted. From a terminal:
+
 Use `account removal-plan` to count saved transcripts on the selected device.
 Then use one of the `account archive` commands from your own system terminal.
 Replace the example IDs with names or IDs from `account list`; `--move-to` is
@@ -647,7 +766,9 @@ sign-out. Codex transfers use the default SQLite location inside each account's
 home. Archive without `--move-to` to sign out while keeping that history
 in its original home.
 
-An identical copy can be reused, and a compatible shorter copy can be extended.
+Claude's subagent transcripts and saved tool output go with their chat. An
+identical copy can be reused, a compatible shorter copy can be extended, and a
+chat that went on at the target account stays as it is there.
 A divergent target stops the move while keeping the source history and login.
 If publishing copies fails partway through, the source transcripts remain
 available for a retry.
@@ -656,10 +777,29 @@ Once any copies are in place, the daemon hides the source from routing before
 asking the provider to sign out. If sign-out fails or gets interrupted, repeat
 the archive command to finish it. The source home stays on disk throughout.
 
-Resume moved conversations on the target account. An existing saved
-conversation can use its account recovery action to pick that account. For a
+Resume moved chats on the target account. An existing saved
+chat can use its account recovery action to pick that account. For a
 thread that Codex had archived, run `codex unarchive THREAD-ID` on the owning
 device with `CODEX_HOME` set to the target account's home, then resume it.
 
-To put an archived home back on the account list, sign in to that home with the
-provider's CLI on the owning device, then link the home again.
+To put an archived home back on the account list, choose **Restore** under
+**Archived** in the Accounts pane, then sign in to it again.
+
+## Investigating sign-in changes
+
+```sh
+cagents account login-history
+cagents account login-history --account claude/system --json
+```
+
+The timeline keeps up to 32 changes per account on this installation. Use
+`account list --ids` to find a particular account. A login loss follows a
+confirmed sign-in. If the first useful reading is signed out, the timeline
+shows when sign-in was first required. Times refer to cagents' observations.
+
+For Claude and Codex, sign-out entries include the direct provider processes
+cagents recorded for that home around the observation. The process list can
+include chats, provider terminals and usage probes. Providers started from
+inside a shell, processes launched outside cagents and attached servers are
+outside this record. The command reads local diagnostics without starting a
+daemon or a provider.

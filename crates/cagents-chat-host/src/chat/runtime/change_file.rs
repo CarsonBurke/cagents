@@ -6,12 +6,17 @@
 //! this device, which the request names, for as long as the request waits.
 
 use crate::chat::{ChangeKind, FileChange, Request, subject};
-use std::io::Write as _;
+use std::{borrow::Cow, io::Write as _};
 
 /// Outside `TMPDIR`, which is often backed by RAM.
 const DIRECTORY: &str = "/var/tmp";
 /// The most an editor pane opens; see [`crate::device_service`].
 const MAX_BYTES: usize = crate::device_service::MAX_TEXT_BYTES as usize;
+
+/// Heads a file that isn't the exact patch, above its first header, where a
+/// patch may say anything.
+const SPELLED_OUT: &str =
+    "Characters that would not show are written as their codes, such as \\u{202e}.";
 
 /// The files written for requests that may still wait, removed with this.
 #[derive(Default)]
@@ -67,7 +72,11 @@ fn written(changes: &[FileChange]) -> String {
         whole.push_str(change.diff.trim_end_matches('\n'));
         whole.push_str("\n\n");
     }
-    whole
+    // A person allows what they read here, so nothing in it may hide.
+    match subject::spelled_out(&whole) {
+        Cow::Borrowed(_) => whole,
+        Cow::Owned(shown) => format!("{SPELLED_OUT}\n\n{shown}"),
+    }
 }
 
 /// A file only this user can read, and nobody writes to again.
@@ -149,6 +158,22 @@ mod tests {
         assert!(!path.exists());
         drop(files);
         assert!(!std::path::Path::new(asked.whole.as_ref().unwrap()).exists());
+    }
+
+    #[test]
+    fn nothing_hides_in_the_file_a_large_change_is_read_from() {
+        let mut files = ChangeFiles::default();
+        let mut request = asks("hidden", &[subject::MAX_CARRIED_PATCH]);
+        let change = &mut request.subject.as_mut().unwrap().changes[0];
+        change.path = "/work/\u{202e}txt.sh".into();
+        change.diff.push_str("+rm \u{202e}cod.a\n");
+        files.carry(&mut request, &[]);
+        let path = request.subject.unwrap().whole.unwrap();
+        let whole = std::fs::read_to_string(path).unwrap();
+        assert!(!whole.contains('\u{202e}'));
+        assert!(whole.starts_with(SPELLED_OUT));
+        assert!(whole.contains("\n+++ /work/\\u{202e}txt.sh\n"));
+        assert!(whole.contains("\n+rm \\u{202e}cod.a\n"));
     }
 
     #[test]

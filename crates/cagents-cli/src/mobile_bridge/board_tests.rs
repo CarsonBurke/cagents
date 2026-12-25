@@ -1,12 +1,12 @@
 use std::{collections::VecDeque, path::Path};
 
 use cagents::{
-    agent::Provider,
+    agent::{ActivityState, Provider},
     agent_execution::Lineage,
     github,
     model::TerminalId,
     process::CancellationToken,
-    repository::RepositoryService,
+    repository::{DiffEntry, RepositoryService},
     work::{
         self, Activity, ActivitySource, Comparison, Dirty, Head, HeadComparison, ItemKey, Session,
         Worktree, holders::SendBack,
@@ -40,6 +40,8 @@ pub(in crate::mobile_bridge) struct Computer {
     directory: tempfile::TempDir,
     reviews: VecDeque<ReviewAnswer>,
     asked: Vec<ReviewOperation>,
+    /// Whether there are too many untracked files to list.
+    untracked_overflow: bool,
 }
 
 impl Computer {
@@ -70,6 +72,7 @@ impl Computer {
             directory,
             reviews: VecDeque::new(),
             asked: Vec::new(),
+            untracked_overflow: false,
         }
     }
 
@@ -200,10 +203,15 @@ impl Repository for Computer {
             }
             RepositoryRequest::Snapshot {
                 worktree, options, ..
-            } => RepositoryReply::Snapshot(
-                git.snapshot_if_changed(&worktree, options, None, &never)
-                    .unwrap(),
-            ),
+            } => {
+                let mut read = git
+                    .snapshot_if_changed(&worktree, options, None, &never)
+                    .unwrap();
+                if let SnapshotRead::Changed { snapshot, .. } = &mut read {
+                    snapshot.status.untracked_overflow = self.untracked_overflow;
+                }
+                RepositoryReply::Snapshot(read)
+            }
             RepositoryRequest::Review { operation, .. } => {
                 self.asked.push(operation);
                 RepositoryReply::Review(Ok(self.reviews.pop_front().unwrap()))
@@ -211,6 +219,21 @@ impl Repository for Computer {
             request => panic!("a phone's read asked for {request:?}"),
         })
     }
+}
+
+#[test]
+fn changes_that_leave_out_untracked_files_are_not_shown_as_everything() {
+    let mut computer = Computer::new();
+    computer.write("count", "changed\n");
+    computer.untracked_overflow = true;
+    let item = computer.item();
+    let call = api::Call::ReadWorkChanges {
+        item: item_id(&item),
+        range: None,
+    };
+    let error = computer.answer(&item, call).unwrap_err();
+    assert_eq!(error.code, api::ErrorCode::Unavailable);
+    assert!(error.message.contains("too many untracked files"));
 }
 
 fn pull_request() -> work::PullRequest {
@@ -264,6 +287,7 @@ fn the_list_is_the_candidates_last_touched_first() {
             title: None,
             state: ActivityState::Idle,
             background: None,
+            standing: None,
         }],
         ..computer.item()
     };
@@ -403,6 +427,7 @@ fn what_comes_next_gives_a_reason_only_where_the_item_does_not() {
         title: None,
         state,
         background: None,
+        standing: None,
     };
     let now = 1_800_000_000_000;
     let with = |change: &dyn Fn(&mut Item, &mut work::PullRequest)| {
@@ -471,6 +496,61 @@ fn what_comes_next_gives_a_reason_only_where_the_item_does_not() {
         step.reason.as_deref(),
         Some("Its agent waits for your answer")
     );
+}
+
+#[test]
+fn a_pull_request_its_agent_went_on_from_is_under_way_only_with_a_problem() {
+    use api::NextStepGroup::{NeedsYou, ReadyToMerge, UnderWay};
+    use work::holders::Standing;
+
+    let computer = Computer::new();
+    let now = 1_800_000_000_000;
+    let hour = 60 * 60 * 1_000;
+    let session = TerminalId::new();
+    let group = |state, mergeable| {
+        let mut item = computer.item();
+        item.pull_request = Some(work::PullRequest {
+            mergeable: Some(mergeable),
+            review: None,
+            read: Some(work::Read::new("someone", now)),
+            ..pull_request()
+        });
+        let held = |key, last_at_unix_ms| work::holders::Held {
+            project: item.project.clone(),
+            key,
+            holder: work::holders::Contributor {
+                session,
+                lineage: Lineage(session),
+                provider: Some(Provider::Claude),
+                title: None,
+                state,
+                account: None,
+                limit: None,
+                cache: None,
+                relation: work::Relation::Pushed,
+                first_at_unix_ms: 0,
+                last_at_unix_ms,
+                by_subagent: false,
+                moved_on: false,
+            },
+        };
+        let holders = Holders {
+            cards: vec![
+                held(item.key.clone(), now - hour),
+                held(ItemKey::Branch("its next one".into()), now),
+            ],
+            ..Holders::default()
+        };
+        next(&item, &holders, now).unwrap().group
+    };
+    assert_eq!(group(Standing::Working, true), ReadyToMerge);
+    assert_eq!(group(Standing::Waiting, true), ReadyToMerge);
+    assert_eq!(
+        group(Standing::Working, false),
+        UnderWay,
+        "it is told of the conflict once it rests"
+    );
+    assert_eq!(group(Standing::Idle, false), NeedsYou);
 }
 
 #[test]
@@ -567,6 +647,44 @@ fn a_file_is_one_patch_from_the_commits_or_of_everything_uncommitted() {
             "{path}"
         );
     }
+}
+
+/// Elsewhere a file can't have such a name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_committed_file_whose_name_is_not_utf_8_is_read_and_not_said_to_be_empty() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let mut computer = Computer::new();
+    let base = computer.oid("feature");
+    let write = |computer: &Computer, name: &[u8], text: &str| {
+        std::fs::write(computer.root().join(OsStr::from_bytes(name)), text).unwrap();
+    };
+    write(&computer, b"caf\xe9", "one\n");
+    write(&computer, b"twin\xe8", "a\n");
+    write(&computer, b"twin\xe9", "b\n");
+    git(computer.root(), &["add", "."]);
+    git(computer.root(), &["commit", "--quiet", "-m", "Add them"]);
+    let item = computer.item();
+    let range = format!("{base}..{}", computer.oid("feature"));
+
+    let listed = computer.changes(&item, Some(range.clone())).files;
+    assert_eq!(listed[0].path, "caf\u{fffd}");
+    let mut read = |path: &str| computer.file(&item, path, None, Some(range.clone()), None);
+    assert_eq!(
+        text(&read("caf\u{fffd}").unwrap()),
+        "@@ -0,0 +1,1 @@\n+one\n"
+    );
+    // Which of two it is can't be told, nor what a name not listed is.
+    assert_eq!(
+        read("twin\u{fffd}").unwrap_err().code,
+        api::ErrorCode::Unavailable
+    );
+    assert_eq!(
+        read("tea\u{fffd}").unwrap_err().code,
+        api::ErrorCode::NotFound
+    );
+    assert_eq!(text(&read("tea").unwrap()), "This file is no longer there.");
 }
 
 #[test]
@@ -823,5 +941,28 @@ fn an_answer_lists_so_many_files_and_says_how_many_more() {
     };
     let changes = work_changes(None, (0..MAX_FILES + 3).map(file).collect());
     assert_eq!(changes.uncommitted.len(), MAX_FILES);
-    assert_eq!(changes.more_files, 3);
+    assert_eq!((changes.more_files, changes.more_uncommitted), (3, Some(3)));
+
+    // Those left out of what the commits change are told apart.
+    let committed = |files: usize| WorkRange {
+        head: Oid::parse("b".repeat(40)).unwrap(),
+        merge_base: Oid::parse("a".repeat(40)).unwrap(),
+        entries: (0..files)
+            .map(|index| DiffEntry {
+                path: RepoPath::parse(format!("committed/{index}")).unwrap(),
+                old_path: None,
+                kind: ChangeKind::Added,
+                added_lines: Some(1),
+                removed_lines: Some(0),
+            })
+            .collect(),
+        commits: Vec::new(),
+        more_commits: false,
+        earlier_commits: None,
+    };
+    let changes = work_changes(Some(committed(MAX_FILES)), (0..2).map(file).collect());
+    assert_eq!(changes.files.len(), MAX_FILES - 2);
+    assert_eq!((changes.more_files, changes.more_uncommitted), (2, Some(0)));
+    let changes = work_changes(Some(committed(1)), (0..2).map(file).collect());
+    assert_eq!((changes.more_files, changes.more_uncommitted), (0, None));
 }

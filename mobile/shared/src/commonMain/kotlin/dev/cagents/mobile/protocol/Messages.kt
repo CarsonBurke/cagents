@@ -32,6 +32,9 @@ data class Welcome(
     val service: String? = null,
     /** The computer's clock as it answered, which every moment it sends is on; null from one that doesn't say. */
     val now: Long? = null,
+    /** The person's other computers that let this phone in as well. */
+    @Serializable(with = IntroducedComputers::class)
+    val computers: List<IntroducedComputer> = emptyList(),
 ) {
     /** Whether the computer serves [feature]; a computer from before `features` names none but details. */
     fun supports(feature: Feature): Boolean =
@@ -97,6 +100,9 @@ enum class Feature(override val wire: String) : WireEnum {
     /** [WorkNext]: committing a branch's changes, pushing them and opening its pull request. */
     Publish("publish"),
 
+    /** [MergeOffer]: merging a pull request, with all that stands against it shown first. */
+    Merge("merge"),
+
     /** Finding a conversation the computer's providers keep, and going on with it; see [SavedConversation]. */
     History("history"),
 
@@ -105,6 +111,9 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** Going on with a file whose connection dropped from what the computer has of it, with [Call.ResumeFile]. */
     ResumeUploads("resume_uploads"),
+
+    /** Photos and files with a new chat's first message, with [Call.StartAttached]. */
+    StartAttachments("start_attachments"),
 
     /** Finding out what became of a message whose answer was lost, by the key it went under; see [Call.MessageOutcome]. */
     MessageKeys("message_keys"),
@@ -117,6 +126,9 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** Reading how a conversation a usage limit stopped goes on, and changing it, with [Call.ReadLimitWait]. */
     LimitWaits("limit_waits"),
+
+    /** [Item.pictures]: showing the pictures of an answer and of an agent's tools where they are. */
+    Pictures("pictures"),
 }
 
 /**
@@ -220,6 +232,8 @@ data class Session(
     @SerialName("waiting_for") val waitingFor: WaitingFor? = null,
     /** What goes on while it does nothing itself, for the person: a command it left running, or that it runs again. */
     val background: String? = null,
+    /** What it is doing where [activity] alone would mislead; absent from an older computer. */
+    val standing: AgentStanding? = null,
     /** What its pending request asks, in a line, while it waits on one. */
     val request: RequestSummary? = null,
     val exited: Boolean = false,
@@ -277,6 +291,38 @@ enum class Activity(override val wire: String) : WireEnum {
     Unknown("unknown");
 
     object Serializer : WireEnumSerializer<Activity>("Activity", entries, Unknown)
+}
+
+/** What an agent is doing that [Activity] has no word for. */
+@Serializable(with = AgentStanding.Serializer::class)
+enum class AgentStanding(override val wire: String) : WireEnum {
+    Starting("starting"),
+
+    /** At work still, on a turn it was asked to stop. */
+    Stopping("stopping"),
+
+    /** Its work waits for something it runs in the background. */
+    Background("background"),
+
+    /** It finished and left something running. */
+    LeftRunning("left_running"),
+
+    /** It finished and runs again by itself. */
+    Scheduled("scheduled"),
+
+    /** A usage limit stops it, though a subagent may still work. */
+    Limited("limited"),
+    Failed("failed"),
+    Crashed("crashed"),
+
+    /** The computer or cagents went down while it worked. */
+    CutOff("cut_off"),
+
+    /** The computer lost touch with it, so nobody can say what it does. */
+    NotConnected("not_connected"),
+    Unknown("unknown");
+
+    object Serializer : WireEnumSerializer<AgentStanding>("AgentStanding", entries, Unknown)
 }
 
 /** What a waiting session needs from the person, when its provider says. */
@@ -647,6 +693,8 @@ data class WorkChanges(
     val uncommitted: List<FileChange> = emptyList(),
     /** How many files the two lists leave out. */
     @SerialName("more_files") val moreFiles: Int = 0,
+    /** How many of [moreFiles] aren't committed; null when none are left out, or an older computer doesn't say. */
+    @SerialName("more_uncommitted") val moreUncommitted: Int? = null,
 )
 
 @Serializable
@@ -705,8 +753,10 @@ data class BranchPush(
     val branch: String = "",
     /** What the remote lacks, newest first, without merges. */
     val commits: List<WorkCommit> = emptyList(),
-    /** It lacks older commits that [commits] leaves out. */
+    /** It lacks older commits that [commits] leaves out, or may do where nothing says what it has. */
     @SerialName("more_commits") val moreCommits: Boolean = false,
+    /** How many older ones, without merges, where that is known. */
+    @SerialName("earlier_commits") val earlierCommits: Int? = null,
     /** The remote's name on the computer, and where it is. */
     val remote: String = "",
     val address: String = "",
@@ -727,6 +777,42 @@ data class PullRequestOffer(
     val title: String = "",
     val body: String = "",
 )
+
+/**
+ * What merging a pull request would do, as `work.merge_question` answers; see
+ * docs/mobile-api.md#merging.
+ */
+@Serializable
+data class MergeOffer(
+    /** As [CommitOffer.seen]. Null when [held] says why it can't be merged. */
+    val seen: String? = null,
+    val number: Long = 0,
+    val title: String = "",
+    val repository: String = "",
+    /** The branch it merges, and the one it merges into. */
+    val head: String = "",
+    val base: String = "",
+    /** The one commit of it that is merged. */
+    val commit: String = "",
+    /** What the repository's way of merging is called. */
+    val verb: String = "Merge",
+    /** What the commit it makes would say; null when its own commits go in as they are. */
+    val message: MergeWords? = null,
+    /** The lines crediting an AI that [message] goes without. */
+    @SerialName("left_out") val leftOut: List<String> = emptyList(),
+    /** What stands against merging it, which the person may do anyway. */
+    val against: List<String> = emptyList(),
+    /** Why it can't be merged now, and what to do about it. */
+    val held: String? = null,
+    /** Asking again may change that. */
+    val again: Boolean = false,
+    /** It is held because it was merged already. */
+    val merged: Boolean = false,
+)
+
+/** What the commit a merge makes says. */
+@Serializable
+data class MergeWords(val title: String, val body: String = "")
 
 /** What a step came to, in words for the person, and the [url] of a new pull request. */
 @Serializable
@@ -791,6 +877,10 @@ data class TextAppend(
 data class ConversationState(
     val title: String? = null,
     val activity: Activity = Activity.Unknown,
+    /** As [Session.background]. */
+    val background: String? = null,
+    /** As [Session.standing], of what the conversation itself shows. */
+    val standing: AgentStanding? = null,
     val busy: Boolean = false,
     val ready: Boolean = false,
     @SerialName("can_attach_image") val canAttachImage: Boolean = false,
@@ -881,6 +971,8 @@ enum class FastModeState(override val wire: String) : WireEnum {
 data class QueuedMessage(
     val id: String,
     val text: String = "",
+    /** The names of files that go with it; [text] names its images itself. */
+    val files: List<String> = emptyList(),
     /** Already sent into the running turn, for the agent to read at its next step: it can't be removed. */
     @SerialName("with_agent") val withAgent: Boolean = false,
 )
@@ -1066,6 +1158,25 @@ data class Item(
     val at: Long? = null,
     /** What the desktop's row for this step says; absent for text and deliveries. Sent under [Feature.StepTitles]. */
     val step: StepTitle? = null,
+    /** What the images in an agent's text are, or the image an image item is. Sent under [Feature.Pictures]. */
+    val pictures: List<Picture> = emptyList(),
+)
+
+/** A picture an [Item] shows, read with [Call.ReadDetail]'s `picture`. */
+@Serializable
+data class Picture(
+    val id: String,
+    /** The image's address in the item's text, as written there; empty for an image item's own. */
+    val address: String = "",
+    /** Its size in pixels as it shows; 0 when the computer couldn't tell. */
+    val width: Int = 0,
+    val height: Int = 0,
+    /** Changes when the file does. */
+    val version: String = "",
+    /** The file was written again after the text that shows it. */
+    val changed: Boolean = false,
+    /** Why there is nothing to load, for the person. */
+    val unavailable: String? = null,
 )
 
 /**

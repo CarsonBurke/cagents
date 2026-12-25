@@ -69,6 +69,29 @@ impl Daemon {
         self.reply(request, ServerMessage::Response { response });
     }
 
+    /// Takes the watch's attach to `session`, which shows `snapshot`.
+    fn attach(&mut self, session: &chat::Session, snapshot: chat::Snapshot) {
+        let attach = self.receive();
+        assert!(matches!(
+            &attach.request,
+            ClientRequest::ChatAttach { session: asked } if asked.id == session.id
+        ));
+        self.respond(
+            &attach,
+            ServerResponse::ChatAttached {
+                session: session.clone(),
+                snapshot,
+            },
+        );
+        let visibility = self.receive();
+        assert!(matches!(
+            visibility.request,
+            ClientRequest::ChatVisibility { visible: true, .. }
+        ));
+        self.respond(&visibility, ServerResponse::Accepted);
+        self.approve_watch(session.id);
+    }
+
     fn approve_watch(&mut self, chat_id: TerminalId) {
         let watch = self.receive();
         assert_eq!(
@@ -103,12 +126,14 @@ fn start_scripted(
     notice: Option<uuid::Uuid>,
     ended: impl FnOnce(TerminalId, Option<String>) + Send + 'static,
 ) -> std::io::Result<Watch> {
+    let mut first = Some((session.clone(), stream, proof));
     Watch::start(
         id,
         session.id,
         outbox,
         Arc::default(),
-        move |stop| {
+        move |stop, _, _| {
+            let (session, stream, proof) = first.take().expect("the watch is opened once");
             stop.register(&stream)
                 .map_err(|error| Failure::DaemonLost(error.to_string()))?;
             Ok(Opening {
@@ -121,6 +146,257 @@ fn start_scripted(
         },
         ended,
     )
+}
+
+/// How the daemon answers one more time the watch opens the conversation:
+/// which it is asked for and whether to resume it, and what comes of it.
+type Reopening = (
+    (TerminalId, bool),
+    Result<(chat::Session, UnixStream), api::Error>,
+);
+
+/// Follows `session`, showing `snapshot`, up to the phone having it. What
+/// opens it again gets the next of `reopenings`.
+fn follow(
+    session: &chat::Session,
+    snapshot: chat::Snapshot,
+    reopenings: Vec<Reopening>,
+) -> (Watch, Daemon, Lines, api::ConversationUpdate) {
+    let (bridge, daemon) = UnixStream::pair().unwrap();
+    daemon.set_read_timeout(Some(WAIT)).unwrap();
+    let mut daemon = Daemon(daemon);
+    let (outbox, lines) = Outbox::new();
+    let first: Reopening = ((session.id, false), Ok((session.clone(), bridge)));
+    let mut openings = std::iter::once(first).chain(reopenings);
+    let watch = Watch::start(
+        1,
+        session.id,
+        outbox,
+        Arc::default(),
+        move |stop, chat_id, resume| {
+            let (asked, opened) = openings.next().expect("no further opening");
+            assert_eq!((chat_id, resume), asked);
+            let (session, stream) = opened.map_err(Failure::Refused)?;
+            stop.register(&stream)
+                .map_err(|error| Failure::DaemonLost(error.to_string()))?;
+            Ok(Opening {
+                session,
+                notice: None,
+                stream,
+                proof: proof(),
+                next_request_id: 2,
+            })
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    daemon.attach(session, snapshot);
+    assert!(matches!(
+        next_line(&lines),
+        api::ServerLine::Ok { id: 1, .. }
+    ));
+    let api::ServerLine::Event(api::Event::Conversation(update)) = next_line(&lines) else {
+        panic!("the watch did not publish its first reset");
+    };
+    let read = daemon.receive();
+    assert!(matches!(read.request, ClientRequest::ChatRead { .. }));
+    (watch, daemon, lines, *update)
+}
+
+/// What the phone's request `id` came to, past the changes sent meanwhile.
+fn answer(lines: &Lines, id: u64) -> Result<(), api::Error> {
+    loop {
+        match next_line(lines) {
+            api::ServerLine::Ok { id: answered, .. } if answered == id => return Ok(()),
+            api::ServerLine::Error {
+                id: Some(answered),
+                error,
+            } if answered == id => return Err(error),
+            api::ServerLine::Event(api::Event::Conversation(_)) => {}
+            line => panic!("unexpected line {line:?}"),
+        }
+    }
+}
+
+/// A conversation whose idle provider the daemon let go.
+fn parked() -> chat::Snapshot {
+    chat::Snapshot {
+        generation: 5,
+        exited: true,
+        provider_parked: true,
+        ..chat::Snapshot::default()
+    }
+}
+
+fn message(id: u64, text: &str, key: chat::DeliveryKey) -> Command {
+    Command::Chat {
+        id,
+        command: chat::Command::Prompt {
+            text: text.into(),
+            attachments: Vec::new(),
+            mode: chat::PromptMode::Send,
+        },
+        key: Some(key),
+    }
+}
+
+/// A second daemon connection: the bridge's end and the daemon's.
+fn link() -> (UnixStream, Daemon) {
+    let (bridge, daemon) = UnixStream::pair().unwrap();
+    daemon.set_read_timeout(Some(WAIT)).unwrap();
+    (bridge, Daemon(daemon))
+}
+
+#[test]
+fn a_message_to_a_paused_conversation_resumes_it_and_goes_to_what_took_its_place() {
+    let paused = session();
+    let successor = session();
+    let (bridge, mut resumed) = link();
+    let (watch, mut daemon, lines, shown) = follow(
+        &paused,
+        parked(),
+        vec![((paused.id, true), Ok((successor.clone(), bridge)))],
+    );
+    assert!(!shown.state.exited && shown.state.ready);
+    assert_eq!(shown.state.activity, api::Activity::Idle);
+
+    let key = uuid::Uuid::new_v4();
+    assert!(watch.send(message(2, "Go on", key)));
+    resumed.attach(&successor, chat::Snapshot::default());
+    let sent = resumed.receive();
+    assert!(
+        matches!(
+            &sent.request,
+            ClientRequest::ChatDeliver {
+                chat_id,
+                command: chat::Command::Prompt { text, .. },
+                delivery,
+            } if *chat_id == successor.id && text == "Go on" && *delivery == key
+        ),
+        "{:?}",
+        sent.request
+    );
+    resumed.respond(&sent, ServerResponse::Accepted);
+    answer(&lines, 2).unwrap();
+    // The paused conversation was sent nothing, and is let go.
+    assert!(
+        read_frame::<ClientEnvelope>(&mut daemon.0)
+            .unwrap()
+            .is_none()
+    );
+    // The watch goes on with the conversation it moved to.
+    let read = resumed.receive();
+    assert!(matches!(
+        read.request,
+        ClientRequest::ChatRead { chat_id, .. } if chat_id == successor.id
+    ));
+}
+
+#[test]
+fn a_message_that_cannot_resume_a_paused_conversation_is_refused_with_the_daemons_reason() {
+    let paused = session();
+    let reason = api_error(
+        api::ErrorCode::NotAllowed,
+        "Claude is signed out of this account.",
+    );
+    let (watch, mut daemon, lines, _) = follow(
+        &paused,
+        parked(),
+        vec![((paused.id, true), Err(reason.clone()))],
+    );
+    assert!(watch.send(message(2, "Go on", uuid::Uuid::new_v4())));
+    assert_eq!(answer(&lines, 2).unwrap_err(), reason);
+
+    // Nothing was sent, and the conversation is still followed.
+    assert!(watch.send(Command::Chat {
+        id: 3,
+        command: chat::Command::Interrupt,
+        key: None,
+    }));
+    let next = daemon.receive();
+    assert!(matches!(
+        next.request,
+        ClientRequest::ChatCommand {
+            chat_id,
+            command: chat::Command::Interrupt,
+        } if chat_id == paused.id
+    ));
+    daemon.respond(&next, ServerResponse::Accepted);
+    answer(&lines, 3).unwrap();
+}
+
+/// The provider can pause between the phone's last look and its message.
+#[test]
+fn messages_the_provider_paused_before_taking_are_each_delivered_once_more_in_order() {
+    let paused = session();
+    let successor = session();
+    let (bridge, mut resumed) = link();
+    let (watch, mut daemon, lines, _) = follow(
+        &paused,
+        chat::Snapshot::default(),
+        vec![((paused.id, true), Ok((successor.clone(), bridge)))],
+    );
+    let keys = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
+    assert!(watch.send(message(2, "First", keys[0])));
+    assert!(watch.send(message(3, "Second", keys[1])));
+    let refused = daemon.receive();
+    daemon.receive();
+    let before_input = || {
+        ServerMessage::Error(ProtocolError {
+            code: ProtocolErrorCode::NotAdmitted,
+            message: chat::failure::PARKED_BEFORE_INPUT.into(),
+            retryable: false,
+        })
+    };
+    daemon.reply(&refused, before_input());
+
+    resumed.attach(&successor, chat::Snapshot::default());
+    let again = keys.map(|key| {
+        let sent = resumed.receive();
+        assert!(
+            matches!(
+                &sent.request,
+                ClientRequest::ChatDeliver { chat_id, delivery, .. }
+                    if *chat_id == successor.id && *delivery == key
+            ),
+            "{:?}",
+            sent.request
+        );
+        sent
+    });
+    resumed.respond(&again[1], ServerResponse::Accepted);
+    answer(&lines, 3).unwrap();
+    // Refused a second time, the message stays with the person.
+    resumed.reply(&again[0], before_input());
+    assert_eq!(
+        answer(&lines, 2).unwrap_err().code,
+        api::ErrorCode::NotAllowed
+    );
+}
+
+#[test]
+fn a_paused_conversation_resumed_elsewhere_under_its_own_identity_stays_followed() {
+    let paused = session();
+    let (bridge, mut resumed) = link();
+    let (watch, mut daemon, lines, _) = follow(
+        &paused,
+        parked(),
+        vec![((paused.id, false), Ok((paused.clone(), bridge)))],
+    );
+    daemon.notify(ServerMessage::MobileChanged {
+        topic: MobileWatch::Conversation(paused.id),
+    });
+    resumed.attach(&paused, chat::Snapshot::default());
+    let read = resumed.receive();
+    assert!(matches!(read.request, ClientRequest::ChatRead { .. }));
+    assert!(watch.send(Command::Chat {
+        id: 2,
+        command: chat::Command::Interrupt,
+        key: None,
+    }));
+    let interrupt = resumed.receive();
+    resumed.respond(&interrupt, ServerResponse::Accepted);
+    answer(&lines, 2).unwrap();
 }
 
 fn next_line(lines: &Lines) -> api::ServerLine {

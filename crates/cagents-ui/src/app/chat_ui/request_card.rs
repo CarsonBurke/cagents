@@ -85,10 +85,15 @@ enum Changes {
     },
 }
 
+/// Why a file yet to be written has no patch: one that makes a file is
+/// refused where the file exists, and only writing it tells.
+pub(super) const MAY_EXIST: &str = "The file may already exist";
+const SPELLED_OUT: &str = "It has hidden characters, shown here as codes";
+
 /// A file's change as the card draws it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Drawn {
-    Rows(patch_view::PatchModel),
+    Rows(Box<patch_view::PatchModel>),
     /// Not a patch this can read, and shown as the text it is.
     Text(Arc<str>),
     /// No lines change, and the file's name and what happens to it say
@@ -126,7 +131,13 @@ impl Drawn {
             Path::new(&change.path),
             change.lines,
             (diff.len() <= CachedItem::HIGHLIGHT_LIMIT).then_some(theme),
-        );
+        )
+        .of_kind(change.kind.clone())
+        .unpatchable(if matches!(diff, std::borrow::Cow::Owned(_)) {
+            Some(SPELLED_OUT)
+        } else {
+            (change.kind == chat::ChangeKind::Added).then_some(MAY_EXIST)
+        });
         if model.is_raw() {
             return if diff.len() <= MAX_TEXT {
                 Self::Text(diff.as_ref().into())
@@ -139,7 +150,7 @@ impl Drawn {
         if model.counts().is_none() {
             return Self::Unseen;
         }
-        Self::Rows(model)
+        Self::Rows(Box::new(model))
     }
 
     fn lines(&self) -> usize {
@@ -439,18 +450,31 @@ impl Cards {
         }
     }
 
-    pub(super) fn change_file(&mut self, serial: u64, file: usize, event: FileEvent) {
+    /// Follows `event` in a file of the card `serial`. A copy names the file
+    /// from `place`.
+    pub(super) fn change_file(
+        &mut self,
+        serial: u64,
+        file: usize,
+        event: FileEvent,
+        place: &patch_view::Place,
+    ) -> Task<Message> {
         if let Some(Card {
-            changes: Changes::Read { views, .. },
+            changes: Changes::Read { views, drawn, .. },
             ..
         }) = self.by_serial(serial)
             && let Some(view) = views.get_mut(file)
         {
             match event {
                 FileEvent::Open => view.open = true,
-                FileEvent::Patch(event) => view.patch.apply(event),
+                FileEvent::Patch(event) => {
+                    if let Some(Drawn::Rows(model)) = drawn.get(file) {
+                        return model.update(&mut view.patch, event, place);
+                    }
+                }
             }
         }
+        Task::none()
     }
 
     /// Notes that the end of a card's request was on screen.
@@ -708,11 +732,13 @@ mod tests {
         cards.note_end(serial);
         assert!(!recommended(&cards));
         // Opened, but only as far as its first rows.
-        cards.change_file(serial, 1, FileEvent::Open);
+        let place = &patch_view::Place::default();
+        let _ = cards.change_file(serial, 1, FileEvent::Open, place);
         cards.note_end(serial);
         assert!(!recommended(&cards));
         for _ in 0..2 {
-            cards.change_file(serial, 1, FileEvent::Patch(patch_view::Event::ShowMore));
+            let more = FileEvent::Patch(patch_view::Event::ShowMore);
+            let _ = cards.change_file(serial, 1, more, place);
         }
         assert!(!recommended(&cards), "the end has to be seen again");
         cards.note_end(serial);
@@ -790,6 +816,32 @@ mod tests {
         };
         assert!(format!("{model:?}").contains("u{202e}"));
         assert!(!format!("{model:?}").contains('\u{202e}'));
+    }
+
+    /// A patch copied from a card would hold the codes, or make a file that
+    /// may be there already.
+    #[test]
+    fn a_card_says_why_its_change_makes_no_patch() {
+        let refusal = |kind, diff: &str| {
+            let change = chat::FileChange {
+                kind,
+                ..change("a.rs", diff)
+            };
+            let Drawn::Rows(model) = Drawn::of(&change, SyntaxTheme::default()) else {
+                panic!("a patch");
+            };
+            model.why_unpatchable()
+        };
+        let edit = "@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(refusal(chat::ChangeKind::Updated, edit), None);
+        assert_eq!(
+            refusal(chat::ChangeKind::Updated, "@@ -1 +1 @@\n-\u{202e}a\n+b\n"),
+            Some(SPELLED_OUT)
+        );
+        assert_eq!(
+            refusal(chat::ChangeKind::Added, "@@ -0,0 +1 @@\n+b\n"),
+            Some(MAY_EXIST)
+        );
     }
 
     #[test]

@@ -23,6 +23,19 @@ pub(super) fn is_enter_press(event: &keyboard::Event) -> bool {
     )
 }
 
+/// A Space with nothing held beside it, which presses the focused control
+/// where no field takes it as typing.
+pub(super) fn is_space_press(event: &keyboard::Event) -> bool {
+    matches!(
+        event,
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character(key),
+            modifiers,
+            ..
+        } if key.as_str() == " " && modifiers.is_empty()
+    )
+}
+
 pub(super) fn is_save_press(event: &keyboard::Event) -> bool {
     matches!(
         event,
@@ -52,14 +65,17 @@ pub(super) fn browser_reload_chord() -> String {
 
 /// Every chord a focused browser pane answers, with the message it sends.
 #[cfg(target_os = "linux")]
-pub(super) fn browser_chords() -> [(String, fn(CardId) -> Message); 5] {
+pub(super) fn browser_chords() -> [(String, fn(CardId) -> Message); 7] {
+    let primary = settings::ModifierNames::CURRENT.primary;
     [
-        (
-            format!("{}+L", settings::ModifierNames::CURRENT.primary),
-            Message::FocusBrowserAddress,
-        ),
+        (format!("{primary}+L"), Message::FocusBrowserAddress),
         (browser_reload_chord(), Message::BrowserReload),
         ("F5".to_owned(), Message::BrowserReload),
+        (
+            format!("{primary}+Shift+R"),
+            Message::BrowserReloadPastCache,
+        ),
+        ("Shift+F5".to_owned(), Message::BrowserReloadPastCache),
         (BROWSER_BACK_CHORD.to_owned(), Message::BrowserBack),
         (BROWSER_FORWARD_CHORD.to_owned(), Message::BrowserForward),
     ]
@@ -167,6 +183,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::NewEditor
         | Message::OpenRepository
         | Message::FocusCard(_)
+        | Message::ShowBeside { .. }
         | Message::PaneWidgetFocused(_)
         | Message::MovePaneToChannel { .. }
         | Message::MovePaneBack { .. }
@@ -189,12 +206,15 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::NewBrowser
         | Message::RetryCard(_)
         | Message::FocusAdjacent(_)
+        | Message::Travel(_)
         | Message::FocusProjectSearch
         | Message::ToggleContextInspector
         | Message::ToggleAllInspectors
         | Message::TogglePaneInspector(_)
         | Message::ClosePaneInspector(_)
         | Message::ReviewFilePanelToggle { .. }
+        | Message::ReviewStepFile { .. }
+        | Message::ReviewFinishFile { .. }
         | Message::ReviewFilePanelResize { .. }
         | Message::ReviewFilePanelResizeFinished
         | Message::ContextSection(_)
@@ -205,7 +225,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::SettingsSearchChanged(_)
         | Message::SelectConflictLayout(_)
         | Message::SettingsChanged { .. }
-        | Message::NewChats(_)
+        | Message::TrustProject { .. }
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
         | Message::DismissStatus => true,
@@ -227,9 +247,12 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         ),
         Message::ChannelUi(action) => !action.answers_own_dialog(),
         Message::SidebarSelection(_) => false,
-        Message::CandidatesSelection(_) | Message::MergePullRequest(_) => false,
+        Message::CandidatesSelection(_)
+        | Message::MergePullRequest(_)
+        | Message::Steward(_) => false,
         Message::AccountUi(action) => action.blocked_while_modal(),
         Message::Start(action) => action.is_from_reader(),
+        Message::QuickChat(action) => action.is_from_reader(),
         Message::AutomationUi(action) => !action.background() && !action.answers_draft_dialog(),
         Message::Commands(action) => action.is_from_reader(),
         Message::PromptAnswering(action) => !matches!(
@@ -252,12 +275,6 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
                     crate::candidates_ui::Action::Refresh | crate::candidates_ui::Action::Tick
                 )
         }
-        Message::AgentsUi(action) => !matches!(
-            action,
-            crate::agents_ui::Action::Loaded { .. }
-                | crate::agents_ui::Action::Refresh
-                | crate::agents_ui::Action::Due
-        ),
         Message::DecisionInbox(_) => true,
         Message::UpdateUi(update_ui::Action::Apply) => true,
         Message::PullRequestUi(action) => !action.allowed_while_modal(),
@@ -272,6 +289,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         Message::BrowserBack(_)
         | Message::BrowserForward(_)
         | Message::BrowserReload(_)
+        | Message::BrowserReloadPastCache(_)
         | Message::BrowserStop(_)
         | Message::BrowserView(..)
         | Message::FocusBrowserAddress(_)
@@ -329,6 +347,8 @@ pub(super) fn background_poll(message: &Message) -> bool {
             // Starts a background read of the Changes panel and nothing
             // else; the read's answer is projected when it lands.
             | Message::RefreshUi(refresh_ui::Action::SourceReload(_))
+            // What a conversation set going, which only its inspector shows.
+            | Message::ChatActivity(_)
             // Relabels chats' links, which every update ends by doing.
             | Message::RefreshUi(refresh_ui::Action::LabelsLapsed)
             // Other devices' registries, which nothing the window shows
@@ -352,6 +372,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::NewWindow
                 | Message::WindowCloseRequested(_)
                 | Message::CancelTransientWorkClose
+                | Message::CloseWithoutSaving
                 | Message::ReturnToDeviceBeforeClose
                 | Message::ReturnToAutomationBeforeClose
                 | Message::DiscardAutomationAndClose(_)
@@ -359,6 +380,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::DiscardCommandAndClose(_)
                 | Message::ReturnToFeedbackBeforeClose
                 | Message::DiscardFeedbackAndClose(_)
+                | Message::DiscardUnsentChangesAndClose(_)
                 | Message::CommitClose(_)
                 | Message::ConfirmTerminalClose
                 | Message::CancelTerminalClose
@@ -373,8 +395,13 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::WorktreeBaseChanged(_)
                 | Message::WorktreeDestinationChanged(_)
                 | Message::ToggleWorktreeAdvanced
+                | Message::UseWorktreeBase(_)
+                | Message::PickWorktreeBranch(..)
+                | Message::DeclineWorktreeIssue
+                | Message::RetryWorktreeIssue
                 | Message::ToggleWorktreeSetupSkip
                 | Message::TrustWorktreeSetup
+                | Message::OpenExistingWorktree(_)
                 | Message::SubmitWorktree
                 | Message::PullRequestBaseChanged(_)
                 | Message::PullRequestHeadChanged(_)
@@ -394,7 +421,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::SettingsSearchChanged(_)
                 | Message::SelectConflictLayout(_)
                 | Message::SettingsChanged { .. }
-                | Message::NewChats(_)
+                | Message::TrustProject { .. }
                 | Message::SettingsDraftChanged { .. }
                 | Message::ResetSettings
                 | Message::ConfirmResetSettings
@@ -469,6 +496,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
             | Message::MovePaneBack { .. }
             | Message::PaneDropToChannel { .. }
             | Message::FocusCard(_)
+            | Message::ShowBeside { .. }
             | Message::PaneWidgetFocused(_)
             | Message::TerminalReviewMode { .. }
             | Message::FocusAdjacent(_)
@@ -504,12 +532,21 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::NextDecision
                     | SidebarAction::NextFailed
             )
-            | Message::AgentsUi(crate::agents_ui::Action::Open)
-            | Message::DecisionInbox(
-                decision_inbox::Action::Next
-                    | decision_inbox::Action::Go(_)
-                    | decision_inbox::Action::Return
-            )
+            | Message::DecisionInbox(_)
+    )
+}
+
+/// Whether a message held off by [`workspace_navigation_blocked_during_save`]
+/// is a command whose refusal has to be said, rather than focus following the
+/// pointer or the keyboard, which simply stays where it is.
+pub(super) fn command_answers_save_refusal(message: &Message) -> bool {
+    !matches!(
+        message,
+        Message::FocusCard(_)
+            | Message::ShowBeside { .. }
+            | Message::PaneWidgetFocused(_)
+            | Message::FocusAdjacent(_)
+            | Message::Viewport { .. }
     )
 }
 
@@ -522,7 +559,8 @@ pub(super) fn observes_workspace_model(message: &Message) -> bool {
 }
 
 /// Messages that may run while background repository loads wait for their
-/// shared reconciliation: further loads, which join it, and the reconciliation.
+/// shared reconciliation: further loads, which join it, the reconciliation,
+/// and the projection the loads owe, which it finds already run.
 pub(super) fn defers_repository_reconciliation(message: &Message) -> bool {
     matches!(
         message,
@@ -530,6 +568,23 @@ pub(super) fn defers_repository_reconciliation(message: &Message) -> bool {
             open_cards: false,
             ..
         } | Message::RepositoryReconciliationDue
+            | Message::SharedProjectionDue
+    )
+}
+
+/// Background arrivals that come in runs, one per conversation or project, and
+/// may share one full projection; see [`projection_state::SharedProjection`].
+/// Their handlers read the workspace itself, never what an earlier arrival in
+/// the run would have projected from it.
+pub(super) fn shares_projection(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::ChatUi(chat_ui::Action::Ready(..) | chat_ui::Action::LimitWaitRead(..))
+            | Message::GitUi(_)
+            | Message::RepositoryLoaded {
+                open_cards: false,
+                ..
+            }
     )
 }
 
@@ -541,6 +596,9 @@ pub(super) fn completion_navigates(message: &Message) -> bool {
     matches!(
         message,
         Message::PullRequestCheckoutReady { .. }
+            | Message::AgentAsked { .. }
+            | Message::LinesAsked { .. }
+            | Message::DiffLinesAsked { .. }
             | Message::RepositoryLoaded {
                 open_cards: true,
                 result: Ok(_),
@@ -548,10 +606,7 @@ pub(super) fn completion_navigates(message: &Message) -> bool {
             }
             | Message::PrWorktreeCreated { .. }
             | Message::WorktreeCreated { .. }
-            | Message::PullRequestCreated {
-                result: Ok(PullRequestCreationOutcome::Created { .. }),
-                ..
-            }
+            | Message::OpenCreatedPullRequest(_)
     )
 }
 

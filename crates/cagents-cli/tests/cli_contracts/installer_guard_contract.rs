@@ -2901,10 +2901,10 @@ fn selection_withdraws_and_restores_a_staged_build_without_touching_live_owners(
     let output = select(staged);
     assert!(
         String::from_utf8_lossy(&output.stderr)
-            .contains("start the original version's daemon before re-selecting"),
+            .contains("start the original version's background service before re-selecting"),
         "{output:?}"
     );
-    refuse(output, "daemon, which is no longer running");
+    refuse(output, "background service, which is no longer running");
     fs::write(&marker, &recorded).unwrap();
     let output = select(staged);
     assert!(output.status.success(), "{output:?}");

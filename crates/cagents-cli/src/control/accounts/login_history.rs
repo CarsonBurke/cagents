@@ -1,15 +1,17 @@
 use std::fmt::Write;
 
 use cagents::account::{
-    AccountId, UsageSource,
+    UsageSource,
     login_activity::ProcessKind,
     login_history::{self, AccountHistory, Change},
+    reference::AccountRef,
 };
 
 use super::{AppError, CommandOutput, json};
 
-pub(in crate::control) fn execute(account: Option<&AccountId>) -> Result<CommandOutput, AppError> {
-    let history = login_history::read_installation(account)
+pub(in crate::control) fn execute(account: Option<AccountRef>) -> Result<CommandOutput, AppError> {
+    let account = super::reference::resolve_optional(account, None)?;
+    let history = login_history::read_installation(account.as_ref())
         .map_err(|error| AppError::new("account_login_history", error))?;
     Ok(CommandOutput {
         command: "account.login_history",

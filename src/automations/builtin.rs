@@ -88,10 +88,10 @@ pub fn name(key: &str) -> Option<&'static str> {
 pub fn description(key: &str) -> Option<&'static str> {
     match key {
         PERMISSION_REVIEWER => Some(
-            "Answers the permission prompts and questions your sessions stop on, as you would: it approves what a session's task clearly needs, denies destructive or irreversible actions the task doesn't call for, and leaves a prompt for you when it can't tell. You can answer any prompt first.",
+            "Answers the permission prompts and questions your sessions stop on, as you would: it approves what a session's task clearly needs, denies destructive or irreversible actions the task doesn't call for, and leaves a prompt for you when it can't tell. You can answer any prompt first. It runs on Codex, so Codex has to be installed and signed in.",
         ),
         MERGED_WORKTREES => Some(
-            "When the pull request of one of your worktrees merges, a small agent checks the worktree and tells you whether you can delete it without losing uncommitted changes, unmerged commits or ignored files worth keeping. It runs read-only and changes nothing; its answer is in Run history. Edit it to act after a merge, such as tidying up. To be told only that a merged worktree still has files of yours, turn on Tell me when a merged worktree still has my files in Settings instead.",
+            "When the pull request of one of your worktrees merges, a small agent checks the worktree and tells you whether you can delete it without losing uncommitted changes, unmerged commits or ignored files worth keeping. It runs read-only and changes nothing; its answer is in Run history. Edit it to act after a merge, such as tidying up. To be told only that a merged worktree still has files of yours, turn on Tell me when a merged worktree still has my files in Settings instead. It runs on Codex, so Codex has to be installed and signed in.",
         ),
         _ => None,
     }
@@ -123,6 +123,7 @@ pub fn default_at(key: &str, version: u32, target: agent_execution::Target) -> O
             // built-in.
             session_mode: SessionMode::Reuse,
             reuse_minutes: (version >= 2).then_some(REVIEWER_REUSE_MINUTES),
+            account_chosen: false,
             precheck: None,
             visibility: Some(Visibility::Headless),
             builtin: Some(Reference {
@@ -148,6 +149,7 @@ pub fn default_at(key: &str, version: u32, target: agent_execution::Target) -> O
             // Each merge is its own question; nothing carries over.
             session_mode: SessionMode::Fresh,
             reuse_minutes: None,
+            account_chosen: false,
             precheck: None,
             visibility: Some(Visibility::Headless),
             builtin: Some(Reference {
@@ -202,6 +204,7 @@ pub fn upgraded(definition: &Definition) -> Option<Definition> {
     }
     let mut upgraded = default_at(&reference.key, latest, definition.agent.target.clone())?;
     upgraded.agent.account = definition.agent.account.clone();
+    upgraded.account_chosen = definition.account_chosen;
     upgraded.visibility = definition.visibility;
     if upgraded.session_mode == SessionMode::Reuse
         && chose_reuse_time(

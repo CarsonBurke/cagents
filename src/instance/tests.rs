@@ -960,7 +960,7 @@ fn rollback_waits_for_an_unsaved_window_and_never_kills_it() {
     assert_eq!(
         error.to_string(),
         format!(
-            "Window second (pid {pid}) is still closing, so the terminal service was not restarted. To continue now, end it: kill {pid}, then run: cagents daemon start"
+            "Window second (pid {pid}) is still closing, so the background service was not restarted. To continue now, end it: kill {pid}, then run: cagents daemon start"
         )
     );
     assert_eq!(
@@ -2621,6 +2621,29 @@ fn session_activation_delivers_the_originating_windows_token() {
     let activation = receiver.recv_blocking().unwrap();
     assert_eq!(activation.session, Some(session));
     assert_eq!(activation.token, None);
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn a_clicked_device_notice_reaches_only_its_own_window() {
+    let runtime = tempdir().unwrap();
+    let notice = uuid::Uuid::new_v4();
+    let slot = "device-0123456789abcdef";
+    assert!(
+        !activate_window_notice_in(runtime.path(), slot, notice, None).unwrap(),
+        "a closed window takes nothing"
+    );
+    let (sender, receiver) = async_channel::unbounded();
+    let _listener = UiActivationListener::bind_in(runtime.path(), sender).unwrap();
+    assert!(!activate_window_notice_in(runtime.path(), slot, notice, None).unwrap());
+    assert!(
+        activate_window_notice_in(runtime.path(), PRIMARY_WINDOW, notice, Some("click-token"))
+            .unwrap()
+    );
+    let activation = receiver.recv_blocking().unwrap();
+    assert_eq!(activation.notice, Some(notice));
+    assert_eq!(activation.session, None);
+    assert_eq!(activation.token.as_deref(), Some("click-token"));
 }
 
 #[test]

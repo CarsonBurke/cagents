@@ -50,6 +50,10 @@ impl Cagents {
             // the reconciliation's own message came first.
             settled.push(self.update(Message::RepositoryReconciliationDue));
         }
+        if self.shared_projection.due_before(&message) {
+            // As above: the message finds the workspace already projected.
+            settled.push(self.update(Message::SharedProjectionDue));
+        }
         match self.hold(message) {
             ControlFlow::Continue(message) => {
                 ControlFlow::Continue((message, Task::batch(settled)))
@@ -74,10 +78,7 @@ impl Cagents {
         }
         if crate::device::is_remote() {
             match &message {
-                Message::GitUi(_)
-                | Message::ProjectUi(
-                    project_ui::Action::EditorsLoaded(_) | project_ui::Action::AvatarLoaded { .. },
-                ) => return ControlFlow::Break(Task::none()),
+                Message::GitUi(_) => return ControlFlow::Break(Task::none()),
                 Message::ProjectUi(action) if project_ui::runs_in_device_window(action) => {}
                 Message::OpenRepository => {
                     self.chat_ui.awaiting_folder = None;
@@ -85,10 +86,11 @@ impl Cagents {
                         self.update_device(device_ui::Action::ChooseProject),
                     );
                 }
-                // Project and worktree management reads this computer's
+                // The rest of project management reads this computer's
                 // Git; a device's is in Device files. A repository pane's
-                // actions pass, since the pane works on the device's files.
-                Message::ProjectUi(_) | Message::SubmitWorktree => {
+                // actions pass, since the pane works on the device's files,
+                // and so does the worktree dialog, which asks the device.
+                Message::ProjectUi(_) => {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
                         "Manage a device's projects and worktrees from the device menu",
@@ -190,9 +192,12 @@ impl Cagents {
                 None => return ControlFlow::Break(Task::none()),
             }
         }
-        // A press on a pane beneath the palette focuses neither the pane
-        // nor a control in it: the palette keeps the keyboard.
-        if matches!(message, Message::PaneWidgetFocused(_)) && self.window_overlay_open() {
+        // A press on a pane beneath the palette or the message box focuses
+        // neither the pane nor a control in it: what is over it keeps the
+        // keyboard.
+        if matches!(message, Message::PaneWidgetFocused(_))
+            && (self.window_overlay_open() || self.quick_chat.is_shown())
+        {
             return ControlFlow::Break(Task::none());
         }
         if self.modal_is_open() && user_workspace_message_blocked_while_modal(&message) {
@@ -213,6 +218,9 @@ impl Cagents {
         }
         if self.focused_repository_is_saving() && workspace_navigation_blocked_during_save(&message)
         {
+            if command_answers_save_refusal(&message) {
+                self.report_command_awaits_save();
+            }
             return ControlFlow::Break(Task::none());
         }
         if self.navigation_completion_blocked() && completion_navigates(&message) {
@@ -296,6 +304,8 @@ impl Cagents {
                 | Message::InspectorSidebar(_, _)
                 | Message::FoldInProgress { .. }
                 | Message::FocusCard(_)
+                | Message::Landing(_)
+                | Message::ShowBeside { .. }
                 | Message::PaneWidgetFocused(_)
                 | Message::TerminalReviewMode { .. }
                 | Message::FocusAdjacent(_)
@@ -356,6 +366,12 @@ impl Cagents {
             Message::DeviceUpdate(action) => self.update_device_update(action),
             Message::Phone(action) => self.update_phone(action),
             Message::Start(action) => self.update_start(action),
+            Message::QuickChat(action) => {
+                if action.stays_in_box() {
+                    projection = self.palette_projection();
+                }
+                self.update_quick_chat(action)
+            }
             Message::Palette(action) => {
                 // Opening, closing, dismissing, switching modes, recording,
                 // typing a query, or scrolling updates only `self.palette`
@@ -387,6 +403,7 @@ impl Cagents {
                     command,
                     workspace_widget::GlobalShortcut::CommandPalette
                         | workspace_widget::GlobalShortcut::RunSavedCommand
+                        | workspace_widget::GlobalShortcut::QuickChat
                 ) && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
@@ -400,23 +417,28 @@ impl Cagents {
             Message::NewEditor => self.add_editor(),
             Message::TerminalHandoffsCommitted { result } => {
                 self.terminal_recovery.handoff_commit_inflight = false;
+                let since = std::mem::take(&mut self.terminal_recovery.handoffs_since_commit);
                 let notice = match result {
                     Ok(results) => {
                         let mut failures = Vec::new();
                         for (terminal, result) in results {
+                            // Recorded again meanwhile, so the flush may not hold it.
+                            if since.contains(&terminal) {
+                                continue;
+                            }
                             // The flush came first, so these are saved even
                             // when the daemon has yet to take the receipt.
-                            if let Some(card) = self.terminal_recovery.unsaved_chat_returns.remove(&terminal.id) {
+                            if let Some(card) = self.terminal_recovery.unsaved_chat_returns.remove(&terminal) {
                                 self.resolve_notice(NoticeKey::ChatReturn(card));
                             }
-                            if self.terminal_recovery.pending_handoffs.get(&terminal.id) != Some(&terminal) {
+                            if !self.terminal_recovery.pending_handoffs.contains_key(&terminal) {
                                 continue;
                             }
                             match result {
                                 Ok(()) => {
-                                    self.terminal_recovery.pending_handoffs.remove(&terminal.id);
+                                    self.terminal_recovery.pending_handoffs.remove(&terminal);
                                 }
-                                Err(error) => failures.push((terminal.id, error)),
+                                Err(error) => failures.push((terminal, error)),
                             }
                         }
                         failures.first().map(|(_, error)| {
@@ -473,6 +495,15 @@ impl Cagents {
                 terminal,
                 result,
             } => self.retained_terminal_attached(card, terminal, result),
+            Message::TerminalProgramExited { card, worker } => {
+                self.terminal_outlived_program(card, worker);
+                projection = Projection::Unchanged;
+                Task::none()
+            }
+            Message::RetainedOutputDue(card) => {
+                projection = Projection::Unchanged;
+                self.retained_output_due(card)
+            }
             Message::TerminalRejoined {
                 card,
                 terminal,
@@ -554,8 +585,11 @@ impl Cagents {
             }
             Message::ExternalUrlOpened(result) => {
                 match result {
-                    Ok(file_manager::Opened::WithApplication | file_manager::Opened::ShownInFolder) => {
+                    Ok(file_manager::Opened::WithApplication) => {
                         self.status = Some(TransientNotice::success(Raised::Asked, "Opened in the system browser"));
+                    }
+                    Ok(file_manager::Opened::ShownInFolder(held)) => {
+                        self.status = Some(TransientNotice::warning(Raised::Asked, held.notice("This file")));
                     }
                     // The person closed the desktop's chooser: nothing to report.
                     Ok(file_manager::Opened::Dismissed) => {}
@@ -572,12 +606,16 @@ impl Cagents {
             #[cfg(target_os = "linux")]
             Message::BrowserFallbackOpened { result, reason } => {
                 self.status = Some(match result {
-                    Ok(file_manager::Opened::WithApplication | file_manager::Opened::ShownInFolder) => {
+                    Ok(file_manager::Opened::WithApplication) => {
                         TransientNotice::warning(
                             Raised::Asked,
                             "Opened in your system browser because the integrated browser wasn't available",
                         )
                         .with_details(reason.to_string())
+                    }
+                    Ok(file_manager::Opened::ShownInFolder(held)) => {
+                        TransientNotice::warning(Raised::Asked, held.notice("This file"))
+                            .with_details(reason.to_string())
                     }
                     // The chooser the person closed came from the fallback,
                     // so the notice still says why it appeared, without
@@ -608,8 +646,18 @@ impl Cagents {
             }
             Message::OpenRepository => {
                 self.chat_ui.awaiting_folder = None;
+                // Projects tend to sit side by side; the first one opened
+                // comes from somewhere under home.
+                let beside = (!crate::device::is_remote())
+                    .then(|| self.sidebar_model.projects.last())
+                    .flatten()
+                    .and_then(|project| project.folder().parent())
+                    .map(std::path::Path::to_owned);
                 cosmic::task::future(async {
-                let dialog = file_chooser::open::Dialog::new().title("Open project folder");
+                let mut dialog = file_chooser::open::Dialog::new().title("Open project folder");
+                if let Some(start) = beside.filter(|path| path.is_dir()).or_else(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().to_owned())) {
+                    dialog = dialog.directory(start);
+                }
                 let result = match dialog.open_folder().await {
                     Ok(response) => response
                         .url()
@@ -650,6 +698,10 @@ impl Cagents {
             Message::DeviceGitHubRead { project_id, result } => {
                 self.device_github_read(project_id, result)
             }
+            Message::DeviceStatusesRead { project_id, result } => {
+                self.device_statuses_read(project_id, result);
+                Task::none()
+            }
             Message::RepositoryIdentified {
                 project_id,
                 repository,
@@ -666,8 +718,13 @@ impl Cagents {
                 let task = self.repository_loaded(open_cards, project_id, generation, result);
                 self.remember_worktree_branches(project_id);
                 // A strip whose project's rows were still loading waits for them.
-                self.adopt_strip_cards();
-                handled!(task)
+                let followed = self.adopt_strip_cards_and_follow();
+                match task {
+                    std::ops::ControlFlow::Break(task) => {
+                        return Task::batch([task, followed]);
+                    }
+                    std::ops::ControlFlow::Continue(task) => Task::batch([task, followed]),
+                }
             }
             Message::PassiveWorktreeOwners(owners) => self.apply_passive_owners(*owners),
             Message::InitialWorktreeProtection { request, read } => {
@@ -770,6 +827,9 @@ impl Cagents {
             Message::Repository(RepositoryAction::AskAboutLines { card, text }) => {
                 self.ask_about_lines(card, text)
             }
+            Message::Repository(RepositoryAction::OpenInDeviceFiles { path, .. }) => {
+                self.update_device(device_ui::Action::OpenAt(path))
+            }
             Message::Repository(RepositoryAction::MarkdownLink { card, uri }) => {
                 self.open_document_link(Some(card), &uri)
             }
@@ -799,7 +859,14 @@ impl Cagents {
                 }
                 task
             }
+            Message::Repository(RepositoryAction::MatchMissed { card, miss }) => {
+                self.file_match_missed(card, miss);
+                Task::none()
+            }
             Message::Repository(RepositoryAction::OpenExternal { card, editor_id }) => {
+                if self.refuse_card_elsewhere(card) {
+                    return Task::none();
+                }
                 let target = match self.cards.get(&card) {
                     Some(CardRuntime::Repository(runtime)) if runtime.can_open_external() => {
                         runtime.selected_path().map(|path| {
@@ -812,28 +879,26 @@ impl Cagents {
                     _ => None,
                 };
                 target.map_or_else(Task::none, |(path, caret)| {
-                    self.open_file_in_editor(path, caret, editor_id)
+                    self.open_file_in_editor(
+                        path,
+                        crate::external_editor::Item::File(caret),
+                        editor_id,
+                    )
                 })
             }
             Message::Repository(RepositoryAction::StageSelected { card, stage }) => {
                 if self.modal_is_open() {
                     return Task::none();
                 }
-                let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+                let Some(key) = self.staging_worktree(card, stage) else {
                     return Task::none();
                 };
-                let Some(source) = self
-                    .sidebar_model
-                    .source_control
-                    .as_ref()
-                    .filter(|source| source.key.canonical_path == runtime.descriptor.worktree)
-                else {
+                let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
                     return Task::none();
                 };
                 let Some(selection) = runtime.selected_staging_selection(stage) else {
                     return Task::none();
                 };
-                let key = source.key.clone();
                 self.dispatch(Message::Sidebar(if stage {
                     SidebarAction::Stage {
                         key,
@@ -846,23 +911,27 @@ impl Cagents {
                     }
                 }))
             }
-            Message::Repository(RepositoryAction::StageHunk { card, hunk, stage }) => {
+            Message::Repository(
+                ref action @ (RepositoryAction::StageHunk { card, stage, .. }
+                | RepositoryAction::StageLines { card, stage, .. }),
+            ) => {
                 if self.modal_is_open() {
                     return Task::none();
                 }
+                let Some(key) = self.staging_worktree(card, stage) else {
+                    return Task::none();
+                };
                 let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
                     return Task::none();
                 };
-                let Some(key) = self
-                    .sidebar_model
-                    .source_control
-                    .as_ref()
-                    .filter(|source| source.key.canonical_path == runtime.descriptor.worktree)
-                    .map(|source| source.key.clone())
-                else {
-                    return Task::none();
+                let staging = match action {
+                    RepositoryAction::StageHunk { hunk, .. } => runtime.hunk_staging(hunk, stage),
+                    RepositoryAction::StageLines { lines, .. } => {
+                        runtime.line_staging(lines, stage)
+                    }
+                    _ => None,
                 };
-                match runtime.hunk_staging(&hunk, stage) {
+                match staging {
                     Some(HunkStaging::File(selection)) => {
                         self.dispatch(Message::Sidebar(if stage {
                             SidebarAction::Stage {
@@ -909,6 +978,13 @@ impl Cagents {
                     None => Task::none(),
                 }
             }
+            Message::Repository(RepositoryAction::LinesRefused { reason, .. }) => {
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    format!("{reason}."),
+                ));
+                Task::none()
+            }
             Message::ResolvedDiffBasis { card, basis } => {
                 let task = match self.cards.get_mut(&card) {
                     Some(CardRuntime::Repository(runtime)) => repository_task(
@@ -922,6 +998,7 @@ impl Cagents {
                 self.handle_pull_request_review(card, action)
             }
             Message::Repository(RepositoryAction::ToggleTabFocus { .. }) => self.toggle_tab_focus(),
+            Message::Travel(travel) => self.travel(travel),
             Message::Repository(RepositoryAction::ZoomFont { card, delta }) => {
                 self.dispatch(Message::ZoomFont {
                     card,
@@ -1041,6 +1118,10 @@ impl Cagents {
                 self.set_terminal_review_owner(None);
                 self.choose_workspace_card(id)
             }
+            Message::ShowBeside { card, list } => {
+                self.set_terminal_review_owner(None);
+                self.show_beside(card, list)
+            }
             Message::PaneWidgetFocused(id) => {
                 self.set_terminal_review_owner(None);
                 self.type_in_page(id);
@@ -1126,12 +1207,6 @@ impl Cagents {
                 let minimum = limits.minimum;
                 let width = width.clamp(minimum, maximum);
                 let fraction = self.workspace.preferred_width_for_resize(card, width) / viewport;
-                if self.workspace.focused() != Some(card)
-                    && let Err(error) = self.workspace.focus(card)
-                {
-                    self.report_strip_error(StripAttempt::Resize, Some(card), &error);
-                    return Task::none();
-                }
                 match self
                     .workspace
                     .set_card_width(card, CardWidth::Fraction(fraction))
@@ -1229,10 +1304,15 @@ impl Cagents {
             Message::UpdateUi(action) => self.update_update_ui(action),
             Message::UpdateResume(action) => self.update_update_resume(action),
             Message::MovedPane(action) => self.update_pane_follow(action),
-            Message::PutAway(action) => self.update_put_away(action),
+            Message::Landing(event) => self.update_landing(event),
+            Message::WorktreeRestore(action) => self.update_worktree_restore(action),
             Message::NoticeRow(action) => {
-                // The pointer coming and going changes nothing but the row.
-                if matches!(action, notice_row::Action::Attended(_))
+                // The pointer coming and going changes nothing but the row,
+                // and a notice's details nothing but the list.
+                if matches!(
+                    action,
+                    notice_row::Action::Attended(_) | notice_row::Action::ToggleDetails(_)
+                )
                     && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
@@ -1342,63 +1422,19 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Message::SharedPreferencesObserved { generation, settings } => {
-                // A local edit owns these fields until its save is acknowledged.
-                // A read queued by an earlier subscription can arrive after that
-                // acknowledgment; only the current save generation may apply.
-                if self.settings_persistence.is_settled_at(generation) {
-                    // Never wait for a disk save on the event loop. An in-flight
-                    // save's acknowledgment restarts this observation.
-                    let Ok(mut lane) = self.settings_persistence.save_lane.try_lock() else {
-                        return Task::none();
-                    };
-                    let adopt = |into: &mut AppSettings| {
-                        into.sidebar_worktrees = settings.sidebar_worktrees;
-                        into.sidebar_worktree_overrides = settings.sidebar_worktree_overrides.clone();
-                        into.account_usage_display = settings.account_usage_display;
-                        into.context_usage_display = settings.context_usage_display;
-                        into.composer_status_bar = settings.composer_status_bar;
-                        into.confirm_terminal_close = settings.confirm_terminal_close;
-                        into.confirmations = settings.confirmations.clone();
-                        into.providers = settings.providers.clone();
-                        into.usage_history = settings.usage_history.clone();
-                        into.adopt_experiments(&settings);
-                        into.set_candidates_enabled(settings.candidates_enabled);
-                        into.chat_permission_modes = settings.chat_permission_modes.clone();
-                        into.chat_model_preferences = settings.chat_model_preferences.clone();
-                        into.new_agents = settings.new_agents.clone();
-                        into.sidebar_worktrees_when_shown = settings.sidebar_worktrees_when_shown;
-                        into.notify_merged_worktrees = settings.notify_merged_worktrees;
-                    };
-                    if let Some(saved) = lane.as_mut() {
-                        adopt(Arc::make_mut(&mut saved.settings));
-                    }
-                    drop(lane);
-                    let new_chats = self.new_chat_defaults();
-                    let previous = self.settings.clone();
-                    adopt(&mut self.settings);
-                    adopt(Arc::make_mut(&mut self.settings_persistence.base));
-                    self.settings_ui.draft.adopt_shared_preferences(&settings);
-                    // An experiment another window turned on gives its
-                    // shortcuts here their defaults too.
-                    self.adopt_changed_shortcuts(&previous, |_| false);
-                    self.sync_sidebar_checkouts();
-                    if previous.notify_merged_worktrees != self.settings.notify_merged_worktrees {
-                        self.notification_ui
-                            .preferences(self.settings.notifications);
-                    }
-                    let candidates = self.sync_candidates_enabled();
-                    let accounts = if self.account_ui.set_turned_off(&self.settings) {
-                        self.accounts_surface_changed()
-                    } else {
-                        Task::none()
-                    };
-                    let drafts = self.new_chat_defaults_changed(&new_chats);
-                    return Task::batch([candidates, accounts, drafts]);
-                }
+            Message::SettingsFileChecked { generation, problem } => {
+                self.settings_file_checked(generation, problem);
                 Task::none()
             }
+            Message::SharedPreferencesObserved { generation, settings } => {
+                self.adopt_settings_file(generation, &settings)
+            }
+            Message::SettingsCopyKept(kept) => self.settings_copy_kept(kept),
+            Message::SettingsFileReady(ready) => self.settings_file_ready(ready),
             Message::SettingsSaved { generation, result } => {
+                let saved = result.is_ok();
+                let mut effects = Task::none();
+                let mut failure = None;
                 match result {
                     Ok(saved) => {
                         let saved_generation = saved.generation;
@@ -1421,17 +1457,43 @@ impl Cagents {
                             "Couldn't find where to keep your settings, so changes won't be saved."
                         } else if self.settings_write_blocked {
                             // Nothing saves until the unreadable file is replaced.
-                            "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings > About to start over."
+                            "Couldn't read your settings, so changes aren't saved until settings.toml is fixed. Reset all settings in Settings > About starts over."
+                        } else if self
+                            .settings_persistence
+                            .file_problem
+                            .as_ref()
+                            .is_some_and(settings::FileProblem::refuses_file)
+                        {
+                            "Couldn't save your settings, because settings.toml can't be read. They are saved once it's fixed."
                         } else {
                             "Couldn't save your settings. Change the setting again to retry."
                         };
                         self.status = Some(TransientNotice::warning(Raised::Asked, message).with_cause(&error));
                         self.settings_ui.save_error = Some(message.to_owned());
+                        failure = Some(error);
                     }
                     Err(_) => {}
                 }
-                self.refresh_settings_feedback();
-                Task::none()
+                if let Some(undone) = self.undo_failed_reset() {
+                    effects = undone;
+                    self.settings_ui.save_error = None;
+                    let mut notice = TransientNotice::warning(
+                        Raised::Asked,
+                        "Couldn't reset your settings, so they are as they were.",
+                    )
+                    .with_key(NoticeKey::SettingsReset);
+                    if let Some(error) = &failure {
+                        notice = notice.with_cause(error);
+                    }
+                    self.status = Some(notice);
+                }
+                // Window state is saved with the settings, which is not a
+                // change the person made to report on.
+                if self.settings_ui.feedback.is_some() || self.settings_ui.save_error.is_some() {
+                    self.refresh_settings_feedback();
+                }
+                let trust = self.project_trust_saved(generation, saved);
+                Task::batch([effects, trust])
             }
             #[cfg(target_os = "linux")]
             Message::UiUpdateRechecked(request, settings, saved) => {
@@ -1450,6 +1512,14 @@ impl Cagents {
                     }
                     if let Some(reason) = self.window_update_blocker() {
                         let _ = request.response.send(format!("error: {reason}"));
+                        return Task::none();
+                    }
+                    // Asked before anything stops: from here on the background
+                    // service goes too, which holds up a change made just now.
+                    if let Some(lost) = self.unsent_changes_lost_by(LeavingBy::Update) {
+                        let _ = request.response.send(format!(
+                            "error: {lost} To update without that, close the window it was done in."
+                        ));
                         return Task::none();
                     }
                     // The update restarts every window from what is on disk.
@@ -1605,14 +1675,37 @@ impl Cagents {
                 self.request_window_close(window)
             }
             Message::WindowCloseSaved { attempt, result } => {
-                self.window_close_saved(attempt, result);
-                Task::none()
+                self.window_close_saved(attempt, result)
             }
             // A session manager can end the process regardless of any close
             // question. Persist through the usual exit while it can finish.
             Message::TerminationRequested => self.commit_application_exit(None),
+            Message::CloseWithoutSaving => {
+                let Some(window) = self
+                    .dialogs
+                    .transient_work_close
+                    .filter(|_| self.dialogs.close_save_error.is_some())
+                else {
+                    return Task::none();
+                };
+                // Saving can take a while, and what was begun meanwhile has a
+                // question of its own.
+                if self.window_close_transient_blocker().is_some()
+                    || self.unsent_changes_at_close().is_some()
+                    || self.dirty_window_editors().next().is_some()
+                {
+                    return self.request_window_close(window);
+                }
+                self.dialogs.transient_work_close = None;
+                self.dialogs.close_save_error = None;
+                self.close_application(None)
+            }
             Message::CancelTransientWorkClose => {
                 self.dialogs.transient_work_close = None;
+                self.dialogs.update_losing_changes = None;
+                if self.dialogs.close_save_error.take().is_some() {
+                    return self.focus_after_dialog();
+                }
                 let target = if self.automation_ui.draft_dialog_open() {
                     crate::automation_ui::draft_dialog_focus_id()
                 } else if self.automation_ui.draft_close_blocker().is_some() {
@@ -1706,6 +1799,25 @@ impl Cagents {
                 }
                 self.dialogs.transient_work_close = None;
                 cosmic::task::message(Message::WindowCloseRequested(window))
+            }
+            Message::DiscardUnsentChangesAndClose(generation) => {
+                if generation != self.dialogs.automation_close_generation {
+                    return Task::none();
+                }
+                let Some(window) = self.dialogs.transient_work_close.take() else {
+                    return Task::none();
+                };
+                let Some(update) = self.dialogs.update_losing_changes.take() else {
+                    self.give_up_unsent_changes(LeavingBy::Close);
+                    return cosmic::task::message(Message::WindowCloseRequested(window));
+                };
+                // Something may have begun since the question was asked.
+                if let Some(reason) = self.window_update_blocker() {
+                    self.status = Some(TransientNotice::warning(Raised::Asked, reason));
+                    return Task::none();
+                }
+                self.give_up_unsent_changes(LeavingBy::Update);
+                self.update_update_ui(update)
             }
             Message::ReturnToDeviceBeforeClose => {
                 if self.dialogs.transient_work_close.is_none() || !self.device_ui.dirty() {
@@ -2044,6 +2156,13 @@ impl Cagents {
                 Task::none()
             }
             Message::RepositoryReconciliationDue => self.reconcile_pending_repositories(),
+            Message::SharedProjectionDue => {
+                projection = Projection::Unchanged;
+                if let Some(owed) = self.shared_projection.take() {
+                    self.owe_projection(owed);
+                }
+                Task::none()
+            }
             Message::ReportedTitleSaveDue => {
                 self.reported_title_save.scheduled = false;
                 if !self.reported_title_save.cards.is_empty() || self.reported_title_save.scroll {
@@ -2161,13 +2280,22 @@ impl Cagents {
                     activation,
                 ])
             }
+            Message::ActivateNotice { notice, token } => self.open_device_notice(notice, token),
             Message::OpenBrowserFromPage(url) => self.add_browser(url),
             #[cfg(target_os = "linux")]
             Message::OpenPageWindow {
                 opener,
                 url,
+                background,
                 window,
-            } => self.add_browser_pane(url, Some((opener, window))),
+            } => {
+                let page = super::pane_startup::OpenedByPage {
+                    opener,
+                    background,
+                    window,
+                };
+                self.add_browser_pane(url, Some(page))
+            }
             #[cfg(target_os = "linux")]
             Message::PageClosed(card) => self.page_closed(card),
             Message::OpenBrowserInSystem(card) => self.open_browser_in_system(card),
@@ -2215,13 +2343,8 @@ impl Cagents {
             } => {
                 match result {
                     Ok(file_manager::Opened::WithApplication | file_manager::Opened::Dismissed) => {}
-                    Ok(file_manager::Opened::ShownInFolder) => self.report_file_open(
-                        in_dialog,
-                        TransientNotice::warning(Raised::Asked, format!(
-                            "{name} can run as a program, so it is shown in your file \
-                             manager instead of opened"
-                        )),
-                    ),
+                    Ok(file_manager::Opened::ShownInFolder(held)) => self
+                        .report_file_open(in_dialog, TransientNotice::warning(Raised::Asked, held.notice(&name))),
                     Err(error) => self.report_file_open(
                         in_dialog,
                         TransientNotice::failure(
@@ -2244,6 +2367,11 @@ impl Cagents {
                 reference,
                 result,
             } => self.stored_image_kept(label, reference, result),
+            Message::PageChecked {
+                shown,
+                destination,
+                result,
+            } => self.page_checked(&shown, destination, result),
             Message::NewBrowser => self.add_browser(
                 Url::parse("https://github.com/").expect("default browser URL is valid"),
             ),
@@ -2270,14 +2398,21 @@ impl Cagents {
                 self.browser_toolbar_action(card, task)
             }
             #[cfg(target_os = "linux")]
-            Message::BrowserReload(card) => {
+            Message::BrowserReload(card) | Message::BrowserReloadPastCache(card) => {
+                let past_cache = matches!(message, Message::BrowserReloadPastCache(_));
                 if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
                     return Task::none();
                 }
                 let task = self.person_load(
                     card,
                     crate::browser::DocumentArrival::Reload,
-                    |handle| handle.reload(),
+                    |handle| {
+                        if past_cache {
+                            handle.reload_past_cache()
+                        } else {
+                            handle.reload()
+                        }
+                    },
                     |handle| handle.reload_fresh(),
                 );
                 self.browser_toolbar_action(card, task)
@@ -2322,7 +2457,7 @@ impl Cagents {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
                     browser.typing = control;
                 }
-                Task::none()
+                self.focus_browser_pdf(card)
             }
             #[cfg(target_os = "linux")]
             Message::BrowserDocument(card, action) => self.update_browser_document(card, action),
@@ -2333,13 +2468,19 @@ impl Cagents {
                 self.browser_download_updated(id, update)
             }
             #[cfg(target_os = "linux")]
-            Message::BrowserDocumentOpened(result) => {
-                if let Err(error) = result {
-                    self.status = Some(TransientNotice::failure(
-                        Raised::Asked,
-                        "Couldn't open that file in its default app.",
-                        error,
-                    ));
+            Message::BrowserDocumentOpened { name, result } => {
+                match result {
+                    Ok(file_manager::Opened::WithApplication | file_manager::Opened::Dismissed) => {}
+                    Ok(file_manager::Opened::ShownInFolder(held)) => {
+                        self.status = Some(TransientNotice::warning(Raised::Asked, held.notice(&name)));
+                    }
+                    Err(error) => {
+                        self.status = Some(TransientNotice::failure(
+                            Raised::Asked,
+                            "Couldn't open that file in its default app.",
+                            error,
+                        ));
+                    }
                 }
                 Task::none()
             }
@@ -2378,7 +2519,8 @@ impl Cagents {
                             navigate,
                             iced::runtime::task::effect(iced::runtime::Action::widget(
                                 iced::advanced::widget::operation::focusable::unfocus(),
-                            )),
+                            ))
+                            .chain(self.focus_browser_pdf(card)),
                         ])
                     }
                     Err(_) => {
@@ -2396,9 +2538,12 @@ impl Cagents {
                 if self.browser_event_is_stale(card, profile.as_ref(), &event) {
                     return Task::none();
                 }
-                // Only the deferred save reads a page's scroll offset.
-                if matches!(event, BrowserEvent::ScrollChanged { .. })
-                    && !self.update_tail_may_close_or_commit()
+                // Only the deferred save reads a page's scroll offset, and only
+                // the pane's own tab its title, which a page can animate.
+                if matches!(
+                    event,
+                    BrowserEvent::ScrollChanged { .. } | BrowserEvent::TitleChanged(_)
+                ) && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
                 }
@@ -2456,15 +2601,55 @@ impl Cagents {
                 Task::none()
             }
             Message::WorktreeBranchChanged(value) => {
-                if let Some(dialog) = &mut self.dialogs.worktree {
-                    dialog.edit(WorktreeField::Branch, value);
-                }
-                Task::none()
+                let issue = self
+                    .dialogs
+                    .worktree
+                    .as_mut()
+                    .map_or_else(Task::none, |dialog| dialog.edit_branch(value));
+                Task::batch([issue, self.compare_worktree_base()])
             }
+            Message::WorktreeIssueAnswered { typed, answer } => match answer {
+                Some(answer) => self.finish_worktree_issue(&typed, *answer),
+                None => Task::none(),
+            },
+            Message::DeclineWorktreeIssue => {
+                let focus = self
+                    .dialogs
+                    .worktree
+                    .as_mut()
+                    .map_or_else(Task::none, WorktreeDialog::decline_issue);
+                Task::batch([focus, self.compare_worktree_base()])
+            }
+            Message::RetryWorktreeIssue => self
+                .dialogs
+                .worktree
+                .as_mut()
+                .map_or_else(Task::none, WorktreeDialog::ask_linear_again),
             Message::WorktreeBaseChanged(value) => {
                 if let Some(dialog) = &mut self.dialogs.worktree {
                     dialog.edit(WorktreeField::Base, value);
                 }
+                self.compare_worktree_base()
+            }
+            Message::UseWorktreeBase(base) => {
+                if let Some(dialog) = &mut self.dialogs.worktree {
+                    dialog.use_base(base);
+                }
+                self.compare_worktree_base()
+            }
+            Message::PickWorktreeBranch(field, name) => {
+                let picked = self
+                    .dialogs
+                    .worktree
+                    .as_mut()
+                    .map_or_else(Task::none, |dialog| dialog.pick_branch(field, name));
+                Task::batch([picked, self.compare_worktree_base()])
+            }
+            Message::WorktreeRefsLoaded { dialog, result } => {
+                self.finish_worktree_refs_load(dialog, result)
+            }
+            Message::WorktreeBaseCompared { copy, counts } => {
+                self.finish_worktree_base_comparison(*copy, counts);
                 Task::none()
             }
             Message::WorktreeDestinationChanged(value) => {
@@ -2479,13 +2664,16 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Message::WorktreeSetupLoaded {
-                project_id,
-                repository,
-                result,
-            } => {
-                self.finish_worktree_setup_load(project_id, repository, result);
-                Task::none()
+            Message::DeviceWorktreeLost {
+                operation,
+                generation,
+                reason,
+            } => self.lose_device_worktree(operation, generation, &reason),
+            Message::DeviceWorktreesListed { settled, result } => {
+                self.restore_device_worktrees(settled, result)
+            }
+            Message::WorktreeProjectLoaded { dialog, result } => {
+                self.finish_worktree_project_load(dialog, result.map(|project| *project))
             }
             Message::ToggleWorktreeSetupSkip => {
                 if let Some(dialog) = &mut self.dialogs.worktree {
@@ -2494,16 +2682,20 @@ impl Cagents {
                 Task::none()
             }
             Message::TrustWorktreeSetup => self.trust_worktree_setup(),
+            Message::OpenExistingWorktree(path) => self.open_existing_worktree(path),
             Message::WorktreeSetupTrusted {
-                project_id,
+                dialog,
                 fingerprint,
                 result,
             } => {
-                self.finish_worktree_setup_trust(project_id, fingerprint, result);
+                self.finish_worktree_setup_trust(dialog, fingerprint, result);
                 Task::none()
             }
             Message::WorktreeSetupPrepared { worktree, result } => {
                 self.finish_worktree_setup_prepare(worktree, result.map(|prep| *prep))
+            }
+            Message::SetupTerminalReserved { recipe, id } => {
+                self.finish_setup_terminal_reservation(*recipe, id)
             }
             Message::WorktreeInputResolved {
                 project_id,
@@ -2550,6 +2742,13 @@ impl Cagents {
                 worktree,
                 warnings,
             } => {
+                if crate::device::is_remote() {
+                    return self.enter_created_device_worktree(
+                        project_id,
+                        worktree.path,
+                        &warnings,
+                    );
+                }
                 if let Some(session) = &self.session {
                     session.save_worktrees([WorktreeState {
                         id: worktree.id,
@@ -2575,9 +2774,12 @@ impl Cagents {
                     .iter_mut()
                     .find(|project| project.id == project_id)
                 {
-                    project
-                        .worktrees
-                        .push(SidebarWorktree::from_repository(&worktree, None));
+                    // A read of the repository can list it first.
+                    if project.worktrees.iter().all(|row| row.id != worktree.id) {
+                        project
+                            .worktrees
+                            .push(SidebarWorktree::from_repository(&worktree, None));
+                    }
                 }
                 // The new row, its channel and that channel's first pane
                 // are projected after this update.
@@ -2596,19 +2798,19 @@ impl Cagents {
                 if let Some(dialog) = &mut self.dialogs.pull_request {
                     dialog.base = value;
                 }
-                Task::none()
+                self.pull_request_edited()
             }
             Message::PullRequestHeadChanged(value) => {
                 if let Some(dialog) = &mut self.dialogs.pull_request {
                     dialog.head = value;
                 }
-                Task::none()
+                self.pull_request_edited()
             }
             Message::PullRequestTitleChanged(value) => {
                 if let Some(dialog) = &mut self.dialogs.pull_request {
                     dialog.title = value;
                 }
-                Task::none()
+                self.pull_request_edited()
             }
             Message::PullRequestBodyCursor(cursor) => {
                 if let Some(dialog) = &mut self.dialogs.pull_request {
@@ -2617,20 +2819,22 @@ impl Cagents {
                 Task::none()
             }
             Message::PullRequestBodyChanged(action) => {
+                let is_edit = action.is_edit();
                 if let Some(dialog) = &mut self.dialogs.pull_request {
-                    let is_edit = action.is_edit();
                     dialog.body.0.perform(action);
-                    if is_edit {
-                        self.pull_request_dictation_edited();
-                    }
                 }
-                Task::none()
+                if is_edit {
+                    self.pull_request_dictation_edited();
+                    self.pull_request_edited()
+                } else {
+                    Task::none()
+                }
             }
             Message::PullRequestDraftChanged(value) => {
                 if let Some(dialog) = &mut self.dialogs.pull_request {
                     dialog.draft = value;
                 }
-                Task::none()
+                self.pull_request_edited()
             }
             Message::PullRequestRetryConfirmed(confirmed) => {
                 if let Some(dialog) = &mut self.dialogs.pull_request
@@ -2653,7 +2857,9 @@ impl Cagents {
                 mut dialog,
                 generation,
                 result,
-            } => match result {
+            } => {
+                let saved = self.pull_request_answered(&dialog, &result);
+                let answered = match result {
                 Ok(PullRequestCreationOutcome::Created { url, .. }) => {
                     self.status = Some(TransientNotice::success(Raised::Asked, format!(
                         "Created pull request {url}"
@@ -2669,11 +2875,14 @@ impl Cagents {
                     } else {
                         Task::none()
                     };
-                    Task::batch([promoted, self.open_link(url), reread])
+                    // Only the page waits for an open dialog: the form this
+                    // answers may itself be open again.
+                    let open = cosmic::task::message(Message::OpenCreatedPullRequest(url));
+                    Task::batch([promoted, open, reread])
                 }
                 Ok(PullRequestCreationOutcome::NotCreated { failure }) => {
                     self.status = Some(super::pull_request_cards::not_created_notice(&failure));
-                    self.restore_pull_request_dialog(*dialog, generation)
+                    self.restore_pull_request_dialog(dialog, generation)
                 }
                 Ok(PullRequestCreationOutcome::OutcomeUnknown { failure }) => {
                     self.status = Some(
@@ -2684,13 +2893,16 @@ impl Cagents {
                         .with_cause(failure),
                     );
                     dialog.retry_confirmation = Some(false);
-                    self.restore_pull_request_dialog(*dialog, generation)
+                    self.restore_pull_request_dialog(dialog, generation)
                 }
                 Err(not_sent) => {
                     self.status = Some(not_sent.notice());
-                    self.restore_pull_request_dialog(*dialog, generation)
+                    self.restore_pull_request_dialog(dialog, generation)
                 }
-            },
+                };
+                Task::batch([saved, answered])
+            }
+            Message::OpenCreatedPullRequest(url) => self.open_link(url),
             Message::RestorePullRequestDialog { dialog, generation } => {
                 self.restore_pull_request_dialog(dialog, generation)
             }
@@ -2698,7 +2910,7 @@ impl Cagents {
             Message::KeyEvent { event, captured } => {
                 #[cfg(any(test, feature = "development"))]
                 let check = key_filter::take().map(|label| self.key_filter_check(label));
-                let answered = captured && is_enter_press(&event);
+                let answered = captured && (is_enter_press(&event) || is_space_press(&event));
                 let (task, key_projection) = self.key_event(event, captured);
                 #[cfg(any(test, feature = "development"))]
                 if let Some(check) = check {
@@ -2731,21 +2943,7 @@ impl Cagents {
                             self.latency.commit(crate::performance::Action::CardFocus);
                             self.latency_focus = self.workspace.focused();
                         }
-                        if previous == self.workspace.focused()
-                            && let Some(card) = previous
-                        {
-                            self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
-                            Task::batch([
-                                task,
-                                workspace_widget::focus_card_if_outside(
-                                    workspace_widget::card_widget_id(card),
-                                    self.card_keyboard_focus(card),
-                                )
-                                .map(cosmic::Action::App),
-                            ])
-                        } else {
-                            task
-                        }
+                        Task::batch([task, self.stayed_on_pane(previous)])
                     }
                     Err(error) => {
                         self.report_strip_error(StripAttempt::Focus, None, &error);
@@ -2812,6 +3010,15 @@ impl Cagents {
             Message::ClosePaneInspector(card) => self.close_pane_inspector_overlay(card),
             Message::ContextSection(_) if self.modal_is_open() => Task::none(),
             Message::ContextSection(action) => self.handle_context_section(action),
+            Message::FileSearch(card, action) => {
+                // Only going to a match changes more than the search itself,
+                // which reads nothing projected; typing and the matches that
+                // arrive stay clear of the workspace's size.
+                if !action.shows_match() && !self.update_tail_may_close_or_commit() {
+                    projection = Projection::Unchanged;
+                }
+                self.handle_file_search(card, action)
+            }
             Message::InspectorToolbar(action) => self.handle_inspector_toolbar(action),
             // A dialog that opens during a drag still lets it end.
             Message::ContextInspector(action)
@@ -2835,22 +3042,14 @@ impl Cagents {
                 self.settings_ui.search.clear();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_ui.category = category;
-                Task::batch([
-                    crate::settings_widgets::reveal_content_start(),
-                    self.read_startable_modes(),
-                ])
+                self.settings_ui.dismiss_saved();
+                crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsSearchChanged(query) => {
                 self.palette.clear_pressed_key_filter();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
-                // A search reaches the New chats settings from any page.
-                let modes = if self.settings_ui.search.is_empty() {
-                    self.read_startable_modes()
-                } else {
-                    Task::none()
-                };
                 self.settings_ui.search = query;
-                Task::batch([crate::settings_widgets::reveal_content_start(), modes])
+                crate::settings_widgets::reveal_content_start()
             }
             Message::SelectConflictLayout(layout) => {
                 self.palette.clear_pressed_key_filter();
@@ -2860,10 +3059,11 @@ impl Cagents {
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsChanged { field, value } => self.apply_setting_input(field, value),
-            Message::NewChats(change) => self.change_new_chats(change),
-            Message::StartableModesRead(modes) => {
-                self.settings_ui.startable_modes = modes;
-                Task::none()
+            Message::TrustProject { project, trusted } => {
+                self.settings.project_trust.insert(project, trusted);
+                let save = self.save_settings_task(false);
+                self.refresh_settings_feedback();
+                save
             }
             Message::SettingsDraftChanged { field, value } => {
                 self.queue_setting_input(field, value)
@@ -2900,6 +3100,30 @@ impl Cagents {
             Message::PullRequestReview { card, action } => {
                 self.handle_pull_request_review(card, action)
             }
+            Message::AgentAsked { card, ask, workers } => {
+                self.put_in_agents_chat(card, *ask, &workers)
+            }
+            Message::LinesAsked {
+                card,
+                focused,
+                quote,
+                target,
+                workers,
+            } => self.put_lines_in_agents_chat(card, focused, quote, *target, &workers),
+            Message::DiffLinesAsked {
+                card,
+                focused,
+                quote,
+                worktree,
+                workers,
+            } => self.put_diff_lines_in_agents_chat(card, focused, quote, worktree, &workers),
+            Message::ReviewStepFile { card, forward } => {
+                if self.modal_is_open() {
+                    return Task::none();
+                }
+                self.step_review_file(card, forward)
+            }
+            Message::ReviewFinishFile { card } => self.finish_review_file(card),
             Message::ReviewFilePanelToggle { card, collapsed } => {
                 if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
                     pane.file_panel_collapsed = Some(collapsed);
@@ -2948,6 +3172,7 @@ impl Cagents {
             Message::SidebarSelection(action) => self.update_sidebar_selection(action),
             Message::CandidatesSelection(action) => self.update_candidates_selection(action),
             Message::MergePullRequest(action) => self.update_merge_pull_request(action),
+            Message::Steward(action) => self.update_steward_ui(action),
             Message::BranchUi(action) => self.update_branch_ui(action),
             Message::AccountUi(action) => {
                 let task = self.update_account_ui(action);
@@ -2955,15 +3180,17 @@ impl Cagents {
                 task
             }
             Message::ResumeConversation(action) => {
-                // The picker's search, its scope, the row under the pointer
-                // and how far its list is scrolled are its own: the pointer
-                // crossing rows must not rebuild every card's chrome.
+                // The picker's search, what was heard of it, its scope, the
+                // row under the pointer and how far its list is scrolled are
+                // its own: the pointer crossing rows must not rebuild every
+                // card's chrome.
                 if matches!(
                     action,
                     resume_ui::Action::Query(_)
                         | resume_ui::Action::Reach(_)
                         | resume_ui::Action::Point(..)
                         | resume_ui::Action::Scrolled { .. }
+                        | resume_ui::Action::Heard(..)
                 ) && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
@@ -2986,6 +3213,15 @@ impl Cagents {
                 }
             }
             Message::AutomationPaneOpened(opened) => self.automation_pane_opened(opened),
+            Message::AutomationPaneSeen {
+                card,
+                registry,
+                kept,
+            } => {
+                self.automation_pane_seen(card, registry, kept);
+                Task::none()
+            }
+            Message::AutomationPaneLeft => self.reconcile_shared_views(),
             Message::AutomationPaneHoverReady(card) => {
                 if !self.card_holds_keyboard(card) {
                     return Task::none();
@@ -3000,7 +3236,7 @@ impl Cagents {
                 result,
                 receipt_source,
                 open_from,
-            } => self.apply_automation_ui(
+            } => self.automation_received(
                 crate::automation_ui::Action::Received { sequence, result },
                 receipt_source,
                 open_from,
@@ -3008,8 +3244,7 @@ impl Cagents {
             Message::WorkUi(action) => self.update_work_ui(action),
             Message::WorktreesUi(action) => self.update_worktrees_ui(action),
             Message::CandidatesUi(action) => self.update_candidates_ui(action),
-            Message::AgentsUi(action) => self.update_agents_ui(action),
-            Message::DecisionInbox(action) => self.update_decision_inbox(action),
+            Message::DecisionInbox(way) => self.open_agent_beside(way),
             Message::GitUi(git_ui::Action::Changed) => {
                 // Untracked paths alone only owe the Changes panel a read.
                 if !self.git_watch_changed() && !self.update_tail_may_close_or_commit() {
@@ -3077,7 +3312,11 @@ impl Cagents {
                 close.chain(self.reset_settings())
             }
             Message::Lsp(event) => {
-                if let Some((card, locations)) = self.apply_lsp_event(event) {
+                let effect = self.apply_lsp_event(event);
+                if let Some(lsp_ui::LspEffect::Edited(card)) = effect {
+                    return self.drain_lsp_intents(card);
+                }
+                if let Some(lsp_ui::LspEffect::Definition(card, locations)) = effect {
                     if locations.len() == 1
                         && let crate::lsp::LspTarget::Workspace { path } = &locations[0].target
                     {
@@ -3156,7 +3395,7 @@ impl Cagents {
                     projection = Projection::Unchanged;
                 }
                 self.device_ui.load.set(load);
-                Task::none()
+                self.say_disk_is_full()
             }
             Message::DeviceLoadTransition => {
                 // The watcher already atomically updated `device_ui.load`; this
@@ -3165,7 +3404,7 @@ impl Cagents {
                 if !self.update_tail_may_close_or_commit() {
                     projection = Projection::Unchanged;
                 }
-                Task::none()
+                self.say_disk_is_full()
             }
             Message::CursorBlink(prefs) => {
                 // Every text cursor and wheel-animated scrollable reads these on
@@ -3207,6 +3446,7 @@ impl Cagents {
                 // rather than at the probe's next turn.
                 if answered_again {
                     self.device_ui.probe.returned(Instant::now());
+                    self.device_transcripts_returned();
                 }
                 // A project that lost its connection waits on the outage the
                 // banner now names, rather than offering Try again.
@@ -3218,9 +3458,14 @@ impl Cagents {
                 // while it is away, they wait for it and look again now and
                 // then.
                 let rejoin = self.terminal_daemon_health_changed(answered_again);
-                // And the closed panes' terminals it still owes a release.
+                // And the closed panes' terminals it still owes a release, and
+                // the saved ones it couldn't be asked about.
                 let rejoin = if answered_again {
-                    Task::batch([rejoin, self.release_owed_terminals()])
+                    Task::batch([
+                        rejoin,
+                        self.release_owed_terminals(),
+                        self.recheck_unavailable_saved_terminals(),
+                    ])
                 } else {
                     rejoin
                 };
@@ -3240,7 +3485,8 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([inspection, confirmation, reattach, rejoin, panes])
+                let release = self.check_device_release();
+                Task::batch([inspection, confirmation, reattach, rejoin, panes, release])
             }
             Message::AcknowledgeSessionRecovery => {
                 if let Some(health) = &mut self.save_health {
@@ -3250,7 +3496,7 @@ impl Cagents {
             }
             message @ (Message::DismissStatus | Message::DismissAllNotices) => {
                 let saved = if matches!(message, Message::DismissAllNotices) {
-                    self.acknowledge_merged_worktree_notices(None)
+                    self.acknowledge_notices(None)
                 } else {
                     Task::none()
                 };
@@ -3264,7 +3510,7 @@ impl Cagents {
             }
             Message::RetrySharedWorktreeClose(id) => self.retry_worktree_close(id),
             Message::DismissNotice(id) => {
-                let saved = self.acknowledge_merged_worktree_notices(Some(id));
+                let saved = self.acknowledge_notices(Some(id));
                 let put_aside = self.put_update_failure_aside(Some(id));
                 self.notices.dismiss(id);
                 let reconciled = self.reconcile_notice_popup();
@@ -3321,6 +3567,7 @@ impl Cagents {
             } => {
                 let read = key.clone();
                 let answered = result.is_ok();
+                let changed = matches!(result, Ok(SourceControlRead::Changed(_)));
                 let loaded = self.source_control_loaded(key, request, result);
                 if loaded.is_break() {
                     self.drop_unread_review(&read);
@@ -3331,7 +3578,12 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([loaded, found, self.review_read_changes(&read)])
+                let stashes = if changed {
+                    self.load_stashes(&read)
+                } else {
+                    Task::none()
+                };
+                Task::batch([loaded, found, stashes, self.review_read_changes(&read)])
             }
             Message::SecondarySourceControlLoaded {
                 key,
@@ -3340,6 +3592,7 @@ impl Cagents {
             } => {
                 let read = key.clone();
                 let answered = result.is_ok();
+                let changed = matches!(result, Ok(SourceControlRead::Changed(_)));
                 let loaded = self.secondary_source_control_loaded(key, request, result);
                 if loaded.is_break() {
                     self.drop_unread_review(&read);
@@ -3350,7 +3603,12 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([loaded, found, self.review_read_changes(&read)])
+                let stashes = if changed {
+                    self.load_stashes(&read)
+                } else {
+                    Task::none()
+                };
+                Task::batch([loaded, found, stashes, self.review_read_changes(&read)])
             }
             Message::SecondaryDirectoryFilesLoaded {
                 key,
@@ -3442,7 +3700,12 @@ impl Cagents {
                 // rather than vanishing with the question nobody saw. A stale
                 // answer, for a mutation the panel has moved on from, is
                 // neither.
-                let askable = !self.modal_is_open() && self.source_control_is_active(&key);
+                // Nor is it asked long after the click, when a push or fetch
+                // held the stage back: the dialog would take the keyboard
+                // from whatever the person went on to.
+                let askable = !self.modal_is_open()
+                    && self.source_control_is_active(&key)
+                    && !self.waited_on_remote(&key);
                 if askable {
                     let settled =
                         handled!(self.index_mutation_settled(key.clone(), operation, None, false));
@@ -3455,12 +3718,17 @@ impl Cagents {
                     ));
                     Task::batch([settled, ask])
                 } else {
+                    let again = index_changes::markers_remain(&paths);
                     let report = mutation_report(
                         MutationOperation::Stage,
                         Ok(MutationOutcome::NotApplied {
                             failure: crate::repository::MutationFailure::ConflictMarkers { paths },
                         }),
-                    );
+                    )
+                    .map(|mut report| {
+                        report.cause = again;
+                        report
+                    });
                     handled!(self.index_mutation_settled(key, operation, report, false))
                 }
             }
@@ -3489,6 +3757,7 @@ impl Cagents {
         let UpdateEntry {
             channel_cleanup_paused,
             notice_control,
+            shares_projection,
             timed,
             settled_projection,
             #[cfg(any(test, feature = "development"))]
@@ -3528,9 +3797,15 @@ impl Cagents {
             projection = Projection::Full;
             camera_only = false;
         }
+        // A save, or a replica snapshot, reads what this update projects.
+        let shared = shares_projection
+            && projection == Projection::Full
+            && !(camera_only || save_view || model_update || settings_due || advanced || resumed);
         let _projection_trace = crate::ui_trace::projection(
             if camera_only && projection == Projection::Full {
                 "Camera"
+            } else if shared {
+                "Shared"
             } else {
                 projection.name()
             },
@@ -3548,9 +3823,10 @@ impl Cagents {
         self.retire_pane_follow_notice();
         self.settle_put_away();
         self.settle_notice_row();
+        self.settle_notice_details();
         // A canonical save can arrive before the retry reply. Restore input
         // after either path retires the focused Retry save control.
-        let task = Task::batch([task, self.refocus_saved_terminal()]);
+        let task = Task::batch([task, self.refocus_saved_terminal(), self.open_awaited_agent()]);
         self.sync_notice_countdown();
         // Before `reconcile_notice_popup`, which owns the case of the notices
         // being open when their last entry goes.
@@ -3597,6 +3873,14 @@ impl Cagents {
             // that releases a pane, so its worktree protection is kept.
             Projection::Full if camera_only => {
                 projection_stage!("worktree_protections", self.sync_worktree_protections())
+            }
+            Projection::Full if shared => {
+                let notices = projection_stage!("notice_popup", self.reconcile_notice_popup());
+                let due = self.shared_projection.owe(OwedProjection {
+                    reconcile_row_selection,
+                    ..OwedProjection::full()
+                });
+                Task::batch([notices, due])
             }
             Projection::Full => {
                 #[cfg(test)]
@@ -3660,6 +3944,9 @@ impl Cagents {
         // change the accounts, so the frame looks the sign-ins up.
         let sign_ins = projection_stage!("sign_ins", self.sync_sign_ins());
         let sign_in_return = self.settle_sign_in_return();
+        let settled_sign_ins = self.tidy_settled_sign_ins();
+        projection_stage!("automation_accounts", self.sync_automation_accounts());
+        let installs = projection_stage!("installs", self.sync_installs());
         let start_page = projection_stage!("start_page", self.sync_start_page());
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.
@@ -3679,7 +3966,9 @@ impl Cagents {
             signed_in,
             sign_ins,
             sign_in_return,
+            settled_sign_ins,
             saved_views,
+            installs,
             start_page,
         ])
     }

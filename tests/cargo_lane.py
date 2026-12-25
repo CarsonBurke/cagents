@@ -149,7 +149,7 @@ class Lane(unittest.TestCase):
         self.root = Path(temporary.name)
         scripts = self.root / "scripts"
         scripts.mkdir()
-        for name in ("cargo-lane", "cargo_warnings.py"):
+        for name in ("cargo-lane", "cargo_tests.py", "cargo_warnings.py"):
             shutil.copy(ROOT / "scripts" / name, scripts / name)
         (scripts / "cargo-gate").write_text(GATE)
         (scripts / "cargo-gate").chmod(0o755)
@@ -226,6 +226,44 @@ class Lane(unittest.TestCase):
         self.assertEqual(self.lane("--gate", str(other), "check").returncode, 0)
         self.assertEqual(self.lane("--gate").returncode, 2)
 
+    def test_a_second_command_runs_in_the_same_slot_once_the_first_passed(self):
+        then = "check --package cagents --bin cagents"
+        # The gate leases one slot and runs this again within it, naming itself.
+        self.assertEqual(self.lane("--allow-warnings", "--then", then, "check", "--all-targets").returncode, 0)
+        own = str(self.root / "scripts/cargo-gate")
+        self.assertEqual(self.recorded(), [["exec", "--hold", str(self.root / "scripts/cargo-lane"), "--gate", own,
+                                            "--allow-warnings", "--then", then, "check", "--all-targets"]])
+        first = ["check", "--message-format=json", "--all-targets"]
+        second = ["check", "--message-format=json", "--package", "cagents", "--bin", "cagents"]
+        warned = [diagnostic(OWN_LIB, "warning", "unused")]
+        for status, messages, calls in ((0, [], [first, second]), (101, [], [first]), (0, warned, [first])):
+            with self.subTest(status=status, warned=bool(messages)):
+                self.calls.unlink()
+                result = self.lane("--gate", own, "--then", then, "check", "--all-targets", status=status, messages=messages)
+                self.assertEqual(result.returncode, status or len(messages))
+                self.assertEqual(self.recorded(), calls)
+        # The second one's failure is the command's.
+        gate = self.root / "scripts/cargo-gate"
+        gate.write_text(gate.read_text().replace('sys.exit(int(', 'sys.exit(101 if "--bin" in sys.argv else int('))
+        self.assertEqual(self.lane("--gate", own, "--then", then, "check", "--all-targets").returncode, 101)
+        # Also after messages the caller reads.
+        self.calls.unlink()
+        self.assertEqual(self.lane("--gate", own, "--then", then, "check", "--message-format=json").returncode, 101)
+        self.assertEqual(self.recorded(), [["check", "--message-format=json"], second])
+
+    def test_a_signal_the_first_command_outlived_leaves_the_second_unstarted(self):
+        import signal
+        # Passes all the same, its work done before the signal came.
+        gate = self.root / "scripts/passing-gate"
+        gate.write_text("#!/usr/bin/python3\nimport os, signal, sys\n"
+                        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                        "print(*sys.argv[1:], file=open(os.environ['LANE_CALLS'], 'a'), flush=True)\n"
+                        "os.kill(os.getppid(), signal.SIGTERM)\nsignal.pause()\n")
+        gate.chmod(0o755)
+        result = self.lane("--gate", str(gate), "--then", "check --bins", "check", "--all-targets")
+        self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
+        self.assertEqual(self.calls.read_text(), "check --message-format=json --all-targets\n")
+
     def test_the_workspace_is_the_one_cargo_uses_from_the_current_directory(self):
         # Another checkout, as native-evidence builds a side with this one's tools.
         other = self.root / "other"
@@ -300,6 +338,62 @@ class Lane(unittest.TestCase):
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=HANG_GUARD)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, output)
+
+    def ran(self, *tests, filtered=0):
+        """What a test program prints that ran TESTS, `!` marking an ignored one."""
+        ignored = sum(test.startswith("!") for test in tests)
+        lines = [f"test {test.strip('!')} ... {'ignored, slow' if test.startswith('!') else 'ok'}\n" for test in tests]
+        return ["\n", f"running {len(tests)} tests\n", *lines,
+                f"\ntest result: ok. {len(tests) - ignored} passed; 0 failed; {ignored} ignored; 0 measured; "
+                f"{filtered} filtered out; finished in 0.01s\n"]
+
+    def test_a_test_command_ends_with_how_many_ran(self):
+        result = self.lane("test", "--lib", messages=self.ran("a::one", "a::two", "!a::slow") + self.ran("b::one"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.splitlines()[-1],
+                         "cargo-lane: 3 tests ran: 3 passed, 0 failed (1 ignored, 0 filtered out)")
+        failed = self.lane("test", "nothing", status=101, messages=["test result: FAILED. 1 passed; 2 failed; "
+                           "0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"])
+        self.assertEqual(failed.returncode, 101)
+        self.assertEqual(failed.stderr.splitlines()[-1],
+                         "cargo-lane: 3 tests ran: 1 passed, 2 failed (0 ignored, 0 filtered out)")
+
+    def test_a_name_that_matches_no_test_fails_the_command_and_is_named(self):
+        none, some = self.ran(filtered=9), self.ran("a::one", "a::two", "!a::slow", filtered=6)
+        for arguments, messages, why in (
+            (("--lib", "wrong::"), none + none, "no test ran: wrong:: matches none"),
+            (("--lib", "--", "wrong::"), none, "no test ran: wrong:: matches none"),
+            (("--lib", "--", "--exact", "a::on"), none, "no test ran: a::on matches none"),
+            (("--test", "gated"), self.ran(), "no test ran: what was chosen has no tests"),
+            (("--lib", "slow"), self.ran("!a::slow", filtered=8), "no test ran: slow matches only ignored tests"),
+            (("--lib", "--", "a::", "wrong::", "slow"), some, "no test ran for wrong::, slow"),
+            (("--lib", "--", "a::one", "--exact", "a::"), some, "no test ran for a::"),
+        ):
+            with self.subTest(arguments=arguments):
+                result = self.lane("test", *arguments, messages=messages)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                last = result.stderr.splitlines()[-1]
+                self.assertTrue(last.startswith(f"cargo-lane: FAILED, {why}"), last)
+                self.assertIn(" ran: ", last)
+
+    def test_what_only_looks_like_a_name_or_a_miss_passes(self):
+        some = self.ran("a::one", "a::two - should panic", filtered=6)
+        quiet = [line for line in some if not line.startswith("test a::")]
+        for arguments, messages in (
+            (("-p", "cagents", "--features", "ui", "--test", "cli", "a::"), some),
+            (("--lib", "--", "--skip", "b::", "--test-threads", "1", "a::two"), some),
+            (("--lib", "--", "--quiet", "a::", "wrong::"), quiet),
+            # What a test prints first can follow its name, and look like a verdict.
+            (("--lib", "--", "--nocapture", "a::one"),
+             ["test a::one ... ignored the first try\n", *self.ran("a::one")[-1:]]),
+            (("--no-run", "wrong::"), []),
+            (("--lib", "--", "--list", "wrong::"), ["0 tests, 0 benchmarks\n"]),
+        ):
+            with self.subTest(arguments=arguments):
+                result = self.lane("test", *arguments, messages=messages)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        # Only `cargo test` is judged by its tests.
+        self.assertEqual(self.lane("run", "wrong::", messages=self.ran()).returncode, 0)
 
     def test_the_closing_line_locates_ten_warnings_and_counts_the_rest(self):
         result = self.lane("check", messages=[diagnostic(OWN_LIB, "warning", f"unused {n}", "src/lib.rs", n)

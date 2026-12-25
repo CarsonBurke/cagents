@@ -14,19 +14,47 @@ pub struct Message {
 }
 
 pub fn message(event: &super::Event, previews: bool) -> Message {
+    message_from(event, previews, None)
+}
+
+/// The notice of another computer's daemon, saved here as `device`. Its name
+/// leads the title, the one line every desktop shows.
+pub fn device_message(event: &super::Event, previews: bool, device: &str) -> Message {
+    let mut message = message_from(event, previews, Some(device));
+    message.title = format!("{device} · {}", message.title);
+    message
+}
+
+fn message_from(event: &super::Event, previews: bool, device: Option<&str>) -> Message {
     use super::{Kind, RequestType, Target};
     let content = previews.then_some(event.content.as_ref()).flatten();
     let excerpt = content
         .map(|content| plain_preview(&content.preview))
         .filter(|value| !value.is_empty());
+    let not_resumed;
     let outcome = match event.evidence.kind {
         Kind::Succeeded => "Response ready",
+        Kind::Failed if matches!(event.target, Target::Automation { .. }) => {
+            if event.evidence.key.ends_with(super::FAILED_RUN) {
+                "Scheduled run failed"
+            } else {
+                "Scheduled run skipped"
+            }
+        }
         Kind::Failed => "Run failed",
         // A turn the person stopped, in the words the transcript uses.
         Kind::Cancelled => "Run stopped",
         // Its work may have finished, partly or not at all, in the words
         // the transcript uses.
         Kind::Interrupted => "Outcome unknown",
+        Kind::Waiting if matches!(event.target, Target::Automation { .. }) => {
+            // An automation's key says what it waits for, after its identity.
+            if event.evidence.key.split(':').nth(2) == Some("start") {
+                "Could not start"
+            } else {
+                "Sign-in needed"
+            }
+        }
         Kind::Waiting => match content.and_then(|content| content.request) {
             Some(RequestType::Approval) => "Approval needed",
             Some(RequestType::Question) => "Question for you",
@@ -36,9 +64,14 @@ pub fn message(event: &super::Event, previews: bool) -> Message {
         },
         Kind::ReviewRequested => "Review requested",
         Kind::MessageReceived => "Messages waiting",
-        Kind::AutomationPaused => "Automation pause recorded",
-        Kind::AutomationBlocked => "Automation block recorded",
-        Kind::NotResumed => "Did not resume when this computer started",
+        Kind::AutomationPaused | Kind::AutomationBlocked => "Automation paused",
+        Kind::NotResumed => {
+            not_resumed = format!(
+                "Did not resume when {} started",
+                device.unwrap_or("this computer")
+            );
+            not_resumed.as_str()
+        }
         Kind::MergedWorktree => {
             if excerpt.is_some() {
                 "Merged worktree"
@@ -85,8 +118,10 @@ pub fn message(event: &super::Event, previews: bool) -> Message {
         action: match event.target {
             Target::PullRequest(_) => "Open review",
             Target::SessionInbox(_) => "Open terminal",
-            Target::Automation { .. } => "Open history",
+            Target::Automation { .. } => "Open automation",
             Target::MergedWorktree(_) => "Open worktree",
+            // It opens under Automations, which leads on to its conversation.
+            Target::AgentRun(_) => "Open run",
             _ => "Open conversation",
         },
         needs_input: event.evidence.kind.asks(),
@@ -97,23 +132,34 @@ pub fn message(event: &super::Event, previews: bool) -> Message {
 /// retain a short code excerpt when the response consists entirely of code.
 /// Never inspect more than 8 KiB, even for an adversarial long provider item.
 pub fn preview(text: &str) -> String {
+    excerpt(text, true)
+}
+
+/// [`preview`] for a list of results, where a table's cells say little without
+/// their columns: they are read only when the response has nothing else.
+pub fn result_line(text: &str) -> String {
+    excerpt(text, false)
+}
+
+fn excerpt(text: &str, tables: bool) -> String {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
     let clean = without_controls(text);
     let mut prose = String::new();
-    let mut code = String::new();
-    let mut code_block = false;
+    let mut aside = String::new();
+    let mut in_aside = false;
     let options =
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     for event in Parser::new_ext(&clean, options) {
         match event {
-            Event::Start(Tag::CodeBlock(_)) => code_block = true,
-            Event::End(TagEnd::CodeBlock) => {
-                code_block = false;
-                code.push(' ');
+            Event::Start(Tag::CodeBlock(_)) => in_aside = true,
+            Event::Start(Tag::Table(_)) if !tables => in_aside = true,
+            Event::End(TagEnd::CodeBlock | TagEnd::Table) => {
+                in_aside = false;
+                aside.push(' ');
             }
             Event::Text(text) | Event::Code(text) => {
-                if code_block {
-                    code.push_str(&text);
+                if in_aside {
+                    aside.push_str(&text);
                 } else {
                     prose.push_str(&text);
                 }
@@ -128,11 +174,10 @@ pub fn preview(text: &str) -> String {
                 | TagEnd::Item
                 | TagEnd::TableCell
                 | TagEnd::TableRow
-                | TagEnd::TableHead
-                | TagEnd::Table,
+                | TagEnd::TableHead,
             ) => {
-                if code_block {
-                    code.push(' ');
+                if in_aside {
+                    aside.push(' ');
                 } else {
                     prose.push(' ');
                 }
@@ -144,7 +189,7 @@ pub fn preview(text: &str) -> String {
     }
     bounded_words(
         if prose.trim().is_empty() {
-            &code
+            &aside
         } else {
             &prose
         },
@@ -251,12 +296,18 @@ fn without_controls(text: &str) -> String {
     result
 }
 
+/// Whether `character` draws nothing but a gap: whitespace, or Braille's
+/// empty pattern.
+pub fn is_blank(character: char) -> bool {
+    character.is_whitespace() || character == '\u{2800}'
+}
+
 fn bounded_words(text: &str, limit: usize) -> String {
     let mut result = String::new();
     let mut count = 0;
     let mut pending_space = false;
     for character in text.chars() {
-        if character.is_whitespace() {
+        if is_blank(character) {
             pending_space = !result.is_empty();
             continue;
         }
@@ -285,6 +336,33 @@ fn bounded_words(text: &str, limit: usize) -> String {
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_automations_run_is_named_and_its_action_says_where_it_goes() {
+        let event = crate::notifications::Event {
+            target: crate::notifications::Target::AgentRun(crate::model::RunId::new()),
+            source_session: None,
+            provider: Some(crate::agent::Provider::Claude),
+            directory: Some("/project/atlas".into()),
+            destination: None,
+            evidence: crate::notifications::Evidence {
+                key: "run".into(),
+                kind: crate::notifications::Kind::Failed,
+            },
+            content: Some(crate::notifications::Content {
+                conversation: "Nightly review".into(),
+                ..Default::default()
+            }),
+        };
+        let rich = message(&event, true);
+        assert_eq!(rich.title, "Nightly review");
+        assert_eq!(rich.body, "Run failed · Claude Code · atlas");
+        assert_eq!(rich.action, "Open run");
+        let private = message(&event, false);
+        assert_eq!(private.title, "Claude Code · atlas");
+        assert_eq!(private.body, "Run failed");
+        assert_eq!(private.action, "Open run");
+    }
 
     #[test]
     fn semantic_content_is_opt_in_and_request_actions_never_approve() {
@@ -412,6 +490,23 @@ mod tests {
     }
 
     #[test]
+    fn prose_wins_over_a_table_in_a_list_of_results() {
+        let table = "| Issue | What I did |\n| --- | --- |\n| [#311](https://private.example) Tiles flicker | Labelled `bug` |\n";
+        assert_eq!(
+            result_line(&format!("## New issues: 1\n\n{table}\n**#311 needs you.**")),
+            "New issues: 1 #311 needs you."
+        );
+        assert_eq!(
+            result_line(table),
+            "Issue What I did #311 Tiles flicker Labelled bug"
+        );
+        assert_eq!(
+            preview(&format!("Delete these?\n\n{table}")),
+            "Delete these? Issue What I did #311 Tiles flicker Labelled bug"
+        );
+    }
+
+    #[test]
     fn code_only_is_readable_without_fence_or_language_marker() {
         assert_eq!(
             preview("```rust\nlet answer = 42;\n```"),
@@ -460,12 +555,53 @@ mod tests {
     }
 
     #[test]
-    fn automation_captions_describe_recorded_history_and_never_offer_execution() {
+    fn an_automation_waiting_for_the_reader_says_what_for() {
+        use crate::notifications::{Event, Evidence, Kind, Target};
+        let id = uuid::Uuid::new_v4();
+        let mut event = Event {
+            target: Target::Automation { id, sequence: 17 },
+            source_session: None,
+            provider: None,
+            directory: None,
+            destination: None,
+            evidence: Evidence {
+                key: format!("automation:{id}:sign-in:firing:1"),
+                kind: Kind::Waiting,
+            },
+            content: None,
+        };
+        event.validate().unwrap();
+        let sign_in = message(&event, false);
+        assert_eq!(sign_in.title, "Sign-in needed");
+        assert_eq!(sign_in.action, "Open automation");
+        assert!(sign_in.needs_input);
+        event.evidence.key = format!("automation:{id}:start:firing:1");
+        event.validate().unwrap();
+        let start = message(&event, false);
+        assert_eq!(start.title, "Could not start");
+        assert!(start.needs_input);
+        event.evidence.key = format!("automation:{id}:skipped:firing:1");
+        assert!(event.validate().is_err());
+        event.evidence.kind = Kind::Failed;
+        event.validate().unwrap();
+        let skipped = message(&event, false);
+        assert_eq!(skipped.title, "Scheduled run skipped");
+        assert_eq!(skipped.action, "Open automation");
+        assert!(!skipped.needs_input);
+        event.evidence.key += crate::notifications::FAILED_RUN;
+        event.validate().unwrap();
+        assert_eq!(message(&event, false).title, "Scheduled run failed");
+        event.evidence.key = format!("automation:{id}:lifecycle:17");
+        assert!(event.validate().is_err());
+    }
+
+    #[test]
+    fn automation_captions_say_it_paused_and_never_offer_execution() {
         use crate::notifications::{Content, Event, Evidence, Kind, Target};
         let id = uuid::Uuid::new_v4();
         for (kind, caption) in [
-            (Kind::AutomationPaused, "Automation pause recorded"),
-            (Kind::AutomationBlocked, "Automation block recorded"),
+            (Kind::AutomationPaused, "Automation paused"),
+            (Kind::AutomationBlocked, "Automation paused"),
         ] {
             let event = Event {
                 target: Target::Automation { id, sequence: 17 },
@@ -487,13 +623,13 @@ mod tests {
             let private = message(&event, false);
             assert_eq!(private.title, caption);
             assert_eq!(private.body, caption);
-            assert_eq!(private.action, "Open history");
+            assert_eq!(private.action, "Open automation");
             assert!(private.needs_input);
             assert!(!private.title.contains("PRIVATE") && !private.body.contains("Project closed"));
             let rich = message(&event, true);
             assert_eq!(rich.title, "PRIVATE_AUTOMATION");
             assert_eq!(rich.body, format!("{caption}: Project closed"));
-            assert_eq!(rich.action, "Open history");
+            assert_eq!(rich.action, "Open automation");
             assert_eq!(event.evidence.kind.label(), caption);
         }
     }

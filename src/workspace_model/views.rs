@@ -34,6 +34,11 @@ impl From<ChannelId> for Scope {
 pub const OPERATION_RETENTION: std::time::Duration =
     std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
+/// Another window can have reopened the chat this one still shows as stopped,
+/// so this neither names a Stop the reader may not have nor suggests closing
+/// the pane, which would end that window's chat too.
+pub const PANE_EDIT_BUSY: &str = "This pane's chat is already starting or running, perhaps from another window. Nothing was changed. Try again if it doesn't open here.";
+
 pub const REMOVAL_SOURCE_CONFLICT: &str = "workspace view removal source conflict";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -63,7 +68,9 @@ pub struct Pane {
 
 impl Pane {
     /// The name the pane shows: the person's, else an agent's, else its own
-    /// title. A chat saved before it had one is a new chat.
+    /// title. A chat saved before it had one is a new chat. A browser pane is
+    /// named by its site: earlier builds saved the page's own title, which is
+    /// for the person's tab alone.
     pub fn shown_title(&self) -> &str {
         self.user_title
             .as_deref()
@@ -74,6 +81,7 @@ impl Pane {
                 {
                     super::NEW_CHAT
                 }
+                CardKind::Browser(session) => session.site(),
                 _ => &self.title,
             })
     }
@@ -463,49 +471,59 @@ pub fn archived_console_matches(
         .is_some_and(|issued| issued.same_terminal(current))
 }
 
-pub(crate) fn managed_pane_matches(agent: &crate::agent_execution::Agent, pane: &Pane) -> bool {
+/// Whether `reader` is the saved transcript of a finished run of `agent`. It
+/// carries the proof of the daemon that opened it, while its agent keeps the
+/// proof of the one that ran it, so the two differ from then on. A reader
+/// starts nothing. Only an automation's run is read this way, but once a
+/// person opened or answered one, the daemon calls its agent theirs, so the
+/// origin can't tell.
+pub fn reads_finished_run(
+    agent: &crate::agent_execution::Agent,
+    reader: &crate::chat::Session,
+) -> bool {
     use crate::agent_execution::HostedSession;
+    matches!(&agent.session, Some(HostedSession::Chat(original))
+        if original.native_continuity.retains_provider()
+            && reader.is_saved_history_projection_of(original))
+}
+
+pub(crate) fn managed_pane_matches(agent: &crate::agent_execution::Agent, pane: &Pane) -> bool {
+    use crate::agent_execution::{HostedSession, same_chat_process, same_terminal_process};
     if let CardKind::Terminal(current) = &pane.kind
         && archived_console_matches(agent, current)
     {
         return true;
     }
-    let current = match &pane.kind {
-        CardKind::Chat(session)
-            if session
+    match &pane.kind {
+        CardKind::Chat(current)
+            if current
                 .proof
                 .as_ref()
                 .is_some_and(crate::model::HostSessionProof::is_complete) =>
         {
-            HostedSession::Chat(session.clone())
+            let Some(HostedSession::Chat(original)) = &agent.session else {
+                return false;
+            };
+            // A stopped pane retains its managed identity while paging the
+            // captured transcript under the successor. This grants display
+            // membership only; the agent's execution descriptor and accepted
+            // run remain unchanged.
+            same_chat_process(original, current)
+                || reads_finished_run(agent, current)
+                || crate::upgrade::floor::display_snapshot().history_replacement(original, current)
         }
-        CardKind::Terminal(session)
-            if session
+        CardKind::Terminal(current)
+            if current
                 .continuity
                 .live_proof()
                 .is_some_and(|proof| proof.is_complete()) =>
         {
-            HostedSession::Terminal(session.clone())
-        }
-        _ => return false,
-    };
-    if agent
-        .session
-        .as_ref()
-        .is_some_and(|session| session.same_process(&current))
-        || agent
-            .console
-            .as_ref()
-            .is_some_and(|session| HostedSession::Terminal(session.clone()).same_process(&current))
-    {
-        return true;
-    }
-    // A stopped pane retains its managed identity while paging the captured
-    // transcript under the successor. This grants display membership only;
-    // the agent's execution descriptor and accepted run remain unchanged.
-    match (&agent.session, &current) {
-        (Some(HostedSession::Chat(original)), HostedSession::Chat(current)) => {
-            crate::upgrade::floor::display_snapshot().history_replacement(original, current)
+            matches!(&agent.session, Some(HostedSession::Terminal(issued))
+                if same_terminal_process(issued, current))
+                || agent
+                    .console
+                    .as_ref()
+                    .is_some_and(|issued| same_terminal_process(issued, current))
         }
         _ => false,
     }
@@ -646,6 +664,43 @@ impl View {
             .iter()
             .find(|pane| matches!(pane.kind, CardKind::Chat(_)) && !self.retired.contains(&pane.id))
             .map(|pane| pane.id)
+    }
+
+    /// Whether `card` may name this view's channel: its first chat or a
+    /// terminal that leads it. The daemon decides which of them does.
+    pub fn may_name_channel(&self, card: CardId) -> bool {
+        self.primary_chat() == Some(card) || self.leading_terminals().any(|(pane, _)| pane == card)
+    }
+
+    /// The open terminals left of the first chat, or all of them without one,
+    /// in pane order. An agent in one names the channel before that chat does.
+    pub fn leading_terminals(
+        &self,
+    ) -> impl Iterator<Item = (CardId, &crate::model::TerminalSession)> {
+        let chat = self.primary_chat();
+        self.panes
+            .iter()
+            .take_while(move |pane| Some(pane.id) != chat)
+            .filter_map(move |pane| self.open_terminal(pane))
+    }
+
+    /// The open terminals, in pane order.
+    pub fn terminals(&self) -> impl Iterator<Item = (CardId, &crate::model::TerminalSession)> {
+        self.panes
+            .iter()
+            .filter_map(move |pane| self.open_terminal(pane))
+    }
+
+    fn open_terminal<'a>(
+        &self,
+        pane: &'a Pane,
+    ) -> Option<(CardId, &'a crate::model::TerminalSession)> {
+        match &pane.kind {
+            CardKind::Terminal(session) if !self.retired.contains(&pane.id) => {
+                Some((pane.id, session))
+            }
+            _ => None,
+        }
     }
 
     pub fn empty(scope: impl Into<Scope>) -> Self {
@@ -2236,6 +2291,48 @@ mod managed_display_tests {
             managed_display(&model, &agent).is_none(),
             "live actor lookup always requires its exact live proof"
         );
+    }
+
+    #[test]
+    fn a_finished_run_read_under_a_later_daemon_is_still_its_agents_pane() {
+        use crate::{agent_execution::HostedSession, chat::NativeContinuity};
+        let (mut agent, mut pane, _) = fixture();
+        agent.origin = Origin::Automation {
+            id: uuid::Uuid::new_v4(),
+        };
+        let retained = NativeContinuity::retained_actor_for(crate::agent::Provider::Claude);
+        let Some(HostedSession::Chat(original)) = agent.session.as_mut() else {
+            unreachable!()
+        };
+        original.native_continuity = retained.clone();
+        let mut reader = original.clone();
+        reader.native_continuity = NativeContinuity::ReconnectOnly;
+        reader.proof.as_mut().unwrap().host_incarnation = HostIncarnation::new("later-daemon");
+        let model = super::super::WorkspaceModel::default();
+        let index = ManagedDisplayIndex::new(&model);
+        let mut shows = |agent: &crate::agent_execution::Agent, session: &crate::chat::Session| {
+            pane.kind = CardKind::Chat(session.clone());
+            index.permits_projection(agent, &pane)
+        };
+        assert!(shows(&agent, &reader));
+
+        // The daemon calls the agent of a run somebody opened theirs.
+        let run = std::mem::replace(&mut agent.origin, Origin::User);
+        assert!(shows(&agent, &reader));
+        let mut theirs = reader.clone();
+        theirs.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        assert!(!shows(&agent, &theirs), "another conversation is not it");
+        agent.origin = run;
+
+        let mut live = reader.clone();
+        live.native_continuity = retained;
+        assert!(
+            !shows(&agent, &live),
+            "a later daemon's live conversation is not the run's reader"
+        );
+        let mut other = reader.clone();
+        other.launch.recipe.working_directory = "/different".into();
+        assert!(!shows(&agent, &other));
     }
 
     #[test]

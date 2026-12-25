@@ -371,6 +371,8 @@ mod tests {
             "chat_limit_waits",
             "chat_owed_modes",
             "chat_accounts_left",
+            "automation_sign_in_waits",
+            "automation_sign_in_notices",
             "automation_auto_panes",
             "automation_detached_agents",
             "device_peer_lineages",
@@ -381,6 +383,7 @@ mod tests {
             "automation_builtins_added",
             "automation_merge_arms",
             "automation_merge_starts",
+            "automation_steward_queue",
         ]
         .into_iter()
         .chain(super::super::command_schema::TABLE_NAMES)

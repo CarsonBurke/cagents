@@ -25,12 +25,11 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 // crate's root, as they did when they were the application's.
 use cagents::*;
 use cagents_ui_kit::{
-    design, diff_view, editor_history, interaction, sidebar, text_selection, ui_controls,
-    workspace_widget,
+    design, diff_view, editor_history, interaction, repository_widget, sidebar, text_selection,
+    ui_controls, workspace_widget,
 };
 
 pub mod chat_ui;
-pub mod command_text;
 
 cagents::test_binary_setup!();
 

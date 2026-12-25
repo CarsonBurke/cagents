@@ -3,7 +3,7 @@ use crate::model::ChannelId;
 use crate::update::{UpdateJob, UpdatePhase, UpdateState};
 use cagents_ui_settings::UpdateSummary;
 use cosmic::iced::futures::SinkExt;
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 mod notice;
 
@@ -40,8 +40,8 @@ pub(super) struct State {
     watch_review_fixture: bool,
     inspecting: bool,
     /// The installed UI executable this window has been left behind by.
-    superseded: Option<PathBuf>,
-    restarting: bool,
+    pub(super) superseded: Option<PathBuf>,
+    pub(super) restarting: bool,
     pub(super) confirmation: Option<crate::update::UpdateConfirmation>,
     submitted_confirmation: Option<String>,
     /// The conversations a confirmed update holds new turns in, by job.
@@ -361,7 +361,9 @@ fn release_notes_button<'a>(url: &str) -> Element<'a, Message> {
 
 /// What the update does to the application as a whole.
 fn preview_summary(preview: &crate::update::impact::Preview) -> &'static str {
-    if preview.replaces_daemon {
+    if preview.replaces_daemon && !preview.stopped.is_empty() {
+        "The background service will be replaced. Your windows and tabs will reopen automatically, except those the list says come back paused."
+    } else if preview.replaces_daemon {
         "The background service will be replaced. Your windows and tabs will reopen automatically."
     } else {
         "Your windows will reopen with the new build. The background service and its chats and terminals stay running."
@@ -502,6 +504,30 @@ fn disposition_tone(disposition: crate::update::impact::Disposition) -> design::
         Disposition::Interrupted => design::destructive_color,
     };
     tone.into()
+}
+
+/// A pane of the review: its name, and what becomes of it.
+fn session_heading<'a>(
+    name: String,
+    label: &'static str,
+    tone: design::Tone,
+) -> Vec<Element<'a, Message>> {
+    vec![
+        widget::selectable_text(name)
+            .size(design::TEXT_HEADING)
+            .font(design::heading_font())
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            .width(Length::Fill)
+            .into(),
+        crate::ui_controls::badge(label, tone),
+    ]
+}
+
+fn session_header(heading: Vec<Element<'_, Message>>) -> Element<'_, Message> {
+    widget::row::with_children(heading)
+        .align_y(Alignment::Center)
+        .spacing(space::S)
+        .into()
 }
 
 /// Whether confirming `preview` waits for conversations to become idle, so
@@ -671,24 +697,47 @@ fn preview_details(preview: &crate::update::impact::Preview) -> String {
         preview.candidate.version,
         preview_summary(preview)
     );
-    if let Some(daemon) = &preview.daemon {
-        for session in daemon
-            .sessions
-            .iter()
-            .map(|session| preview.session_review(session))
-        {
-            details.push_str(&format!(
-                "\n{} — {}\n{}\n",
-                session.title,
-                session.label(),
-                session.reason
-            ));
-        }
-        for notice in daemon.review_notices() {
-            details.push_str(&format!("\n{notice}\n"));
-        }
+    let mut recoveries = preview.recoveries();
+    for session in preview.daemon.iter().flat_map(|daemon| &daemon.sessions) {
+        let recovery = take_recovery(&mut recoveries, session.id);
+        let review = preview.session_review(session);
+        let (label, reason) = match recovery {
+            Some(recovery) if recovery.paused => (PAUSED, recovery.detail),
+            Some(recovery) => (review.label(), recovery.detail),
+            None => (review.label(), review.reason),
+        };
+        details.push_str(&format!(
+            "\n{} — {label}\n{reason}\n",
+            preview.session_name(session)
+        ));
+    }
+    for recovery in recoveries {
+        details.push_str(&format!(
+            "\n{} — {PAUSED}\n{}\n",
+            recovery.label, recovery.detail
+        ));
+    }
+    for notice in preview
+        .daemon
+        .as_ref()
+        .and_then(crate::update::impact::DaemonImpact::task_wait_notice)
+        .into_iter()
+        .chain(preview.notices())
+    {
+        details.push_str(&format!("\n{notice}\n"));
     }
     details
+}
+
+/// What becomes of a pane the update leaves for the person to reopen.
+const PAUSED: &str = "Comes back paused";
+
+fn take_recovery(
+    recoveries: &mut Vec<crate::update::Recovery>,
+    id: crate::model::TerminalId,
+) -> Option<crate::update::Recovery> {
+    let at = recoveries.iter().position(|recovery| recovery.id == id)?;
+    Some(recoveries.remove(at))
 }
 
 /// The waiting update's header control and the popover it opens.
@@ -775,12 +824,7 @@ impl IdleWait<'_> {
                     review.reason.push(' ');
                     review.reason.push_str(&stopped.recovery_notice());
                 }
-                let name = preview
-                    .labels
-                    .names
-                    .get(&session.id)
-                    .cloned()
-                    .unwrap_or(review.title);
+                let name = preview.session_name(session);
                 let needs_attention = stopped.is_some() || review.warns_about_agent_run;
                 (needs_attention, (session.id, name, review.reason))
             })
@@ -1034,32 +1078,59 @@ impl Cagents {
                 confirmation,
                 self.update_ui.job.as_ref(),
             )));
-        } else if let Some(daemon) = &preview.daemon {
-            if let Some(attention) = attention_summary(daemon) {
-                body.push(
-                    widget::selectable_text(attention)
-                        .size(design::TEXT_BODY)
-                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                        .width(Length::Fill)
-                        .class(cosmic::theme::Text::Custom(design::warning_text))
-                        .into(),
-                );
+        } else {
+            let mut recoveries = preview.recoveries();
+            let mut blocked = 0;
+            if let Some(daemon) = &preview.daemon {
+                // Beside the summary: it changes when every row below happens.
+                body.extend(daemon.task_wait_notice().map(notice_body));
+                if let Some(attention) = attention_summary(daemon) {
+                    body.push(
+                        widget::selectable_text(attention)
+                            .size(design::TEXT_BODY)
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill)
+                            .class(cosmic::theme::Text::Custom(design::warning_text))
+                            .into(),
+                    );
+                }
+                // Keep genuine active blockers, then what needs a hand afterwards,
+                // before parkable idle sessions and ordinary outcomes.
+                let mut sessions: Vec<_> = daemon.sessions.iter().collect();
+                sessions.sort_by_key(|session| {
+                    (
+                        session.disposition != Disposition::Blocked,
+                        !recoveries.iter().any(|pane| pane.id == session.id),
+                        session.is_parkable_idle(),
+                        !session.reason.unconfirmed_agent_run(),
+                    )
+                });
+                for session in sessions {
+                    if session.disposition == Disposition::Blocked {
+                        blocked += 1;
+                    }
+                    let recovery = take_recovery(&mut recoveries, session.id);
+                    rows.push(self.update_session_row(preview, session, recovery, choosing_when));
+                }
             }
-            // Keep genuine active blockers before parkable idle sessions and ordinary outcomes.
-            let mut sessions: Vec<_> = daemon.sessions.iter().collect();
-            sessions.sort_by_key(|session| {
-                (
-                    session.disposition != Disposition::Blocked,
-                    session.is_parkable_idle(),
-                    !session.reason.unconfirmed_agent_run(),
-                )
-            });
-            rows.extend(
-                sessions
-                    .into_iter()
-                    .map(|session| self.update_session_row(preview, session, choosing_when)),
+            // Panes whose process has ended already, so the daemon has no
+            // session to tell of, come before what needs no hand too.
+            rows.splice(
+                blocked..blocked,
+                recoveries.into_iter().map(|pane| {
+                    widget::column::with_children(vec![
+                        session_header(session_heading(
+                            pane.label,
+                            PAUSED,
+                            design::Tone::Themed(design::warning_color),
+                        )),
+                        notice_detail(pane.detail),
+                    ])
+                    .spacing(space::XXS)
+                    .into()
+                }),
             );
-            rows.extend(daemon.review_notices().into_iter().map(notice_body));
+            rows.extend(preview.notices().into_iter().map(notice_body));
         }
         if !rows.is_empty() {
             body.push(dialog_ui::scrolled_region(
@@ -1162,6 +1233,7 @@ impl Cagents {
         &self,
         preview: &crate::update::impact::Preview,
         session: &crate::update::impact::SessionImpact,
+        recovery: Option<crate::update::Recovery>,
         choosing_when: bool,
     ) -> Element<'a, Message> {
         use crate::update::impact::{Disposition, SessionKind, WaitReason};
@@ -1170,43 +1242,40 @@ impl Cagents {
             && session.disposition == Disposition::WaitsForIdle
             && session.wait_reason() != Some(WaitReason::TerminalInput);
         let review = preview.session_review(session);
-        let label = if working {
-            "Working"
-        } else if session.is_parkable_idle() {
-            "Can park"
+        let name = preview.session_name(session);
+        let paused = recovery.as_ref().is_some_and(|recovery| recovery.paused);
+        let (label, tone) = if paused {
+            (PAUSED, design::Tone::Themed(design::warning_color))
         } else {
-            review.label()
+            let label = if working {
+                "Working"
+            } else if session.is_parkable_idle() {
+                "Can park"
+            } else {
+                review.label()
+            };
+            (label, disposition_tone(session.disposition))
         };
-        let mut header = vec![
-            widget::selectable_text(review.title)
-                .size(design::TEXT_HEADING)
-                .font(design::heading_font())
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                .width(Length::Fill)
-                .into(),
-            crate::ui_controls::badge(label, disposition_tone(session.disposition)),
-        ];
+        let mut header = session_heading(name.clone(), label, tone);
         if session.disposition == Disposition::Blocked && self.session_card(session.id).is_some() {
             header.push(
                 crate::ui_controls::button::secondary("Show")
-                    .name(format!("Show {}", session.title))
+                    .name(format!("Show {name}"))
                     .on_press(Message::UpdateUi(Action::ShowSession(session.id)))
                     .into(),
             );
         }
-        let mut row = widget::column::with_children(vec![
-            widget::row::with_children(header)
-                .align_y(Alignment::Center)
-                .spacing(space::S)
-                .into(),
-        ]);
+        let mut row = widget::column::with_children(vec![session_header(header)]);
         if !working
+            || recovery.is_some()
             || !session.interrupted_subagents.is_empty()
             || preview.stopped_commands(session).is_some()
             || review.warns_about_agent_run
             || session.settles_terminal_input()
         {
-            row = row.push(notice_detail(review.reason));
+            row = row.push(notice_detail(
+                recovery.map_or(review.reason, |recovery| recovery.detail),
+            ));
         }
         row.spacing(space::XXS).into()
     }
@@ -1249,19 +1318,28 @@ impl Cagents {
         }
     }
 
-    pub(super) fn window_update_blocker(&self) -> Option<&'static str> {
+    pub(super) fn window_update_blocker(&self) -> Option<Cow<'static, str>> {
         if self.window_exit.window_close_save.is_some() {
-            return Some("Wait for the window to finish saving before updating.");
+            return Some("Wait for the window to finish saving before updating.".into());
         }
 
         if self.operation_recovery_pending() {
             return Some(
-                "A file change didn't finish. Wait for it, or choose Retry file recovery, before updating this window.",
+                "A file change didn't finish. Wait for it, or choose Retry file recovery, before updating this window."
+                    .into(),
+            );
+        }
+
+        if let Some(name) = self.running_worktree_creation() {
+            return Some(
+                format!(
+                    "The worktree {name} is still being made. Wait for it, or cancel it in the sidebar, before updating."
+                )
+                .into(),
             );
         }
 
         if self.other_modal_is_open()
-            || self.has_active_worktree_operations()
             || self.project_ui.deletion_running()
             || self.channel_ui.deletion_running()
             || self
@@ -1273,20 +1351,20 @@ impl Cagents {
             || self.chat_ui.transition_pending()
             || self.chat_ui.closing_in_background()
         {
-            return Some("Finish pending operations and dialogs before updating.");
+            return Some("Finish pending operations and dialogs before updating.".into());
         }
         if let Some(reason) = self.draft_blocker() {
-            return Some(reason);
+            return Some(reason.into());
         }
         if let Some(reason) = self.parked_chat_restart_blocker() {
-            return Some(reason);
+            return Some(reason.into());
         }
         for runtime in self.cards.values() {
             if runtime.blocks_navigation() {
-                return Some("Save or discard open editor changes before updating.");
+                return Some("Save or discard open editor changes before updating.".into());
             }
             if let Some(reason) = runtime.restart_blocker() {
-                return Some(reason);
+                return Some(reason.into());
             }
         }
         None
@@ -1655,8 +1733,7 @@ impl Cagents {
     }
 
     /// The waiting popover's controls in the order it draws them.
-    pub(super) fn waiting_focus_ring(&self) -> Vec<std::borrow::Cow<'static, str>> {
-        use std::borrow::Cow;
+    pub(super) fn waiting_focus_ring(&self) -> Vec<Cow<'static, str>> {
         let Some(wait) = self.idle_wait() else {
             return vec![Cow::Borrowed(WAITING_CONTROL_ID)];
         };
@@ -1733,7 +1810,7 @@ impl Cagents {
         )
         .then(|| self.window_update_blocker())
         .flatten();
-        let label = match blocker {
+        let label = match &blocker {
             Some(reason) => format!("{label} — {reason}"),
             None => label,
         };
@@ -2220,13 +2297,16 @@ impl Cagents {
                 // here so the reason reaches the user as a notice instead of
                 // an opaque asynchronous failure.
                 if let Some(reason) = self.window_update_blocker() {
-                    self.status = Some(TransientNotice::warning(Raised::Asked, reason.to_owned()));
+                    self.status = Some(TransientNotice::warning(Raised::Asked, reason));
                     return Task::none();
                 }
                 let Some(UpdateState::Available { release }) = &self.update_ui.result else {
                     return Task::none();
                 };
                 let cached = release.clone();
+                if let Some(asking) = self.ask_before_update_loses_changes(Action::Apply) {
+                    return asking;
+                }
                 self.update_ui.applying = true;
                 if !crate::update::discovers_releases() {
                     return Self::spawn_apply_release(*cached);
@@ -2246,7 +2326,7 @@ impl Cagents {
                 }
                 if let Some(reason) = self.window_update_blocker() {
                     self.update_ui.applying = false;
-                    self.status = Some(TransientNotice::warning(Raised::Asked, reason.to_owned()));
+                    self.status = Some(TransientNotice::warning(Raised::Asked, reason));
                     return Task::none();
                 }
                 if let Err(error) = &refreshed {
@@ -2506,6 +2586,9 @@ impl Cagents {
                     || self.window_update_blocker().is_some()
                 {
                     return Task::none();
+                }
+                if let Some(asking) = self.ask_before_update_loses_changes(Action::Restart) {
+                    return asking;
                 }
                 self.update_ui.restarting = true;
                 cosmic::task::future(async move {

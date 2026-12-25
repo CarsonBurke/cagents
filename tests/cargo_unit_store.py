@@ -349,6 +349,27 @@ class SharedUnits(unittest.TestCase):
         self.assertEqual((old.parent.parent.exists(), new.exists()), (False, True))
         self.assertEqual(list(store.glob("staged-*")), [])
 
+    def test_crates_from_outside_the_repository_are_not_dropped_for_its_own(self):
+        store = self.root / "unit-store/v1"
+        slot = self.slot("slot-0")
+        registry = self.root / "registry/serde"
+        registry.mkdir(parents=True)
+        vendored = slot / "src/vendor/cosmic"
+        vendored.mkdir(parents=True)
+        self.assert_compiles(slot, crate="serde", CARGO_MANIFEST_DIR=str(registry))
+        self.assert_compiles(slot, crate="cosmic", CARGO_MANIFEST_DIR=str(vendored))
+        self.assert_compiles(slot, flags=("--cfg", "old"))
+        # The repository's own is newer, yet the only one over its budget.
+        entries = {json.loads(path.read_text())["crate"]: path for path in store.glob("*/*/*/entry.json")}
+        self.assertEqual(sorted(entries), ["cosmic", "kit", "serde"])
+        for crate, path in entries.items():
+            os.truncate(path.with_name(f"lib{crate}-0123.rlib"), 1100 * 1024 ** 2)
+        os.utime(store / "trimmed", (1, 1))
+        with patch.dict(os.environ, {"CAGENTS_UNIT_STORE_GIB": "4" if self.pressed() else "1"}):
+            self.assert_compiles(slot, flags=("--cfg", "new"))
+        self.assertEqual({crate: path.exists() for crate, path in entries.items()},
+                         {"cosmic": True, "kit": False, "serde": True})
+
     def pressed(self):
         return shutil.disk_usage(self.root).free < 80 * 1024 ** 3
 

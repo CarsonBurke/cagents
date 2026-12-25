@@ -95,11 +95,11 @@ class ComposingTest {
 
     @Test
     fun sendSaysWhatItDoesInTheDesktopsWords() {
-        assertEquals("Steer this turn", sendModeHint(SendMode.Steer))
-        assertEquals("Queue for the next turn", sendModeHint(SendMode.Queue))
-        assertEquals("Steer the active turn", sendLabel(SendMode.Steer))
+        assertEquals("Send while it works", sendModeHint(SendMode.Steer))
+        assertEquals("Send when it's done", sendModeHint(SendMode.Queue))
+        assertEquals("Send while it works", sendLabel(SendMode.Steer))
         assertEquals("Send message", sendLabel(SendMode.Send))
-        assertEquals("Sends when this turn ends", sendModeDetail(SendMode.Queue))
+        assertEquals("Waits for this turn to end", sendModeDetail(SendMode.Queue))
     }
 
     @Test

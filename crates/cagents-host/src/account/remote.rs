@@ -225,7 +225,17 @@ fn create(
             home.display()
         ))
     })?;
-    serde_json::to_value(Created { key, home, recipe }).map_err(|error| Failed(error.to_string()))
+    let left_out = super::home::left_out(provider, system.as_deref(), &home)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    serde_json::to_value(Created {
+        key,
+        home,
+        recipe,
+        left_out,
+    })
+    .map_err(|error| Failed(error.to_string()))
 }
 
 fn change(
@@ -311,7 +321,7 @@ fn change(
                     Outcome::Answered {
                         identity, snapshot, ..
                     } => (identity, snapshot),
-                    Outcome::Failed(error) => return Err(error.into()),
+                    Outcome::Failed(failure) => return Err(failure.message.into()),
                     Outcome::Busy => {
                         return Err(
                             "The provider is already verifying another account; try again".into(),
@@ -491,8 +501,12 @@ fn restore_reserved(
         Outcome::Answered {
             identity, snapshot, ..
         } => (identity, snapshot),
-        Outcome::Failed(error) => {
-            return Err(format!("{cli} could not confirm this account's sign-in: {error}").into());
+        Outcome::Failed(failure) => {
+            return Err(format!(
+                "{cli} could not confirm this account's sign-in: {}",
+                failure.message
+            )
+            .into());
         }
         Outcome::Busy => {
             return Err(

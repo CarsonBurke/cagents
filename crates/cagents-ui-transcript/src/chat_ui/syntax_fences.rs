@@ -111,6 +111,17 @@ impl PartialEq for Highlight {
 }
 
 impl Highlight {
+    /// Draws each line of `text` whole, in the colour `tone` gives it.
+    pub fn lines(text: &str, tone: impl Fn(&str) -> Option<iced::Color>) -> Self {
+        let mut writer = Writer::default();
+        let mut end = 0;
+        for line in text.split_inclusive('\n') {
+            end += line.len();
+            writer.push(end, &Span::new("").color_maybe(tone(line)));
+        }
+        writer.finish()
+    }
+
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
@@ -417,24 +428,6 @@ impl CodeBlock {
     /// The block's highlighting in the palette the current appearance uses.
     pub fn highlight(&self, dark: bool) -> &Highlight {
         &self.palettes[usize::from(dark)]
-    }
-
-    /// All of `code` drawn in each palette, for text short enough to keep
-    /// drawn rather than draw from its runs every time it is shown.
-    pub fn drawn(
-        language: Option<&str>,
-        code: &str,
-        theme: SyntaxTheme,
-    ) -> [Arc<[Span<'static, markdown::Uri>]>; 2] {
-        let block = Self::new(language, code, theme);
-        let light = block.highlight(false).all(code);
-        // A plain block is the same in both palettes.
-        let dark = if block.highlight(true).0.highlighted {
-            block.highlight(true).all(code)
-        } else {
-            light.clone()
-        };
-        [light, dark]
     }
 }
 

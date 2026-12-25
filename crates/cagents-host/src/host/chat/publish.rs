@@ -135,6 +135,8 @@ pub(super) fn start_publishing(
         .filter(|(_, resume, _)| resume.login_refusal && resume.source.launch.session_id.is_none())
         .map(|_| super::super::agent_execution::registry(host).map_err(retryable_unavailable))
         .transpose()?;
+    // One whose helper was killed leaves a record that reads as an owner.
+    retained_actor::release_ended_startups(host, &session, false).map_err(retryable_unavailable)?;
     // A helper may have committed installation before host publication failed.
     // Recover its durable outbox through authenticated adoption before asking
     // an unexposed startup guard to retire it without a semantic consumer.
@@ -368,7 +370,10 @@ pub(super) fn start_publishing(
             if fresh.is_some()
                 || restart.provider != session.launch.provider
                 || restart.session_id.as_deref() != Some(id.as_str())
-                || restart.terminal_recipe().as_ref() != Some(&recipe)
+                || (restart.terminal_recipe().as_ref() != Some(&recipe)
+                    // Its terminal leaves the thread its own permissions.
+                    && !(restart.provider == Provider::Codex
+                        && restart.resumes_in_terminal(&recipe)))
             {
                 return Err(error(
                     "Restored source differs from its exact confirmed restart recipe",
@@ -599,7 +604,7 @@ pub(super) fn start_publishing(
         && restart_launch.is_none()
         && !saved_history_only
         && session.launch.session_id.is_none()
-        && let Some(login_path) = crate::account::probe::shell_search_path()
+        && let Some(login_path) = crate::account::probe::current_search_path()
         && let Some(path) = combined_login_search_path(&process_launch.recipe, &login_path)
     {
         process_launch
@@ -720,6 +725,12 @@ pub(super) fn start_publishing(
         chat::protocol::create_for_terminal_handoff(&process_launch)
     } else if let Some(policy) = &antigravity_policy {
         chat::protocol::create_for_antigravity_policy_resume(&process_launch, policy)
+    } else if process_launch.provider == Provider::Claude
+        && !process_launch.needs_read_only_history()
+        && retained_actor::enabled(Provider::Claude, &chat::protocol::TransportSpec::JsonLines)
+    {
+        // The helper reads the history it will show and page through.
+        chat::protocol::create_unread_claude(&process_launch, claude_settings)
     } else if let Some(settings) = claude_settings {
         chat::protocol::claude::create_with_resume_settings(&process_launch, settings)
     } else if process_launch.provider == Provider::Antigravity
@@ -740,6 +751,13 @@ pub(super) fn start_publishing(
             .err()
             .unwrap_or_else(|| setup_error(message))
     })?;
+    let untrusted = trust::apply(
+        host,
+        &session,
+        execution.is_some(),
+        &mut spec,
+        adapter.as_mut(),
+    );
     let remote = retained_actor::enabled(session.launch.provider, &spec.transport);
     if direct_resume.is_some()
         && (remote
@@ -809,6 +827,9 @@ pub(super) fn start_publishing(
             .map(|(_, opened)| opened.directory.as_ref()),
     )?;
     let mut initial = adapter.initialize_for_start().map_err(setup_error)?;
+    initial
+        .events
+        .extend(untrusted.clone().map(chat::Event::Item));
     let store = chat::runtime::preflight_for_start(&spec, &mut initial).map_err(setup_error)?;
     if terminate_source && source.is_none() {
         return Err(error("Source termination requires an exact host proof"));
@@ -826,6 +847,7 @@ pub(super) fn start_publishing(
             ));
         }
         let mut replacing = None;
+        state.settle_returning_chats();
         let recovering = if let Some(record) = state.chats.get(&session.id) {
             if record.returning_terminal() {
                 if record.session().launch.provider != session.launch.provider
@@ -1302,13 +1324,15 @@ pub(super) fn start_publishing(
                 &session.launch.recipe,
             );
         let handle = if remote {
-            // The helper creates and owns the sole live reducer and Store.
+            // The helper creates and owns the sole live reducer and Store, so
+            // it is told of the row that only `initial` here has.
             drop((adapter, initial, store));
             Handle::start_remote_owned(
                 spec,
                 session.clone(),
                 prepared_identity,
                 recovery_environment,
+                untrusted,
                 notify,
             )
         } else {
@@ -1332,11 +1356,14 @@ pub(super) fn start_publishing(
                 .unwrap_or_else(|| retryable_unavailable(message))
         })?;
         if let Some(reconnect) = reconnect {
+            let patience = reconnect.patience;
+            #[cfg(test)]
+            let patience = codex_reconnect::confirming(patience);
             let confirmed = confirm_saved_conversation(
                 &handle,
                 reconnect.thread(),
                 true,
-                Instant::now() + crate::upgrade::handoff::CODEX_RECONNECT_CONFIRMATION,
+                Instant::now() + patience,
                 || {
                     crate::daemon::termination_requested()
                         || host
@@ -1367,7 +1394,7 @@ pub(super) fn start_publishing(
                 &handle,
                 session.launch.session_id.as_deref().expect("named source"),
                 true,
-                Instant::now() + Duration::from_secs(15),
+                Instant::now() + OPENING_SAVED,
                 || {
                     crate::daemon::termination_requested()
                         || host
@@ -1475,6 +1502,20 @@ pub(super) fn start_publishing(
                 aliases.push(crate::agent_execution::HostedSession::Terminal(
                     (**terminal).clone(),
                 ));
+            }
+            // This start has reserved the chat's ID until it is published, so
+            // no other can take the run up meanwhile. One that did would have
+            // left a live session, which is neither the reader nor the ended
+            // one, so adoption refuses.
+            if source.is_none()
+                && let Ok(registry) = super::super::agent_execution::registry(host)
+                && let Some(finished) = registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .finished_run_source(&requested_source)
+                    .map_err(retryable_unavailable)?
+            {
+                aliases.push(crate::agent_execution::HostedSession::Chat(finished));
             }
             session = retained_actor::publish_authenticated_source_for_start(
                 host,
@@ -1750,6 +1791,9 @@ pub(super) fn start_publishing(
         if let Some(previous) = &retired {
             host.exited_queue_archive()
                 .forget_resident(previous.execution_instance());
+            // A phone that watched the paused provider is not attached to
+            // this one, and attaches again when told.
+            state.mobile_chat_ended(id);
         }
         state.chat_added(id);
         if retrying.is_some_and(|retrying| {
@@ -1766,7 +1810,11 @@ pub(super) fn start_publishing(
         state.inventory_changed();
         drop(state);
         drop(retired);
-        drop(publication_store);
+        let saved = publication_store
+            .map_or(Ok(()), super::super::model::HostWrites::settle)
+            .inspect_err(|error| {
+                tracing::error!(%id, %error, "Could not sync the published conversation");
+            });
         // Reopening a previously stopped/parked conversation withdraws any
         // deliberate-close record so a later unexpected loss is still caught (#8051).
         let mut extra = Vec::new();
@@ -1786,9 +1834,12 @@ pub(super) fn start_publishing(
         } else {
             reconnect.and_then(codex_reconnect::Reconnect::parked_previous)
         };
+        // A power loss would bring back a binding that didn't reach the disk,
+        // and it needs these settings.
         if let Some(previous) = previous_park
-            && let Err(error) =
+            && let Err(error) = saved.and_then(|()| {
                 crate::chat::native_holder::supersede_parked_codex_source(previous, &allocator)
+            })
         {
             tracing::warn!(%id, %error, "Could not retire the previous Codex park settings");
         }

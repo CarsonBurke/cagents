@@ -241,6 +241,13 @@ the workspace each pane's share by kind, such as `pane chat` or
 and `bars and overlays`, and `subscription` into the application's domain
 subscriptions, such as `chat` or `conversation pull request`. Each call that
 takes 50 ms or more is logged as it returns, as `ui-trace slow PHASE LABEL MS`.
+A frame that took the thread 100 ms or more is logged as `ui-trace frame MS in MS cpu MS queued MS`
+with each phase's share and how many calls it was, since several shorter calls can
+fill one frame. It counts all that was done since the previous frame, so a window
+that handles events without drawing can log one though nothing blocked that long:
+`in` is the time since that frame. `queued` is time the thread could have run but
+other threads had the processors, which only Linux tells; the rest beyond `cpu` it
+waited, for a lock, the display or the disk, whose page faults are counted.
 A nested `update` counts toward the outermost one. The `dispatch` lines show
 each forwarded handler's inclusive share of that time. Overlays' own layout and
 drawing, the libcosmic chrome around the application view, and the renderer's
@@ -301,14 +308,24 @@ and `comparison shown MS` run from asking for a view to the first frame where
 nothing in the visible panes is still loading; opening another view first
 starts the time over. `palette shown MS` runs to the palette's first frame.
 `scripts/native-evidence start SIDE --ui-trace` sets the variable for a session;
-the lines go to its `logs/ui-SIDE.log`. Without the variable a scope reads one
-flag, and other builds compile the trace out.
+the lines go to its `logs/ui-SIDE.log`. With the variable set, one thread writes
+these and the ordinary debug lines, so no timed step includes waiting for a busy
+disk to take a line. Lines still queued when the process ends are lost, and a
+panic's report, which doesn't wait for them, can come before lines logged
+earlier. Without it a scope reads one flag, the UI thread writes its own debug
+lines, and other builds compile the trace out.
 
 Use it to tell which work keeps the UI thread busy when the app stalls. Pair it
 with `/proc/PID/task/PID/syscall` sampling to see whether the thread is ever
 blocked rather than busy: a thread in `epoll_pwait` is idle, while `futex`,
 `read` or `wait4` on the UI thread is a stall that no amount of view caching
 fixes.
+
+On fw16 the native session's compositor, and so the window, draws on the laptop's
+second graphics card, which powers down after five seconds without work. The
+first frame after such a rest waits about half a second in `ioctl` for it to
+wake. A window on a real screen draws on the card that drives the screen, so
+don't count that wait against the application.
 
 ## Native chat stage attribution
 
@@ -542,8 +559,8 @@ uses the production 8 MiB archive budget. Terminal/history setup is outside
 timing, and each timed sample includes result creation and disposal. They do
 not measure UI latency or compositor presentation.
 
-Misses scan all retained rows. Dense hits stop at the 10,001st match, returning
-10,000 results with the truncation flag; they do not scan the entire fixture.
+Misses and hits both scan all retained rows. Past 10,000 matches the newest are
+kept and the results carry the truncation flag.
 Both live and completed cases print their actual retained row counts and assert
 minimum fixture sizes and expected results. Compare each workload against its
 own baseline, since the archive budget can retain fewer rows than live history.
@@ -561,6 +578,9 @@ These are pooled medians on a shared host, not performance budgets. The fixture
 retained 7,132 live rows and 6,317 completed rows. Raw samples and build facts
 are in [terminal-search-reference.json](../fixtures/terminal-search-reference.json).
 
+These capped-hit samples predate keeping the newest matches: their scans
+stopped at the 10,001st, so today's take longer.
+
 | Workload | Before | After | Speedup |
 | --- | --- | --- | --- |
 | Live history, miss | 11.49 ms | 4.26 ms | 2.70× |
@@ -572,9 +592,9 @@ are in [terminal-search-reference.json](../fixtures/terminal-search-reference.js
 | Matcher wrapped repetitive prefix, miss | 652.23 ms | 47.30 ms | 13.79× |
 | Matcher Unicode, capped hits | 4.05 ms | 1.89 ms | 2.14× |
 
-Matcher misses process 40,000 rows; matcher dense hits process about 2,501
-rows before reaching the result limit. Each live/completed capped-hit workload
-processes about 5,001 rows. The baseline uses the original matcher and live
+Matcher misses process 40,000 rows; in these samples matcher dense hits processed
+about 2,501 rows before reaching the result limit, and each live/completed
+capped-hit workload about 5,001 rows. The baseline uses the original matcher and live
 ASCII ingestion with the same benchmark fixtures; its bulk-append benchmark
 helper delegates to the original character-by-character implementation.
 The two additional Unicode-miss guard workloads have optimized samples only
@@ -778,6 +798,31 @@ The UI thread's CPU comes from `/proc/PID/task/PID/schedstat` and includes
 presentation, which the traced phases leave out: working spinners present about
 60 frames a second without redrawing a widget, so frames a second alone says
 little about how much is being rebuilt.
+
+A native session says a screen reader is running, so that its driver can find
+controls by name, and the window then builds its accessibility tree on every
+frame that draws. That was about a third of the traced time here, and a window
+without a screen reader spends none of it. The scene turns it off for every step
+but switching, which finds channels by name; do the same in another scene before
+ranking costs by its `A11y` and `Operate` phases.
+
+## The window's budget
+
+`mise run budget:ui` runs the whole application headless in a large workspace,
+with twenty chats at work and three of them side by side, and does what a
+person does there: opens and switches between long chats, types, scrolls, moves
+the pointer and lets agents go on. It counts the instructions the window's
+thread retires, which a loaded machine does not change, and prints for each
+scene the whole cost and the longest single update or frame, in millions. It
+fails when either is over the budget recorded in
+`crates/cagents-ui/src/app/channel_open_workload/budget.rs`, so one build of
+the branch gives the answer.
+
+Run it for a change to an update, a view, layout, drawing or the workspace
+projection. It leaves out what the application hands to workers, presenting to
+the compositor, and any wait for a lock or the disk, so a native session still
+has to show how the window feels. It needs a Linux hardware counter, which the
+build host has and most virtual machines don't.
 
 ## Launching and opening in a busy workspace
 
@@ -1143,6 +1188,13 @@ request for a fresh board re-reads every worktree. A project whose
 bookkeeping cannot be watched is polled: each worktree comes due on its own,
 every 15 s while live and every 120 s otherwise, with the refs at each poll
 and the worktree list every 120 s.
+
+GitHub is read with `gh`: two `gh pr list` calls per repository, plus a cached
+lookup for a checked-out branch whose pull request someone else opened. While
+a board is being read, listings refresh every 30 seconds; otherwise every 10
+minutes, enough to keep merges and pins current. Failures back off, and a
+project without a GitHub remote is asked again hourly. `--fresh` reuses a scan
+or listing from the last five seconds.
 
 Before, a project past the budget re-read every worktree's status every
 120 s and a covered one every 10 minutes, and the publisher reassembled a

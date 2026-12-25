@@ -43,7 +43,7 @@ pub struct Stopped {
     /// The open agent this conversation belongs to, if any.
     pub agent: Option<AgentId>,
     /// The provider's last reported failure, such as a sign-in that needs
-    /// attention, in one line.
+    /// attention, or else what was cut off when it stopped, in one line.
     pub failure: Option<String>,
 }
 

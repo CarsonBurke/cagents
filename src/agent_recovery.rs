@@ -632,17 +632,20 @@ impl ProcessView {
                 arguments: bounded_read(root.join("cmdline"), MAX_OBSERVED_ARGV_BYTES)?,
                 directory: fs::read_link(root.join("cwd")).ok()?,
                 environment: self.environment(),
+                rewritten: false,
             }),
             #[cfg(target_os = "macos")]
             &Self::Darwin(pid) => {
                 let observed = crate::process::inspect::arguments(pid).ok()?;
                 let arguments = observed.command_line();
+                let rewritten = observed.rewritten;
                 let environment = process_environment(observed);
                 (arguments.len() <= MAX_OBSERVED_ARGV_BYTES).then_some(())?;
                 Some(ProcessLaunch {
                     arguments,
                     directory: crate::process::inspect::working_directory(pid).ok()?,
                     environment,
+                    rewritten,
                 })
             }
         }
@@ -699,7 +702,9 @@ impl ProcessView {
 #[cfg(all(feature = "host", target_os = "macos"))]
 fn process_environment(observed: crate::process::inspect::Arguments) -> Option<Vec<u8>> {
     // XNU can return valid argv and withhold the entire environment for
-    // restricted executables. Empty bytes cannot establish account settings.
+    // restricted executables, and a process that wrote over its arguments has
+    // none that can be told apart. Empty bytes cannot establish account
+    // settings.
     if observed.environment.is_empty() {
         return None;
     }
@@ -747,6 +752,9 @@ struct ProcessLaunch {
     arguments: Vec<u8>,
     directory: std::path::PathBuf,
     environment: Option<Vec<u8>>,
+    /// Whether the process wrote over its arguments, so that they are a name
+    /// it chose and not how it was started. Only Darwin can tell.
+    rewritten: bool,
 }
 
 #[cfg(feature = "host")]
@@ -955,8 +963,14 @@ fn antigravity_presence(root: &Path, cli_home: &Path) -> Result<Option<String>, 
             continue;
         };
         // Only a held lock marks the conversation; the file outlives it.
-        let info = bounded_read(root.join("fdinfo").join(entry.file_name()), 4096)
-            .ok_or(PresenceRefusal::Unreadable)?;
+        let Some(info) = bounded_read(root.join("fdinfo").join(entry.file_name()), 4096) else {
+            // Nor did one closed since its link was read: the CLI has just
+            // left that conversation, which says nothing against its argv.
+            if fs::symlink_metadata(entry.path()).is_err() {
+                continue;
+            }
+            return Err(PresenceRefusal::Unreadable);
+        };
         if !std::str::from_utf8(&info)
             .is_ok_and(|info| info.lines().any(|line| line.starts_with("lock:")))
         {
@@ -1305,6 +1319,84 @@ pub(crate) fn native_runtime_environment_key(name: &str) -> bool {
         )
 }
 
+/// The variables Claude Code documents (code.claude.com/docs/en/env-vars) whose
+/// names say nothing of Claude. A terminal's Claude reads them, so a chat's
+/// does too. `MCP_CLIENT_SECRET`, a secret only `claude mcp add` reads, and
+/// `DEBUG`, which many programs read, are left out.
+#[cfg(any(feature = "host", feature = "ui"))]
+const CLAUDE_SETTINGS: &[&str] = &[
+    "API_FORCE_IDLE_TIMEOUT",
+    "API_TIMEOUT_MS",
+    "BASH_DEFAULT_TIMEOUT_MS",
+    "BASH_MAX_OUTPUT_LENGTH",
+    "BASH_MAX_TIMEOUT_MS",
+    "BETA_TRACING_ENDPOINT",
+    "CCR_FORCE_BUNDLE",
+    "CLOUD_ML_REGION",
+    "DISABLE_AUTOUPDATER",
+    "DISABLE_AUTO_COMPACT",
+    "DISABLE_BUG_COMMAND",
+    "DISABLE_COMPACT",
+    "DISABLE_COST_WARNINGS",
+    "DISABLE_DOCTOR_COMMAND",
+    "DISABLE_ERROR_REPORTING",
+    "DISABLE_EXTRA_USAGE_COMMAND",
+    "DISABLE_FEEDBACK_COMMAND",
+    "DISABLE_GROWTHBOOK",
+    "DISABLE_INSTALLATION_CHECKS",
+    "DISABLE_INSTALL_GITHUB_APP_COMMAND",
+    "DISABLE_INTERLEAVED_THINKING",
+    "DISABLE_LOGIN_COMMAND",
+    "DISABLE_LOGOUT_COMMAND",
+    "DISABLE_PROMPT_CACHING",
+    "DISABLE_PROMPT_CACHING_FABLE",
+    "DISABLE_PROMPT_CACHING_HAIKU",
+    "DISABLE_PROMPT_CACHING_OPUS",
+    "DISABLE_PROMPT_CACHING_SONNET",
+    "DISABLE_TELEMETRY",
+    "DISABLE_UPDATES",
+    "DISABLE_UPGRADE_COMMAND",
+    "DO_NOT_TRACK",
+    "ENABLE_BETA_TRACING_DETAILED",
+    "ENABLE_CLAUDEAI_MCP_SERVERS",
+    "ENABLE_PROMPT_CACHING_1H",
+    "ENABLE_PROMPT_CACHING_1H_BEDROCK",
+    "ENABLE_TOOL_SEARCH",
+    "FORCE_AUTOUPDATE_PLUGINS",
+    "FORCE_HYPERLINK",
+    "FORCE_PROMPT_CACHING_5M",
+    "IS_DEMO",
+    "MAX_MCP_OUTPUT_TOKENS",
+    "MAX_STRUCTURED_OUTPUT_RETRIES",
+    "MAX_THINKING_TOKENS",
+    "MCP_CONNECTION_NONBLOCKING",
+    "MCP_CONNECT_TIMEOUT_MS",
+    "MCP_DISCOVERY_CACHE",
+    "MCP_DISCOVERY_CACHE_MAX_STALE_S",
+    "MCP_DISCOVERY_CACHE_STRIKES",
+    "MCP_DISCOVERY_CACHE_TTL_S",
+    "MCP_OAUTH_CALLBACK_PORT",
+    "MCP_PROTOCOL_NEGOTIATION",
+    "MCP_REMOTE_SERVER_CONNECTION_BATCH_SIZE",
+    "MCP_SDK_GENERATION",
+    "MCP_SERVER_CONNECTION_BATCH_SIZE",
+    "MCP_TIMEOUT",
+    "MCP_TOOL_TIMEOUT",
+    "SLASH_COMMAND_TOOL_CHAR_BUDGET",
+    "USE_BUILTIN_RIPGREP",
+];
+
+/// Whether `name` is one of Claude Code's settings that only its documentation
+/// ties to it: [`CLAUDE_SETTINGS`], or OpenTelemetry's own `OTEL_` variables,
+/// which its telemetry reads.
+///
+/// A daemon from before these were known refuses a chat whose execution
+/// environment names one. One that takes them offers `ChatClaudeSettings`.
+#[cfg(any(feature = "host", feature = "ui"))]
+pub(crate) fn documented_claude_setting(provider: Provider, name: &str) -> bool {
+    provider == Provider::Claude && (CLAUDE_SETTINGS.contains(&name) || name.starts_with("OTEL_"))
+}
+
 #[cfg(any(feature = "host", feature = "ui"))]
 fn provider_setting_environment_key(provider: Provider, name: &str) -> bool {
     let starts_with = |prefix: &str| {
@@ -1383,7 +1475,9 @@ fn provider_setting_environment_key(provider: Provider, name: &str) -> bool {
         Provider::Antigravity => &["ANTIGRAVITY", "GEMINI", "GOOGLE_", "GCLOUD"],
         Provider::Muse => &["MUSE"],
     };
-    if prefixes.iter().any(|prefix| starts_with(prefix)) {
+    if prefixes.iter().any(|prefix| starts_with(prefix))
+        || documented_claude_setting(provider, name)
+    {
         return true;
     }
     if [
@@ -1461,7 +1555,9 @@ fn sensitive_environment_key(name: &str) -> bool {
 
 #[cfg(any(feature = "host", feature = "ui"))]
 fn persistable_environment_entry(name: &str, value: &str) -> bool {
-    if credential_environment_key(name) || indirect_environment_key(name) {
+    // OpenTelemetry's `_HEADERS` variables usually hold an API key.
+    let telemetry_headers = name.starts_with("OTEL_") && name.ends_with("_HEADERS");
+    if credential_environment_key(name) || indirect_environment_key(name) || telemetry_headers {
         return false;
     }
     // A proxy/base URL can contain credentials even when its variable name does
@@ -1694,8 +1790,10 @@ fn preserved_native_environment(
             }
             environment.insert(name.to_owned(), original);
         } else if provider_setting_environment_key(provider, name) {
-            if sensitive_environment_key(name)
-                || matches!(name, "NODE_OPTIONS" | "BUN_OPTIONS" | "LD_PRELOAD")
+            // Where telemetry goes is neither the account nor a permission.
+            if !documented_claude_setting(provider, name)
+                && (sensitive_environment_key(name)
+                    || matches!(name, "NODE_OPTIONS" | "BUN_OPTIONS" | "LD_PRELOAD"))
             {
                 return Err(format!(
                     "The source uses credential, account, or permission setting {name}, which requires explicit launch configuration before native handoff; the source has not been stopped."
@@ -1846,6 +1944,7 @@ fn read_process_launch(
         arguments: bytes,
         directory: working_directory,
         environment: environ,
+        rewritten,
     } = view.launch()?;
     let bytes = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
     let mut argv = bytes
@@ -1923,6 +2022,11 @@ fn read_process_launch(
         exact = None;
     }
     let recognized = Provider::recognize_launch(&raw);
+    // An agent's own name says neither which conversation it has open nor
+    // with which options.
+    if rewritten && recognized.is_some() {
+        return None;
+    }
     let native_agent = Provider::from_program(&raw.program).is_some();
     let forwarding_launcher = Provider::is_interpreter(&raw.program)
         && recognized.is_some_and(Provider::forwards_to_native_child);
@@ -2102,12 +2206,15 @@ pub struct ForegroundObservation {
 /// Every node stats, reads `cmdline`, resolves `cwd`, reads up to 128 KiB of
 /// `environ` and lists its children, so the second descent doubled the cost of
 /// an observation without being able to see anything the first could not.
+///
+/// Last comes whether every process there could be read and none is an agent,
+/// which an observation without one doesn't say.
 #[cfg(feature = "host")]
 pub fn foreground_observation(
     pid: libc::pid_t,
     base: &LaunchRecipe,
     reports: &[reports::Report],
-) -> (ForegroundObservation, Option<HintSource>) {
+) -> (ForegroundObservation, Option<HintSource>, bool) {
     let Some(group) = foreground_group(pid) else {
         return Default::default();
     };
@@ -2124,12 +2231,14 @@ pub fn foreground_observation(
     );
     let (hint, reported_session) = evidence.hint.resolve().ok().flatten().unwrap_or_default();
     let source = hint.as_ref().and(evidence.hint_source);
+    let agent = evidence.agent.resolve();
+    let no_agent = matches!(agent, Ok(None));
     let observation = ForegroundObservation {
         hint,
-        agent: evidence.agent.resolve().ok().flatten(),
+        agent: agent.ok().flatten(),
         reported_session,
     };
-    (observation, source)
+    (observation, source, no_agent)
 }
 
 /// The environment that decides which permission mode an agent CLI runs in,
@@ -2159,7 +2268,8 @@ pub enum ObservedProgram {
 }
 
 /// What the process `pid` started at `start` runs, or `None` when it could
-/// not be read completely or is no longer the process that started then.
+/// not be read completely, wrote over its arguments or is no longer the
+/// process that started then.
 #[cfg(feature = "host")]
 pub fn observed_program(pid: i32, start: u64) -> Option<ObservedProgram> {
     let view = ProcessView::native(pid);
@@ -2171,7 +2281,11 @@ pub fn observed_program(pid: i32, start: u64) -> Option<ObservedProgram> {
         arguments,
         directory,
         environment,
+        rewritten,
     } = view.launch()?;
+    if rewritten {
+        return None;
+    }
     let arguments = arguments.strip_suffix(&[0]).unwrap_or(&arguments);
     let mut argv = arguments
         .split(|byte| *byte == 0)

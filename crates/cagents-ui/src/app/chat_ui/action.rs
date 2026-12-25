@@ -84,6 +84,9 @@ pub enum Action {
     /// Points a draft at another account of its provider.
     ChooseAccount(Target, AccountId),
     NewChatOnAvailableAccount(Target),
+    /// Moves a draft storage won't start here to a new chat like this one,
+    /// unsent.
+    MoveDraftToNewChat(Target),
     RecoverAccount(CardId, AccountId),
     /// Asks the device to list a conversation's account again: its home is
     /// still there, but the account list lost it.
@@ -97,6 +100,8 @@ pub enum Action {
     /// none when they couldn't be found, which keeps those already listed.
     DraftSkills(Target, chat::Launch, Option<Vec<chat::Skill>>),
     DraftPermissionResolved(Target, u64, DraftPermissionReading),
+    /// The model a draft's provider settings name for this launch.
+    DraftModelConfigured(Target, chat::Launch, Result<Option<String>, String>),
     RefreshDraftPermissions,
     /// Opens or closes the account choice.
     AccountPicker(Target, bool),
@@ -129,7 +134,7 @@ pub enum Action {
     DispatchQueued(Target),
     /// Whether saved history shows restored prompts sent; none when the
     /// device couldn't say.
-    RestoredPromptHistory(Target, uuid::Uuid, bool),
+    RestoredPromptHistory(Target, uuid::Uuid, crate::update::held_prompt_history::Look),
     /// Takes back a draft's first message before its conversation has it,
     /// so the draft can be edited or moved again.
     CancelQueued(Target),
@@ -196,6 +201,10 @@ pub enum Action {
         Box<LocalDraftStartPermission>,
         LocalDraftPermissionResolution,
     ),
+    /// What the project a draft is about to start in brings was read.
+    ProjectTrustChecked(Box<project_trust::Checked>),
+    /// The person chose whether to trust the project a draft asks about.
+    AnswerProjectTrust(Target, bool),
     /// Explicitly continue a settled saved-history reader in this same pane.
     /// Restoring a pane never acquires this launch permission.
     ResumeSaved(Target),
@@ -256,6 +265,12 @@ pub enum Action {
     /// How much of an attachment being sent to a device window's device has
     /// arrived there: bytes received, of how many.
     AttachmentProgress(draft_input::InputId, u64, u64),
+    /// Stops the attachments still loading and the Send waiting for them.
+    CancelAttachmentTransfers(Target),
+    /// Sends again what a device didn't receive.
+    RetryUnsentAttachments(Target),
+    /// Forgets what a device didn't receive.
+    DiscardUnsentAttachments(Target),
     Submit(Target, PromptMode),
     RoutingUsageReady(Target, Arc<()>),
     RoutingUsageTimedOut(Target, Arc<()>),
@@ -286,6 +301,9 @@ pub enum Action {
     /// send it, keeping it in the composer.
     CancelAutomaticSend(CardId),
     CommandFinished(Target, u64, Result<(), String>),
+    /// The Stop with this ID was for a turn that had ended, so the agent's
+    /// next one runs on.
+    StopCameLate(Target, u64),
     ProviderParkedBeforeSend(Target, u64),
     /// The daemon's answers about messages whose outcome was never confirmed.
     UnconfirmedBecame(Target, Vec<(chat::DeliveryKey, chat::sent::Became)>),
@@ -341,6 +359,14 @@ pub enum Action {
     /// walk starts again from it.
     SearchFocused(Target),
     ToggleFailure(Target, String),
+    /// Continues a chat its account stopped on the account the person chose.
+    ContinueOn(Target, crate::account::AccountId),
+    ContinuedOn(
+        CardId,
+        Result<crate::terminal_ipc::named::ChatContinueOnReply, continue_on::NoAnswer>,
+    ),
+    /// Opens or closes the list of accounts such a chat can continue on.
+    ToggleContinueOn(Target),
     CopyFailure(Target, String),
     FailureCopied(
         Target,
@@ -423,10 +449,12 @@ pub enum Action {
     RecheckPagePreview(Target, uuid::Uuid, bool),
     /// A click or context menu entry acting on a Markdown image.
     Figure(Target, u64, images::figure::Command),
-    ThumbnailLoaded(Target, Arc<PathBuf>, images::Loaded),
+    ThumbnailLoaded(Target, Arc<PathBuf>, images::Viewed),
     /// Keyboard to the pane's image viewer, as sending from its composer
     /// hands it back.
     FocusImage(Target),
+    /// What in the pane's image viewer has the keyboard now, if anything.
+    ImageKeyboard(Target, Option<images::ViewerFocus>),
     CloseImage(images::ViewerHost),
     /// The image dialog closing on its own Escape, which the window then
     /// leaves alone rather than also closing what it returns to.
@@ -554,6 +582,9 @@ pub enum Action {
         Arc<[patch_view::PatchModel]>,
         crate::settings::SyntaxTheme,
     ),
+    /// The colours of an opened step's texts, which opened plain while the
+    /// grammars loaded.
+    DetailColoured(Target, String, Arc<[tool_text::Coloured]>),
     /// The shown page's patches, coloured again in a changed syntax theme.
     ChangesRecoloured(
         Target,
@@ -567,7 +598,21 @@ pub enum Action {
         Result<file_suggestions::ReadResult, file_suggestions::ReadError>,
     ),
     Find(Target, String),
+    /// To the next newer match where it says so, or the next older one.
     FindNext(Target, bool),
+    /// The same with an arrow key, which opens the list of matches.
+    FindArrow(Target, bool),
+    /// Takes the match the list is at, or goes on to the next older one.
+    FindEnter(Target),
+    /// Goes to the listed match in this item.
+    FindChoose(Target, String),
+    /// Lists the matches in commands and their output too.
+    FindSteps(Target),
+    FindListScrolled(Target, iced::mouse::ScrollDelta),
+    /// The transcript under Find is drawn at another size.
+    FindRoomChanged(Target, iced::Size, f32),
+    /// It has kept that size for a moment.
+    FindRoomSettled(Target),
     FindAvailable,
     FindRetry(Target),
     FindGroups(Target, u64, u64, u64, Option<find_navigation::RawResult>),
@@ -576,10 +621,21 @@ pub enum Action {
         Target,
         u64,
         find_navigation::whole::Ask,
-        Option<Result<Option<chat::find::Found>, String>>,
+        Option<Result<Option<Box<chat::find::Found>>, String>>,
     ),
+    /// Goes on toward the turn that filed a candidate, by the ticket of the
+    /// press that asked, with what the daemon said of where it is.
+    SeekFiledTurn(u64, Option<Result<Option<Box<chat::find::Found>>, String>>),
     /// The first and last item on screen, where a search starts from.
     FindFrom(Target, Option<(String, String)>),
+    /// Where the person's own message beyond the loaded window is, by the
+    /// reader's intent it was looked for with.
+    OwnMessage(
+        Target,
+        u64,
+        chat::find::Side,
+        Result<Option<Box<chat::find::Found>>, String>,
+    ),
     FindTryAgain(Target),
     FindHighlight(Target, u64),
     FindHighlighted(
@@ -590,6 +646,10 @@ pub enum Action {
     ),
     SelectionRequested(Target, Option<selection::CopyRequest>),
     SelectionPrepared(Target, selection::Prepared),
+    /// Copies what is selected in the transcript, or quotes it in the message.
+    TakeSelection(Target, selection::Purpose),
+    /// Puts words of the conversation in the message, to write about.
+    QuoteWords(Target, String),
     FindResume(Target, find_navigation::Intent),
     FindExpired(Target, find_navigation::Intent),
     FindIndexed(
@@ -605,7 +665,11 @@ pub enum Action {
         find_navigation::DocumentEpoch,
         Option<scroll::LogicalLocation>,
     ),
+    /// Closes Find and stays at the match.
     CloseFind(Target),
+    /// Closes Find and goes back to where the reader was before it moved
+    /// them.
+    LeaveFind(Target),
     Tick,
     /// Time has passed: reread "5 min ago" and the like where one is due.
     RelabelTimes,
@@ -648,9 +712,9 @@ pub enum Action {
     /// Starts new chats with this one's choices, from the menu they were
     /// made in.
     MakeDefault(Target, DefaultPart),
-    UndoDefault(Target),
-    /// Opens Settings at what new chats start with.
-    OpenNewChatsSettings,
+    RemoveDefault(Target, DefaultPart),
+    /// Opens Settings where an agent is turned on and off.
+    OpenAgentSettings,
     PermissionRuleText(Target, String),
     PermissionBehavior(Target, chat::PermissionBehavior),
     PermissionEnvironmentText(Target, String),
@@ -686,9 +750,15 @@ pub enum Action {
     RequestKeyboard(Target, u64, Option<super::request_keys::CardFocus>),
     /// Scrolls the answer with the keyboard into view.
     RevealRequestAnswer(Target),
+    /// Escape closed the card of a link in the conversation, so a second
+    /// press of it neither refuses a request nor stops the turn.
+    LinkCardClosed(Target),
     /// A key that must not answer a request or act in its place: one held
     /// down, pressed with others, or pressed again right after it did.
     RequestKeyIgnored,
+    /// A control that had the keyboard went and the composer has it, which
+    /// ignores a second press of the same key until it hears it is time.
+    ComposerRests,
     Choice(Target, String, String, String),
     Answer(Box<AnswerSubmission>),
     /// Turns answering its prompts off, or back on, for the conversation
@@ -784,6 +854,8 @@ pub enum Action {
     /// A collapsed page can fit at both edges; geometry cannot choose its next page.
     Scrolled(Target, Option<String>, view::Scroll, Option<view::Page>),
     HistoryViewportChanged(Target),
+    /// Rows whose results wait for the reader to move on left their view.
+    ReadingMoved(Target),
     RetryEarlierHistory(Target),
     /// Opens or closes the model search.
     ModelPicker(Target, bool),
@@ -829,12 +901,17 @@ impl Action {
             | Self::LogicalProseRead(target, ..)
             | Self::LogicalProsePrefix(target, ..)
             | Self::MarkdownPrepared(target, ..)
+            | Self::DetailColoured(target, ..)
             | Self::LocalPromptPrepared(target, ..)
             | Self::DraftPermissionResolved(target, ..)
+            | Self::DraftModelConfigured(target, ..)
             | Self::ThumbnailLoaded(target, ..)
             | Self::FindGroups(target, ..)
             | Self::FindWhole(target, ..)
             | Self::FindFrom(target, ..)
+            | Self::OwnMessage(target, ..)
+            | Self::FindRoomChanged(target, ..)
+            | Self::FindRoomSettled(target)
             | Self::FindHighlight(target, ..)
             | Self::FindHighlighted(target, ..)
             | Self::SelectionRequested(target, ..)
@@ -850,9 +927,11 @@ impl Action {
             | Self::Files(target, ..)
             | Self::Scrolled(target, ..)
             | Self::HistoryViewportChanged(target)
+            | Self::ReadingMoved(target)
             | Self::CompletionMove(target, ..)
             | Self::DropHover(target, ..)
             | Self::ClearCopied(target, ..)
+            | Self::ImageKeyboard(target, _)
             // A wheel turn over the viewer reports its zoom at input rate.
             | Self::ImageZoomed(images::ViewerHost::Pane(target), _) => {
                 Some(LocalScope::Card(target.card))
@@ -868,7 +947,10 @@ impl Action {
             | Self::ChatCloseAcknowledgementsFinished { .. }
             | Self::RetryChatCloseAcknowledgements(..)
             | Self::UpdateRecoveryAnswered(..)
-            | Self::UpdateRecoveryDue => {
+            | Self::UpdateRecoveryDue
+            // Each step only looks whether the turn is there yet, or scrolls to
+            // it.
+            | Self::SeekFiledTurn(..) => {
                 Some(LocalScope::Visible)
             }
             _ => None,
@@ -906,11 +988,13 @@ impl Action {
             Self::DraftModel(..) => "DraftModel",
             Self::ChooseAccount(..) => "ChooseAccount",
             Self::NewChatOnAvailableAccount(..) => "NewChatOnAvailableAccount",
+            Self::MoveDraftToNewChat(..) => "MoveDraftToNewChat",
             Self::RecoverAccount(..) => "RecoverAccount",
             Self::RestoreAccount(..) => "RestoreAccount",
             Self::AccountRestored(..) => "AccountRestored",
             Self::DraftSkills(..) => "DraftSkills",
             Self::DraftPermissionResolved(..) => "DraftPermissionResolved",
+            Self::DraftModelConfigured(..) => "DraftModelConfigured",
             Self::RefreshDraftPermissions => "RefreshDraftPermissions",
             Self::AccountPicker(..) => "AccountPicker",
             Self::ScopePicker(..) => "ScopePicker",
@@ -954,6 +1038,8 @@ impl Action {
             Self::DraftStartCheckpointed(..) => "DraftStartCheckpointed",
             Self::DeviceDraftStartPermissionChecked(..) => "DeviceDraftStartPermissionChecked",
             Self::LocalDraftStartPermissionChecked(..) => "LocalDraftStartPermissionChecked",
+            Self::ProjectTrustChecked(..) => "ProjectTrustChecked",
+            Self::AnswerProjectTrust(..) => "AnswerProjectTrust",
             Self::ResumeSaved(..) => "ResumeSaved",
             Self::HistoryResumeCheckpointed(..) => "HistoryResumeCheckpointed",
             Self::CopyClosedDraft(..) => "CopyClosedDraft",
@@ -981,6 +1067,9 @@ impl Action {
             Self::AttachmentsPrepared(..) => "AttachmentsPrepared",
             Self::DropPrepared(..) => "DropPrepared",
             Self::AttachmentProgress(..) => "AttachmentProgress",
+            Self::CancelAttachmentTransfers(..) => "CancelAttachmentTransfers",
+            Self::RetryUnsentAttachments(..) => "RetryUnsentAttachments",
+            Self::DiscardUnsentAttachments(..) => "DiscardUnsentAttachments",
             Self::Submit(..) => "Submit",
             Self::RoutingUsageReady(..) => "RoutingUsageReady",
             Self::RoutingUsageTimedOut(..) => "RoutingUsageTimedOut",
@@ -995,6 +1084,7 @@ impl Action {
             Self::DisarmInterrupt(..) => "DisarmInterrupt",
             Self::CancelAutomaticSend(..) => "CancelAutomaticSend",
             Self::CommandFinished(..) => "CommandFinished",
+            Self::StopCameLate(..) => "StopCameLate",
             Self::ProviderParkedBeforeSend(..) => "ProviderParkedBeforeSend",
             Self::UnconfirmedBecame(..) => "UnconfirmedBecame",
             Self::AskDeliveringAgain(..) => "AskDeliveringAgain",
@@ -1017,6 +1107,9 @@ impl Action {
             Self::SearchType(..) => "SearchType",
             Self::SearchFocused(..) => "SearchFocused",
             Self::ToggleFailure(..) => "ToggleFailure",
+            Self::ContinueOn(..) => "ContinueOn",
+            Self::ContinuedOn(..) => "ContinuedOn",
+            Self::ToggleContinueOn(..) => "ToggleContinueOn",
             Self::CopyFailure(..) => "CopyFailure",
             Self::FailureCopied(..) => "FailureCopied",
             Self::Unfold(..) => "Unfold",
@@ -1060,6 +1153,7 @@ impl Action {
             Self::Figure(..) => "Figure",
             Self::ThumbnailLoaded(..) => "ThumbnailLoaded",
             Self::FocusImage(..) => "FocusImage",
+            Self::ImageKeyboard(..) => "ImageKeyboard",
             Self::CloseImage(..) => "CloseImage",
             Self::EscapeImageDialog => "EscapeImageDialog",
             Self::ImageNext(..) => "ImageNext",
@@ -1109,25 +1203,38 @@ impl Action {
             Self::UnfoldEdits(..) => "UnfoldEdits",
             Self::ChangePatchView(..) => "ChangePatchView",
             Self::ChangesLoaded(..) => "ChangesLoaded",
+            Self::DetailColoured(..) => "DetailColoured",
             Self::ChangesRecoloured(..) => "ChangesRecoloured",
             Self::Files(..) => "Files",
             Self::Find(..) => "Find",
             Self::FindNext(..) => "FindNext",
+            Self::FindArrow(..) => "FindArrow",
+            Self::FindEnter(..) => "FindEnter",
+            Self::FindChoose(..) => "FindChoose",
+            Self::FindSteps(..) => "FindSteps",
+            Self::FindListScrolled(..) => "FindListScrolled",
+            Self::FindRoomChanged(..) => "FindRoomChanged",
+            Self::FindRoomSettled(..) => "FindRoomSettled",
             Self::FindAvailable => "FindAvailable",
             Self::FindRetry(..) => "FindRetry",
             Self::FindGroups(..) => "FindGroups",
             Self::FindWhole(..) => "FindWhole",
+            Self::SeekFiledTurn(..) => "SeekFiledTurn",
             Self::FindFrom(..) => "FindFrom",
+            Self::OwnMessage(..) => "OwnMessage",
             Self::FindTryAgain(..) => "FindTryAgain",
             Self::FindHighlight(..) => "FindHighlight",
             Self::FindHighlighted(..) => "FindHighlighted",
             Self::SelectionRequested(..) => "SelectionRequested",
             Self::SelectionPrepared(..) => "SelectionPrepared",
+            Self::TakeSelection(..) => "TakeSelection",
+            Self::QuoteWords(..) => "QuoteWords",
             Self::FindResume(..) => "FindResume",
             Self::FindExpired(..) => "FindExpired",
             Self::FindIndexed(..) => "FindIndexed",
             Self::FindLocated(..) => "FindLocated",
             Self::CloseFind(..) => "CloseFind",
+            Self::LeaveFind(..) => "LeaveFind",
             Self::Tick => "Tick",
             Self::ClearCopied(..) => "ClearCopied",
             Self::DropHover(..) => "DropHover",
@@ -1150,8 +1257,8 @@ impl Action {
             Self::PermissionDismiss(..) => "PermissionDismiss",
             Self::PermissionPage(..) => "PermissionPage",
             Self::MakeDefault(..) => "MakeDefault",
-            Self::UndoDefault(..) => "UndoDefault",
-            Self::OpenNewChatsSettings => "OpenNewChatsSettings",
+            Self::RemoveDefault(..) => "RemoveDefault",
+            Self::OpenAgentSettings => "OpenAgentSettings",
             Self::PermissionRuleText(..) => "PermissionRuleText",
             Self::PermissionBehavior(..) => "PermissionBehavior",
             Self::PermissionEnvironmentText(..) => "PermissionEnvironmentText",
@@ -1169,7 +1276,9 @@ impl Action {
             Self::RefuseRequest(..) => "RefuseRequest",
             Self::RequestKeyboard(..) => "RequestKeyboard",
             Self::RevealRequestAnswer(..) => "RevealRequestAnswer",
+            Self::LinkCardClosed(..) => "LinkCardClosed",
             Self::RequestKeyIgnored => "RequestKeyIgnored",
+            Self::ComposerRests => "ComposerRests",
             Self::Choice(..) => "Choice",
             Self::Answer(..) => "Answer",
             Self::PromptAnswering(..) => "PromptAnswering",
@@ -1196,6 +1305,7 @@ impl Action {
             Self::DismissParkedStop(..) => "DismissParkedStop",
             Self::Scrolled(..) => "Scrolled",
             Self::HistoryViewportChanged(..) => "HistoryViewportChanged",
+            Self::ReadingMoved(..) => "ReadingMoved",
             Self::RetryEarlierHistory(..) => "RetryEarlierHistory",
             Self::ModelPicker(..) => "ModelPicker",
             Self::PermissionPicker(..) => "PermissionPicker",
@@ -1221,12 +1331,19 @@ impl Action {
                 | Self::HistoryResumeCheckpointed(..)
                 | Self::DeviceDraftStartPermissionChecked(..)
                 | Self::LocalDraftStartPermissionChecked(..)
+                | Self::ProjectTrustChecked(..)
                 | Self::DraftPermissionResolved(..)
+                | Self::DraftModelConfigured(..)
                 | Self::RefreshDraftPermissions
                 | Self::FindAvailable
                 | Self::FindGroups(..)
                 | Self::FindWhole(..)
+                | Self::SeekFiledTurn(..)
                 | Self::FindFrom(..)
+                | Self::OwnMessage(..)
+                // The sensor reports a size once.
+                | Self::FindRoomChanged(..)
+                | Self::FindRoomSettled(..)
                 | Self::FindHighlight(..)
                 | Self::FindHighlighted(..)
                 | Self::FindResume(..)
@@ -1255,11 +1372,14 @@ impl Action {
                 | Self::UpdateRecoveryReady
                 | Self::UpdatesAcknowledged(..)
                 | Self::CommandFinished(..)
+                | Self::StopCameLate(..)
                 | Self::ProviderParkedBeforeSend(..)
                 | Self::UnconfirmedBecame(..)
                 | Self::AskDeliveringAgain(..)
                 | Self::CommandsDue(..)
                 | Self::ChangesLoaded(..)
+                // A step stays plain until its colours arrive.
+                | Self::DetailColoured(..)
                 | Self::ChangesRecoloured(..)
                 | Self::RequestRead(..)
                 | Self::RequestsSettled(..)
@@ -1336,8 +1456,10 @@ impl Action {
                 // A read finishing is no input, so it lands in any viewer.
                 | Self::ViewerLoaded(..)
                 | Self::ResumeImageViewer(..)
-                // Nor is the canvas reporting what it draws.
+                // Nor is the canvas reporting what it draws, or the viewer
+                // that the keyboard came or went.
                 | Self::ImageZoomed(..)
+                | Self::ImageKeyboard(..)
                 | Self::ImageCopied(..)
         )
     }
@@ -1369,12 +1491,48 @@ impl Action {
         }
     }
 
+    /// Whether this only reads the conversation or answers what it asks, of
+    /// the actions [`Self::mutation_target`] names. A background run's chat
+    /// stays its automation's through them.
+    pub(in crate::app) fn reads_or_answers(&self) -> bool {
+        match self {
+            Self::Composer(_, action) => !action.is_edit(),
+            Self::Command(_, command) => {
+                !command.directs_agent() || command.answered_request().is_some()
+            }
+            _ => matches!(
+                self,
+                Self::Answer(..)
+                    | Self::RefuseRequest(..)
+                    | Self::Field(..)
+                    | Self::Choice(..)
+                    | Self::DenialNote(..)
+                    | Self::CloseDenialNote(..)
+                    | Self::AskForChangesWithDraft(..)
+                    | Self::Scrolled(..)
+                    | Self::RetryEarlierHistory(..)
+                    | Self::ToggleQueue(..)
+                    | Self::ModelPicker(..)
+                    | Self::ModelQuery(..)
+                    | Self::ModelRail(..)
+                    | Self::AccountPicker(..)
+                    | Self::AccountQuery(..)
+                    | Self::ScopePicker(..)
+                    | Self::ScopeQuery(..)
+                    | Self::PermissionPage(..)
+                    | Self::MakeDefault(..)
+                    | Self::RemoveDefault(..)
+            ),
+        }
+    }
+
     pub(in crate::app) fn mutation_target(&self) -> Option<Target> {
         match self {
             Self::Composer(target, action) if action.is_edit() => Some(*target),
             Self::DraftModel(target, _, _)
             | Self::ChooseAccount(target, _)
             | Self::NewChatOnAvailableAccount(target)
+            | Self::MoveDraftToNewChat(target)
             | Self::AccountPicker(target, _)
             | Self::ScopePicker(target, _, _)
             | Self::ScopeQuery(target, _)
@@ -1397,11 +1555,13 @@ impl Action {
             | Self::RetryEarlierHistory(target)
             | Self::Interrupt(target)
             | Self::ChangeLimitWait(target, _)
+            | Self::ContinueOn(target, _)
             | Self::Attach(target)
             | Self::Paste(target)
             | Self::Dropped(target, _)
             | Self::RemoveAttachment(target, ..)
             | Self::Quote(target, _)
+            | Self::QuoteWords(target, _)
             | Self::RemoveQuote(target, ..)
             | Self::ComposerUndo(target, _)
             | Self::TakeBackQueued(target, _)
@@ -1416,7 +1576,7 @@ impl Action {
             | Self::PermissionDismiss(target, _)
             | Self::PermissionPage(target, _)
             | Self::MakeDefault(target, _)
-            | Self::UndoDefault(target)
+            | Self::RemoveDefault(target, _)
             | Self::PermissionRuleText(target, _)
             | Self::PermissionBehavior(target, _)
             | Self::PermissionEnvironmentText(target, _)
@@ -1434,6 +1594,39 @@ impl Action {
             | Self::ModelQuery(target, _)
             | Self::AccountQuery(target, _)
             | Self::ModelRail(target, _) => Some(*target),
+            Self::Answer(submission) => Some(submission.target),
+            _ => None,
+        }
+    }
+
+    /// The chat whose draft the person changes with this, or whose request
+    /// they answer.
+    pub(super) fn writes_or_answers(&self) -> Option<Target> {
+        match self {
+            Self::Composer(target, action) if action.is_edit() => Some(*target),
+            Self::ComposerUndo(target, _)
+            | Self::HistoryOlder(target)
+            | Self::HistoryNewer(target)
+            | Self::AppendProviderDraft(target)
+            | Self::AcceptSuggestion(target, _)
+            | Self::Complete(target, _, _)
+            | Self::Attach(target)
+            | Self::Paste(target)
+            | Self::Dropped(target, _)
+            | Self::RemoveAttachment(target, ..)
+            | Self::Quote(target, _)
+            | Self::RemoveQuote(target, ..)
+            | Self::Field(target, _, _, _)
+            | Self::Choice(target, _, _, _)
+            | Self::DenialNote(target, _, _)
+            | Self::CloseDenialNote(target, _)
+            | Self::RefuseRequest(target, _)
+            | Self::AskForChangesWithDraft(target)
+            | Self::ComposerName(target, _)
+            | Self::TakeBackQueued(target, _)
+            | Self::TakeBackAllQueued(target)
+            | Self::Dictate(target)
+            | Self::DictationDiscard(target) => Some(*target),
             Self::Answer(submission) => Some(submission.target),
             _ => None,
         }

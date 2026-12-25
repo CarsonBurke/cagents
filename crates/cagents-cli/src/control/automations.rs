@@ -1,7 +1,9 @@
 //! Explicit user management of daemon-owned schedules. Revision and request
 //! identities make confirmations and retries independent of CLI process life.
 use super::*;
-use cagents::automations::{Definition, HistoryCursor, Request, Response, Visibility};
+use cagents::automations::{
+    Automation, Definition, HistoryCursor, Request, Response, StartProblem, Visibility,
+};
 
 pub(super) fn execute(command: AutomationCommand) -> Result<CommandOutput, AppError> {
     execute_with_context(command, &ServiceRequestContext::capture())
@@ -26,17 +28,62 @@ pub(super) fn execute_with_context(
         _ => None,
     };
     let (again, page) = again(&command, &super::format::program());
+    // Saved as it is, an automation is read first for the definition to send.
+    let unchanged = match &command {
+        AutomationCommand::Edit {
+            revision,
+            definition: None,
+            ..
+        } => Some(*revision),
+        _ => None,
+    };
+    let starts = match &command {
+        AutomationCommand::Enable { id, .. } | AutomationCommand::RunNow { id, .. } => Some(*id),
+        _ => None,
+    };
     let (name, request) = request(command)?;
-    if !request.allowed_from_hosted_conversation() && context.hosted_agent() {
+    if (unchanged.is_some() || !request.allowed_from_hosted_conversation())
+        && context.hosted_agent()
+    {
         return Err(AppError::new(
             "automation_authority",
             "An inherited agent capability cannot alter unattended schedules; use automation propose for user approval",
         ));
     }
     let mut client = context.connect()?;
-    let mut reply = client
-        .automation_with_visibility(authority.clone(), request)
-        .map_err(protocol_error)?;
+    let mut reply = match client.automation_with_visibility(authority.clone(), request) {
+        Ok(reply) => reply,
+        Err(error) => {
+            let mut error = protocol_error(error);
+            if let Some(id) =
+                starts.filter(|_| StartProblem::folder_doubt(&error.message).is_some())
+                && let Ok(Response::Automation(automation)) =
+                    client.automation_with_visibility(authority.clone(), Request::Show { id })
+            {
+                error.message.push('\n');
+                error.message.push_str(&confirm_folder_hint(&automation));
+            }
+            return Err(error);
+        }
+    };
+    if let Some(revision) = unchanged {
+        let Response::Automation(saved) = reply else {
+            return Err(AppError::new(
+                "protocol",
+                "The daemon did not return the saved automation",
+            ));
+        };
+        reply = client
+            .automation_with_visibility(
+                authority.clone(),
+                Request::Edit {
+                    id: saved.id,
+                    revision,
+                    definition: saved.definition,
+                },
+            )
+            .map_err(protocol_error)?;
+    }
     if let Some(seconds) = wait {
         let deadline = Instant::now() + Duration::from_secs(seconds);
         while let Response::Proposal(proposal) = &reply {
@@ -53,11 +100,15 @@ pub(super) fn execute_with_context(
                 break;
             }
             match poll_proposal(deadline, |request_deadline| {
-                client.automation_with_visibility_until(
-                    authority.clone(),
-                    Request::Proposal { id },
-                    request_deadline,
-                )
+                super::patience::patiently(&mut client, Some(deadline), |client| {
+                    // A daemon that takes over gets a reply budget of its own.
+                    let until = request_deadline.max(deadline.min(Instant::now() + io_timeout()));
+                    client.automation_with_visibility_until(
+                        authority.clone(),
+                        Request::Proposal { id },
+                        until,
+                    )
+                })
             })? {
                 Some(current) => reply = current,
                 None => break,
@@ -97,17 +148,7 @@ pub(super) fn execute_with_context(
             (json!({"automations": entries}), human)
         }
         Response::Automation(automation) => {
-            let human = format!(
-                "{}\t{}\trevision {}\n{}",
-                automation.id,
-                if automation.enabled {
-                    "enabled"
-                } else {
-                    "paused"
-                },
-                automation.revision,
-                automation.definition.name
-            );
+            let human = automation_human(&automation, unchanged.is_some(), context.hosted_agent());
             (json!({"automation": automation}), human)
         }
         Response::Firing(firing) => {
@@ -157,10 +198,68 @@ pub(super) fn execute_with_context(
     })
 }
 
+/// `automation`, why it is paused and what turns it on again. One just saved
+/// `unchanged` has its folder. Only the person can confirm one, so an agent
+/// `hosted` here isn't told how.
+fn automation_human(automation: &Automation, unchanged: bool, hosted: bool) -> String {
+    let mut human = format!(
+        "{}\t{}\trevision {}\n{}",
+        automation.id,
+        if automation.enabled {
+            "enabled"
+        } else {
+            "paused"
+        },
+        automation.revision,
+        automation.definition.name
+    );
+    let why = automation.paused_because.as_deref();
+    if let Some(why) = why.or(automation.blocked.as_deref()) {
+        human.push('\n');
+        human.push_str(why);
+    }
+    if hosted {
+        return human;
+    }
+    if why.and_then(StartProblem::folder_doubt).is_some() {
+        human.push('\n');
+        human.push_str(&confirm_folder_hint(automation));
+    } else if unchanged && !automation.enabled {
+        human.push('\n');
+        human.push_str(&super::format::hint(&[(
+            format!(
+                "{} automation enable {} --revision {} --confirm",
+                super::format::program(),
+                automation.id,
+                automation.revision
+            ),
+            "turns it on",
+        )]));
+    }
+    human
+}
+
+/// How to confirm the folder now at `automation`'s path from here.
+fn confirm_folder_hint(automation: &Automation) -> String {
+    super::format::hint(&[(
+        format!(
+            "{} automation edit {} --revision {}",
+            super::format::program(),
+            automation.id,
+            automation.revision
+        ),
+        format!(
+            "confirms the folder now at {}",
+            automation.definition.agent.target.directory.display()
+        )
+        .as_str(),
+    )])
+}
+
 /// Which automation answers each live session's prompts.
 fn answering_human(status: &cagents::automations::prompts::Status) -> String {
     if status.sessions.is_empty() {
-        return "No automation answers permission prompts in a live session".into();
+        return "No automation answers permission prompts in a live chat or terminal".into();
     }
     let mut lines = vec!["SESSION\tANSWERED BY\tSTATE".to_owned()];
     lines.extend(status.sessions.iter().map(|coverage| {
@@ -168,11 +267,7 @@ fn answering_human(status: &cagents::automations::prompts::Status) -> String {
             "{}\t{}\t{}",
             coverage.session,
             coverage.name,
-            if coverage.on {
-                "on"
-            } else {
-                "off for this session"
-            }
+            if coverage.on { "on" } else { "off" }
         )
     }));
     lines.join("\n")
@@ -272,6 +367,23 @@ fn audit_human(page: &cagents::automations::LifecyclePage, again: &str, now_ms: 
     human
 }
 
+/// Whether an automation runs, and what keeps it or its run from going on.
+fn status_human(entry: &cagents::automations::Summary) -> String {
+    if let Some(why) = &entry.paused_because {
+        format!("Paused: {why}")
+    } else if let Some(why) = &entry.blocked {
+        format!("Blocked: {why}")
+    } else if !entry.enabled {
+        "Paused".into()
+    } else if let Some(why) = &entry.waiting {
+        format!("Enabled · {why}")
+    } else if entry.last_state == Some(cagents::automations::FiringState::Waiting) {
+        "Enabled · Waiting for input".into()
+    } else {
+        "Enabled".into()
+    }
+}
+
 /// `entries`, then, where they fill the `page` that `again` asked for, how
 /// to list those after them.
 fn list_human(entries: &[cagents::automations::Summary], again: &str, page: usize) -> String {
@@ -284,13 +396,7 @@ fn list_human(entries: &[cagents::automations::Summary], again: &str, page: usiz
                     entry.id.to_string(),
                     entry.name.clone(),
                     entry.provider.executable().into(),
-                    if let Some(reason) = &entry.blocked {
-                        format!("Blocked: {reason}")
-                    } else if entry.enabled {
-                        "Enabled".into()
-                    } else {
-                        "Paused".into()
-                    },
+                    status_human(entry),
                     entry.directory.display().to_string(),
                 ]
             })
@@ -312,7 +418,6 @@ fn list_human(entries: &[cagents::automations::Summary], again: &str, page: usiz
 /// `history`, then how to read the runs before it. `again` is the command that listed it,
 /// as [`again`] gives it.
 fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_ms: u64) -> String {
-    use cagents::automations::SkipReason;
     // Details are what a reader looks for, so none is cut to fit a line.
     let mut human = super::format::table(
         ["FIRING", "AUTOMATION", "NAME", "STATE", "CREATED", "DETAIL"],
@@ -320,27 +425,29 @@ fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_m
             .firings
             .iter()
             .map(|run| {
-                let reason = match run.skip {
-                    Some(SkipReason::PrecheckExit) => "Precheck refused",
-                    Some(SkipReason::MissedDeadline) => "Missed deadline",
-                    Some(SkipReason::Overlap) => "Previous run still owns the automation",
-                    Some(SkipReason::Capacity) => "At capacity",
-                    Some(SkipReason::DefinitionChanged) => "Definition changed",
-                    Some(SkipReason::Disabled) => "Automation disabled",
-                    None => "",
-                };
-                let mut detail = reason.to_owned();
+                // The diagnostic says it better than the reason it narrows.
+                let mut detail = run
+                    .skip
+                    .as_ref()
+                    .filter(|_| !run.awaited_answer())
+                    .map_or("", |skip| skip.why().trim_end_matches('.'))
+                    .to_owned();
                 if let Some(diagnostic) = &run.diagnostic {
                     if !detail.is_empty() {
                         detail.push_str(": ");
                     }
                     detail.push_str(diagnostic);
                 }
+                if detail.is_empty()
+                    && let Some(said) = &run.said
+                {
+                    detail.push_str(said);
+                }
                 if run.release_pending {
                     if !detail.is_empty() {
                         detail.push_str("; ");
                     }
-                    detail.push_str("session release pending");
+                    detail.push_str("its chat is still being released");
                 }
                 if let Some(skipped) = skipped_occurrences_human(run, now_ms) {
                     if !detail.is_empty() {
@@ -382,6 +489,10 @@ fn detail_human(
     now_ms: u64,
 ) -> String {
     let mut lines = vec![format!("{}\t{}", firing.id, firing.state_label())];
+    lines.extend(firing.describe_account(ToString::to_string));
+    // One skipped for a run that asked something says so in its diagnostic.
+    let skip = firing.skip.as_ref().filter(|_| !firing.awaited_answer());
+    lines.extend(skip.map(|skip| skip.why().to_owned()));
     lines.extend(firing.diagnostic.clone());
     if let Some(result) = result {
         if !result.text.is_empty() {
@@ -394,14 +505,31 @@ fn detail_human(
         }
     }
     lines.extend(skipped_occurrences_human(firing, now_ms));
+    if let (cagents::automations::FiringState::Waiting, Some(agent)) = (firing.state, firing.agent)
+    {
+        lines.push(super::format::hint(&[(
+            format!("{} agent requests {agent}", super::format::program()),
+            "lists what it asks",
+        )]));
+    }
+    if firing.folder_doubt().is_some() {
+        lines.push(super::format::hint(&[(
+            format!(
+                "{} automation show {}",
+                super::format::program(),
+                firing.automation
+            ),
+            "shows its folder, and the revision that `automation edit` confirms it at",
+        )]));
+    }
     lines.join("\n")
 }
 
-/// A firing just requested or changed: its state, and for a run waiting for
-/// an agent slot, what holds it.
+/// A firing just requested or changed: its state, and for one that waits, what
+/// holds it.
 fn firing_human(firing: &cagents::automations::Firing, now_ms: u64) -> String {
     let mut lines = vec![format!("{}\t{}", firing.id, firing.state_label())];
-    if firing.awaits_agent_slot() {
+    if firing.waits_for().is_some() {
         lines.extend(firing.diagnostic.clone());
     }
     lines.extend(skipped_occurrences_human(firing, now_ms));
@@ -446,7 +574,12 @@ fn poll_proposal(
     match request(deadline.min(io_deadline)) {
         Ok(reply) => Ok(Some(reply)),
         // The socket timeout can fire just before the monotonic deadline.
-        Err(error) if deadline <= io_deadline && is_timeout_error(&error) => Ok(None),
+        Err(error)
+            if is_timeout_error(&error)
+                && (deadline <= io_deadline || Instant::now() >= deadline) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(protocol_error(error)),
     }
 }
@@ -493,10 +626,14 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
             definition,
         } => (
             "automation.edit",
-            Request::Edit {
-                id,
-                revision,
-                definition: read_definition(&definition)?,
+            match definition {
+                Some(definition) => Request::Edit {
+                    id,
+                    revision,
+                    definition: read_definition(&definition)?,
+                },
+                // The definition to save again; see `execute_with_context`.
+                None => Request::Show { id },
             },
         ),
         AutomationCommand::Enable {
@@ -626,7 +763,9 @@ mod tests {
             next: None,
             active_firing: None,
             last_state: None,
+            waiting: None,
             blocked: Some("Missing account\nrepair required".into()),
+            paused_because: None,
             visibility: Visibility::Headless,
             event: None,
             builtin: None,
@@ -645,6 +784,31 @@ mod tests {
         assert!(human.contains("Morning check"));
         assert!(human.contains("Blocked: Missing account repair required"));
         assert!(human.ends_with("/repo"));
+        let status = |change: fn(&mut cagents::automations::Summary)| {
+            let mut entry = entry.clone();
+            entry.blocked = None;
+            change(&mut entry);
+            status_human(&entry)
+        };
+        assert_eq!(status(|_| ()), "Enabled");
+        assert_eq!(status(|entry| entry.enabled = false), "Paused");
+        assert_eq!(
+            status(|entry| {
+                entry.enabled = false;
+                entry.paused_because = Some("Its folder is gone.".into());
+            }),
+            "Paused: Its folder is gone."
+        );
+        assert_eq!(
+            status(|entry| {
+                entry.last_state = Some(cagents::automations::FiringState::Waiting);
+            }),
+            "Enabled · Waiting for input"
+        );
+        assert_eq!(
+            status(|entry| entry.waiting = Some("Waiting for a sign-in".into())),
+            "Enabled · Waiting for a sign-in"
+        );
         // A full page may have more after it, and says how to list them.
         let full = list_human(
             std::slice::from_ref(&entry),
@@ -685,6 +849,9 @@ mod tests {
             skip: None,
             diagnostic: Some(diagnostic.into()),
             skipped_occurrences: None,
+            account: None,
+            said: None,
+            stopped_by: None,
         };
         let id = "00000000-0000-0000-0000-000000000001";
         assert_eq!(
@@ -722,6 +889,9 @@ mod tests {
             skip: None,
             diagnostic: Some(diagnostic.into()),
             skipped_occurrences: None,
+            account: None,
+            said: None,
+            stopped_by: None,
         };
         let id = "00000000-0000-0000-0000-000000000001\tFailed";
         let failed = ResultSummary {
@@ -735,6 +905,20 @@ mod tests {
         assert_eq!(
             detail_human(&firing, None, 120_000),
             format!("{id}\n{diagnostic}")
+        );
+        // Skipped for a run that asked something, it gives only that reason.
+        let waited = Firing {
+            state: FiringState::Skipped,
+            skip: Some(cagents::automations::SkipReason::Overlap),
+            diagnostic: Some(cagents::automations::WAITED_FOR_ANSWER.into()),
+            ..firing.clone()
+        };
+        assert_eq!(
+            detail_human(&waited, None, 120_000)
+                .lines()
+                .skip(1)
+                .collect::<Vec<_>>(),
+            [cagents::automations::WAITED_FOR_ANSWER]
         );
         let distinct = ResultSummary {
             text: "Partial result".into(),
@@ -756,7 +940,33 @@ mod tests {
         };
         assert_eq!(
             detail_human(&succeeded, Some(&result), 120_000),
-            "00000000-0000-0000-0000-000000000001\tSucceeded\nAll checks passed"
+            "00000000-0000-0000-0000-000000000001\tFinished\nAll checks passed"
+        );
+        let routed = Firing {
+            account: Some(cagents::automations::RunAccount {
+                account: "claude/system".parse().unwrap(),
+                reason: cagents::automations::AccountReason::Default,
+                instead_of: None,
+            }),
+            ..succeeded
+        };
+        assert_eq!(
+            detail_human(&routed, Some(&result), 120_000),
+            "00000000-0000-0000-0000-000000000001\tFinished\nRan on claude/system, the default account for its project.\nAll checks passed"
+        );
+        let asking = Uuid::from_u128(4);
+        let waiting = Firing {
+            state: FiringState::Waiting,
+            agent: Some(asking.into()),
+            account: None,
+            ..routed
+        };
+        let shown = detail_human(&waiting, None, 120_000);
+        assert!(
+            shown.ends_with(&format!(
+                "\nhint: `cagents agent requests {asking}` lists what it asks"
+            )),
+            "{shown}"
         );
     }
 
@@ -793,6 +1003,9 @@ mod tests {
             skip: Some(SkipReason::Capacity),
             diagnostic: Some("Try later".into()),
             skipped_occurrences: None,
+            account: None,
+            said: None,
+            stopped_by: None,
         };
         let page = HistoryPage {
             firings: vec![firing],
@@ -806,7 +1019,9 @@ mod tests {
         assert!(human.contains("Morning check"));
         assert!(human.contains("Skipped"));
         assert!(human.contains("1 min ago"));
-        assert!(human.contains("At capacity: Try later; session release pending"));
+        assert!(
+            human.contains("first command at once: Try later; its chat is still being released")
+        );
         assert!(
             human.ends_with(
                 "\nhint: `cagents automation history --before-ms 60000 \
@@ -883,7 +1098,10 @@ mod tests {
             };
             let grouped_human = history_human(&grouped_page, "cagents automation history", now);
             assert!(grouped_human.contains(expected), "{grouped_human}");
-            assert!(grouped_human.contains("At capacity: Try later; session release pending"));
+            assert!(
+                grouped_human
+                    .contains("first command at once: Try later; its chat is still being released")
+            );
             assert!(grouped_human.contains(&page.firings[0].id.to_string()));
             assert!(grouped_human.contains("Morning check"));
             assert!(grouped_human.ends_with("lists earlier runs"));
@@ -1235,5 +1453,88 @@ mod tests {
             }
             .allowed_from_hosted_conversation()
         );
+    }
+
+    /// Both the text and `--json` say why an automation is paused.
+    #[test]
+    fn showing_an_automation_paused_for_its_folder_says_why_and_how_to_confirm_it() {
+        use cagents::automations::{DirectoryIdentity, builtin};
+        let mut automation = Automation {
+            id: Uuid::from_u128(1),
+            revision: 5,
+            execution_revision: 4,
+            definition: builtin::default(
+                builtin::PERMISSION_REVIEWER,
+                cagents::agent_execution::Target {
+                    repository: "/repo".into(),
+                    directory: "/repo".into(),
+                    placement: None,
+                },
+            )
+            .unwrap(),
+            target_identity: DirectoryIdentity {
+                device: 1,
+                inode: 1,
+            },
+            enabled: false,
+            created_ms: 1,
+            updated_ms: 9,
+            next: None,
+            active_firing: None,
+            reuse_agent: None,
+            channel: None,
+            blocked: None,
+            also_active: Vec::new(),
+            paused_because: None,
+            requested_by: None,
+        };
+        let confirm = "\nhint: `cagents automation edit 00000000-0000-0000-0000-000000000001 --revision 5` confirms the folder now at /repo";
+        let plain = automation_human(&automation, false, false);
+        for doubt in [
+            StartProblem::FolderUnconfirmed,
+            StartProblem::FolderDifferent,
+        ] {
+            let why = doubt.why_paused();
+            automation.paused_because = Some(why.into());
+            let shown = json!({"automation": &automation});
+            assert_eq!(shown["automation"]["paused_because"], why);
+            assert_eq!(
+                automation_human(&automation, false, false),
+                format!("{plain}\n{why}{confirm}")
+            );
+            assert_eq!(
+                automation_human(&automation, false, true),
+                format!("{plain}\n{why}"),
+                "an agent can't confirm it"
+            );
+        }
+        automation.paused_because = Some(StartProblem::Folder.why_paused().into());
+        assert!(!automation_human(&automation, false, false).contains("hint:"));
+        automation.paused_because = None;
+        assert_eq!(
+            automation_human(&automation, true, false),
+            format!(
+                "{plain}\nhint: `cagents automation enable 00000000-0000-0000-0000-000000000001 --revision 5 --confirm` turns it on"
+            )
+        );
+    }
+
+    #[test]
+    fn an_edit_without_a_definition_reads_the_saved_one_first() {
+        let id = Uuid::from_u128(1).to_string();
+        let edit = ["cagents", "automation", "edit", &id, "--revision", "5"];
+        let command = parse(&edit).unwrap();
+        assert!(!command.reads_stdin());
+        let (name, request) = request(command).unwrap();
+        assert_eq!(name, "automation.edit");
+        assert_eq!(
+            request,
+            Request::Show {
+                id: Uuid::from_u128(1)
+            }
+        );
+        let mut replaced = edit.to_vec();
+        replaced.extend(["--definition", "-"]);
+        assert!(parse(&replaced).unwrap().reads_stdin());
     }
 }

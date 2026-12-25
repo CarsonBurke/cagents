@@ -22,3 +22,4 @@ libcosmic.workspace = true
 
 [dev-dependencies]
 cagents = { path = "../..", default-features = false, features = ["test-support"] }
+cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }

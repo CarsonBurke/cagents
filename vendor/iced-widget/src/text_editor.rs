@@ -685,6 +685,7 @@ pub struct State<Highlighter: text::Highlighter> {
     preedit: Option<input_method::Preedit>,
     last_click: Option<mouse::Click>,
     drag_click: Option<mouse::click::Kind>,
+    modifiers: keyboard::Modifiers,
     partial_scroll: f32,
     last_theme: RefCell<Option<String>>,
     highlighter: RefCell<Highlighter>,
@@ -770,6 +771,7 @@ where
             preedit: None,
             last_click: None,
             drag_click: None,
+            modifiers: keyboard::Modifiers::default(),
             partial_scroll: 0.0,
             last_theme: RefCell::default(),
             highlighter: RefCell::new(Highlighter::new(
@@ -877,6 +879,18 @@ where
         // Handle context menu and focus-loss on clicks outside.
         {
             let state = tree.state.downcast_mut::<State<Highlighter>>();
+
+            match event {
+                Event::Keyboard(keyboard::Event::ModifiersChanged(
+                    modifiers,
+                )) => state.modifiers = *modifiers,
+                // The window does not hear Shift come up without focus.
+                Event::Window(window::Event::Unfocused) => {
+                    state.modifiers = keyboard::Modifiers::default();
+                }
+                _ => {}
+            }
+
             let text_bounds = layout.bounds();
 
             if matches!(
@@ -906,10 +920,9 @@ where
                 Event::Mouse(mouse::Event::ButtonPressed(
                     mouse::Button::Left,
                 )) => {
-                    if state.context_menu_position.take().is_some() {
-                        shell.capture_event();
-                        return;
-                    }
+                    // cagents: this press closes a menu shown there, and
+                    // still places the caret.
+                    state.context_menu_position = None;
                 }
                 _ => {}
             }
@@ -998,7 +1011,11 @@ where
             }
             match update {
                 Update::Click(click) => {
+                    // With Shift every press moves the selection's end, as a
+                    // drag does, and none is the first of a double click.
+                    let extends = state.modifiers.shift();
                     let action = match click.kind() {
+                        _ if extends => Action::Drag(click.position()),
                         mouse::click::Kind::Single => {
                             Action::Click(click.position())
                         }
@@ -1007,8 +1024,12 @@ where
                     };
 
                     state.focus = Some(Focus::now());
-                    state.last_click = Some(click);
-                    state.drag_click = Some(click.kind());
+                    state.last_click = (!extends).then_some(click);
+                    state.drag_click = Some(if extends {
+                        mouse::click::Kind::Single
+                    } else {
+                        click.kind()
+                    });
 
                     shell.publish(on_edit(action));
                     shell.capture_event();
@@ -1017,7 +1038,25 @@ where
                     shell.publish(on_edit(Action::Drag(position)));
                 }
                 Update::Release => {
-                    state.drag_click = None;
+                    // A finished selection becomes the primary selection.
+                    // Every editor hears the release; only the one the press
+                    // was in may publish.
+                    if state.drag_click.take().is_some()
+                        && let Some(selection) = self
+                            .content
+                            .selection()
+                            .filter(|selection| !selection.is_empty())
+                    {
+                        clipboard.write(clipboard::Kind::Primary, selection);
+                    }
+                }
+                Update::PastePrimary(position) => {
+                    shell.publish(on_edit(Action::Click(position)));
+                    state
+                        .pending_paste
+                        .request(clipboard, clipboard::Kind::Primary);
+                    state.focus = Some(Focus::now());
+                    shell.capture_event();
                 }
                 Update::Scroll(lines) => {
                     let bounds = self.content.inner.borrow().editor.bounds();
@@ -1518,6 +1557,8 @@ impl<Message> Binding<Message> {
                         match motion {
                             Motion::Left => Motion::Home,
                             Motion::Right => Motion::End,
+                            Motion::Up => Motion::DocumentStart,
+                            Motion::Down => Motion::DocumentEnd,
                             _ => motion,
                         }
                     } else {
@@ -1547,6 +1588,8 @@ enum Update<Message> {
     Click(mouse::Click),
     Drag(Point),
     Release,
+    /// A middle click: the caret goes there, then the primary selection in.
+    PastePrimary(Point),
     Scroll(f32),
     InputMethod(Ime),
     Binding(Binding<Message>),
@@ -1594,6 +1637,13 @@ impl<Message> Update<Message> {
                 }
                 mouse::Event::ButtonReleased(mouse::Button::Left) => {
                     Some(Update::Release)
+                }
+                mouse::Event::ButtonPressed(mouse::Button::Middle) => {
+                    cursor.position_in(bounds).map(|position| {
+                        Update::PastePrimary(
+                            position - Vector::new(padding.left, padding.top),
+                        )
+                    })
                 }
                 mouse::Event::CursorMoved { .. } => match state.drag_click {
                     Some(mouse::click::Kind::Single) => {

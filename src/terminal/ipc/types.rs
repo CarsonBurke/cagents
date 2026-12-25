@@ -139,6 +139,9 @@ pub enum TerminalScroll {
     Top,
     Bottom,
     Row(u64),
+    /// By this many shell prompts, back when negative. Without a prompt that
+    /// way, back stays and on goes to the bottom.
+    Prompts(i64),
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]

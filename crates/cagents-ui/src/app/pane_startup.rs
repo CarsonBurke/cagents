@@ -3,6 +3,16 @@
 use super::*;
 use cosmic::app::Task;
 
+/// What the page in pane `opener` asked to open.
+#[cfg(target_os = "linux")]
+pub(super) struct OpenedByPage {
+    pub(super) opener: CardId,
+    /// The person goes on reading the page meanwhile.
+    pub(super) background: bool,
+    /// The window it has open already. Without one, its address opens afresh.
+    pub(super) window: Option<crate::browser::PageWindow>,
+}
+
 impl Cagents {
     /// Plan where to start and which shared source the daemon must replace.
     /// If the source no longer matches, report the terminal the pane still names.
@@ -501,15 +511,8 @@ impl Cagents {
                     // daemon's in-memory receipts.
                     self.terminal_recovery
                         .pending_handoffs
-                        .retain(|_, pending| {
-                            pending
-                                .continuity
-                                .live_proof()
-                                .is_none_or(|stored| stored == proof)
-                        });
-                    self.terminal_recovery
-                        .pending_handoffs
-                        .insert(started.session.id, started.session.clone());
+                        .retain(|_, host| host.as_ref().is_none_or(|stored| *stored == proof));
+                    self.terminal_recovery.owe_handoff(&started.session);
                 }
                 self.terminal_recovery.recovery_attempts.remove(&terminal);
                 self.terminal_recovery
@@ -1038,6 +1041,16 @@ impl Cagents {
     }
 
     pub(super) fn duplicate_pane(&mut self, source: CardState) -> Task<Message> {
+        if let CardKind::Terminal(session) = &source.kind
+            && crate::account::install::installs(&session.launch).is_some()
+        {
+            // It would download and run the installer's script once more.
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "An install can't be duplicated. Try again from its own tab.",
+            ));
+            return Task::none();
+        }
         let owner = self.card_worktree(&source).map(Path::to_path_buf);
         // A repository browser keeps its current file in window-local
         // navigation, not in the shared pane recipe. Snapshot the live view
@@ -1102,29 +1115,43 @@ impl Cagents {
         let mut residency = Residency::Hydrating { epoch: 1 };
         match &mut card.kind {
             CardKind::Terminal(session) => {
-                if let Some(path) = self.terminal_ui.working_directories.get(&source_id) {
-                    session.launch.working_directory = path.clone();
-                }
-                if crate::agent::Provider::from_program(&session.launch.program).is_some() {
-                    let Some(recipe) = crate::model::agent_recovery::fresh_recipe(&session.launch)
-                    else {
-                        self.status = Some(TransientNotice::error(
-                            Raised::Asked,
-                            "Can't duplicate this agent: it was started with options that can't be used twice.",
-                        ));
-                        return Task::none();
-                    };
+                let resume_hint = if let Some((recipe, hint)) =
+                    reopening.then(|| reopened_agent(session)).flatten()
+                {
+                    // A conversation belongs to the directory it began in.
                     session.launch = recipe;
-                }
+                    hint
+                } else {
+                    if let Some(path) = self.terminal_ui.working_directories.get(&source_id) {
+                        session.launch.working_directory = path.clone();
+                    }
+                    if crate::agent::Provider::from_program(&session.launch.program).is_some() {
+                        let Some(recipe) =
+                            crate::model::agent_recovery::fresh_recipe(&session.launch)
+                        else {
+                            self.status = Some(TransientNotice::error(
+                                Raised::Asked,
+                                if reopening {
+                                    "Can't reopen this agent: cagents didn't learn its conversation, and starting its command again could repeat its work."
+                                } else {
+                                    "Can't duplicate this agent: it was started with options that can't be used twice."
+                                },
+                            ));
+                            return Task::none();
+                        };
+                        session.launch = recipe;
+                    }
+                    None
+                };
                 session.id = TerminalId::new();
-                // A clone is a conversation of its own, not a successor.
+                // A new pane of its own, not a successor.
                 session.recovery_origin = None;
                 session.predecessor = None;
                 session.continuity = TerminalContinuity::RelaunchAvailable {
                     recipe: session.launch.clone(),
                     last_exit: None,
                 };
-                session.resume_hint = None;
+                session.resume_hint = resume_hint;
                 session.transcript_path = transcript_path_for(&session.launch, session.id);
             }
             CardKind::Chat(session) => {
@@ -1177,14 +1204,13 @@ impl Cagents {
         let (index, durable_index) = self.pane_insertion_indices_after(source_id);
         let id = card.id;
         let update = match self.workspace.add_card(
-            WorkspaceCard::new(
+            WorkspaceCard::from_saved(
                 id,
                 user_title
                     .as_deref()
                     .unwrap_or_else(|| browser_host::presentation_title(&card.kind, &card.title)),
-                CardWidth::Fraction(card.width_fraction),
-            )
-            .expect("cloned pane has valid width"),
+                card.width_fraction,
+            ),
             index,
             true,
         ) {
@@ -1275,22 +1301,24 @@ impl Cagents {
             cagents_ui_terminal::monospace_font(self.settings.editor_font_family()),
             self.settings.editor_font_size(),
         );
-        runtime.set_wrap(self.settings.editor_wrap());
+        drop(runtime.set_wrap(self.settings.editor_wrap()));
         runtime.set_find_preferences(
             self.settings.editor_find_options,
             self.settings.editor_replace_preserve_case,
         );
         runtime.set_syntax_theme(self.settings.syntax_theme());
         drop(runtime.set_diff_hide_unchanged(self.settings.diff_hide_unchanged));
+        runtime.set_diff_ignore_whitespace(self.settings.diff_ignore_whitespace);
         let mut review = pull_request_review::State::with_git(api, git)
             .with_merging()
             .with_descriptions(self.settings.expand_description_sections)
+            .with_pictures(Arc::new(pull_request_cards::read_picture))
             .with_cache(self.session.as_ref().map(|session| {
                 session.operation_store() as Arc<dyn pull_request_review::cache::Store>
             }));
         review.set_syntax_theme(self.settings.syntax_theme());
         review.set_review_requests_tracked(self.tracks_review_requests(&view.repository));
-        review.set_checkout_device(crate::device::selected().map(|device| device.name.clone()));
+        review.set_steward(self.steward.queue.clone());
         review.show_pull_requests(&self.pull_request_observations);
         PullRequestPane {
             repository: view.repository.clone(),
@@ -1301,6 +1329,10 @@ impl Cagents {
                 .file_panel_width
                 .map_or(design::NAVIGATION_DEFAULT_WIDTH, f32::from),
             file_panel_collapsed: view.file_panel_collapsed,
+            read: None,
+            attended: false,
+            from_candidates: None,
+            asking_about: Vec::new(),
         }
     }
 
@@ -1396,10 +1428,15 @@ impl Cagents {
         open: pull_request_review::Action,
     ) -> Task<Message> {
         let resume = pull_request_review::Action::ResumeReview(number);
-        Task::batch([
+        let tasks = Task::batch([
             self.apply_pull_request_review(card, open),
             self.apply_pull_request_review(card, resume),
-        ])
+        ]);
+        // The window put it back, not the person.
+        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
+            pane.attended = false;
+        }
+        tasks
     }
 
     /// Every restored pull request card still waiting on this project.
@@ -1423,12 +1460,44 @@ impl Cagents {
         )
     }
 
+    /// Whether opening one of `project`'s pull requests shows its review
+    /// pane. One the project's GitHub state no longer lists can still be read
+    /// on GitHub.
+    pub(super) fn reviews_pull_request(&self, project: ProjectId, number: u64) -> bool {
+        self.settings.pull_request_open_target == PullRequestOpenTarget::Review
+            && self.pull_request_target(project, number).is_some()
+            && !self.project_elsewhere(project)
+    }
+
+    /// The open pane `repository`'s pull requests are reviewed in.
+    pub(super) fn pull_requests_card(&self, repository: &Path) -> Option<CardId> {
+        (self.durable.cards.iter())
+            .find(|card| {
+                card.existence.is_open()
+                    && self.workspace.card(card.id).is_some()
+                    && matches!(&card.kind, CardKind::PullRequests(view) if view.repository == repository)
+            })
+            .map(|card| card.id)
+    }
+
     /// Shows a pull request in the review pane for its project: the open
     /// pull request card for that repository in this workspace, or a new one.
     /// It opens on its description, or with `changes` on its first file not
     /// viewed yet.
     pub(super) fn review_pull_request(
         &mut self,
+        project: ProjectId,
+        number: u64,
+        changes: bool,
+    ) -> Task<Message> {
+        self.review_pull_request_from(None, project, number, changes)
+    }
+
+    /// [`Self::review_pull_request`], with the keyboard staying in `list`, the
+    /// pane it was opened from, where both panes are in view.
+    pub(super) fn review_pull_request_from(
+        &mut self,
+        list: Option<CardId>,
         project: ProjectId,
         number: u64,
         changes: bool,
@@ -1445,16 +1514,14 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let existing = self.durable.cards.iter().find(|card| {
-            card.existence.is_open()
-                && self.workspace.card(card.id).is_some()
-                && matches!(&card.kind, CardKind::PullRequests(view) if view.repository == repository)
-        });
-        let (card, created) = match existing {
-            Some(card) => (card.id, Task::none()),
+        let (card, created) = match self.pull_requests_card(&repository) {
+            Some(card) => (card, Task::none()),
             None => self.add_pull_requests_card(repository),
         };
-        let focus = cosmic::task::message(Message::FocusCard(card));
+        let focus = cosmic::task::message(match list {
+            Some(list) => Message::ShowBeside { card, list },
+            None => Message::FocusCard(card),
+        });
         let source = self.ensure_pull_request_source(card);
         let action = target.map_or(
             pull_request_review::Action::OpenNumber(number),
@@ -1490,13 +1557,53 @@ impl Cagents {
         if url.scheme() == "file" {
             return self.open_document_link(self.placement_anchor(), url.as_str());
         }
-        match destination {
+        let Some((url, carried)) = self.carry_device_port(url) else {
+            return Task::none();
+        };
+        let open = match destination {
             LinkOpenDestination::IntegratedBrowser => self.add_browser(url),
             LinkOpenDestination::SystemDefault => {
                 let opened = self.system_url_opener.open(url);
                 cosmic::task::future(async move { Message::ExternalLinkOpened(opened.await) })
             }
+        };
+        Task::batch([carried, open])
+    }
+
+    /// Makes a link to `localhost` in a device's window reach that device,
+    /// where it was written, rather than this computer. Answers what to open
+    /// and the task that carries it there while the window is open, or
+    /// `None` once it has said why that can't be.
+    fn carry_device_port(&mut self, url: Url) -> Option<(Url, Task<Message>)> {
+        use crate::device::loopback;
+
+        let Some(device) = crate::device::selected().filter(|_| loopback::is_loopback(&url)) else {
+            return Some((url, Task::none()));
+        };
+        let opened = match loopback::open(device, &url) {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.status = Some(TransientNotice::failure(
+                    Raised::Asked,
+                    format!("Couldn't open {}'s port on this computer.", device.name),
+                    error,
+                ));
+                return None;
+            }
+        };
+        if let Some((there, here)) = opened.moved {
+            self.status = Some(TransientNotice::success(
+                Raised::Asked,
+                format!(
+                    "Port {there} on {} opens as port {here} on this computer.",
+                    device.name
+                ),
+            ));
         }
+        let carry = opened.carry.map_or_else(Task::none, |carry| {
+            cosmic::iced::Task::future(carry).discard()
+        });
+        Some((opened.url, carry))
     }
 
     pub(super) fn open_clicked_link(&mut self, url: Url) -> Task<Message> {
@@ -1550,15 +1657,34 @@ impl Cagents {
         self.add_browser_pane(url, None)
     }
 
-    /// Opens `url`, in the window the page in a pane already has open for it
-    /// if there is one. That window's pane goes beside its page's, wherever
-    /// that is filed, and takes the keyboard only from it: a page may open
-    /// one after the person has gone on to something else.
+    /// The last of the panes beside `opener` that its page opened, or
+    /// `opener` itself: links opened behind a page line up in the order the
+    /// person pressed them.
+    #[cfg(target_os = "linux")]
+    fn last_page_opened_by(&self, opener: CardId) -> CardId {
+        self.workspace
+            .order()
+            .skip_while(|card| *card != opener)
+            .skip(1)
+            .take_while(|card| {
+                matches!(
+                    self.cards.get(card),
+                    Some(CardRuntime::Browser(browser)) if browser.opener == Some(opener)
+                )
+            })
+            .last()
+            .unwrap_or(opener)
+    }
+
+    /// Opens `url`, for the page that asked if one did, in the window that
+    /// page already has open for it if there is one. Its pane goes beside its
+    /// page's, wherever that is filed, and takes the keyboard only from it: a
+    /// page may open one after the person has gone on to something else.
     #[cfg(target_os = "linux")]
     pub(super) fn add_browser_pane(
         &mut self,
         url: Url,
-        window: Option<(CardId, crate::browser::PageWindow)>,
+        page: Option<OpenedByPage>,
     ) -> Task<Message> {
         // A pane that cannot show the page is a dead end, so a page the
         // system browser can show goes there, and the notice says why. A
@@ -1581,7 +1707,9 @@ impl Cagents {
         if self.refuse_workspace_write() {
             return Task::none();
         }
-        let (opener, window) = window.unzip();
+        let (opener, background, window) = page.map_or((None, false, None), |page| {
+            (Some(page.opener), page.background, page.window)
+        });
         // The page's pane closed meanwhile, and its window goes with it.
         if opener.is_some_and(|opener| {
             self.card_state(opener)
@@ -1591,10 +1719,12 @@ impl Cagents {
         }
         let shown = opener.is_none_or(|opener| self.workspace.card(opener).is_some());
         // A pane being renamed, or what the palette searches, keeps the
-        // keyboard from a window the page opens meanwhile.
-        let focus = opener.is_none_or(|opener| {
-            self.workspace.focused() == Some(opener) && !self.workspace_inputs_blocked()
-        });
+        // keyboard from a window the page opens meanwhile, as the page does
+        // from a link the person opened behind it.
+        let focus = !background
+            && opener.is_none_or(|opener| {
+                self.workspace.focused() == Some(opener) && !self.workspace_inputs_blocked()
+            });
         let scope = self
             .active_workspace
             .clone()
@@ -1649,7 +1779,13 @@ impl Cagents {
         let width_fraction = self.new_pane_fraction(self.settings.default_column_fraction);
         let (index, durable_index) = opener.map_or_else(
             || self.pane_insertion_indices(),
-            |opener| self.pane_insertion_indices_after(opener),
+            |opener| {
+                self.pane_insertion_indices_after(if background {
+                    self.last_page_opened_by(opener)
+                } else {
+                    opener
+                })
+            },
         );
         let durable_index = opener
             .filter(|_| !shown)
@@ -1695,7 +1831,7 @@ impl Cagents {
                 Some(self.fail_runtime_notice(Raised::Asked, card_id, error, PaneFailure::Open));
         }
         if !shown {
-            if let Some(opener) = opener {
+            if let Some(opener) = opener.filter(|_| !background) {
                 self.hand_filed_focus(opener, card_id);
             }
             self.persist();

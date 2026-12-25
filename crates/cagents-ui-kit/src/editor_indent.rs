@@ -250,6 +250,9 @@ impl Detector {
 pub struct Syntax {
     /// What starts a comment that runs to the end of the line.
     pub line_comment: Option<&'static str>,
+    /// What opens and closes a comment, for a language without
+    /// [`Self::line_comment`].
+    pub block_comment: Option<(&'static str, &'static str)>,
     /// Whether `'` delimits strings, rather than only `'x'` character
     /// literals beside Rust lifetimes and prose apostrophes.
     pub single_quoted_strings: bool,
@@ -274,12 +277,16 @@ impl Syntax {
             single_quoted_strings: true,
             ..Self::default()
         };
+        let markup = Self {
+            block_comment: Some(("<!--", "-->")),
+            ..Self::default()
+        };
         match token.as_str() {
             "rs" | "rust" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "cs" | "java"
             | "kt" | "kts" | "go" | "swift" | "scala" | "dart" | "zig" | "proto" | "glsl"
-            | "wgsl" | "jsonc" => c_like,
-            "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "php" | "scss"
-            | "less" => Self {
+            | "wgsl" | "jsonc" | "c++" | "m" | "mm" | "groovy" | "gradle" | "sol" => c_like,
+            "javascript" | "typescript" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts"
+            | "cts" | "php" | "scss" | "less" => Self {
                 single_quoted_strings: true,
                 ..c_like
             },
@@ -288,13 +295,25 @@ impl Syntax {
                 ..hash
             },
             "sh" | "bash" | "zsh" | "fish" | "rb" | "ruby" | "yaml" | "yml" | "toml" | "r"
-            | "pl" | "nim" | "ex" | "exs" | "cmake" | "nix" | "jl" => hash,
+            | "pl" | "nim" | "ex" | "exs" | "cmake" | "nix" | "jl" | "dotenv" | "dockerfile"
+            | "makefile" | "mk" | "just" | "justfile" | "tf" | "hcl" | "ps1" | "graphql"
+            | "gitignore" | ".gitignore" | "conf" => hash,
             "lua" | "sql" | "hs" | "elm" => Self {
                 line_comment: Some("--"),
                 single_quoted_strings: true,
                 ..Self::default()
             },
-            "md" | "markdown" | "txt" | "text" | "rst" | "adoc" | "org" | "tex" => Self {
+            "css" => Self {
+                block_comment: Some(("/*", "*/")),
+                single_quoted_strings: true,
+                ..Self::default()
+            },
+            "html" | "htm" | "xml" | "svg" | "vue" | "svelte" | "plist" => markup,
+            "md" | "markdown" => Self {
+                prose: true,
+                ..markup
+            },
+            "txt" | "text" | "rst" | "adoc" | "org" | "tex" => Self {
                 prose: true,
                 ..Self::default()
             },
@@ -302,10 +321,20 @@ impl Syntax {
         }
     }
 
+    /// Whether a line can be made a comment.
+    pub fn has_comments(self) -> bool {
+        self.line_comment.is_some() || self.block_comment.is_some()
+    }
+
     /// The characters of `line` that are code: neither inside a string or
     /// character literal on that line nor in a line comment. Strings and
     /// block comments that span lines are not followed.
     fn code(self, line: &str) -> impl Iterator<Item = char> + '_ {
+        self.code_indices(line).map(|(_, character)| character)
+    }
+
+    /// As [`Self::code`], with where each character starts.
+    fn code_indices(self, line: &str) -> impl Iterator<Item = (usize, char)> + '_ {
         let mut chars = line.char_indices().peekable();
         let mut quote = None;
         std::iter::from_fn(move || {
@@ -345,11 +374,45 @@ impl Syntax {
                             while chars.next_if(|(at, _)| *at <= index + length).is_some() {}
                         }
                     }
-                    _ => return Some(character),
+                    _ => return Some((index, character)),
                 }
             }
             None
         })
+    }
+
+    /// Calls `found` with every bracket of `line` that [`pair_with`] matches,
+    /// from the first. Prose has brackets in all of its text.
+    pub fn brackets(self, line: &str, mut found: impl FnMut(usize, char)) {
+        let mut visit = |(index, character)| {
+            if closer_of(character).is_some() || is_closer(character) {
+                found(index, character);
+            }
+        };
+        if self.prose {
+            line.char_indices().for_each(&mut visit);
+        } else {
+            self.code_indices(line).for_each(&mut visit);
+        }
+    }
+
+    /// Whether a quote typed after `before`, a line's text up to the caret,
+    /// starts a string: it is in no string or line comment already, and
+    /// follows no word it could be the apostrophe or the end of.
+    pub fn quote_opens(self, before: &str, quote: char) -> bool {
+        if !matches!(quote, '"' | '`' | '\'')
+            || quote == '\'' && !self.single_quoted_strings
+            || before.chars().next_back().is_some_and(|last| {
+                last.is_alphanumeric() || matches!(last, '_' | '\\') || last == quote
+            })
+        {
+            return false;
+        }
+        // A character put after the text is code only where a string would be
+        // read as one.
+        let probe = format!("{before}\u{1}");
+        self.code_indices(&probe)
+            .any(|(index, _)| index == before.len())
     }
 }
 
@@ -446,7 +509,17 @@ fn opening(before: &str, syntax: Syntax) -> Option<char> {
     }
 }
 
-fn closer_of(opener: char) -> Option<char> {
+fn opener_of(closer: char) -> Option<char> {
+    match closer {
+        '}' => Some('{'),
+        ')' => Some('('),
+        ']' => Some('['),
+        _ => None,
+    }
+}
+
+/// The bracket that closes `opener`.
+pub fn closer_of(opener: char) -> Option<char> {
     match opener {
         '{' => Some('}'),
         '(' => Some(')'),
@@ -455,13 +528,12 @@ fn closer_of(opener: char) -> Option<char> {
     }
 }
 
-fn opener_of(closer: char) -> Option<char> {
-    match closer {
-        '}' => Some('{'),
-        ')' => Some('('),
-        ']' => Some('['),
-        _ => None,
-    }
+/// The bracket the one at `character` is paired with, and whether it comes
+/// after it.
+pub fn pair_with(character: char) -> Option<(char, bool)> {
+    closer_of(character)
+        .map(|closer| (closer, true))
+        .or_else(|| opener_of(character).map(|opener| (opener, false)))
 }
 
 /// Whether typing `character` can dedent the line it is typed on.

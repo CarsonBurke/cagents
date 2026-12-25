@@ -7,7 +7,8 @@ use std::{
 
 use crate::{
     agent_execution::{
-        MAX_DIAGNOSTIC_BYTES, MAX_RESULT_BYTES, ProviderExit, ResultSummary, State, Update,
+        CLOSED_UNREPORTED, MAX_DIAGNOSTIC_BYTES, MAX_RESULT_BYTES, ProviderExit, ResultSummary,
+        State, Update,
     },
     chat::{Event, ItemContent, Phase, Role, Usage},
     model::RunId,
@@ -58,7 +59,7 @@ impl Tracker {
 
     /// A known abnormal exit fails unsettled runs. An explicit close takes
     /// precedence, and a clean or unconfirmed exit leaves them interrupted.
-    /// `last_error` is the last line the provider wrote to stderr.
+    /// `last_error` is the line of its stderr that says why it ended.
     pub fn ended(
         &mut self,
         cancelled: bool,
@@ -72,14 +73,11 @@ impl Tracker {
             return Vec::new();
         }
         let (state, diagnostic) = if cancelled {
-            (
-                State::Cancelled,
-                "The agent was closed before its provider reported a final result".into(),
-            )
+            (State::Cancelled, CLOSED_UNREPORTED.into())
         } else if let Some(exit) = exit.and_then(ProviderExit::of) {
             let mut diagnostic = exit.diagnostic();
             if let Some(line) = last_error {
-                diagnostic.push_str(". Its last error output: ");
+                diagnostic.push_str(crate::chat::LAST_ERROR_OUTPUT);
                 diagnostic.push_str(line);
             }
             (State::Failed, diagnostic)
@@ -317,20 +315,39 @@ fn bounded(text: &str, limit: usize) -> &str {
 }
 
 /// How much of the end of what a provider printed as errors is kept.
-pub(super) const STDERR_KEPT: usize = 16_384;
+pub(in crate::chat) const STDERR_KEPT: usize = 16_384;
 
-/// The last line of `printed`, the end of what a provider printed as errors,
-/// that says something, without the credentials it names. Of a line whose
+/// The line of `printed`, the end of what a provider printed as errors, that
+/// best says why it ended, without the credentials it names. Of a line whose
 /// start is gone nothing is said: the start can be what marks a credential.
 pub(super) fn last_error_line(printed: &[u8]) -> Option<String> {
-    let whole = if printed.len() < STDERR_KEPT {
-        printed
-    } else {
-        let cut = printed.iter().position(|&byte| byte == b'\n')?;
-        &printed[cut + 1..]
-    };
-    let line = crate::process::last_readable_line(whole)?;
-    Some(crate::chat::redact_credentials(&line).unwrap_or(line))
+    crate::chat::failure::printed_reason(
+        crate::process::readable_lines(whole_lines(printed)).map(redacted),
+    )
+}
+
+/// `printed` as a reader sees it, under the same rules as
+/// [`last_error_line`]; `None` when it says nothing.
+pub(super) fn printed_errors(printed: &[u8]) -> Option<String> {
+    let lines = crate::process::readable_lines(whole_lines(printed))
+        .map(redacted)
+        .collect::<Vec<_>>();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// `printed` without a first line whose start may be gone.
+fn whole_lines(printed: &[u8]) -> &[u8] {
+    if printed.len() < STDERR_KEPT {
+        return printed;
+    }
+    match printed.iter().position(|&byte| byte == b'\n') {
+        Some(cut) => &printed[cut + 1..],
+        None => &[],
+    }
+}
+
+fn redacted(line: String) -> String {
+    crate::chat::redact_credentials(&line).unwrap_or(line)
 }
 
 #[cfg(test)]
@@ -641,9 +658,31 @@ mod tests {
             last_error_line(b"starting\nrefused x-api-key: abc123\n").as_deref(),
             Some("refused x-api-key: [redacted]")
         );
+        assert_eq!(
+            last_error_line(b"Error: it failed\n  at run (cli.js:1:2)\n\nBun v1.5.0 (Linux x64)\n")
+                .as_deref(),
+            Some("Error: it failed"),
+            "a version is no reason"
+        );
         let mut cut = vec![b'a'; STDERR_KEPT];
         assert_eq!(last_error_line(&cut), None, "its start is gone");
         cut.splice(STDERR_KEPT - 10.., *b"\nit failed");
         assert_eq!(last_error_line(&cut).as_deref(), Some("it failed"));
+    }
+
+    #[test]
+    fn printed_errors_read_as_plain_lines_that_name_no_credential() {
+        assert_eq!(
+            printed_errors(
+                b"\x1b[31mERROR\x1b[0m it failed\n\n10%\r100%\nrefused x-api-key: abc123\n"
+            )
+            .as_deref(),
+            Some("ERROR it failed\n100%\nrefused x-api-key: [redacted]")
+        );
+        assert_eq!(printed_errors(b"\x1b[0m\n \n"), None);
+        let mut cut = vec![b'a'; STDERR_KEPT];
+        assert_eq!(printed_errors(&cut), None, "its start is gone");
+        cut.splice(STDERR_KEPT - 10.., *b"\nit failed");
+        assert_eq!(printed_errors(&cut).as_deref(), Some("it failed"));
     }
 }

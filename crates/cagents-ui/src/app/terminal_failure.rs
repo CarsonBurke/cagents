@@ -76,7 +76,8 @@ pub(super) struct Details {
     worktree: Option<crate::model::WorktreeId>,
     exit: Option<crate::model::TerminalExit>,
     consequence: Cow<'static, str>,
-    /// Why the last Retry started nothing, in place of what Retry would do.
+    /// Why the last start, by Retry or by the window itself, started nothing,
+    /// in place of what Retry would do.
     retry_refusal: Option<String>,
 }
 /// The daemon answered and does not host this terminal, as after a restart.
@@ -161,15 +162,12 @@ const RETRY_BLOCKED_RETIRED: &str = "Retry can't restore it while this backgroun
 const RETRY_BLOCKED_RESUME: &str =
     "That terminal keeps its work. Once it has stopped, Retry resumes the saved chat in this pane.";
 const RETRY_BLOCKED_REFUSED: &str = "That terminal keeps its work. Even once it has stopped, cagents can't restart this agent: its saved command may reopen a chat the agent has since left. Open a new terminal to keep working.";
-const RETRY_BLOCKED_PICKER: &str = "That terminal keeps its work. Once it has stopped, Retry opens the agent's chat picker in this pane.";
 const RETRY_BLOCKED_SHELL: &str =
     "That terminal keeps its work. Once it has stopped, Retry starts a new shell in this pane.";
 const RETRY_BLOCKED_FRESH: &str = "That terminal keeps its work. Once it has stopped, Retry runs the saved command again from the beginning in this pane.";
 const RETRY_REFUSED_AFTER_CHECK: &str = "Retry didn't start anything. If its process is still running, stop it and press Retry again, or open a new terminal.";
 const RETRY_PENDING: &str = "Retry to reconnect or start it again.";
 pub(super) const NATIVE_OWNER: &str = "Open the existing chat in the chat view.";
-const OUTPUT_GOES_WITH_RETRY: &str = "Retry replaces this terminal. Its saved output is deleted the next time Cagents starts, so copy it from the transcript folder first if you need it.";
-const OUTPUT_MAY_GO_WITH_RETRY: &str = "If Retry replaces this terminal, its saved output is deleted the next time Cagents starts, so copy it from the transcript folder first if you need it.";
 const RETRY_FRESH: &str = "Retry runs the saved command again from the beginning in this pane.";
 const RETRY_RESUME: &str = "Retry resumes the saved chat in this pane.";
 /// Retry opens the provider's picker, as recovery does for an agent whose
@@ -182,6 +180,16 @@ fn retry_picker(provider: &str) -> String {
 fn retry_after_restoring_picker(provider: &str) -> String {
     format!(
         "Once restoring has finished, Retry opens {provider}'s chat picker in this pane. cagents couldn't confirm which chat this terminal was last in, so it can't resume it directly."
+    )
+}
+fn retry_after_check_picker(provider: &str) -> String {
+    format!(
+        "Retry checks that it has stopped, then opens {provider}'s chat picker in this pane. cagents couldn't confirm which chat this terminal was last in, so it can't resume it directly."
+    )
+}
+fn retry_blocked_picker(provider: &str) -> String {
+    format!(
+        "That terminal keeps its work. Once it has stopped, Retry opens {provider}'s chat picker in this pane. cagents couldn't confirm which chat this terminal was last in, so it can't resume it directly."
     )
 }
 const RETRY_SHELL: &str = "Retry starts a new shell in this pane.";
@@ -230,7 +238,7 @@ pub(super) fn creation_failure(reason: &str, login_busy: bool) -> Failure {
     let mut sentence = chars
         .next()
         .map(|first| first.to_uppercase().chain(chars).collect::<String>())
-        .unwrap_or_else(|| "The workspace didn't accept it".into());
+        .unwrap_or_else(|| "The background service didn't accept it".into());
     if !sentence.ends_with(['.', '!', '?']) {
         sentence.push('.');
     }
@@ -313,31 +321,29 @@ fn replacement_consequence(session: &TerminalSession) -> Cow<'static, str> {
     }
 }
 /// The same plan, once Retry has established that the process is gone.
-fn after_check_consequence(session: &TerminalSession) -> &'static str {
+fn after_check_consequence(session: &TerminalSession) -> Cow<'static, str> {
     match recovered_terminal(session) {
         NewTerminal::Resume => {
-            "Retry checks that it has stopped, then resumes the saved chat in this pane."
+            "Retry checks that it has stopped, then resumes the saved chat in this pane.".into()
         }
-        NewTerminal::Picker(_) => {
-            "Retry checks that it has stopped, then opens the agent's chat picker in this pane."
-        }
+        NewTerminal::Picker(provider) => retry_after_check_picker(provider).into(),
         NewTerminal::Shell => {
-            "Retry checks that it has stopped, then starts a new shell in this pane."
+            "Retry checks that it has stopped, then starts a new shell in this pane.".into()
         }
         NewTerminal::Fresh => {
-            "Retry checks that it has stopped, then runs the saved command again from the beginning in this pane."
+            "Retry checks that it has stopped, then runs the saved command again from the beginning in this pane.".into()
         }
-        NewTerminal::Refused => RETRY_UNAVAILABLE,
+        NewTerminal::Refused => RETRY_UNAVAILABLE.into(),
     }
 }
 /// What Retry will do once the terminal holding this work has stopped.
-fn blocked_consequence(session: &TerminalSession) -> &'static str {
+fn blocked_consequence(session: &TerminalSession) -> Cow<'static, str> {
     match recovered_terminal(session) {
-        NewTerminal::Resume => RETRY_BLOCKED_RESUME,
-        NewTerminal::Picker(_) => RETRY_BLOCKED_PICKER,
-        NewTerminal::Shell => RETRY_BLOCKED_SHELL,
-        NewTerminal::Fresh => RETRY_BLOCKED_FRESH,
-        NewTerminal::Refused => RETRY_BLOCKED_REFUSED,
+        NewTerminal::Resume => RETRY_BLOCKED_RESUME.into(),
+        NewTerminal::Picker(provider) => retry_blocked_picker(provider).into(),
+        NewTerminal::Shell => RETRY_BLOCKED_SHELL.into(),
+        NewTerminal::Fresh => RETRY_BLOCKED_FRESH.into(),
+        NewTerminal::Refused => RETRY_BLOCKED_REFUSED.into(),
     }
 }
 /// What a pane says once Retry was refused for this missing terminal, when
@@ -351,26 +357,6 @@ fn refused_text(code: &str, consequence: &str) -> String {
         "terminals_restoring" => RETRY_REFUSED_RESTORING.to_owned(),
         _ => RETRY_REFUSED.to_owned(),
     }
-}
-/// The warning a pane in this state carries, before any press.
-#[cfg(test)]
-pub(super) fn missing_terminal_warning(
-    message: &str,
-    session: &TerminalSession,
-) -> Option<&'static str> {
-    let code = missing_terminal_code(message)?;
-    Details {
-        incident: None,
-        code,
-        message: known_failure(code).1,
-        terminal: session.id,
-        cwd: String::new(),
-        worktree: None,
-        exit: None,
-        consequence: missing_terminal_consequence(code, session),
-        retry_refusal: None,
-    }
-    .output_warning()
 }
 fn terminal_notice(pane: Option<&str>, text: &str) -> String {
     match pane {
@@ -398,8 +384,8 @@ fn missing_terminal_consequence(code: &str, session: &TerminalSession) -> Cow<'s
         "terminals_restoring" => restoring_consequence(session),
         "terminal_moved" => RECONNECT.into(),
         "terminal_retired" => RETRY_BLOCKED_RETIRED.into(),
-        "terminal_superseded" => blocked_consequence(session).into(),
-        "terminal_daemon_restarted" => after_check_consequence(session).into(),
+        "terminal_superseded" => blocked_consequence(session),
+        "terminal_daemon_restarted" => after_check_consequence(session),
         _ if session.continuity.live_proof().is_none() => new_terminal_consequence(session),
         _ => replacement_consequence(session),
     }
@@ -450,21 +436,16 @@ fn bounded_path_text(text: &str) -> String {
     text.chars().filter(|c| !c.is_control() && !matches!(*c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')).take(240).collect()
 }
 impl Details {
+    /// Whether another terminal or the daemon stands in Retry's way for now.
+    fn retry_is_blocked(&self) -> bool {
+        matches!(self.code, "terminal_retired" | "terminal_superseded")
+    }
     /// Whether what the pane said rules out a launch from this press, or only
     /// explained the last attempt.
     fn expects_no_launch(&self) -> bool {
         self.retry_refusal.is_some()
-            || matches!(
-                self.consequence.as_ref(),
-                RETRY_REFUSED
-                    | RETRY_UNAVAILABLE
-                    | RETRY_BLOCKED_RETIRED
-                    | RETRY_BLOCKED_RESUME
-                    | RETRY_BLOCKED_PICKER
-                    | RETRY_BLOCKED_REFUSED
-                    | RETRY_BLOCKED_SHELL
-                    | RETRY_BLOCKED_FRESH
-            )
+            || matches!(self.consequence.as_ref(), RETRY_REFUSED | RETRY_UNAVAILABLE)
+            || self.retry_is_blocked()
     }
     fn attempt_title(&self) -> &'static str {
         if self.code == CONSOLE_DISCONNECTED.0 {
@@ -485,24 +466,6 @@ impl Details {
             "Trying again."
         } else {
             &self.consequence
-        }
-    }
-    /// A press that replaces the terminal leaves only its next launch's prune
-    /// between that and the output it saved. See #2142. A refusal or a blocked
-    /// state doesn't remove the risk, because a later press can still replace it.
-    fn output_warning(&self) -> Option<&'static str> {
-        // Nothing here can replace a terminal Retry can't restart.
-        if matches!(self.consequence.as_ref(), NATIVE_OWNER | RETRY_UNAVAILABLE) {
-            return None;
-        }
-        match self.code {
-            "terminal_not_hosted" if !self.expects_no_launch() => Some(OUTPUT_GOES_WITH_RETRY),
-            "terminal_not_hosted"
-            | "terminal_daemon_restarted"
-            | "terminal_retired"
-            | "terminal_superseded"
-            | "terminals_restoring" => Some(OUTPUT_MAY_GO_WITH_RETRY),
-            _ => None,
         }
     }
     fn capture(session: &TerminalSession, residency: Option<&Residency>) -> Self {
@@ -616,6 +579,8 @@ struct Probe {
     session: TerminalSession,
     saved_context: Option<(uuid::Uuid, PathBuf)>,
     available: bool,
+    /// Whether the last probe couldn't reach the device the transcript is on.
+    unreachable: bool,
     pending: bool,
     retry_at: Instant,
     /// Consecutive probes that found the transcript unavailable.
@@ -668,8 +633,9 @@ pub struct Permit(Arc<Mutex<Option<Located>>>);
 pub enum Located {
     /// On this computer, validated and opened in its file manager.
     Here(transcript_location::ValidatedTranscript),
-    /// In this folder on a device window's device, which Device files shows.
-    Device(PathBuf),
+    /// This file in this folder on a device window's device, which Device
+    /// files shows.
+    Device { folder: PathBuf, name: String },
 }
 impl std::fmt::Debug for Permit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -715,7 +681,7 @@ pub enum Action {
     Probed {
         card: CardId,
         operation: uuid::Uuid,
-        available: bool,
+        result: Result<(), transcript_location::Unavailable>,
     },
     Prepared {
         card: CardId,
@@ -826,14 +792,15 @@ fn fresh_location(
         if endpoint != crate::device::registry().primary() {
             return Err(transcript_location::Unavailable::OnAnotherComputer);
         }
-        device_transcript_folder(endpoint, session, saved_socket).map(Located::Device)
+        device_transcript_folder(endpoint, session, saved_socket)
+            .map(|(folder, name)| Located::Device { folder, name })
     } else {
         fresh_transcript(endpoint, session, saved_socket).map(Located::Here)
     }
 }
 
-/// The folder holding `session`'s transcript on a device window's device,
-/// where its saved path names it. The device lists that folder, which is
+/// The folder and name of `session`'s transcript on a device window's device,
+/// where its saved path names them. The device lists that folder, which is
 /// what Device files shows, and the transcript must be a plain file there.
 /// This computer can't check the device's file modes as it checks its own,
 /// and needn't: Device files shows the device user only what they can read.
@@ -841,23 +808,39 @@ fn device_transcript_folder(
     endpoint: crate::device::DeviceEndpoint,
     session: &TerminalSession,
     saved_socket: Option<&Path>,
-) -> Result<PathBuf, transcript_location::Unavailable> {
+) -> Result<(PathBuf, String), transcript_location::Unavailable> {
+    use crate::control::ControlError;
     use transcript_location::Unavailable;
     let (folder, name) = device_transcript(session)?;
     // The bridge that never starts the device's daemon, as for every check.
     let socket = match saved_socket {
         Some(socket) => socket.to_path_buf(),
-        None => endpoint
-            .existing_socket_path()
-            .map_err(|_| Unavailable::MetadataMissing)?,
+        None => endpoint.existing_socket_path().map_err(|error| {
+            // A device that answers with another version, or whose
+            // background service is stopped, isn't away.
+            if crate::device::incompatible(&error).is_some() || endpoint.existing_daemon_missing() {
+                Unavailable::MetadataMissing
+            } else {
+                Unavailable::DeviceUnreachable
+            }
+        })?,
     };
     let listed = ControlClient::connect(&socket).and_then(|mut client| {
-        client.device_operation(crate::device_service::Operation::List {
-            path: folder.clone(),
-        })
+        let paged = client.protocol() >= crate::terminal_ipc::DIRECTORY_PAGE_PROTOCOL;
+        client.device_operation(transcript_listing(folder.clone(), &name, paged))
     });
+    match &listed {
+        Ok(_)
+        | Err(
+            ControlError::Remote { .. }
+            | ControlError::ConnectionRejected { .. }
+            | ControlError::UnsupportedVersion { .. },
+        ) => {}
+        Err(_) if endpoint.existing_daemon_missing() => {}
+        Err(_) => return Err(Unavailable::DeviceUnreachable),
+    }
     if lists_transcript(listed, &name) {
-        Ok(folder)
+        Ok((folder, name))
     } else {
         Err(Unavailable::MetadataMissing)
     }
@@ -882,11 +865,34 @@ fn device_transcript(
     }
 }
 
+/// The listing that shows whether `folder` has `name`. A device that lists a
+/// page at a time is asked for the page that starts at `name`, since a folder
+/// of saved transcripts outgrows the one listing an older device answers with.
+fn transcript_listing(
+    folder: PathBuf,
+    name: &str,
+    paged: bool,
+) -> crate::device_service::Operation {
+    use crate::device_service::Operation;
+    if !paged {
+        return Operation::List { path: folder };
+    }
+    // `name` without its last letter sorts just ahead of it.
+    let mut before = name.to_owned();
+    before.pop();
+    Operation::ListPage {
+        path: folder,
+        after: Some(before),
+    }
+}
+
+/// Whether the device listed the transcript `name` as a plain file.
 fn lists_transcript(
     listed: Result<crate::device_service::Reply, crate::control::ControlError>,
     name: &str,
 ) -> bool {
-    matches!(listed, Ok(crate::device_service::Reply::Directory { entries, .. })
+    use crate::device_service::Reply;
+    matches!(listed, Ok(Reply::Directory { entries, .. } | Reply::DirectoryPage { entries, .. })
         if entries.iter().any(|entry| entry.name == name && !entry.directory && !entry.symlink))
 }
 
@@ -919,7 +925,14 @@ pub(super) struct TerminalDiagnosticsProps {
     pub(super) diagnostic: Option<DiagnosticIntent>,
     pub(super) no_transcript: bool,
     pub(super) probe_pending: bool,
+    pub(super) unreachable: bool,
     pub(super) transcript: Option<TranscriptIntent>,
+}
+
+/// What stands in the transcript folder's place while its device is away.
+fn unreachable_device() -> String {
+    let name = crate::device::selected().map_or("the device", |device| device.name.as_str());
+    format!("Can't reach {name}")
 }
 
 pub(super) fn terminal_diagnostic_controls_view(
@@ -939,6 +952,7 @@ pub(super) fn terminal_diagnostic_controls_view(
     let folder = crate::ui_controls::button::secondary("Open transcript folder")
         .instead("No transcript created", props.no_transcript)
         .instead("Checking transcript…", props.probe_pending)
+        .instead(unreachable_device(), props.unreachable && !available)
         .instead("Transcript unavailable", !available)
         .id(card_control_id(card, "failure.folder"));
     let transcript_control = crate::ui_controls::owned(
@@ -1051,6 +1065,11 @@ impl Cagents {
             details.code = "login_callback_busy";
             details.message = account::login::PORT_BUSY;
         }
+        // Recovery's own sentence is written for the reader and can name the
+        // process in the way, whether they pressed Retry or the window started
+        // the terminal by itself. Any other error stays out of the pane.
+        details.retry_refusal =
+            super::daemon_recovery::is_retry_refusal(&generic).then_some(generic);
         details.incident = Some(uuid::Uuid::new_v4());
         Failure::Terminal(Box::new(details))
     }
@@ -1108,6 +1127,14 @@ impl Cagents {
                     ..
                 }))
             )
+    }
+
+    /// Looks again at once for the transcripts a device was too far away to
+    /// say anything about, now that it answers.
+    pub(super) fn device_transcripts_returned(&mut self) {
+        self.terminal_failure
+            .probes
+            .retain(|_, probe| !probe.unreachable);
     }
 
     pub(super) fn terminal_transcript_probes(&mut self) -> Task<Message> {
@@ -1183,6 +1210,7 @@ impl Cagents {
                 session: session.clone(),
                 saved_context: saved_context.clone(),
                 available: false,
+                unreachable: false,
                 pending: true,
                 retry_at: Instant::now(),
                 failures,
@@ -1190,20 +1218,20 @@ impl Cagents {
             self.terminal_failure.probes.insert(card, probe);
             let endpoint = self.card_endpoint(card);
             tasks.push(cosmic::task::future(async move {
-                let available = tokio::task::spawn_blocking(move || {
+                let result = tokio::task::spawn_blocking(move || {
                     fresh_location(
                         endpoint,
                         &session,
                         saved_context.as_ref().map(|(_, socket)| socket.as_path()),
                     )
-                    .is_ok()
+                    .map(drop)
                 })
                 .await
-                .unwrap_or(false);
+                .unwrap_or(Err(transcript_location::Unavailable::MetadataMissing));
                 Message::TerminalFailure(Action::Probed {
                     card,
                     operation,
-                    available,
+                    result,
                 })
             }));
         }
@@ -1213,26 +1241,18 @@ impl Cagents {
         let Some(details) = self.terminal_details(card) else {
             return iced::widget::Space::new().into();
         };
-        let warning = details.output_warning().filter(|_| {
-            self.terminal_failure
-                .probes
-                .get(&card)
-                .is_some_and(|probe| probe.available && !probe.pending)
-        });
         let next = details
             .retry_refusal
             .clone()
             .unwrap_or_else(|| details.consequence.to_string());
-        let mut rows: Vec<Element<'_, Message>> = vec![design::body(next).into()];
-        if let Some(warning) = warning {
-            rows.push(design::body(warning).into());
-        }
         // The failure's code and the terminal's and worktree's IDs are for a
         // report, so Copy details carries them; the pane shows where it ran.
-        rows.push(design::caption(format!("Directory: {}", details.cwd)).into());
-        widget::column::with_children(rows)
-            .spacing(space::XS)
-            .into()
+        widget::column![
+            design::body(next),
+            design::caption(format!("Directory: {}", details.cwd)),
+        ]
+        .spacing(space::XS)
+        .into()
     }
     pub(super) fn terminal_diagnostics_props(&self, card: CardId) -> TerminalDiagnosticsProps {
         let no_transcript = self.terminal_creation_without_transcript(card);
@@ -1248,6 +1268,11 @@ impl Cagents {
             diagnostic: self.diagnostic_intent(card),
             no_transcript,
             probe_pending,
+            unreachable: self
+                .terminal_failure
+                .probes
+                .get(&card)
+                .is_some_and(|probe| probe.unreachable),
             transcript,
         }
     }
@@ -1272,6 +1297,7 @@ impl Cagents {
                 session: session.clone(),
                 saved_context: None,
                 available: false,
+                unreachable: false,
                 pending: true,
                 retry_at: Instant::now(),
                 failures,
@@ -1301,6 +1327,10 @@ impl Cagents {
             .instead(
                 "Checking transcript…",
                 probe.is_some_and(|probe| probe.pending),
+            )
+            .instead(
+                unreachable_device(),
+                !available && probe.is_some_and(|probe| probe.unreachable),
             )
             .instead("Transcript unavailable", !available)
             .id(card_control_id(card, "failure.folder"));
@@ -1347,7 +1377,19 @@ impl Cagents {
         matches!(
             self.cards.get(&card),
             Some(CardRuntime::Failed(Failure::Terminal(details)))
-                if matches!(details.code, "terminal_retired" | "terminal_superseded")
+                if details.retry_is_blocked()
+        )
+    }
+    /// Retry can't help for now, and the pane says to open a new terminal, so
+    /// it offers one beside Retry.
+    pub(super) fn terminal_suggests_new_terminal(&self, card: CardId) -> bool {
+        matches!(
+            self.cards.get(&card),
+            Some(CardRuntime::Failed(Failure::Terminal(details)))
+                if matches!(
+                    details.consequence.as_ref(),
+                    RETRY_BLOCKED_RETIRED | RETRY_BLOCKED_REFUSED
+                )
         )
     }
     /// Retry would start nothing whatever else changes, so the pane disables it.
@@ -1507,12 +1549,14 @@ impl Cagents {
             Action::Probed {
                 card,
                 operation,
-                available,
+                result,
             } => {
                 if self.probe_current(card, operation)
                     && let Some(probe) = self.terminal_failure.probes.get_mut(&card)
                 {
-                    if available {
+                    probe.unreachable =
+                        result == Err(transcript_location::Unavailable::DeviceUnreachable);
+                    if result.is_ok() {
                         probe.available = true;
                         probe.pending = false;
                         probe.failures = 0;
@@ -1578,13 +1622,16 @@ impl Cagents {
                         };
                         let transcript = match located {
                             Located::Here(transcript) => transcript,
-                            Located::Device(folder) => {
+                            Located::Device { folder, name } => {
                                 let revealed = self.update_terminal_failure(Action::Revealed {
                                     card,
                                     operation,
                                     result: Ok(()),
                                 });
-                                return Task::batch([revealed, self.browse_device_folder(folder)]);
+                                return Task::batch([
+                                    revealed,
+                                    self.browse_device_file(folder, name),
+                                ]);
                             }
                         };
                         Task::stream(
@@ -1609,6 +1656,8 @@ impl Cagents {
                 if self.probe_current(card, operation) {
                     if let Some(probe) = self.terminal_failure.probes.get_mut(&card) {
                         probe.activation = None;
+                        probe.unreachable =
+                            result == Err(transcript_location::Unavailable::DeviceUnreachable);
                         if result.is_err() {
                             if let Some(at) = probe.unavailable(Instant::now()) {
                                 retry = probe_retry_timer(at);
@@ -1617,10 +1666,15 @@ impl Cagents {
                             probe.pending = false;
                         }
                     }
-                    if result.is_err() {
+                    if let Err(error) = result {
                         self.status = Some(TransientNotice::warning(
                             Raised::Asked,
-                            "The transcript folder is unavailable",
+                            match error {
+                                transcript_location::Unavailable::DeviceUnreachable => {
+                                    error.to_string()
+                                }
+                                _ => "The transcript folder is unavailable".to_owned(),
+                            },
                         ));
                     }
                 }
@@ -1691,10 +1745,6 @@ impl Cagents {
                 else {
                     return task;
                 };
-                // Recovery's own sentence is written for the reader and can name
-                // the process in the way. Any other error stays out of the pane.
-                let readable =
-                    super::daemon_recovery::is_retry_refusal(&refusal).then(|| refusal.clone());
                 // When the pane explains what this press found, such as a
                 // daemon still restoring, that is what it now says, whatever it
                 // said before. Otherwise a missing terminal it explained before
@@ -1711,8 +1761,9 @@ impl Cagents {
                     }
                     let (code, message) = (details.code, details.message);
                     let consequence = details.consequence.clone();
-                    details.retry_refusal =
-                        Some(readable.unwrap_or_else(|| refused_text(code, &consequence)));
+                    details
+                        .retry_refusal
+                        .get_or_insert_with(|| refused_text(code, &consequence));
                     self.status = Some(
                         TransientNotice::error(
                             Raised::Asked,
@@ -1724,12 +1775,9 @@ impl Cagents {
                         .with_details(refusal)
                         .with_key(NoticeKey::TerminalStart(card)),
                     );
-                } else {
-                    if details.consequence == RECONNECT {
-                        // Having just failed to reattach, it must not suggest doing so.
-                        details.consequence = RETRY_REFUSED.into();
-                    }
-                    details.retry_refusal = readable;
+                } else if details.consequence == RECONNECT {
+                    // Having just failed to reattach, it must not suggest doing so.
+                    details.consequence = RETRY_REFUSED.into();
                 }
                 task
             }

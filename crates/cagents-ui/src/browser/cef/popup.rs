@@ -272,6 +272,7 @@ mod tests {
         let popup = Event::Popup {
             pane: first,
             url: None,
+            background: false,
             opened: Some(opened(second, true)),
         };
         let mut close = Vec::new();

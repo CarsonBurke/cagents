@@ -43,6 +43,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        graph.windowShows(true)
+    }
+
+    override fun onStop() {
+        graph.windowShows(false)
+        super.onStop()
+    }
+
     // Esc that no field, sheet or dialog took acts as Back, which a keyboard
     // without a navigation bar has no other way to give.
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {

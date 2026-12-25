@@ -66,6 +66,7 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
             visibility: None,
             session_mode: SessionMode::Fresh,
             reuse_minutes: None,
+            account_chosen: false,
             precheck: Some(crate::automations::Precheck {
                 command: "exit 7".into(),
                 timeout_seconds: 5,
@@ -124,7 +125,9 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
             cleanup: Mutex::new(None),
             attention: Mutex::default(),
             notifications: Mutex::default(),
+            sign_in_notices: Mutex::default(),
             slots: Mutex::default(),
+            unsent: Mutex::default(),
             unretired: Mutex::default(),
         }));
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -321,7 +324,9 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
                 cleanup: Mutex::new(Some(open_precheck_census(&root).unwrap())),
                 attention: Mutex::default(),
                 notifications: Mutex::default(),
+                sign_in_notices: Mutex::default(),
                 slots: Mutex::default(),
+                unsent: Mutex::default(),
                 unretired: Mutex::default(),
             }));
             assert!(handle.0.workers.lock().unwrap().is_empty());
@@ -519,11 +524,23 @@ fn history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_liv
                 timeout_seconds: 5,
             });
             let automation = model.create_automation(precheck, 10, identity).unwrap();
+            let automation = model
+                .set_automation_enabled(
+                    automation.id,
+                    automation.revision,
+                    Some(Occurrence {
+                        due_ms: u64::MAX / 2,
+                        local: "future fixture".into(),
+                    }),
+                    true,
+                    10,
+                )
+                .unwrap();
             Some(
                 model
                     .claim_automation(
                         automation.id,
-                        1,
+                        automation.execution_revision,
                         None,
                         Trigger::Manual {
                             request: Uuid::new_v4(),
@@ -652,7 +669,9 @@ fn history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_liv
             cleanup: Mutex::new(None),
             attention: Mutex::default(),
             notifications: Mutex::default(),
+            sign_in_notices: Mutex::default(),
             slots: Mutex::default(),
+            unsent: Mutex::default(),
             unretired: Mutex::default(),
         }));
         handle.tick(&host).unwrap();
@@ -695,7 +714,9 @@ fn history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_liv
                     && entry.event().cause
                         == crate::automations::LifecycleCause::PrecheckInterrupted
             }));
-            let mut events = vec![before_run_attention[0].1.clone()];
+            let mut run = before_run_attention[0].1.clone();
+            assert!(run.content.take().is_some(), "it names its automation");
+            let mut events = vec![run];
             for entry in pending {
                 let mut event = notification_event::build(&model, &entry).unwrap();
                 if entry == before_no_run[0] {

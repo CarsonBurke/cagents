@@ -45,13 +45,14 @@ class Repository(unittest.TestCase):
         cls.readers = script_reads.readers(ROOT, "HEAD")
 
     def test_every_script_path_in_rust_is_placed(self):
-        # What a path between the quotes, a message or a directory of the test's
-        # own does not explain may be a read that no lane would run for.
+        # What a path between the quotes, a message, why a test is ignored or a
+        # directory of the test's own does not explain may be a read that no lane
+        # would run for.
         found = subprocess.run(["git", "-C", str(ROOT), "grep", "-n", "-z", "-w", "scripts", "HEAD", "--", "*.rs",
                                 ":!vendor/*/src/*"], capture_output=True, text=True, check=True).stdout
         for line in found.splitlines():
             source, number, code = line.removeprefix("HEAD:").split("\0", 2)
-            if code.lstrip().startswith("//"):
+            if code.lstrip().startswith(("//", "#[ignore")):
                 continue
             rest = script_reads.LITERAL.sub("", code)
             with self.subTest(source=source, line=number):

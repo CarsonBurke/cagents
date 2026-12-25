@@ -82,6 +82,7 @@ CASES = (
     Case("provider-stdout-noise.py", "HOME", "omp-pipe", name="stdout_noise_omp_home"),
     Case("provider-stdout-noise.py", "CODEX_HOME", "codex-pipe", name="stdout_noise_codex_config"),
     Case("factory-day.py", "CLAUDE_CONFIG_DIR", "day-work"),
+    Case("browser-import-profiles.py", "HOME"),
     Case("claude-long-history.py", "HOME", "long-history"),
     Case("claude-damaged-history.py", "HOME", "damaged-history"),
     Case("claude-steered-history.py", "HOME", "steered-history"),
@@ -98,23 +99,26 @@ CASES = (
 )
 
 SCENES = (
-    "account-continue-scene.sh", "agents-view-scene.sh",
+    "account-continue-scene.sh",
     "account-forecast-scene.sh", "account-route-scene.sh", "accounts-pane-scene.sh",
     "activity-timeline-scene.sh", "agent-arrange-scene.sh", "agent-file-open-scene.sh",
     "account-switch-busy-scene.sh",
     "busy-workspace-scene.sh",
+    "storage-scene.sh",
     "artifact-card-scene.sh",
     "chat-loop-scene.sh", "chat-names-scene.sh", "inspector-activity-scene.sh", "inspector-started-scene.sh",
+    "automation-account-scene.sh", "automation-channel-scene.sh", "automation-missed-scene.sh",
     "automation-request-scene.sh", "account-usage-scene.sh", "courier-steer-scene.sh", "interrupt-scene.sh",
     "live-agent-status-scene.sh",
     "message-card-scene.sh", "mobile-scene.sh", "nested-agents-scene.sh", "owner-message-scene.sh",
     "plan-card-scene.sh", "plan-reopen-scene.sh",
-    "reasoning-row-scene.sh",
+    "reasoning-row-scene.sh", "reboot-scene.sh", "result-in-chat-scene.sh",
     "seed-refusal-scene.sh", "sidebar-rail-scene.sh", "spawn-label-attention-scene.sh",
     "spawn-placement-scene.sh", "stranded-agent-scene.sh", "streaming-chats-scene.sh",
     "transcript-rhythm-scene.sh",
     "unnamed-agent-thread-scene.sh",
-    "update-resume-scene.sh", "waiting-agent-scene.sh", "worked-fold-scene.sh",
+    "update-resume-scene.sh", "waiting-agent-scene.sh", "waiting-automation-scene.sh",
+    "worked-fold-scene.sh",
 )
 
 NOT_APPLICABLE = {
@@ -128,6 +132,7 @@ NOT_APPLICABLE = {
     "declined-send-scene.sh": "all writes go through native-evidence env/cli",
     "delivery-notices-scene.sh": "all writes go through native-evidence env/cli",
     "inspector-summary-scene.sh": "all writes go through native-evidence env/cli",
+    "worktree-base-scene.sh": "all writes go through native-evidence env/cli",
     "pending-terminal-save-scene.sh": "all writes go through native-evidence env/cli",
     "usage-reset-scene.sh": "all writes go through native-evidence env/cli",
     "saved-commands-scene.sh": "all writes go through native-evidence env",
@@ -135,6 +140,7 @@ NOT_APPLICABLE = {
     "composer-attachments-scene.sh": "all writes go through native-evidence env/nested",
     "file-drag-source.py": "window that offers the given URIs to a drag; reads and writes no files",
     "neutral-host-name.c": "library that only answers the host name; opens no files",
+    "storage-fault.c": "library that only reads its marker below HOME; the scene that preloads it is guarded",
     "notification-server.py": "notification recorder on the session bus; writes only the record, cursor and shot paths native-evidence gives it",
     "many-subagents-frames.py": "generates a static JSONL asset from an explicit output path",
     "activity-timeline-scene/frames.py": "writes only the frames path the guarded scene gives it",
@@ -164,6 +170,7 @@ EXTERNAL_GUARDED = {
     "cleared-terminal-recovery.py": "NewWriterContracts",
     "courier-receipt-lock.py": "NewWriterContracts",
     "stale-chat-copy.py": "NewWriterContracts",
+    "foreign-draft-identity.py": "NewWriterContracts",
     "pull-request-reference-scope.py": "NewWriterContracts",
     "pull-request-reference-table.py": "NewWriterContracts",
     "offline-review-cache.py": "NewWriterContracts and tests/offline_review_cache_fixture.py",
@@ -176,6 +183,7 @@ EXTERNAL_GUARDED = {
     "resumed-helper-scene.sh": "NewWriterContracts",
     "step-failures-scene.sh": "NewWriterContracts",
     "candidates-triage-scene.sh": "NewWriterContracts",
+    "steward-queue-scene.sh": "NewWriterContracts",
     "work-board-scene.sh": "NewWriterContracts",
     "mobile-computers-scene.sh": "NewWriterContracts",
     "website-scene.py": "NewWriterContracts",
@@ -1506,10 +1514,12 @@ class NewWriterContracts(Home):
     def test_fixture_seeders_refuse_an_unmarked_fixture(self):
         for script in ("work-board.py", "work-board-projects.py", "offline-review-cache.py",
                        "device-files-large.py",
-                       "stale-chat-copy.py", "pull-request-reference-scope.py",
+                       "stale-chat-copy.py", "foreign-draft-identity.py",
+                       "pull-request-reference-scope.py",
                        "pull-request-reference-table.py"):
             with self.subTest(script=script):
-                args = ["Example"] if script == "stale-chat-copy.py" else []
+                args = (["Example"] if script in ("stale-chat-copy.py", "foreign-draft-identity.py")
+                        else [])
                 self.assert_untouched([sys.executable, "-I", str(FIXTURES / script), *args],
                                       "CAGENTS_EVIDENCE_FIXTURE", self.home)
 
@@ -1546,6 +1556,7 @@ class NewWriterContracts(Home):
             ("resumed-helper", [], "CLAUDE_CONFIG_DIR", self.home / "home/.claude/fixture-frames.jsonl"),
             ("step-failures", ["theme", "dark"], "HOME", self.home / "home"),
             ("candidates-triage", ["live"], "CLAUDE_CONFIG_DIR", self.home / "home/.claude/fixture-frames.jsonl"),
+            ("steward-queue", ["queue"], "CLAUDE_CONFIG_DIR", self.home / "home/.claude/fixture-frames.jsonl"),
             ("work-board", ["live"], "CLAUDE_CONFIG_DIR", self.home / "home/.claude/fixture-frames.jsonl"),
             ("website", ["live"], "CLAUDE_CONFIG_DIR", self.home / "home/.claude"),
         ):

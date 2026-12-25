@@ -10,6 +10,7 @@ use crate::model::{CardId, CardKind, Exposure, Residency, TerminalContinuity, Te
 use crate::workspace::{ViewportUpdate, Workspace};
 use crate::workspace_widget::WorkspaceViewportEvent;
 
+use super::routing::{background_poll, repaint_tick, shares_projection};
 use super::{Cagents, Message, NoticeSeverity};
 
 /// How much of the workspace projection an update has to rebuild. Busy
@@ -127,11 +128,88 @@ impl OwedProjection {
     }
 }
 
+/// The full projection a run of background arrivals shares.
+///
+/// Opening a window answers every restored conversation and project at about
+/// the same time, as reconnecting to the background service does. Projecting
+/// the whole workspace after each answer costs the UI thread several
+/// milliseconds apiece before the next frame, which can show only the last.
+/// So such a message ([`shares_projection`]) leaves its full projection
+/// owed here, and [`Message::SharedProjectionDue`], queued behind the arrivals
+/// already waiting, runs it once for all of them. Any other message runs it
+/// first (`Cagents::admit`), so only arrivals and the frames between them ever
+/// see it owed.
+#[derive(Debug)]
+pub(super) struct SharedProjection {
+    enabled: bool,
+    owed: Option<OwedProjection>,
+}
+
+impl SharedProjection {
+    /// Tests drive one message at a time and read what it projected, so only
+    /// those about sharing turn it on ([`Self::enable`]). A development
+    /// session that checks every projection runs each at once for the same
+    /// reason.
+    pub(super) fn for_window() -> Self {
+        #[cfg(test)]
+        let enabled = false;
+        #[cfg(all(not(test), feature = "development"))]
+        let enabled = !super::projection_oracle::enabled();
+        #[cfg(not(any(test, feature = "development")))]
+        let enabled = true;
+        Self {
+            enabled,
+            owed: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn enable(&mut self) {
+        self.enabled = true;
+    }
+
+    /// Whether the full projection `message` owes may be shared.
+    pub(super) fn shares_after(&self, message: &Message) -> bool {
+        self.enabled && shares_projection(message)
+    }
+
+    /// Whether an owed projection has to run before `message` is handled.
+    pub(super) fn due_before(&self, message: &Message) -> bool {
+        self.owed.is_some()
+            && !shares_projection(message)
+            && !repaint_tick(message)
+            && !background_poll(message)
+            && !matches!(message, Message::SharedProjectionDue)
+    }
+
+    /// Adds to what is owed. The first arrival of a run asks for its
+    /// projection.
+    pub(super) fn owe(&mut self, owed: OwedProjection) -> Task<Message> {
+        match self.owed.take() {
+            Some(earlier) => {
+                self.owed = Some(earlier.merge(owed));
+                Task::none()
+            }
+            None => {
+                self.owed = Some(owed);
+                cosmic::task::message(Message::SharedProjectionDue)
+            }
+        }
+    }
+
+    pub(super) fn take(&mut self) -> Option<OwedProjection> {
+        self.owed.take()
+    }
+}
+
 /// What `update` notes before dispatching its message, for the projection
 /// and the postlude that follow it.
 pub(super) struct UpdateEntry {
     pub(super) channel_cleanup_paused: bool,
     pub(super) notice_control: Option<NoticeSeverity>,
+    /// The update's full projection may wait for the run of background
+    /// arrivals its message belongs to; see [`SharedProjection`].
+    pub(super) shares_projection: bool,
     /// The update's workspace pipeline timing is on, so its chrome
     /// projection times its phases too.
     pub(super) timed: bool,

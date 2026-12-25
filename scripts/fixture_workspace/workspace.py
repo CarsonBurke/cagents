@@ -49,6 +49,7 @@ class Planner:
         self.edge_cases = {}
         # Cards whose title the plan chose, which their history must not rename.
         self.kept_titles = set()
+        self.open_topics = {}  # How many open conversations have each topic.
 
     def ago(self, stream, days):
         """A time before the epoch, mostly recent."""
@@ -226,7 +227,7 @@ class Planner:
             project = projects[channel_stream.skewed(0, len(projects) - 1, 1.6)]
             self.channels.append({
                 "id": channel_stream.uuid4(), "project": project["id"],
-                "title": channel_stream.choice(content.TOPICS)[:48],
+                "title": channel_title(channel_stream.choice(content.TOPICS)),
                 "title_source": channel_stream.weighted(TITLE_SOURCES), "cards": [], "focused": None})
         by_project = {p["id"]: p for p in projects}
         channel_views = [{"scope": {"channel": c["id"]}, "project": by_project[c["project"]], "channel": c,
@@ -382,6 +383,22 @@ class Planner:
         turns = stream.randint(*self.profile.turns)
         return [stream.choice(content.TOPICS)] + [stream.choice(content.FOLLOW_UPS) for _ in range(turns - 1)]
 
+    def distinct_topic(self, topic):
+        """`topic`, or the next one fewer open conversations have. It draws
+        nothing, so what the streams give everything else stays the same."""
+        topics = content.TOPICS + content.MORE_TOPICS
+        start = topics.index(topic)
+        topic = min(topics[start:] + topics[:start], key=lambda each: self.open_topics.get(each, 0))
+        self.open_topics[topic] = self.open_topics.get(topic, 0) + 1
+        return topic
+
+    def open_on_distinct_topic(self, spec):
+        spec["prompts"][0] = self.distinct_topic(spec["prompts"][0])
+        if spec.get("title"):
+            spec["title"] = (spec["title"][0], channel_title(spec["prompts"][0]))
+        if spec.get("name"):
+            spec["name"] = spec["prompts"][0][:40]
+
     def turn_set(self, stream, prompts, fraction):
         return sorted(i for i in range(len(prompts)) if stream.random() < fraction)
 
@@ -407,7 +424,7 @@ class Planner:
             spec["noise"] = stream.sample(sorted(content.NOISE), stream.randint(1, 3))
         if stream.random() < self.profile.titled_fraction:
             kind = "custom-title" if stream.random() < 0.3 else "ai-title"
-            spec["title"] = (kind, prompts[0][:48])
+            spec["title"] = (kind, channel_title(prompts[0]))
         self.claude.append(spec)
         return spec
 
@@ -440,6 +457,8 @@ class Planner:
             elif details["provider"] == "codex" and len(self.codex) < profile.codex_rollouts:
                 spec = self.codex_spec(stream, details["cwd"], 120, recent=is_open)
                 details["session_id"] = spec["thread_id"]
+            if is_open and details["session_id"] and card["id"] not in self.kept_titles:
+                self.open_on_distinct_topic(spec)
             if details["session_id"] and card["id"] not in self.kept_titles:
                 card["title"] = (spec["prompts"][0])[:60]
         # The app names the main checkout's channel after its first
@@ -464,7 +483,9 @@ class Planner:
                 spec = self.codex_spec(leading, details["cwd"], 120, recent=True)
                 details["session_id"] = spec["thread_id"]
             if card["id"] not in self.kept_titles:
+                self.open_on_distinct_topic(spec)
                 card["title"] = spec["prompts"][0][:60]
+        self.name_channels(by_id)
         if "long-project-path" in self.edge:
             # The long path is only an edge case once history is filed under it.
             (long,) = [p for p in self.projects if p["name"] == self.edge_cases["long-project-path"]["project"]]
@@ -488,6 +509,23 @@ class Planner:
         open_codex = [c["kind"]["session_id"] for c in chats
                       if c["closed_at_ms"] is None and c["kind"]["provider"] == "codex" and c["kind"]["session_id"]]
         self.writer_locks = open_codex[: profile.writer_locks]
+
+    def name_channels(self, chats):
+        """Names each channel as the app would, after its first conversation,
+        and one named another way after a topic of its own."""
+        topics = {channel_title(topic): topic for topic in content.TOPICS}
+        prompts = {spec.get("session_id") or spec.get("thread_id"): spec["prompts"][0]
+                   for spec in self.claude + self.codex}
+        for view in self.views:
+            channel = view.get("channel")
+            if channel is None or channel["title"] not in topics:
+                continue
+            first = next((chats[pane] for pane in view["panes"] if pane in chats), None)
+            prompt = first and prompts.get(first["kind"]["session_id"])
+            if channel["title_source"] == "Prompt" and prompt and first["id"] not in self.kept_titles:
+                channel["title"] = channel_title(prompt)
+            else:
+                channel["title"] = channel_title(self.distinct_topic(topics[channel["title"]]))
 
     def plan_history_edge_cases(self, stream):
         edge = self.edge

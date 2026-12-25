@@ -1101,14 +1101,16 @@ impl Runtime {
             description.push_str(" · ");
             description.push_str(other);
         }
-        // What it said last: why it failed, else the start of its report,
-        // each cut to what the hover shows when it was read.
-        let said = child
-            .run
-            .diagnostic
-            .as_deref()
-            .filter(|diagnostic| !diagnostic.is_empty())
-            .unwrap_or(&child.run.report);
+        // What it said last: its report once it succeeded, else why it
+        // didn't, each cut to what the hover shows when it was read.
+        let diagnostic = child.run.diagnostic.as_deref().unwrap_or_default();
+        let report = &*child.run.report;
+        let succeeded = child.run.state == crate::agent_execution::State::Succeeded;
+        let said = if diagnostic.is_empty() || (succeeded && !report.is_empty()) {
+            report
+        } else {
+            diagnostic
+        };
         let mut tip = description.clone();
         if !said.is_empty() {
             tip.push('\n');
@@ -1256,17 +1258,14 @@ impl Runtime {
         {
             let detail = child.detail.trim();
             let words = match chat::failure::Failure::parse(self.session.launch.provider, detail) {
-                Some(failure) if !detail.is_empty() => failure.summary,
+                Some(_) if !detail.is_empty() => self.child_failure_words(child, detail),
                 _ if !detail.is_empty() => Self::short_description(detail, STATE_CHARS),
                 _ => self.native_child_status(child).to_owned(),
             };
             return (words, true);
         }
         if let Some(error) = self.child_error(child) {
-            return (
-                chat::failure::summary(self.session.launch.provider, error).into_owned(),
-                false,
-            );
+            return (self.child_failure_words(child, error), false);
         }
         if child.is_running() {
             return (view::items_activity(&child.items).to_owned(), false);

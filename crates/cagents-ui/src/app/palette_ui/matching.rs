@@ -7,7 +7,11 @@ pub(super) fn lowercase(text: &str) -> String {
 
 /// Map matched lowercase characters back to complete original UTF-8 scalars.
 /// `offset` accounts for the palette category prefix, which is not searchable.
-pub(super) fn highlighted_ranges(label: &str, query: &str, offset: usize) -> Vec<Range<usize>> {
+pub(in crate::app) fn highlighted_ranges(
+    label: &str,
+    query: &str,
+    offset: usize,
+) -> Vec<Range<usize>> {
     let lower = lowercase(label);
     let needle = lowercase(query);
     if needle.is_empty() {
@@ -53,6 +57,15 @@ pub(super) fn highlighted_ranges(label: &str, query: &str, offset: usize) -> Vec
         }
     }
     matches
+}
+
+/// The words of `query` written in `text`, for a line found by them: whole, or
+/// failing that each on its own, and nothing where only their letters are.
+pub(in crate::app) fn written_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
+    if found_ranges(&lowercase(text), &lowercase(query)).is_empty() {
+        return Vec::new();
+    }
+    highlighted_ranges(text, query, 0)
 }
 
 /// Where the query is written in the label: whole, or failing that each of

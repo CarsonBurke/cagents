@@ -365,7 +365,7 @@ impl Cagents {
     /// needs something done.
     pub(in crate::app) fn startup_gave_up_title(&self, card: CardId) -> &'static str {
         if self.startup_pane_held(card) && !self.startup_gate.retained {
-            "Waiting for the shared workspace"
+            "Waiting for your projects to load"
         } else {
             "Couldn't reconnect"
         }

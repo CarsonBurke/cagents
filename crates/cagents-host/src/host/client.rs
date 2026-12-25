@@ -37,6 +37,8 @@ use super::{
 pub(super) mod older_clients;
 use older_clients::{is_cli_peer, older_client};
 
+mod abandonment;
+mod device_files;
 mod dispatch;
 use dispatch::process_admitted_request;
 mod named;
@@ -49,6 +51,7 @@ mod reply_fixture;
 pub(super) use reply_fixture::refuse_chat_cache_read;
 mod terminal_recovery;
 mod terminal_retained_close;
+mod worktree_creation;
 
 #[cfg(test)]
 mod automation_authority_tests;
@@ -2145,7 +2148,7 @@ fn answer_wire_request(
             | crate::agent_execution::Operation::Deliver(outgoing)),
     } = &request
         && let Some(reply) =
-            super::agent_execution::mailbox::device_reply(host, authority, outgoing)
+            super::agent_execution::mailbox::device_reply(host, authority, outgoing, None)
                 .map_err(agent_acceptance_refusal)?
     {
         return own_admission::reply_to_device(host, &gate, shared, operation, reply, stream);

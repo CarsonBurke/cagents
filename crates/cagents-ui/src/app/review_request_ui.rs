@@ -535,6 +535,8 @@ impl Cagents {
                 )
                 .parse()
                 .unwrap(),
+                author: None,
+                is_draft: false,
                 viewer_latest_review_request: Some(Current {
                     id: format!("request-{number}"),
                     as_code_owner: false,

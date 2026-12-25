@@ -453,6 +453,11 @@ steps, each through `mise run release` (`scripts/release --help`). From 0.2.5
 on, GitHub Actions builds and signs it instead, and it is published once its
 draft is rehearsed; see [Signing in GitHub Actions](#signing-in-github-actions).
 
+Changes land on `main` before they are compiled or tried, so a release is where
+they are held to it. Cut one only from a commit whose lanes are all green, after
+using the assembled app at that commit as a person would and finding no regression
+since the last release.
+
 Before tagging, land the release's summary for the website's
 [release notes](https://cagents.carsonburke.com/releases/) by adding it to
 `website/releases.json` on main: the tag, the expected date, a one-sentence

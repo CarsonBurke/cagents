@@ -405,8 +405,7 @@ where
             tree,
             layout
                 .children()
-                .next()
-                .unwrap()
+                .next()?
                 .with_virtual_offset(layout.virtual_offset()),
             renderer,
             viewport,

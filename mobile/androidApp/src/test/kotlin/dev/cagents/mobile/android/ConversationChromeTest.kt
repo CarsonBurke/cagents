@@ -3,15 +3,22 @@ package dev.cagents.mobile.android
 import android.speech.SpeechRecognizer
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import dev.cagents.mobile.android.ui.ConversationView
 import dev.cagents.mobile.android.ui.DictationSplice
 import dev.cagents.mobile.android.ui.SessionHeading
+import dev.cagents.mobile.android.ui.chatModelLabel
 import dev.cagents.mobile.android.ui.dictationError
 import dev.cagents.mobile.android.ui.headingStatus
 import dev.cagents.mobile.android.ui.heardSoFar
 import dev.cagents.mobile.android.ui.photoLimitNote
 import dev.cagents.mobile.android.ui.planProgress
 import dev.cagents.mobile.android.ui.subagentsLabel
+import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.AgentStanding
+import dev.cagents.mobile.protocol.Catalog
+import dev.cagents.mobile.protocol.ConversationState
+import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.PlanStep
 import dev.cagents.mobile.protocol.Session
@@ -41,6 +48,23 @@ class ConversationChromeTest {
     }
 
     @Test
+    fun theMessageBoxSaysTheModelTheChatIsOn() {
+        val catalog = Catalog(models = listOf(ModelChoice("opus", "Opus 4", listOf("low", "high"), defaultReasoning = "low")))
+        assertEquals("Opus 4", chatModelLabel(catalog, ConversationState(model = "opus")))
+        assertEquals("Opus 4 · High", chatModelLabel(catalog, ConversationState(model = "opus", reasoning = "high")))
+        // One the computer doesn't list goes by its ID.
+        assertEquals("sonnet", chatModelLabel(catalog, ConversationState(model = "sonnet")))
+        // The default goes by the model it stands for, chosen or not, and never by the agent.
+        val named = catalog.copy(models = catalog.models + ModelChoice("default", "Default (Opus 5.6)"))
+        assertEquals("Opus 5.6", chatModelLabel(named, ConversationState()))
+        assertEquals("Opus 5.6", chatModelLabel(named, ConversationState(model = "default")))
+        assertEquals("Default model", chatModelLabel(catalog, ConversationState()))
+        val unsaid = catalog.copy(models = listOf(ModelChoice("default", "Default (recommended)")))
+        assertEquals("Default model", chatModelLabel(unsaid, ConversationState()))
+        assertNull(chatModelLabel(Catalog(), ConversationState()))
+    }
+
+    @Test
     fun aFailedTurnIsSaidAndMarkedUntilTheNextOneWorks() {
         val idle = Session("s", provider = "claude", title = "Find the flaky test", activity = Activity.Idle)
         val failed = SessionHeading.of(idle, worktree = null, failed = true)
@@ -49,6 +73,67 @@ class ConversationChromeTest {
         val working = SessionHeading.of(idle.copy(activity = Activity.Working), worktree = null, failed = true)
         assertFalse(working.failed)
         assertEquals("Working", working.status)
+    }
+
+    @Test
+    fun aChatOutOfUsageSaysUntilWhenAndHasNotFailed() {
+        val idle = Session("s", provider = "claude", title = "Find the flaky test", activity = Activity.Idle)
+        val view = ConversationView.of(RemoteState(sessions = listOf(idle)), "desk", "s")
+        val limit = "Out of usage until 18:00"
+        for (heading in listOf(
+            SessionHeading.of(idle, worktree = null, limit = limit),
+            SessionHeading.of(view, ConversationState(activity = Activity.Idle), worktree = null, limit = limit),
+        )) {
+            assertEquals(limit, heading.status)
+            assertTrue(heading.limited)
+            assertFalse(heading.failed)
+        }
+        for (heading in listOf(
+            SessionHeading.of(idle.copy(activity = Activity.Working), worktree = null, limit = limit),
+            SessionHeading.of(view, ConversationState(activity = Activity.Working), worktree = null, limit = limit),
+        )) {
+            assertEquals("Working", heading.status)
+            assertFalse(heading.limited)
+        }
+    }
+
+    @Test
+    fun aLimitIsSaidOverTheSubagentsThatGoOn() {
+        val listed = Session("s", provider = "claude", title = "Find the flaky test", activity = Activity.Working, standing = AgentStanding.Limited)
+        val view = ConversationView.of(RemoteState(sessions = listOf(listed)), "desk", "s")
+        val limit = "Out of usage until 18:00"
+        for (heading in listOf(
+            SessionHeading.of(listed, worktree = null, limit = limit),
+            SessionHeading.of(view, ConversationState(activity = Activity.Working, busy = true), worktree = null, limit = limit, listed = AgentStanding.Limited),
+        )) {
+            assertEquals(limit, heading.status)
+            assertTrue(heading.limited)
+        }
+    }
+
+    @Test
+    fun aConversationTheComputerLostIsNeitherAtWorkNorFailed() {
+        val view = ConversationView.of(RemoteState(sessions = listOf(Session("s", provider = "claude"))), "desk", "s")
+        for (activity in listOf(Activity.Idle, Activity.Working)) {
+            val heading = SessionHeading.of(view, ConversationState(activity = activity), worktree = null, failed = true, listed = AgentStanding.NotConnected)
+            assertEquals("Not connected", heading.status)
+            assertEquals(Activity.Unknown, heading.activity)
+            assertFalse(heading.failed)
+        }
+        val asks = SessionHeading.of(view, ConversationState(activity = Activity.Waiting), worktree = null, listed = AgentStanding.NotConnected)
+        assertEquals(Activity.Waiting, asks.activity)
+    }
+
+    @Test
+    fun aConversationSaysThatItStartsStopsOrLeftSomethingRunning() {
+        val view = ConversationView.of(RemoteState(sessions = listOf(Session("s", provider = "claude"))), "desk", "s")
+        fun status(state: ConversationState) = SessionHeading.of(view, state, worktree = null)
+        assertEquals("Starting", status(ConversationState(activity = Activity.Idle, standing = AgentStanding.Starting)).status)
+        assertEquals("Stopping", status(ConversationState(activity = Activity.Working, busy = true, standing = AgentStanding.Stopping)).status)
+        val left = status(ConversationState(activity = Activity.Idle, standing = AgentStanding.LeftRunning, background = "Running a dev server"))
+        assertEquals("Running a dev server", left.status)
+        assertTrue(left.background)
+        assertEquals("Idle", status(ConversationState(activity = Activity.Idle)).status)
     }
 
     @Test

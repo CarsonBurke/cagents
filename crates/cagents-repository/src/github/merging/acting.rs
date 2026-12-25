@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::github::Reading;
+use std::thread;
 
 /// How often GitHub is asked again whether a pull request can be merged, which
 /// a first read may only set it to working out.
@@ -159,17 +160,12 @@ impl<E: ProcessExecutor> GitHubService<E> {
             variables.push(("headline", message.title.as_str().into()));
             variables.push(("body", message.body.as_str().into()));
         }
-        if Instant::now() >= send_by {
-            return Ok(Reply::Failed(
-                "It wasn't merged: GitHub took too long to say how it stands. Try again.".into(),
-            ));
-        }
         let outcome = self.mutate_within(
             &key.repository,
             "mutation($pullRequest:ID!,$head:GitObjectID!,$method:PullRequestMergeMethod!,$headline:String,$body:String){mergePullRequest(input:{pullRequestId:$pullRequest,expectedHeadOid:$head,mergeMethod:$method,commitHeadline:$headline,commitBody:$body}){pullRequest{id state updatedAt mergedAt}}}",
             variables,
             "/mergePullRequest/pullRequest",
-            Some(MERGE_WITHIN),
+            Some((send_by, MERGE_WITHIN)),
             cancellation,
         )?;
         let merged = match outcome {

@@ -74,7 +74,20 @@ fn actionable(cause: LifecycleCause) -> bool {
             | LifecycleCause::StartPaused
             | LifecycleCause::PrecheckInterrupted
             | LifecycleCause::PrecheckPaused
+            | LifecycleCause::ReleaseBlocked
     )
+}
+
+/// Undoes what an older daemon can't read: it refuses a whole page of pending
+/// attention for one cause it never sends itself.
+pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute(
+        "DELETE FROM automation_notifications
+         WHERE json_extract(record,'$.cause')='release_blocked'",
+        [],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
 }
 
 pub(super) fn resolves_retired_attention(cause: LifecycleCause) -> bool {
@@ -212,10 +225,11 @@ pub(super) fn queue(
     if state != (event.revision, false, event.occurred_ms) {
         return Err("Automation attention does not match the saved state".into());
     }
-    // Accepted provider runs already have AgentRun attention. Only exact
-    // no-run state transitions belong to this first slice; never duplicate
-    // accepted-run delivery or change its lifecycle ownership.
-    for id in [firing, automation.active_firing].into_iter().flatten() {
+    // Accepted provider runs already have AgentRun attention, which says how
+    // the run ended. Never duplicate it or change its lifecycle ownership.
+    // That its session can't be released is said nowhere else. Another run
+    // still under way says nothing of why `firing` stopped the automation.
+    if let Some(id) = firing.or(automation.active_firing) {
         let (owner, run): (String, Option<String>) = tx
             .query_row(
                 "SELECT automation,run_id FROM automation_firings WHERE id=?1",
@@ -226,7 +240,7 @@ pub(super) fn queue(
         if owner != automation.id.to_string() {
             return Err("Automation attention firing belongs to another definition".into());
         }
-        if run.is_some() {
+        if run.is_some() && cause != LifecycleCause::ReleaseBlocked {
             return Ok(());
         }
     }
@@ -358,12 +372,16 @@ pub(super) fn suppress_precheck(
 
 impl super::Registry {
     /// A newer durable management receipt supersedes older actionable
-    /// attention. Check the sequence so a new block survives a late read.
+    /// attention, and a sign-in ends the notice that asked for it. Check the
+    /// sequence so a new block survives a late read.
     pub(in crate::host) fn automation_attention_resolved(
         &self,
         automation: Uuid,
         sequence: u64,
     ) -> Result<bool, String> {
+        if super::automation_sign_ins::notice_is_over(&self.db, automation, sequence)? {
+            return Ok(true);
+        }
         self.db
             .query_row(
                 "SELECT EXISTS(
@@ -453,6 +471,7 @@ mod tests {
                     visibility: None,
                     session_mode: SessionMode::Reuse,
                     reuse_minutes: None,
+                    account_chosen: false,
                     precheck: None,
                 },
                 100,
@@ -531,6 +550,9 @@ mod tests {
                 skip: None,
                 diagnostic: None,
                 skipped_occurrences: None,
+                account: None,
+                said: None,
+                stopped_by: None,
             };
             tx.execute("INSERT OR IGNORE INTO automation_firings(id,automation,revision,occurrence_key,record,created_ms,state,run_id)
                 VALUES(?1,?2,?3,?4,?5,?6,'interrupted',NULL)",

@@ -12,6 +12,7 @@ export const SITE = "https://cagents.carsonburke.com/";
 // cagents has no build for.
 export const VISITOR_PLATFORMS = ["linux", "mac", "mobile", "other"];
 
+const linuxSteps = "/download/#linux";
 const macSteps = "/download/#macos";
 
 // The words for each platform, depending on whether its file is released yet.
@@ -21,8 +22,8 @@ const WORDING = {
     direct: {
       button: "Download for Linux",
       action: "Download the AppImage",
-      detail: "One AppImage for x86_64. It installs cagents the first time it runs.",
-      note: "",
+      detail: "One AppImage for x86_64. Allow it to run as a program, then open it to install cagents.",
+      note: `Before you open the file, allow it to run as a program in its properties. ${arrowLink(linuxSteps, "Install steps")}`,
     },
     guide: {
       button: "Install on Linux",
@@ -36,13 +37,13 @@ const WORDING = {
       button: "Download for macOS",
       action: "Download the disk image",
       detail: "For Apple Silicon Macs with macOS 13 or newer and Git 2.36 or newer. On first launch, choose Open Anyway in Privacy & Security.",
-      note: `On first launch, choose Open Anyway in Privacy &amp; Security. ${arrowLink(macSteps, "Install steps")}`,
+      note: `For Apple Silicon (M1 or newer). On first launch, choose Open Anyway in Privacy &amp; Security. ${arrowLink(macSteps, "Install steps")}`,
     },
     guide: {
       button: "Install on macOS",
       action: "Install steps",
       detail: "For Apple Silicon Macs with macOS 13 or newer and Git 2.36 or newer.",
-      note: "Installed from Terminal.",
+      note: "For Apple Silicon (M1 or newer). Installed from Terminal.",
     },
   },
 };

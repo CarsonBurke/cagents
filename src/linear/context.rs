@@ -44,6 +44,7 @@ fn git_directory(current: &Path) -> Result<Root, Error> {
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_COMMON_DIR")
+        .args(cagents_repository::git_read::ANYWHERE)
         .args(["rev-parse", "--is-inside-work-tree", "--absolute-git-dir"])
         .output()
         .map_err(storage)?;

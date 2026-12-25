@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cosmic::iced::{self, window};
@@ -72,11 +73,18 @@ impl std::ops::Index<&ProjectId> for GitHubAvailabilityMap {
 pub(crate) struct StartupFailure {
     pub(super) headline: &'static str,
     pub(super) cause: String,
+    /// What withdraws the report once the failure is over.
+    pub(super) key: Option<super::NoticeKey>,
 }
 
 impl StartupFailure {
     pub(super) fn notice(self) -> super::TransientNotice {
-        super::TransientNotice::failure(super::Raised::Background, self.headline, self.cause)
+        let notice =
+            super::TransientNotice::failure(super::Raised::Background, self.headline, self.cause);
+        match self.key {
+            Some(key) => notice.with_key(key),
+            None => notice,
+        }
     }
 }
 
@@ -98,8 +106,11 @@ pub(crate) struct Bootstrap {
     pub(super) restore_warnings: Vec<cagents_window_store::RestoreWarning>,
     /// How many other devices' saved layouts could not be restored. Advisory.
     pub(super) unread_device_layouts: usize,
+    /// Where this window's database is kept that was damaged, if this start
+    /// replaced it.
+    pub(super) damaged_copy: Option<PathBuf>,
     /// Settings the file holds that this build could not use. Advisory.
-    pub(super) settings_warnings: Vec<String>,
+    pub(super) settings_problem: Option<settings::FileProblem>,
 }
 
 /// Loaded before iced starts: session restoration and file locks never wait on
@@ -139,6 +150,8 @@ pub struct PullRequestDialog {
     pub(super) project_id: ProjectId,
     /// The worktree this draft was opened against, when it was opened from one.
     pub(super) worktree: Option<PathBuf>,
+    /// The branch checked out there when it was opened, or empty.
+    pub(super) branch: String,
     pub(super) base: String,
     pub(super) head: String,
     pub(super) title: String,
@@ -148,6 +161,8 @@ pub struct PullRequestDialog {
     pub(super) retry_confirmation: Option<bool>,
     /// The candidate this pull request is opened from, which becomes it.
     pub(super) candidate: Option<crate::candidates::CandidateId>,
+    /// Whether the person changed it, now or before it was put back.
+    pub(super) edited: bool,
 }
 
 impl PullRequestDialog {
@@ -218,6 +233,10 @@ pub(super) struct WindowView {
     pub(super) settings_search: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) acknowledged_merged_worktree_notices: BTreeMap<crate::model::WorktreeId, String>,
+    /// Whether the person saw here that the disk is almost full, since it
+    /// last had room.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) saw_disk_is_full: bool,
     /// Absent from a window saved before it had a workspace.
     #[serde(default, skip_serializing_if = "slots::Slots::is_empty")]
     pub(super) slots: slots::Slots,
@@ -270,8 +289,14 @@ pub(super) struct SettingsSave {
     pub(super) view_save: WindowViewSave,
     pub(super) store: Option<Arc<crate::persistence::StateStore>>,
     pub(super) lane: Arc<std::sync::Mutex<Option<SettingsSaved>>>,
+    /// Where a save that fails leaves its generation.
+    pub(super) failed: Arc<AtomicU64>,
+    /// Where a save that makes a reset leaves the reset's generation.
+    pub(super) made_reset: Arc<AtomicU64>,
     pub(super) chat_preferences: HashMap<settings::ChatPreference, u64>,
     pub(super) reset_generation: Option<u64>,
+    /// The copy the settings a pending reset replaces are kept in.
+    pub(super) kept_copy: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -280,10 +305,27 @@ pub struct SettingsSaved {
     pub(super) path: PathBuf,
     /// Shared with the save lane and, once acknowledged, the window's base.
     pub(super) settings: Arc<AppSettings>,
+    /// Set when this save replaced the file for a reset.
+    pub(super) reset: Option<SettingsReset>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SettingsReset {
+    pub(super) generation: u64,
+    /// The copy holding what the reset replaced, if there was a file.
+    pub(super) kept: Option<PathBuf>,
 }
 
 impl SettingsSave {
     pub(super) fn run(self) -> Result<SettingsSaved, String> {
+        let generation = self.generation;
+        let failed = Arc::clone(&self.failed);
+        self.write().inspect_err(|_| {
+            failed.fetch_max(generation, Ordering::AcqRel);
+        })
+    }
+
+    fn write(self) -> Result<SettingsSaved, String> {
         let mut lane = self
             .lane
             .lock()
@@ -297,11 +339,12 @@ impl SettingsSave {
             self.view_save.write(&store, &self.view)?;
         }
         let already_saved = lane.as_ref().map_or(0, |saved| saved.generation);
-        if self
+        let reset = if let Some(generation) = self
             .reset_generation
-            .is_some_and(|generation| generation > already_saved)
+            .filter(|generation| *generation > already_saved)
         {
-            settings::save(&self.path, &self.desired)
+            settings::reset(&self.path, &self.desired, self.kept_copy.as_deref())
+                .map(|kept| Some(SettingsReset { generation, kept }))
         } else {
             let base = lane.as_ref().map_or(&self.base, |saved| &saved.settings);
             let explicit =
@@ -311,12 +354,18 @@ impl SettingsSave {
                         (generation > already_saved).then_some(preference)
                     });
             settings::save_merged_with_chat_preferences(&self.path, base, &self.desired, explicit)
+                .map(|()| None)
         }
         .map_err(|error| error.to_string())?;
+        if let Some(reset) = &reset {
+            self.made_reset
+                .fetch_max(reset.generation, Ordering::AcqRel);
+        }
         let saved = SettingsSaved {
             generation: self.generation,
             path: self.path,
             settings: Arc::new(self.desired),
+            reset,
         };
         *lane = Some(saved.clone());
         Ok(saved)
@@ -344,7 +393,7 @@ pub(super) async fn flush_workspace(
             .and_then(|()| {
                 save.flush
                     .recv_timeout(Duration::from_secs(20))
-                    .map_err(|error| format!("workspace save did not complete: {error}"))?
+                    .map_err(|error| format!("this window did not finish saving: {error}"))?
             });
         (saved, result)
     })
@@ -423,6 +472,8 @@ pub(super) enum DirtyCloseIntent {
     /// A confirmed channel deletion, which continues once its editors are
     /// saved or discarded.
     Channel(crate::model::ChannelId),
+    /// The same for the channels selected together in the sidebar.
+    SelectedChannels,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,6 +491,9 @@ pub(super) struct PendingPanelOpen {
     /// Worktree-relative, exactly as the card's own file list names paths.
     pub(super) path: PathBuf,
     pub(super) ignored: bool,
+    /// The match of a search to show in it, and whether to give the editor
+    /// the keyboard.
+    pub(super) found: Option<(Box<crate::repository_widget::MatchTarget>, bool)>,
 }
 
 pub(super) struct DirtyRepositoryClose {

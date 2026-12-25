@@ -167,7 +167,7 @@ fn capacity_output(capacity: ChatCapacity, persistence_warning: Option<String>) 
     CommandOutput {
         command: "chat.capacity",
         human: format!(
-            "Native chats: {} used / {} limit ({} resident, {} spawning{readers}){suffix}{warning}\n\n{inventory}{truncation}",
+            "Chats: {} used / {} limit ({} resident, {} spawning{readers}){suffix}{warning}\n\n{inventory}{truncation}",
             capacity.used, capacity.limit, capacity.resident, capacity.spawning
         ),
         data,
@@ -443,7 +443,7 @@ mod tests {
             None,
         );
         assert!(output.human.starts_with(
-            "Native chats: 1 used / 128 limit (1 resident, 0 spawning; 2 chats are saved history or stopped and don't count toward the limit)"
+            "Chats: 1 used / 128 limit (1 resident, 0 spawning; 2 chats are saved history or stopped and don't count toward the limit)"
         ));
     }
 

@@ -574,8 +574,7 @@ fn channel_uses_first_prompt_and_preserves_saved_names() {
         chat_pane_successions: Vec::new(),
     });
     let prompt = format!("Explain the parser {}", "with detailed context ".repeat(12));
-    let expected =
-        crate::workspace_model::channel_title_from_prompt(&prompt).expect("prompt has a title");
+    let expected = crate::workspace_model::request_title(&prompt).expect("prompt has a title");
     app.name_channel_from_prompt(target, &prompt, false);
     assert_eq!(app.durable.channels[0].title, expected);
     assert_eq!(app.sidebar_model.projects[0].channels[0].title, expected);
@@ -795,12 +794,16 @@ fn chat_chrome_takes_its_channel_title_like_the_single_card_lookup() {
 }
 
 fn chat_session() -> crate::chat::Session {
+    chat_session_of(crate::agent::Provider::Omp)
+}
+
+fn chat_session_of(provider: crate::agent::Provider) -> crate::chat::Session {
     crate::chat::Session {
         native_continuity: Default::default(),
         owned_codex_listener: None,
         id: crate::model::TerminalId::new(),
         launch: crate::chat::Launch {
-            provider: crate::agent::Provider::Omp,
+            provider,
             recipe: crate::model::LaunchRecipe {
                 unset_environment: Default::default(),
                 program: "/bin/sh".into(),
@@ -978,9 +981,13 @@ fn a_channel_row_shows_its_live_agents_then_its_shells() {
     let durable = Arc::make_mut(&mut app.durable);
     let shell = durable.cards[0].id;
     let [idle, working, unstarted] = [CardId::new(), CardId::new(), CardId::new()];
-    for id in [idle, working, unstarted] {
+    for (id, provider) in [
+        (idle, Provider::Codex),
+        (working, Provider::Claude),
+        (unstarted, Provider::Claude),
+    ] {
         let mut chat = durable.cards[0].clone();
-        chat.kind = crate::model::CardKind::Chat(chat_session());
+        chat.kind = crate::model::CardKind::Chat(chat_session_of(provider));
         chat.id = id;
         durable.cards.push(chat);
     }
@@ -1085,7 +1092,7 @@ fn a_channel_row_shows_its_live_agents_then_its_shells() {
 #[test]
 fn a_channel_row_is_led_by_its_leftmost_agent_pane() {
     use crate::agent::{Activity, ActivityState, Provider};
-    use crate::sidebar::{ChannelMember, ChannelMemberState};
+    use crate::sidebar::{ChannelMember, Standing};
     let mut app = super::super::tests::context_inspector_test_app(true);
     let project = ProjectId::new();
     let durable = Arc::make_mut(&mut app.durable);
@@ -1095,7 +1102,7 @@ fn a_channel_row_is_led_by_its_leftmost_agent_pane() {
     agent_terminal.id = terminal_agent;
     durable.cards.push(agent_terminal);
     let mut claude = durable.cards[0].clone();
-    claude.kind = crate::model::CardKind::Chat(chat_session());
+    claude.kind = crate::model::CardKind::Chat(chat_session_of(Provider::Claude));
     claude.id = chat;
     durable.cards.push(claude);
     durable.channels.push(ProjectChannel {
@@ -1130,10 +1137,7 @@ fn a_channel_row_is_led_by_its_leftmost_agent_pane() {
     let row = &app.sidebar_model.projects[0].channels[0];
     assert_eq!(
         row.members.lead(),
-        Some(ChannelMember::Agent(
-            Provider::Antigravity,
-            ChannelMemberState::Idle
-        )),
+        Some(ChannelMember::Agent(Provider::Antigravity, Standing::Idle)),
         "the leftmost agent leads though another works and a shell is further left"
     );
     assert_eq!(row.members.len(), 3, "the badge counts every member");
@@ -1144,10 +1148,7 @@ fn a_channel_row_is_led_by_its_leftmost_agent_pane() {
     app.refresh_sidebar_channels();
     assert_eq!(
         app.sidebar_model.projects[0].channels[0].members.lead(),
-        Some(ChannelMember::Agent(
-            Provider::Claude,
-            ChannelMemberState::Working
-        ))
+        Some(ChannelMember::Agent(Provider::Claude, Standing::Working))
     );
 
     // With no agent left, the shell is all there is to show.
@@ -1184,10 +1185,7 @@ fn a_channel_row_is_led_by_its_leftmost_agent_pane() {
     let row = &app.sidebar_model.projects[0].channels[0];
     assert_eq!(
         row.members.lead(),
-        Some(ChannelMember::Agent(
-            Provider::Claude,
-            ChannelMemberState::Working
-        ))
+        Some(ChannelMember::Agent(Provider::Claude, Standing::Working))
     );
     assert!(
         row.members
@@ -1209,9 +1207,13 @@ fn a_channel_rows_tooltip_names_whom_its_badge_counts() {
     let durable = Arc::make_mut(&mut app.durable);
     let shell = durable.cards[0].id;
     let [claude, codex, ended] = [CardId::new(), CardId::new(), CardId::new()];
-    for id in [claude, codex, ended] {
+    for (id, provider) in [
+        (claude, Provider::Claude),
+        (codex, Provider::Codex),
+        (ended, Provider::Claude),
+    ] {
         let mut chat = durable.cards[0].clone();
-        chat.kind = crate::model::CardKind::Chat(chat_session());
+        chat.kind = crate::model::CardKind::Chat(chat_session_of(provider));
         chat.id = id;
         durable.cards.push(chat);
     }
@@ -1447,7 +1449,7 @@ fn unsaved_or_saving_editors_block_silent_channel_deletion() {
         assert_eq!(dialog.consent.conversations, 0);
         assert_eq!(dialog.consent.unsaved, vec![(editor, "notes.txt".into())]);
         assert_eq!(
-            unsaved_editors_notice(&dialog.consent.unsaved).as_deref(),
+            unsaved_editors_notice(&dialog.consent.unsaved, 1).as_deref(),
             Some(
                 "\"notes.txt\" has unsaved changes. You can save or discard them before the channel is deleted."
             )
@@ -1478,6 +1480,8 @@ fn unsaved_or_saving_editors_block_silent_channel_deletion() {
             PendingDeletion {
                 deadline,
                 requested_here: true,
+                asked: false,
+                accepted: None,
             },
         );
         drop(app.handle_channel_ui(Action::RetryDelete(doomed, deadline)));
@@ -1916,7 +1920,7 @@ fn a_timed_out_channel_survives_reconciliation_during_project_removal() {
     drop(app.poll_channel_deletion(doomed, deadline, deadline));
     drop(app.reconcile_workspace_model());
     assert!(channel_exists(&app, doomed));
-    drop(app.retire_registry_removed_channel(doomed));
+    drop(app.retire_registry_removed_channel(doomed, Removal::Elsewhere));
     assert!(channel_exists(&app, doomed));
     let deletion = app.sidebar_model.projects[0]
         .channels
@@ -2013,6 +2017,111 @@ fn deleting_a_channel_cancels_stuck_chat_starts_and_pending_admissions_immediate
     drop(app.handle_channel_ui(Action::SessionsClosed(doomed, operation, Ok(()))));
     assert!(app.channel_ui.failed.is_empty());
     assert!(!channel_exists(&app, doomed));
+}
+
+/// The reader wrote in a pane whose saved conversation was still connecting
+/// when they deleted its channel, beside a file its device hadn't received.
+#[test]
+fn deleting_a_channel_keeps_what_was_written_in_a_chat_still_connecting() {
+    for closes in [true, false] {
+        let (mut app, doomed, _survivor, card) = channel_with_a_conversation();
+        let session = super::close_tests::paired_source();
+        app.card_state_mut(card).unwrap().kind = CardKind::Chat(session.clone());
+        Arc::make_mut(&mut app.durable)
+            .chat_drafts
+            .insert(card, "Compare both parsers".into());
+        app.chat_ui = super::super::chat_ui::State::for_workspace(&app.durable);
+        drop(app.attach_shared_chat(card, session));
+        assert!(app.chat_start_in_flight(card));
+        app.leave_attachment_unsent(card);
+
+        drop(app.delete_channel(doomed));
+        assert!(!app.chat_start_in_flight(card));
+        let operation = app.channel_ui.close_operation(doomed);
+        let answer = if closes {
+            Ok(())
+        } else {
+            Err("The daemon did not answer".into())
+        };
+        drop(app.handle_channel_ui(Action::SessionsClosed(doomed, operation, answer)));
+        assert_eq!(channel_exists(&app, doomed), !closes);
+        let kept = app.durable.kept_chat_drafts.get(&card);
+        assert_eq!(
+            kept.map(|kept| kept.text.as_str()),
+            closes.then_some("Compare both parsers")
+        );
+        assert_eq!(kept.is_some_and(|kept| kept.unsent_attachments), closes);
+        assert_eq!(
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message.contains("until it closes")),
+            closes
+        );
+        // The window still waits for the start it gave up. Only an open pane's
+        // attachment holds it after that.
+        assert_eq!(app.parked_chat_restart_blocker().is_none(), closes);
+        assert_eq!(
+            app.persistent_workspace()
+                .chat_drafts
+                .get(&card)
+                .map(String::as_str),
+            (!closes).then_some("Compare both parsers"),
+            "it stays in the pane of a channel that could not be deleted"
+        );
+    }
+}
+
+/// The service was still preparing a conversation being reopened with what
+/// its last pane had not sent.
+#[test]
+fn deleting_a_channel_keeps_the_draft_a_reopening_chat_was_bringing_back() {
+    for closes in [true, false] {
+        let (mut app, doomed, _survivor, beside) = channel_with_a_conversation();
+        let closed = CardId::new();
+        let card = app.place_reopening_beside(beside, closed, super::close_tests::paired_source());
+        assert!(app.reopen_preparing(card));
+        let channel = Arc::make_mut(&mut app.durable)
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == doomed)
+            .unwrap();
+        if !channel.cards.contains(&card) {
+            channel.cards.push(card);
+        }
+        Arc::make_mut(&mut app.durable).kept_chat_drafts.insert(
+            closed,
+            crate::model::KeptChatDraft {
+                text: "Compare both parsers".into(),
+                closed_at_unix_ms: super::super::unix_millis(),
+                ..Default::default()
+            },
+        );
+
+        drop(app.delete_channel(doomed));
+        assert!(!app.reopen_pending(card));
+        let operation = app.channel_ui.close_operation(doomed);
+        let answer = if closes {
+            Ok(())
+        } else {
+            Err("The daemon did not answer".into())
+        };
+        drop(app.handle_channel_ui(Action::SessionsClosed(doomed, operation, answer)));
+        assert_eq!(channel_exists(&app, doomed), !closes);
+        let kept = &app.durable.kept_chat_drafts;
+        assert!(!kept.contains_key(&closed));
+        assert_eq!(
+            kept.get(&card).map(|kept| kept.text.as_str()),
+            closes.then_some("Compare both parsers")
+        );
+        assert_eq!(
+            app.persistent_workspace()
+                .chat_drafts
+                .get(&card)
+                .map(String::as_str),
+            (!closes).then_some("Compare both parsers"),
+            "it is in the pane of a channel that could not be deleted"
+        );
+    }
 }
 
 #[test]
@@ -2182,7 +2291,7 @@ fn peer_project_close_resumes_after_channel_editor_is_clean() {
     assert!(app.editor_holds_unsaved_work(editor));
 
     drop(app.close_shared_project(&repository, &[registered]));
-    drop(app.retire_registry_removed_channel(registered));
+    drop(app.retire_registry_removed_channel(registered, Removal::Elsewhere));
     assert!(app.channel_ui.was_deleted(registered));
     assert!(app.editor_holds_unsaved_work(editor));
     assert!(!app.channel_ui.is_deleting(registered));
@@ -2355,6 +2464,37 @@ fn a_replayed_creation_of_a_closed_project_channel_closes_its_session() {
     assert!(!app.card_state(card).unwrap().existence.is_open());
 }
 
+/// A channel deleted while the background service is away comes back if the
+/// window closes first, which closing says.
+#[test]
+fn closing_names_a_deletion_the_unreachable_service_never_took() {
+    let (mut app, _doomed, survivor, _card) = channel_with_a_conversation();
+    let (publisher, requests) = test_model_channel();
+    app.workspace_model_tx = publisher;
+    app.workspace_model
+        .channels
+        .push(crate::workspace_model::ModelChannel {
+            id: survivor,
+            repository: "/repo".into(),
+            title: "Migration".into(),
+            title_source: Default::default(),
+            ordinal: 1,
+            checkout: None,
+            internal: false,
+            agent_title: None,
+        });
+    app.daemon_health_ui.health = super::super::tests::DAEMON_OUTAGE;
+    drop(app.delete_channel(survivor));
+    assert!(app.channel_ui.deletion_asked(survivor));
+    let lost = app.unsent_changes_at_close().unwrap();
+    assert!(
+        lost.ends_with("deleting the channel “Migration”."),
+        "{lost}"
+    );
+    while requests.try_recv().is_ok() {}
+    assert_eq!(app.unsent_changes_at_close(), None);
+}
+
 /// Another window can delete a channel, or remove its project, while
 /// this window is already deleting it. The registry drops the channel's
 /// shared view with it, after this window captured its panes as shared;
@@ -2420,7 +2560,7 @@ fn a_channel_retired_while_its_sessions_close_is_not_refused_as_changed() {
     let doomed = channels[0];
     drop(app.close_shared_project(Path::new("/repo"), &[]));
     let operation = app.channel_ui.close_operation(doomed);
-    drop(app.retire_peer_channel(doomed));
+    drop(app.retire_peer_channel(doomed, Vec::new(), Removal::Elsewhere));
     app.status = None;
     drop(app.handle_channel_ui(Action::SessionsClosed(doomed, operation, Ok(()))));
     assert!(app.status.is_none(), "{:?}", app.status);
@@ -2431,7 +2571,7 @@ fn a_channel_retired_while_its_sessions_close_is_not_refused_as_changed() {
     let doomed = channels[0];
     drop(app.close_shared_project(Path::new("/repo"), &[]));
     let operation = app.channel_ui.close_operation(doomed);
-    drop(app.retire_peer_channel(doomed));
+    drop(app.retire_peer_channel(doomed, Vec::new(), Removal::Elsewhere));
     drop(app.handle_channel_ui(Action::SessionsClosed(
         doomed,
         operation,
@@ -2796,7 +2936,7 @@ fn channel_close_transport_failure_keeps_the_local_request_visible() {
             drop(app.delete_project_channels(vec![doomed]));
         }
         if already_removed {
-            drop(app.retire_peer_channel(doomed));
+            drop(app.retire_peer_channel(doomed, Vec::new(), Removal::Elsewhere));
         }
         drop(app.handle_channel_ui(Action::SessionsClosed(
             doomed,

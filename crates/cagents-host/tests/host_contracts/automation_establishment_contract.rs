@@ -292,7 +292,7 @@ impl Fixture {
             request,
             confirmed: true,
         })? {
-            Response::Firing(value) => Ok(value),
+            Response::Firing(value) => Ok(*value),
             _ => Err("run-now omitted its accepted firing".into()),
         }
     }
@@ -390,6 +390,7 @@ impl Fixture {
                 visibility: None,
                 session_mode: SessionMode::Reuse,
                 reuse_minutes: None,
+                account_chosen: false,
                 precheck: None,
             },
         })?

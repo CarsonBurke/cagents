@@ -21,6 +21,9 @@
 mod board;
 mod census;
 mod conversations;
+#[cfg(target_os = "linux")]
+mod dead_locks;
+pub(in crate::host) mod finished;
 mod forge;
 mod holders;
 mod items;
@@ -120,7 +123,8 @@ const CONFIRMED_AGAIN: Duration = Duration::from_secs(2 * 60);
 /// this long.
 const REPUBLISH_RETRY: Duration = Duration::from_secs(5);
 /// The longest the publisher sleeps: unwatched, it waits for a watcher's
-/// notification, and watched, for a change or the clock to move a card.
+/// notification, and watched, for a change, the clock to move a card or a
+/// size to be tried again.
 const UNWATCHED: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Default)]
@@ -301,6 +305,8 @@ struct Tracked {
     /// When a scan that re-read every worktree last finished. Most scans
     /// read only what an event moved, so a recent one is not a fresh board.
     last_full_scan: Option<Instant>,
+    /// Whether the watcher has reported on this project yet.
+    registered: bool,
     /// Whether the watcher covers everything this project asked it to.
     covered: bool,
     /// With Git's bookkeeping watched, the worktrees whose own files are
@@ -363,6 +369,7 @@ impl Tracked {
             urgent: false,
             last_scan: None,
             last_full_scan: None,
+            registered: false,
             covered: false,
             unwatched: None,
             watch_recoverable: false,
@@ -401,7 +408,10 @@ impl Tracked {
         if self.forge == Forge::NotGitHub {
             forge::NOT_GITHUB_INTERVAL
         } else {
-            forge::interval(self.being_read(watching), self.failures)
+            // After a lot of new branches, a few polls close together say
+            // what merged, rather than one batch every ten minutes.
+            let soon = self.being_read(watching) || self.memory.catching_up();
+            forge::interval(soon, self.failures)
         }
     }
 
@@ -512,6 +522,7 @@ impl Tracked {
 
     fn restore_snapshot(&mut self, synced_at_unix_ms: u64, snapshot: forge::Snapshot) {
         self.memory.seed_from_snapshot(&snapshot);
+        self.memory.restore_merged(&snapshot);
         self.hints = Arc::new(snapshot.hints());
         self.snapshot = Some(Arc::new(snapshot));
         self.last_forge_activity_write = Some(Instant::now());
@@ -993,6 +1004,8 @@ struct Inner {
     holders: holders::Holders,
     /// Sends problems of pull requests back to the agents that hold them.
     send_back: send_back::Shared,
+    #[cfg(target_os = "linux")]
+    dead_locks: dead_locks::Held,
     cancellation: CancellationToken,
 }
 
@@ -1226,6 +1239,9 @@ fn open_projects(host: &SharedHost) -> Result<Vec<ModelProject>, String> {
 /// the person, and are not their work.
 fn live_sessions(host: &SharedHost) -> Vec<board::LiveSession> {
     let live = agent_execution::live_sessions(host);
+    let standings = agent_execution::standings(host)
+        .into_iter()
+        .collect::<HashMap<_, _>>();
     let (reviewers, mut names) = agent_execution::registry(host)
         .and_then(|registry| {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -1253,6 +1269,7 @@ fn live_sessions(host: &SharedHost) -> Vec<board::LiveSession> {
             title: names.remove(&live.id),
             state: live.state,
             background: live.background,
+            standing: standings.get(&live.id).copied(),
             directory: std::fs::canonicalize(&live.directory).unwrap_or(live.directory),
         })
         .collect()
@@ -1448,6 +1465,8 @@ impl Handle {
             unmeasured: Jobs::default(),
             holders: holders::Holders::new(store.is_some()),
             send_back: send_back::Shared::default(),
+            #[cfg(target_os = "linux")]
+            dead_locks: dead_locks::Held::default(),
             store: Mutex::new(store),
             conversations: conversations::Conversations::default(),
             cancellation: CancellationToken::new(),
@@ -1646,10 +1665,52 @@ impl Handle {
     /// The board of `scope` as last read, for one question about it: it waits
     /// for a project's first scan, but doesn't have GitHub polled as a board
     /// somebody looks at does.
-    fn glance(&self, host: &SharedHost, scope: &Scope) -> Result<Board, String> {
+    pub(super) fn glance(&self, host: &SharedHost, scope: &Scope) -> Result<Board, String> {
         let (selected, shared) = self.trackable_projects(true, || self.resolve(host, scope))?;
         self.wait_for(&selected, false, false, shared);
         Ok(self.assemble(host, &selected))
+    }
+
+    /// The board of the open project at `repository` as it stands, without
+    /// waiting for anything: one not scanned yet has nothing on it. Also says
+    /// whether its pull requests are as GitHub had them within `recent`. Where
+    /// not, they are read again, unless GitHub was failing or refusing reads:
+    /// then what was read before is all there is.
+    pub(super) fn last_read(
+        &self,
+        host: &SharedHost,
+        repository: &Path,
+        recent: Duration,
+    ) -> Result<(Board, bool), String> {
+        let selected = self.resolve(host, &Scope::Project(repository.to_owned()))?;
+        let now = now_unix_ms();
+        let recent = u64::try_from(recent.as_millis()).unwrap_or(u64::MAX);
+        let mut current = true;
+        {
+            let mut shared = self.shared();
+            for project in &selected {
+                let Some(tracked) = shared.projects.get_mut(&project.repository) else {
+                    continue;
+                };
+                // By the wall clock, which goes on while the machine sleeps.
+                let old = match &tracked.forge {
+                    Forge::Synced {
+                        at_unix_ms,
+                        error: None,
+                    } => now.saturating_sub(*at_unix_ms) >= recent,
+                    Forge::Pending => true,
+                    _ => false,
+                };
+                if old {
+                    tracked.poll_requested = true;
+                    current = false;
+                }
+            }
+        }
+        if !current {
+            self.0.forge.notify();
+        }
+        Ok((self.assemble(host, &selected), current))
     }
 
     /// Waits, within a bound, for what a board of `selected` needs: each
@@ -1902,16 +1963,17 @@ impl Handle {
                         REPUBLISH_RETRY
                     });
             drop(host);
-            // Only a change, a new watcher, the clock moving a card or a board
-            // held back wakes this thread.
+            // Only a change, a new watcher, the clock moving a card, a size to
+            // try again or a board held back wakes this thread.
             self.0.publisher.wait(observed, wait);
             std::thread::sleep(PUBLISH_FLOOR.saturating_sub(started.elapsed()));
         }
     }
 
     /// Sends watchers the board when it changed, and says how long it may
-    /// wait for the next change: until the clock moves a card or a board held
-    /// back is due, or, with nobody watching, until a watcher arrives.
+    /// wait for the next change: until the clock moves a card, or a size to
+    /// try again or a board held back is due, or, with nobody watching, until
+    /// a watcher arrives.
     fn republish(&self, host: &SharedHost) -> Duration {
         let mut publication = self.publication();
         publication
@@ -1953,6 +2015,7 @@ impl Handle {
                 Duration::from_millis(at.saturating_sub(now)).min(UNWATCHED)
             })
             .min(held.unwrap_or(UNWATCHED))
+            .min(sizes::retried_in(&self.shared().sizes).unwrap_or(UNWATCHED))
     }
 
     /// The one card on `board` named by `name`: its branch, its storage key or
@@ -2078,6 +2141,11 @@ impl Handle {
         while let Some(job) = self.0.jobs.next() {
             let started = Instant::now();
             let result = super::service::attempt("Work board scan", || {
+                crate::worktree_cleanup::recover(&job.repository);
+                #[cfg(target_os = "linux")]
+                self.0
+                    .dead_locks
+                    .clear(&job.repository, job.previous.is_none());
                 scan::scan(scan::Input {
                     id: job.id,
                     repository: &job.repository,
@@ -2623,6 +2691,8 @@ impl Scanner {
             let Some(change) = changes.get(&tracked.id) else {
                 continue;
             };
+            let first =
+                change.coverage.is_some() && !std::mem::replace(&mut tracked.registered, true);
             if let Some(covered) = change.coverage {
                 tracked.covered = covered;
                 tracked.watch_recoverable = change.recoverable;
@@ -2639,6 +2709,21 @@ impl Scanner {
                 let mut change = change.clone();
                 change.coverage = None;
                 change.error = None;
+                // The first registration names every worktree, but the first
+                // scan has read them. An edit in one whose files the plan
+                // doesn't ask to watch goes unseen a moment later too, so
+                // only a moved index, `HEAD` or configuration, which the
+                // rescan compares, is worth reading it again for.
+                if first
+                    && tracked.unwatched.is_some()
+                    && let Some(plan) = tracked.local.as_ref().and_then(|local| local.plan.as_ref())
+                {
+                    for worktree in &plan.worktrees {
+                        if worktree.interest() == git_watch::Interest::Metadata {
+                            change.worktrees.remove(&worktree.id);
+                        }
+                    }
+                }
                 tracked
                     .pending
                     .get_or_insert_with(Default::default)
@@ -2714,6 +2799,10 @@ impl Scanner {
         drop(shared);
         if working || sessions != self.sessions {
             handle.0.publisher.notify();
+        }
+        if sessions != self.sessions {
+            // Work of the steward queue may wait for an agent to finish.
+            super::automations::merges::wake(host);
         }
         self.sessions = sessions;
         self.stamped
@@ -2852,6 +2941,8 @@ impl Scanner {
     }
 }
 
+#[cfg(test)]
+mod steward_tests;
 #[cfg(test)]
 mod watch_recovery_tests;
 

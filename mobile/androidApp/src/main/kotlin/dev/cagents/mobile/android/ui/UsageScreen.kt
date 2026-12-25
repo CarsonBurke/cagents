@@ -16,13 +16,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.DataUsage
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -41,9 +38,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -62,8 +57,6 @@ import dev.cagents.mobile.client.DefaultChoice
 import dev.cagents.mobile.client.LocalClock
 import dev.cagents.mobile.client.accountStatus
 import dev.cagents.mobile.client.defaultChoices
-import dev.cagents.mobile.client.defaultQuestion
-import dev.cagents.mobile.client.defaultWarning
 import dev.cagents.mobile.client.pairAgainToSeeUsage
 import dev.cagents.mobile.client.refilled
 import dev.cagents.mobile.client.usageHint
@@ -105,26 +98,8 @@ internal fun UsageScreen(vm: MainViewModel, snackbar: SnackbarHostState, onBack:
     LaunchedEffect(reading, readable, link.live, clock) { if (readable && link.live) reading.read() }
     val accounts = shown.accounts.takeIf { readable || !link.live }
     val choosable = accounts.takeIf { link.accountDefault }
-    var asked by remember(reading) { mutableStateOf<DefaultChoice?>(null) }
     val choosing = shown.choosing
     val choosesNow = link.live && choosing == null
-    asked?.let { choice ->
-        AlertDialog(
-            onDismissRequest = { asked = null },
-            title = { Text(defaultQuestion(choice)) },
-            text = { Text(defaultWarning(choice, computer, clock), Modifier.verticalScroll(rememberScrollState())) },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        asked = null
-                        vm.chooseDefault(choice)
-                    },
-                    enabled = choosesNow,
-                ) { Text(if (choice.account == null) "Choose automatically" else "Use for new chats") }
-            },
-            dismissButton = { TextButton(onClick = { asked = null }) { Text("Cancel") } },
-        )
-    }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
@@ -171,7 +146,7 @@ internal fun UsageScreen(vm: MainViewModel, snackbar: SnackbarHostState, onBack:
                     val choices = choosable?.defaultChoices(provider).orEmpty()
                     providerAccounts(provider, computer, clock) { account ->
                         choices.firstOrNull { it.account == account }?.let { choice ->
-                            ChooseDefault(choice, choosing, enabled = choosesNow) { asked = choice }
+                            ChooseDefault(choice, choosing, enabled = choosesNow) { vm.chooseDefault(choice, clock) }
                         }
                     }
                 }
@@ -243,7 +218,7 @@ private fun LazyListScope.providerAccounts(
     }
 }
 
-/** Offers [choice]; what it does is said before it is made. */
+/** Makes [choice] at a press; what it did is said once it is made, with a way back. */
 @Composable
 private fun ChooseDefault(choice: DefaultChoice, choosing: DefaultChoice?, enabled: Boolean, onChoose: () -> Unit) {
     val account = choice.account

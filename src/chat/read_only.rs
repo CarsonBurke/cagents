@@ -20,6 +20,13 @@ pub enum ReadOnlyReason {
     Other(String),
 }
 
+impl ReadOnlyReason {
+    /// What a saved conversation says when nothing keeps it from continuing
+    /// but that no agent runs it.
+    pub const NOT_STARTED: &str =
+        "Saved conversation history is read-only; no provider was started.";
+}
+
 /// How the folder is named between the words around it, newest first. A
 /// daemon still running from before an update writes the older one.
 const FOLDER_MISSING: [(&str, &str); 2] = [

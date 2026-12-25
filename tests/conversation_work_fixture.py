@@ -19,6 +19,7 @@ HELPER = ROOT / "tests" / "fixtures" / "conversation-work.py"
 FORGE = ROOT / "tests" / "fixtures" / "fixture-gh.sh"
 REVIEW_QUERY = ROOT / "crates" / "cagents-repository" / "src" / "github" / "review_refresh.rs"
 BASE_QUERY = REVIEW_QUERY.with_name("base_checks.rs")
+STATUS_QUERY = REVIEW_QUERY.with_name("issue_status.rs")
 QUIET_GIT = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 
 
@@ -218,6 +219,71 @@ class ConversationWork(unittest.TestCase):
         self.assertEqual(contexts["nodes"], [{
             "__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE",
             "checkSuite": {"workflowRun": {"workflow": {"name": "CI"}}}}])
+
+    def test_an_issue_says_what_closed_it_and_what_would(self):
+        config = self.fixture / "home" / ".config"
+        (config / "fixture-forge").touch()
+        repository = "https://github.com/octo-org/fixture-app"
+
+        def pull(number, state, body, base="main"):
+            return {"id": f"PR_{number}", "number": number, "url": f"{repository}/pull/{number}",
+                    "title": f"Change {number}", "state": state, "body": body, "headRefName": f"topic-{number}",
+                    "headRefOid": "a" * 40, "baseRefName": base, "updatedAt": "2026-11-01T00:00:00Z",
+                    "headRepositoryOwner": {"login": "octo-org"}, "headRepository": {"name": "fixture-app"}}
+
+        def issue(number, state, **extra):
+            return {"number": number, "url": f"{repository}/issues/{number}", "title": f"Bug {number}",
+                    "state": state, "updatedAt": "2026-11-01T00:00:00Z", **extra}
+
+        (config / "fixture-forge-prs.json").write_text(json.dumps([
+            pull(1, "OPEN", "Closes #10, fixes: #11. Prefixes #12; see #13."),
+            pull(2, "OPEN", "Closes #10", base="release"),
+            pull(3, "CLOSED", "Closes #10")]))
+        (config / "fixture-forge-issues.json").write_text(json.dumps([
+            issue(10, "OPEN"), issue(11, "OPEN"), issue(12, "OPEN"), issue(13, "CLOSED"),
+            issue(14, "CLOSED", fixtureClosedBy="b" * 40), issue(15, "CLOSED", fixtureClosedBy=3)]))
+        source = STATUS_QUERY.read_text()
+        operation = re.search(r'"(query CagentsIssueStatus\()', source)[1]
+
+        def standing(*numbers):
+            answer = subprocess.run(
+                ["gh", "api", "graphql", "-f", f"query={operation}", "-f", "owner=octo-org", "-f", "name=fixture-app",
+                 *(part for number in numbers for part in ("-F", f"p{number}={number}"))],
+                text=True, capture_output=True, env=self.environment())
+            self.assertTrue(answer.stdout, answer.stderr)
+            body = json.loads(answer.stdout)
+            self.assertEqual(answer.returncode, 1 if "errors" in body else 0, answer.stderr)
+            return body
+
+        def closer(node):
+            [event] = node["timelineItems"]["nodes"]
+            self.assertEqual(event["__typename"], "ClosedEvent")
+            return event["closer"]
+
+        def would_close(node):
+            return [found["number"] for found in node["closedByPullRequestsReferences"]["nodes"]]
+
+        body = standing(1, 10, 11, 12, 13, 14, 15, 99)
+        self.assertEqual([error["path"] for error in body["errors"]], [["repository", "p99"]])
+        found = body["data"]["repository"]
+        self.assertEqual((found["p1"]["__typename"], found["p1"]["state"], found["p99"]), ("PullRequest", "OPEN", None))
+        self.assertEqual([would_close(found[f"p{number}"]) for number in (10, 11, 12)], [[1], [1], []])
+        self.assertEqual((found["p1"]["baseRefName"], found["p1"]["repository"]["defaultBranchRef"]),
+                         ("main", {"name": "main"}))
+        self.assertEqual(found["p10"]["timelineItems"]["nodes"], [])
+        self.assertIsNone(closer(found["p13"]))
+        self.assertEqual(closer(found["p14"])["oid"], "b" * 40)
+        self.assertEqual(closer(found["p15"])["state"], "CLOSED")
+
+        mutation = ("mutation($pr:ID!,$head:GitObjectID!,$method:PullRequestMergeMethod!)"
+                    "{mergePullRequest(input:{})}")
+        self.gh("api", "graphql", "-f", f"query={mutation}", "-f", "pr=PR_1", "-f", "head=" + "a" * 40,
+                "-f", "method=SQUASH")
+        found = standing(10, 11, 12)["data"]["repository"]
+        for name in ("p10", "p11"):
+            self.assertEqual((found[name]["state"], closer(found[name])["number"], closer(found[name])["state"]),
+                             ("CLOSED", 1, "MERGED"))
+        self.assertEqual(found["p12"]["state"], "OPEN")
 
     def test_spent_graphql_quota_preserves_rest_and_expires(self):
         self.helper()

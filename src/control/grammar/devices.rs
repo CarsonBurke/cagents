@@ -10,19 +10,19 @@ pub enum DeviceCommand {
     Link {
         /// A device name from devices.json.
         name: String,
-        /// Also let sessions on this computer start and drive agents there.
+        /// Also let agents on this computer start and drive agents there.
         #[arg(long)]
         allow_agents: bool,
     },
-    /// Let sessions on this computer start and drive agents on a linked device.
+    /// Let agents on this computer start and drive agents on a linked device.
     #[command(after_help = "Run it in a system terminal outside cagents.")]
     AllowAgents {
         /// A linked device's name.
         name: String,
     },
-    /// Stop sessions on this computer from using a device.
+    /// Stop agents on this computer from using a device.
     #[command(
-        after_help = "Their agents there keep running; a person on that device can still reach them."
+        after_help = "Agents they started there keep running; a person on that device can still reach them."
     )]
     DenyAgents {
         /// A linked device's name.

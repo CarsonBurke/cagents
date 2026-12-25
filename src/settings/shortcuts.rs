@@ -10,9 +10,11 @@ use super::*;
 /// process inside a card, except where the action's scope leaves it to a
 /// focused terminal (see `workspace_widget::ShortcutScope`).
 ///
-/// Workspace defaults include `Ctrl+W` to close a pane and `Alt+Q`/`Alt+R`
-/// to focus the previous/next pane, including while a terminal has focus. These chords belong to
-/// the workspace rather than the program inside it. A default that changes
+/// A focused terminal also keeps the default chords shells and terminal
+/// programs use, such as `Ctrl+W`, unless
+/// [`AppSettings::terminal_keeps_shell_keys`] is off; a chord someone chose
+/// acts there as everywhere (see `workspace_widget::FocusedPane::Terminal`).
+/// A default that changes
 /// bumps [`SHORTCUT_DEFAULTS_REVISION`] and records the chords it
 /// replaces in [`RETIRED_SHORTCUT_DEFAULTS`], so a file still holding them
 /// moves to the new ones.
@@ -121,6 +123,22 @@ pub struct KeyboardShortcuts {
     pub end_chat: Vec<String>,
     /// [`Self::next_decision`], going back.
     pub previous_decision: Vec<String>,
+    /// Opens a new chat's message box over whatever the window shows, which
+    /// stays as it is once the chat has started.
+    pub quick_chat: Vec<String>,
+    /// Returns the focused editor to the place before the last jump: a
+    /// definition, a line gone to, or another file.
+    pub go_back: Vec<String>,
+    /// [`Self::go_back`], the other way.
+    pub go_forward: Vec<String>,
+    /// Asks for a line of the focused editor's file to go to.
+    pub go_to_line: Vec<String>,
+    /// Searches the text of the worktree's files. `Ctrl+Shift+F`, the usual
+    /// chord for it, was already the project search's.
+    pub search_files: Vec<String>,
+    /// Opens the pull request after the open one, in the list it was opened from.
+    pub review_next_pull_request: Vec<String>,
+    pub review_previous_pull_request: Vec<String>,
 }
 
 impl Default for KeyboardShortcuts {
@@ -147,7 +165,8 @@ impl KeyboardShortcuts {
                 new_terminal: chords(&["Ctrl+Shift+T"]),
                 new_channel: chords(&["Ctrl+Shift+G"]),
                 clone_pane: chords(&["Ctrl+Shift+D"]),
-                close_focused_column: chords(&["Ctrl+W"]),
+                // A focused terminal keeps `Ctrl+W`; the other closes it.
+                close_focused_column: chords(&["Ctrl+W", "Ctrl+Shift+W"]),
                 search_projects: chords(&["Ctrl+Shift+F"]),
                 find_in_pane: chords(&["Ctrl+F"]),
                 previous_column: chords(&["Alt+Q", "Ctrl+PageUp"]),
@@ -216,6 +235,13 @@ impl KeyboardShortcuts {
                 next_decision: chords(&["Alt+Shift+A"]),
                 end_chat: Vec::new(),
                 previous_decision: chords(&["Alt+Shift+Z"]),
+                quick_chat: chords(&["Ctrl+Shift+A"]),
+                go_back: chords(&["Alt+Left"]),
+                go_forward: chords(&["Alt+Right"]),
+                go_to_line: chords(&["Ctrl+G"]),
+                search_files: chords(&["Ctrl+Alt+F"]),
+                review_next_pull_request: chords(&["Alt+PageDown"]),
+                review_previous_pull_request: chords(&["Alt+PageUp"]),
             },
             ShortcutPlatform::MacOs => Self {
                 new_terminal: chords(&["Cmd+Shift+T"]),
@@ -289,6 +315,14 @@ impl KeyboardShortcuts {
                 next_decision: chords(&["Cmd+Option+Shift+A"]),
                 end_chat: Vec::new(),
                 previous_decision: chords(&["Cmd+Option+Shift+Z"]),
+                quick_chat: chords(&["Cmd+Shift+A"]),
+                // Xcode's chords: Option+Left moves by word in the text.
+                go_back: chords(&["Cmd+Ctrl+Left"]),
+                go_forward: chords(&["Cmd+Ctrl+Right"]),
+                go_to_line: chords(&["Cmd+L"]),
+                search_files: chords(&["Cmd+Option+F"]),
+                review_next_pull_request: chords(&["Cmd+Option+Shift+PageDown"]),
+                review_previous_pull_request: chords(&["Cmd+Option+Shift+PageUp"]),
             },
         }
     }
@@ -442,7 +476,7 @@ impl KeyboardShortcuts {
     }
 
     /// Every action's chord list, in the order the dialog presents them.
-    pub fn actions(&self) -> [&Vec<String>; 62] {
+    pub fn actions(&self) -> [&Vec<String>; 69] {
         [
             &self.new_terminal,
             &self.new_channel,
@@ -506,6 +540,13 @@ impl KeyboardShortcuts {
             &self.next_decision,
             &self.end_chat,
             &self.previous_decision,
+            &self.quick_chat,
+            &self.go_back,
+            &self.go_forward,
+            &self.go_to_line,
+            &self.search_files,
+            &self.review_next_pull_request,
+            &self.review_previous_pull_request,
         ]
     }
 
@@ -574,6 +615,13 @@ impl KeyboardShortcuts {
             59 => self.next_decision = chords,
             60 => self.end_chat = chords,
             61 => self.previous_decision = chords,
+            62 => self.quick_chat = chords,
+            63 => self.go_back = chords,
+            64 => self.go_forward = chords,
+            65 => self.go_to_line = chords,
+            66 => self.search_files = chords,
+            67 => self.review_next_pull_request = chords,
+            68 => self.review_previous_pull_request = chords,
             _ => panic!("unknown shortcut action"),
         }
     }
@@ -681,7 +729,7 @@ impl KeyboardShortcuts {
 }
 
 /// The serialized name of each action, in `KeyboardShortcuts::actions` order.
-pub(super) const SHORTCUT_ACTIONS: [&str; 62] = [
+pub(super) const SHORTCUT_ACTIONS: [&str; 69] = [
     "new_terminal",
     "new_channel",
     "clone_pane",
@@ -744,6 +792,13 @@ pub(super) const SHORTCUT_ACTIONS: [&str; 62] = [
     "next_decision",
     "end_chat",
     "previous_decision",
+    "quick_chat",
+    "go_back",
+    "go_forward",
+    "go_to_line",
+    "search_files",
+    "review_next_pull_request",
+    "review_previous_pull_request",
 ];
 
 /// The shortcut action that opens the Candidates view, which
@@ -836,10 +891,10 @@ pub(super) const LINUX_FIXED_SHORTCUTS: &[FixedShortcut] = &[
         font_zoom_delta: None,
     },
     FixedShortcut {
-        label: "Stage / unstage selected lines",
+        label: "Stage / unstage the open file",
         chords: &["Ctrl+Shift+S"],
         scope: "Editor",
-        refusal: "This chord is reserved for Stage / unstage selected lines",
+        refusal: "This chord is reserved for Stage / unstage the open file",
         font_zoom_delta: None,
     },
     FixedShortcut {
@@ -905,10 +960,10 @@ pub(super) const MACOS_FIXED_SHORTCUTS: &[FixedShortcut] = &[
         font_zoom_delta: None,
     },
     FixedShortcut {
-        label: "Stage / unstage selected lines",
+        label: "Stage / unstage the open file",
         chords: &["Cmd+Shift+S"],
         scope: "Editor",
-        refusal: "This chord is reserved for Stage / unstage selected lines",
+        refusal: "This chord is reserved for Stage / unstage the open file",
         font_zoom_delta: None,
     },
     FixedShortcut {

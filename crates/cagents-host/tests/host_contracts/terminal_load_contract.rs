@@ -116,6 +116,7 @@ fn wait_for_title(events: &EventReceiver<TerminalEvent>, expected: &str) {
             | Ok(TerminalEvent::AgentActivityChanged(_))
             | Ok(TerminalEvent::WorkingDirectoryChanged(_))
             | Ok(TerminalEvent::ClipboardText { .. })
+            | Ok(TerminalEvent::ClipboardWrite { .. })
             | Ok(TerminalEvent::SearchResults { .. })
             | Ok(TerminalEvent::Bell) => {}
             // Synchronization input must be accepted, never silently refused.

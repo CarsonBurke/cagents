@@ -369,7 +369,8 @@ pub fn window_event(
                     event.text
                 }
             }
-            .filter(|text| !text.as_str().chars().any(is_private_use));
+            .filter(|text| !text.as_str().chars().any(is_private_use))
+            .filter(|_| types_text(modifiers, cfg!(target_os = "macos")));
 
             let winit::event::KeyEvent {
                 state,
@@ -430,7 +431,7 @@ pub fn window_event(
             Ime::Enabled => Some(input_method::Event::Opened),
             Ime::Preedit(content, size) => Some(input_method::Event::Preedit(
                 content,
-                size.map(|(start, end)| start..end),
+                size.map(preedit_selection),
             )),
             Ime::Commit(content) => Some(input_method::Event::Commit(content)),
             Ime::Disabled => Some(input_method::Event::Closed),
@@ -1664,6 +1665,24 @@ pub fn ime_purpose(
 // See: https://en.wikipedia.org/wiki/Private_Use_Areas
 fn is_private_use(c: char) -> bool {
     ('\u{E000}'..='\u{F8FF}').contains(&c)
+}
+
+/// cagents: what an input method selects in the text it composes. It gives
+/// where the cursor begins and ends, and nothing says which comes first.
+pub fn preedit_selection(
+    (begin, end): (usize, usize),
+) -> std::ops::Range<usize> {
+    begin.min(end)..begin.max(end)
+}
+
+/// Whether a key pressed with `modifiers` types the text it came with. AppKit
+/// reports the letter of a Command chord as its text, where other platforms
+/// report a control character for a Ctrl chord or nothing.
+pub fn types_text(
+    modifiers: winit::keyboard::ModifiersState,
+    appkit: bool,
+) -> bool {
+    !(appkit && modifiers.meta_key())
 }
 
 #[cfg(feature = "a11y")]

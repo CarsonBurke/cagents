@@ -1,12 +1,12 @@
 //! Lifecycle receipts share the exact state transaction. No inferred history,
 //! user-supplied actor, diagnostic, prompt or environment enters this table.
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use uuid::Uuid;
 
 use super::Registry;
 use crate::automations::{
-    Automation, LifecycleCause, LifecycleEvent, LifecyclePage, MAX_HISTORY_PAGE,
-    MAX_LIFECYCLE_EVENTS,
+    Automation, Firing, LifecycleCause, LifecycleEvent, LifecyclePage, MAX_HISTORY_PAGE,
+    MAX_LIFECYCLE_EVENTS, StartProblem,
 };
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
@@ -60,6 +60,109 @@ pub(super) fn record(
     )
     .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// Why the system paused automation `id`, which is off, and what to do about
+/// it. None where its owner paused it, where what is wrong now isn't what
+/// paused it, where a run has started since, or where its definition changed
+/// since the run that couldn't start. What it was `blocked` over is done with
+/// once no run is `held` either.
+pub(super) fn why_paused(
+    db: &Connection,
+    id: Uuid,
+    blocked: bool,
+    held: bool,
+) -> Result<Option<String>, String> {
+    let mut query = db
+        .prepare_cached(
+            "SELECT record FROM automation_lifecycle WHERE automation=?1 ORDER BY sequence DESC",
+        )
+        .map_err(|error| error.to_string())?;
+    let mut receipts = query
+        .query([id.to_string()])
+        .map_err(|error| error.to_string())?;
+    // The pause is nearly always the newest receipt, or the one before it.
+    let mut unreadable = None;
+    let pause = crate::automations::system_pause(std::iter::from_fn(|| {
+        let receipt = match receipts.next() {
+            Ok(None) => return None,
+            Ok(Some(row)) => row
+                .get::<_, String>(0)
+                .map_err(|error| error.to_string())
+                .and_then(|record| {
+                    serde_json::from_str::<LifecycleEvent>(&record)
+                        .map_err(|error| error.to_string())
+                }),
+            Err(error) => Err(error.to_string()),
+        };
+        receipt.map_err(|error| unreadable = Some(error)).ok()
+    }));
+    if let Some(error) = unreadable {
+        return Err(error);
+    }
+    let Some(pause) = pause else {
+        return Ok(None);
+    };
+    if !blocked && ran_since(db, &pause)? {
+        return Ok(None);
+    }
+    let why = match (blocked, pause.cause.blocks()) {
+        (true, false) => None,
+        (false, true) if held => None,
+        (false, true) => Some(crate::automations::NOTHING_HOLDS_IT),
+        _ if pause.cause == LifecycleCause::StartPaused => {
+            let Some(stopped_by) = current_start_problem(db, &pause)? else {
+                return Ok(None);
+            };
+            pause.cause.why_paused(stopped_by)
+        }
+        _ => pause.cause.why_paused(None),
+    };
+    Ok(why.map(str::to_owned))
+}
+
+/// Whether a run accepted after `pause`, as one started by hand, got to work.
+fn ran_since(db: &Connection, pause: &LifecycleEvent) -> Result<bool, String> {
+    db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM automation_firings WHERE automation=?1 AND created_ms>?2
+         AND json_extract(record,'$.started_ms') IS NOT NULL)",
+    )
+    .and_then(|mut query| {
+        query.query_row(
+            params![pause.automation.to_string(), pause.occurred_ms],
+            |row| row.get(0),
+        )
+    })
+    .map_err(|error| error.to_string())
+}
+
+/// What kept the run named by `pause` from starting, itself None for a run
+/// from before that was recorded. None if the run is gone from the history, or
+/// the automation no longer runs what it ran then.
+fn current_start_problem(
+    db: &Connection,
+    pause: &LifecycleEvent,
+) -> Result<Option<Option<StartProblem>>, String> {
+    let Some(firing) = pause.firing else {
+        return Ok(None);
+    };
+    let record: Option<String> = db
+        .query_row(
+            "SELECT f.record FROM automation_firings f JOIN automations a ON a.id=f.automation
+             WHERE f.id=?1
+               AND json_extract(f.record,'$.revision')=json_extract(a.record,'$.execution_revision')",
+            [firing.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    record
+        .map(|record| {
+            serde_json::from_str::<Firing>(&record)
+                .map(|firing| firing.start_problem())
+                .map_err(|error| error.to_string())
+        })
+        .transpose()
 }
 
 impl Registry {

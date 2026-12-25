@@ -33,7 +33,7 @@ fn show(file: &Path, title: Option<&str>) -> Result<CommandOutput, AppError> {
     if authority.token().is_none() {
         return Err(AppError::new(
             "permission_denied",
-            "A page is shown in the chat of the agent session that runs this command. Run it from a session in cagents.",
+            "A page is shown in the chat of the agent that runs this command. Run it from a chat in cagents.",
         ));
     }
     if !artifact::is_page_name(file) {

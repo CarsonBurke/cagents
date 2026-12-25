@@ -291,7 +291,7 @@ fn installer_entrypoints_refuse_inherited_callers_before_tools_or_purge() {
                     "{script}: {output:?}"
                 );
                 let message = String::from_utf8_lossy(&output.stderr);
-                assert!(message.contains("Cagents terminals are hosted sessions."));
+                assert!(message.contains("chats and terminals in cagents cannot do it"));
                 assert!(message.contains(
                     "A person must run this command from a system terminal outside cagents."
                 ));
@@ -1348,7 +1348,7 @@ with open(os.environ['FIXTURE_LEASE_PATH'], 'r+') as contender:
         );
         assert!(
             String::from_utf8_lossy(&output.stderr)
-                .contains("requires the worker daemon lease and launch fence")
+                .contains("requires the update worker's background service lease and launch fence")
         );
         assert!(
             !utility_log.exists(),
@@ -1461,7 +1461,7 @@ with open(os.environ['FIXTURE_LEASE_PATH'], 'r+') as contender:
             assert!(prefix.join("versions/9.9.9/bin/cagents").exists());
             assert!(
                 String::from_utf8_lossy(&output.stderr)
-                    .contains("original terminal service could not be verified"),
+                    .contains("original background service could not be verified"),
                 "{output:?}"
             );
             assert!(
@@ -1477,11 +1477,11 @@ with open(os.environ['FIXTURE_LEASE_PATH'], 'r+') as contender:
             assert!(prefix.join("versions/9.9.9").exists());
             assert!(
                 String::from_utf8_lossy(&output.stderr)
-                    .contains("replacement daemon startup failed")
+                    .contains("the new background service did not start")
             );
             assert!(
                 !String::from_utf8_lossy(&output.stderr)
-                    .contains("original terminal service could not be verified"),
+                    .contains("original background service could not be verified"),
                 "{output:?}"
             );
         }
@@ -1653,7 +1653,9 @@ with open(os.environ['FIXTURE_LEASE_PATH'], 'r+') as contender:
         if coordinator == "pending-standalone-supplied" {
             assert!(diagnostic.contains(&format!("--census '{}'", census.display())));
         }
-        assert!(!String::from_utf8_lossy(&output.stdout).contains("your sessions are ready"));
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("your chats and terminals are ready")
+        );
         return;
     }
     if downgrade_refusal {
@@ -1686,11 +1688,11 @@ with open(os.environ['FIXTURE_LEASE_PATH'], 'r+') as contender:
             assert_eq!(receipt["outcome"]["state"], "unverified");
             let diagnostic = String::from_utf8_lossy(&output.stderr);
             if restart == Some("empty-downgrade-unverified") {
-                assert!(diagnostic.contains("daemon start command completed, but readiness and the original inventory remain unverified"));
+                assert!(diagnostic.contains("command that starts the background service completed, but readiness and the original inventory remain unverified"));
             } else {
                 assert!(
                     diagnostic.contains(
-                        "daemon start command failed, but a stopped service was not proven"
+                        "command that starts the background service failed, but a stopped service was not proven"
                     )
                 );
             }
@@ -1778,7 +1780,10 @@ with open(os.environ['FIXTURE_LEASE_PATH'], 'r+') as contender:
             serde_json::from_slice(&fs::read(&outcome).unwrap()).unwrap();
         if absent_source {
             assert_eq!(fs::read_to_string(&actions).unwrap(), "new:start\n");
-            assert!(!String::from_utf8_lossy(&output.stdout).contains("your sessions are ready"));
+            assert!(
+                !String::from_utf8_lossy(&output.stdout)
+                    .contains("your chats and terminals are ready")
+            );
             assert!(prefix.join("versions/9.9.9/bin/cagents").exists());
             assert!(
                 home.path()
@@ -1805,7 +1810,8 @@ with open(os.environ['FIXTURE_LEASE_PATH'], 'r+') as contender:
                         .contains("will start at graphical login")
                 );
                 assert!(
-                    String::from_utf8_lossy(&output.stderr).contains("daemon start command failed")
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("command that starts the background service failed")
                 );
                 assert_eq!(
                     receipt["outcome"]["state"], "no_source",
@@ -1871,7 +1877,7 @@ with open(os.environ['FIXTURE_LEASE_PATH'], 'r+') as contender:
         }
         let diagnostic = String::from_utf8_lossy(&output.stderr);
         assert!(
-            diagnostic.contains("terminal service readiness is unverified"),
+            diagnostic.contains("could not verify that the background service is ready"),
             "{diagnostic}"
         );
         assert!(
@@ -1882,7 +1888,9 @@ with open(os.environ['FIXTURE_LEASE_PATH'], 'r+') as contender:
             diagnostic.contains("--no-start terminal list"),
             "{diagnostic}"
         );
-        assert!(!String::from_utf8_lossy(&output.stdout).contains("your sessions are ready"));
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("your chats and terminals are ready")
+        );
         assert_eq!(
             fs::read(&checkpoint).ok(),
             if restart == Some("empty-recovery-unready") {
@@ -1942,7 +1950,8 @@ with open(os.environ['FIXTURE_LEASE_PATH'], 'r+') as contender:
             "an unconfirmed startup lock must not authorize daemon replacement"
         );
         assert!(
-            String::from_utf8_lossy(&output.stdout).contains("running sessions were preserved")
+            String::from_utf8_lossy(&output.stdout)
+                .contains("your chats and terminals were preserved")
         );
     }
     assert!(!actions.contains("UNSAFE"), "{actions}");
@@ -2059,7 +2068,8 @@ with open(os.environ['FIXTURE_LEASE_PATH'], 'r+') as contender:
         assert!(!checkpoint.exists());
         if success {
             assert!(
-                String::from_utf8_lossy(&output.stdout).contains("running sessions were preserved")
+                String::from_utf8_lossy(&output.stdout)
+                    .contains("your chats and terminals were preserved")
             );
         }
     }

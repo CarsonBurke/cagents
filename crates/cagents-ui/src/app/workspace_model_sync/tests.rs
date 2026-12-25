@@ -915,6 +915,67 @@ fn transport_error_after_refusal_retries_only_the_pending_edit_on_reconnect() {
     assert!(received.is_empty());
 }
 
+/// A rename made while the registry's disk is full is said once not to be
+/// saved, is asked again as it was, and lands when there is room.
+#[test]
+fn a_change_a_full_disk_refused_is_kept_and_asked_again() {
+    let rename = ModelEdit::RetitleChannel {
+        id: ChannelId::new(),
+        title: "Release checks".into(),
+    };
+    let (updates, received) = async_channel::unbounded();
+    let (queued, requests) = async_channel::unbounded();
+    queued.send_blocking(rename.clone().into()).unwrap();
+    drop(queued);
+    let mut pending = None;
+    for full in [true, true, false] {
+        let expected = rename.clone();
+        let (mut client, server) = publisher_connection(move |peer, proof| {
+            let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            assert_eq!(
+                request.request,
+                ClientRequest::ApplyWorkspaceEdit { edit: expected }
+            );
+            let answer = if full {
+                ServerMessage::Error(ProtocolError::new(
+                    ProtocolErrorCode::StoreBusy,
+                    "database or disk is full",
+                    true,
+                ))
+            } else {
+                ServerMessage::Response {
+                    response: receipt_response(WorkspaceModel::default()),
+                }
+            };
+            publisher_reply(peer, proof, request.request_id, answer);
+        });
+        let error =
+            publish_with_client(&updates, &requests, &mut pending, &mut client).unwrap_err();
+        drop(client);
+        server.join().unwrap();
+        assert_eq!(
+            pending.as_ref().map(|(request, _)| &request.edit),
+            full.then_some(&rename)
+        );
+        if full {
+            assert_eq!(error, crate::terminal_ipc::DISK_FULL);
+        }
+    }
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        ModelUpdate::DiskFull(true)
+    ));
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        ModelUpdate::Committed { .. }
+    ));
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        ModelUpdate::DiskFull(false)
+    ));
+    assert!(received.is_empty());
+}
+
 #[test]
 fn refused_titles_do_not_disconnect_or_block_later_model_edits() {
     use crate::terminal::ipc::{
@@ -2419,6 +2480,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
     automated.origin = Origin::Automation { id: automation };
     let detail = RunDetail {
         chat_detached: false,
+        prompt: None,
         definition: Definition {
             name: "Mailbox".into(),
             prompt: "Review".into(),
@@ -2434,6 +2496,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
             visibility: None,
             session_mode: SessionMode::Reuse,
             reuse_minutes: None,
+            account_chosen: false,
             precheck: None,
             builtin: None,
         },
@@ -2455,6 +2518,9 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
             run: None,
             skip: None,
             skipped_occurrences: None,
+            account: None,
+            said: None,
+            stopped_by: None,
             diagnostic: None,
         },
         agent: Some(automated),
@@ -4635,6 +4701,22 @@ fn managed_display_fixture() -> (
     (app, agent, pane, destination)
 }
 
+/// An agent started elsewhere fills the empty channel in front while someone
+/// types in the sidebar's search, and what they type goes on there.
+#[test]
+fn an_agent_arriving_in_an_empty_channel_leaves_the_keyboard_where_it_is() {
+    let (mut app, agent, pane, destination) = managed_display_fixture();
+    app.workspace = Workspace::default();
+    app.workspace.resize_viewport(1100.0);
+    Arc::make_mut(&mut app.durable).active_channel = Some(destination);
+    let mut window = super::super::tests::Keyboard::new(&mut app);
+    window.update(Message::FocusProjectSearch);
+    let arrived = window.app.adopt_execution_agent(&agent).unwrap();
+    window.run_operations(arrived);
+    assert_eq!(window.app.workspace.focused(), Some(pane.id));
+    assert_eq!(window.focused(), Some(crate::sidebar::search_focus_id()));
+}
+
 fn unloaded_chat_label_fixture() -> (
     Cagents,
     crate::agent_execution::Agent,
@@ -4683,6 +4765,76 @@ fn unloaded_chat_label_fixture() -> (
     app.chrome_ui.agent_labels.clear();
     pane.kind = CardKind::Chat(session);
     (app, agent, pane, destination)
+}
+
+/// Nothing publishes a pane for an agent started from a shell. Every window
+/// gives it a row in its channel once the daemon lists it, so one that waits
+/// for the person is found from the sidebar.
+#[test]
+fn an_agent_started_from_a_shell_has_a_row_that_next_decision_opens() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    use crate::agent_execution::Origin;
+    use crate::chat::{Request, RequestKind, Snapshot};
+
+    let (mut app, agent, pane, destination) = unloaded_chat_label_fixture();
+    assert_eq!(agent.origin, Origin::User);
+    let elsewhere = agent.spec.target.channel().unwrap();
+    app.workspace = Workspace::default();
+    app.workspace.resize_viewport(1100.0);
+    Arc::make_mut(&mut app.durable).active_channel = Some(elsewhere);
+    let _published = intercept_publishes(&mut app);
+    let mut model = std::mem::take(&mut app.workspace_model).into_model();
+    model.agents.clear();
+    drop(app.apply_workspace_model_update(connected(model.clone())));
+    assert!(app.card_state(pane.id).is_none());
+
+    model.sequence += 1;
+    model.agents.push(agent.clone());
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::AgentLabels(vec![(
+            agent.id,
+            pane.title.clone(),
+        )])),
+    );
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+    let row = app
+        .durable
+        .channels
+        .iter()
+        .find(|channel| channel.id == destination)
+        .unwrap();
+    assert_eq!(row.cards, [pane.id]);
+    assert_eq!(app.durable.active_channel, Some(elsewhere));
+
+    let ready = super::super::chat_ui::ready_message_for_pending_switch(
+        &app,
+        pane.id,
+        Snapshot {
+            ready: true,
+            requests: vec![Request {
+                kind: RequestKind::Question,
+                id: "which".into(),
+                title: "Which one?".into(),
+                description: String::new(),
+                fields: Vec::new(),
+                actions: Vec::new(),
+                subject: None,
+            }],
+            ..Default::default()
+        },
+    );
+    drop(app.update(ready));
+    app.observe_agent_activity_for_card(
+        pane.id,
+        Some(Activity::new(Provider::Claude, ActivityState::Question)),
+    );
+    app.sync_decision_inbox_summary();
+    assert_eq!(app.sidebar_state.decisions().pending, 1);
+    assert!(app.sidebar_state.card_attention(pane.id).waits_on_user());
+
+    drop(app.open_next_decision());
+    assert_eq!(app.durable.active_channel, Some(destination));
+    assert_eq!(app.workspace.focused(), Some(pane.id));
 }
 
 #[test]
@@ -5121,6 +5273,81 @@ fn an_automatic_pane_can_disappear_for_a_headless_run_and_reopen_later() {
 }
 
 #[test]
+fn an_earlier_run_opened_again_keeps_what_was_typed_over_restarts() {
+    for restarted in [false, true] {
+        let (mut app, mut model, pane, _) = mounted_automation_chat();
+        let agent = model.agents[0].clone();
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::persistence::StateStore::open(
+            directory.path().join("window.sqlite3"),
+            crate::model::BootId::new("labels-boot"),
+        )
+        .unwrap();
+        let save = |app: &mut Cagents| {
+            let state = app.persistent_workspace();
+            let base = store.stored_generations(state.id).unwrap();
+            let commit = store
+                .save_workspace(
+                    &state,
+                    crate::persistence::SnapshotBase {
+                        workspace: base.workspace,
+                        cards: &base.cards,
+                    },
+                )
+                .unwrap();
+            assert!(commit.refused.is_empty(), "{:?}", commit.refused);
+            store.load_workspace(state.id, None).unwrap().unwrap()
+        };
+        save(&mut app);
+
+        // The next run takes the pane's place, which nobody asked to close.
+        model.sequence += 1;
+        model.views[0].revision += 1;
+        model.views[0].panes.clear();
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+        assert!(app.card_state(pane.id).is_none());
+        let withdrawn = save(&mut app);
+
+        if restarted {
+            let mut restored = super::super::tests::context_inspector_test_app(false);
+            restored.durable = Arc::new(withdrawn);
+            restored.sidebar_model = app.sidebar_model.clone();
+            restored.workspace = Cagents::rebuild_workspace(&restored.durable);
+            restored.chat_ui = super::super::chat_ui::State::for_workspace(&restored.durable);
+            restored.shared_views =
+                super::super::shared_views::State::for_workspace(&restored.durable);
+            drop(restored.initialize_runtimes());
+            drop(restored.apply_workspace_model_update(connected(model)));
+            assert!(
+                restored
+                    .card_state(pane.id)
+                    .is_some_and(|card| !card.existence.is_open()),
+                "storage records the absence, and nothing reopens the pane unasked"
+            );
+            app = restored;
+        }
+
+        app.status = None;
+        assert!(app.open_agent_pane(&agent, "").is_some());
+        assert!(app.status.is_none(), "the person never closed it");
+        app.chat_ui =
+            super::super::chat_ui::State::with_drafts(std::collections::HashMap::from([(
+                pane.id,
+                "send this back".to_owned(),
+            )]));
+        let saved = save(&mut app);
+        let cards: Vec<_> = saved
+            .cards
+            .iter()
+            .filter(|card| card.id == pane.id)
+            .collect();
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].existence.is_open());
+        assert_eq!(saved.chat_drafts[&pane.id], "send this back");
+    }
+}
+
+#[test]
 fn delayed_automation_pane_open_leaves_the_keyboard_in_sidebar_search() {
     let (mut app, mut model, pane, _) = mounted_automation_chat();
     let mut frames = super::super::tests::AppFrames::new();
@@ -5349,6 +5576,232 @@ fn focus_and_first_chat_edit_claim_an_automatic_pane_before_withdrawal() {
     }
 }
 
+/// Answers a request about the pane of a background run that waits: its
+/// automation keeps the conversation.
+fn keep_background_run(app: &mut Cagents, card: CardId) {
+    let mut opened = app
+        .shared_views
+        .automation_interaction
+        .reply(card, app.workspace_model.identity)
+        .expect("reading the pane asks who keeps its conversation");
+    opened.kept = true;
+    drop(app.update(Message::AutomationPaneOpened(opened)));
+}
+
+fn automation_chat_target(app: &Cagents, card: CardId) -> super::super::chat_ui::Target {
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+        panic!("expected the automation chat to attach");
+    };
+    runtime.target
+}
+
+/// An automation's chat that nobody has opened takes the place of a pane being
+/// typed in. What was meant for that one neither opens the run nor joins its
+/// draft.
+#[test]
+fn typing_for_a_lost_pane_does_not_open_a_run_in_its_place() {
+    use super::super::tests::KeyPress;
+
+    let (mut app, _, pane, _) = mounted_automation_chat();
+    drop(app.workspace.focus(pane.id).unwrap());
+    assert!(app.automation_pane_needs_open(pane.id));
+    let draft = app.chat_composer_text(pane.id);
+    drop(app.unasked_after(Some(CardId::new()), |app| app.focus_pane_keyboard(pane.id)));
+    assert!(app.landed_on(pane.id));
+    drop(app.update(Message::KeyEvent {
+        event: KeyPress::character("x").typing_event(),
+        captured: false,
+    }));
+    assert_eq!(app.chat_composer_text(pane.id), draft);
+    assert!(app.automation_pane_needs_open(pane.id));
+    assert!(!app.shared_views.automation_interaction.protects(pane.id));
+    assert!(app.landed_on(pane.id), "the letter goes on with the typing");
+}
+
+#[test]
+fn a_background_run_stays_while_it_is_read_and_goes_once_left() {
+    for closed_agent in [false, true] {
+        let (mut app, mut model, pane, _) = mounted_automation_chat();
+        let elsewhere = model.agents[0].spec.target.channel().unwrap();
+        drop(app.update(Message::FocusCard(pane.id)));
+        keep_background_run(&mut app, pane.id);
+        assert!(
+            !app.shared_views.automation_interaction.protects(pane.id),
+            "reading the run does not make it the person's"
+        );
+        assert!(!app.automation_pane_needs_open(pane.id));
+
+        // The run ends: a fresh one's agent leaves the list with its pane, a
+        // reused one's stays for the next run.
+        let published = intercept_publishes(&mut app);
+        model.sequence += 1;
+        model.views[0].revision += 1;
+        model.views[0].panes.clear();
+        if closed_agent {
+            model.agents.clear();
+        }
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+        drop(app.reconcile_shared_views());
+        assert!(app.workspace.card(pane.id).is_some());
+        assert!(app.cards.contains_key(&pane.id));
+        assert!(
+            drain(&published).iter().all(|edit| !matches!(
+                edit,
+                ModelEdit::ChangeView { change, .. } if change.pane_id() == pane.id
+            )),
+            "a pane held only for its reader is not shared again"
+        );
+
+        drop(app.navigate_to_channel(elsewhere));
+        assert!(app.workspace.card(pane.id).is_none());
+        drop(app.update(Message::AutomationPaneLeft));
+        assert!(app.card_state(pane.id).is_none());
+        assert!(!app.cards.contains_key(&pane.id));
+    }
+}
+
+#[test]
+fn a_background_run_in_view_stays_without_being_focused() {
+    for kept in [false, true] {
+        let (mut app, mut model, pane, _) = mounted_automation_chat();
+        assert_eq!(
+            app.workspace.visibility(pane.id),
+            Some(VisibilityClass::Visible)
+        );
+        assert_ne!(app.look_at_automation_pane(pane.id).units(), 0);
+        drop(app.update(Message::AutomationPaneSeen {
+            card: pane.id,
+            registry: model.identity,
+            kept,
+        }));
+        assert!(!app.shared_views.automation_interaction.protects(pane.id));
+
+        model.sequence += 1;
+        model.views[0].revision += 1;
+        model.views[0].panes.clear();
+        let elsewhere = model.agents[0].spec.target.channel().unwrap();
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+        assert_eq!(app.card_state(pane.id).is_some(), kept);
+
+        drop(app.navigate_to_channel(elsewhere));
+        drop(app.update(Message::AutomationPaneLeft));
+        assert!(app.card_state(pane.id).is_none());
+    }
+}
+
+/// The next run of a reused conversation can wait while the person still has
+/// the last one's pane in view.
+#[test]
+fn a_run_that_waits_while_the_last_ones_pane_is_held_goes_on_in_it() {
+    let (mut app, mut model, pane, _) = mounted_automation_chat();
+    let elsewhere = model.agents[0].spec.target.channel().unwrap();
+    drop(app.update(Message::FocusCard(pane.id)));
+    keep_background_run(&mut app, pane.id);
+    let published = intercept_publishes(&mut app);
+    let mut list = |app: &mut Cagents, listed: bool| {
+        model.sequence += 1;
+        model.views[0].revision += 1;
+        model.views[0].panes = if listed {
+            vec![pane.clone()]
+        } else {
+            Vec::new()
+        };
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+        let panes = app.workspace.order().filter(|id| *id == pane.id).count();
+        assert_eq!(panes, 1);
+        assert!(app.cards.contains_key(&pane.id));
+        assert!(!app.shared_views.automation_interaction.protects(pane.id));
+    };
+
+    list(&mut app, false);
+    list(&mut app, true);
+    assert!(app.shared_views.attached.contains(&pane.id));
+    // It ends too, still in view.
+    list(&mut app, false);
+    assert!(drain(&published).iter().all(|edit| !matches!(
+        edit,
+        ModelEdit::ChangeView { change, .. } if change.pane_id() == pane.id
+    )));
+
+    drop(app.navigate_to_channel(elsewhere));
+    drop(app.update(Message::AutomationPaneLeft));
+    assert!(app.card_state(pane.id).is_none());
+}
+
+#[test]
+fn answering_a_background_run_leaves_it_and_typing_claims_it() {
+    use super::super::chat_ui::Action;
+
+    let (mut app, model, pane, _) = mounted_automation_chat();
+    drop(app.update(Message::FocusCard(pane.id)));
+    // What is done before the daemon says who keeps the conversation counts
+    // the same.
+    let target = automation_chat_target(&app, pane.id);
+    drop(app.handle_chat_ui(Action::CloseDenialNote(target, "request".into())));
+    keep_background_run(&mut app, pane.id);
+    let claim = |app: &Cagents| {
+        app.shared_views
+            .automation_interaction
+            .reply(pane.id, model.identity)
+    };
+    assert!(claim(&app).is_none());
+    drop(app.handle_chat_ui(Action::CloseDenialNote(target, "request".into())));
+    assert!(claim(&app).is_none(), "an answer claims nothing");
+    for command in [
+        crate::chat::Command::Seek { index: 0 },
+        crate::chat::Command::LoadLater,
+        crate::chat::Command::LoadEarlier,
+    ] {
+        let read = format!("{command:?}");
+        drop(app.handle_chat_ui(Action::Command(target, command)));
+        assert!(claim(&app).is_none(), "{read} claims nothing");
+    }
+
+    let draft = "Something else";
+    drop(app.handle_chat_ui(Action::Composer(
+        target,
+        iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(Arc::new(
+            draft.into(),
+        ))),
+    )));
+    let opened = claim(&app).expect("a message of their own claims the conversation");
+    drop(app.update(Message::AutomationPaneOpened(opened)));
+    assert!(app.shared_views.automation_interaction.protects(pane.id));
+    assert_eq!(app.chat_composer_text(pane.id).as_deref(), Some(draft));
+}
+
+/// Closing the tab of a run that waits is not ending its chat: the row stays.
+#[test]
+fn closing_a_waiting_background_runs_tab_keeps_its_row() {
+    let (mut app, _, pane, destination) = mounted_automation_chat();
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&pane.id) else {
+        panic!("expected the automation chat to attach");
+    };
+    let handle = runtime.handle().unwrap().clone();
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.busy = true;
+    handle.publish_snapshot_for_test(snapshot);
+    let published = intercept_publishes(&mut app);
+
+    drop(app.update(Message::CloseCard(pane.id)));
+
+    assert!(app.workspace.shown().all(|shown| shown != pane.id));
+    assert!(
+        app.card_state(pane.id)
+            .is_some_and(|card| card.existence.is_open())
+    );
+    assert!(
+        app.durable
+            .channels
+            .iter()
+            .any(|channel| { channel.id == destination && channel.cards.contains(&pane.id) })
+    );
+    assert!(drain(&published).iter().all(|edit| !matches!(
+        edit,
+        ModelEdit::ChangeView { change, .. } if change.pane_id() == pane.id
+    )));
+}
+
 #[test]
 fn a_retired_channel_can_rehome_its_reusable_automation_pane() {
     use crate::workspace_model::views::{Scope, View};
@@ -5365,6 +5818,7 @@ fn a_retired_channel_can_rehome_its_reusable_automation_pane() {
         let mut model = std::mem::take(&mut app.workspace_model).into_model();
         model.agents = vec![agent.clone()];
         let deleted = Scope::Channel(destination);
+        let deleted_scope = deleted.clone();
         model.views.push(View {
             revision: 1,
             panes: vec![pane.clone()],
@@ -5394,11 +5848,14 @@ fn a_retired_channel_can_rehome_its_reusable_automation_pane() {
         } else {
             ModelUpdate::Read(model.clone())
         };
+        assert!(app.shared_views.holds_as_shared(&deleted_scope, pane.id));
         drop(app.apply_workspace_model_update(removed));
         assert!(app.card_state(pane.id).is_none());
         assert!(!app.cards.contains_key(&pane.id));
         assert!(!app.shared_views.closed.contains(&pane.id));
+        assert!(!app.shared_views.holds_as_shared(&deleted_scope, pane.id));
 
+        let published = intercept_publishes(&mut app);
         model.sequence += 1;
         agent.placement = Scope::Channel(replacement);
         model.agents = vec![agent];
@@ -5417,6 +5874,12 @@ fn a_retired_channel_can_rehome_its_reusable_automation_pane() {
             .find(|row| row.id == replacement)
             .unwrap();
         assert_eq!(owner.cards, [pane.id]);
+        // The registry moved it: the window has no move of its own to publish.
+        drop(app.reconcile_workspace_model());
+        assert!(drain(&published).iter().all(|edit| !matches!(
+            edit,
+            ModelEdit::ChangeView { change, .. } if change.pane_id() == pane.id
+        )));
     }
 }
 
@@ -5962,12 +6425,6 @@ fn unloaded_spawn_label_is_stable_across_opening_and_all_chrome_surfaces() {
     assert_eq!(
         app.card_chrome[&pane.id].title, label,
         "tabs and overflow use shared chrome"
-    );
-    let session = notification_ui::card_session(app.card_state(pane.id).unwrap()).unwrap();
-    assert_eq!(
-        app.agents_window().panes[&session].name.as_ref(),
-        Some(&label),
-        "the Agents view tells a helper from the agent it helps"
     );
     drop(app.select_channel(destination));
     drop(app.focus_workspace_card(pane.id));
@@ -7660,6 +8117,23 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
             .iter()
             .any(|(label, _)| label == "Project nested")
     );
+    // The window asks which channel takes the pane, before a nested Folder
+    // can claim its directory. This daemon names none, so it makes one.
+    app.channel_ui.strip_adoption_pending = true;
+    app.adopt_strip_cards();
+    let asked = drain(&published)
+        .into_iter()
+        .find_map(|edit| match edit {
+            ModelEdit::CreateChannel { id, .. } => Some(id),
+            _ => None,
+        })
+        .expect("the window asks for the pane's channel");
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::StripChannelAnswered {
+            request: asked,
+            channel: None,
+        },
+    ))));
     reopen(&mut app, &nested, 4);
     let nested_key = app
         .sidebar_model
@@ -7821,7 +8295,10 @@ fn a_shared_folder_is_adopted_on_focus_regain_after_its_path_appears() {
     assert_eq!(unavailable.repository, repository);
     assert_eq!(
         unavailable.reason,
-        format!("No folder found at {}", repository.display())
+        format!(
+            "{} isn't there. If it's on another drive, connect the drive, then try again.",
+            repository.display()
+        )
     );
     assert!(app.durable.channels.is_empty());
     assert_ne!(
@@ -7909,7 +8386,7 @@ fn a_shared_git_project_retries_on_a_refresh_tick_without_losing_focus() {
     assert_eq!(
         app.sidebar_model.unavailable_projects[0].reason,
         format!(
-            "Could not read Git metadata for the checkout at {}",
+            "Git couldn't read the project at {}. Run git status there in a terminal to see why.",
             checkout.path().canonicalize().unwrap().display()
         )
     );
@@ -8387,12 +8864,15 @@ fn a_channel_this_window_deleted_is_never_adopted_back() {
     let published = intercept_publishes(&mut app);
 
     let _ = app.delete_channel(id);
-    assert!(!app.durable.channels.iter().any(|channel| channel.id == id));
     assert!(
         drain(&published)
             .iter()
             .any(|edit| matches!(edit, ModelEdit::DeleteChannel { id: deleted } if *deleted == id))
     );
+    let deleted = test_server::channel_deleted(&app.workspace_model, id);
+    let _ = app.apply_workspace_model_update(deleted);
+    assert!(!app.durable.channels.iter().any(|channel| channel.id == id));
+    drain(&published);
 
     let _ = app.reconcile_workspace_model();
     let _ = app.apply_workspace_model_update(ModelUpdate::Read(model));
@@ -11552,6 +12032,31 @@ fn a_window_offers_the_order_it_arranged_once_and_only_while_none_is_shared() {
     assert_eq!(sidebar_names(&app), ["gamma", "alpha", "beta"]);
 }
 
+/// While the disk is full the status bar and a new terminal's pane say so, and
+/// both stop once a change is saved.
+#[test]
+fn a_full_disk_is_said_until_a_change_is_saved() {
+    let (mut app, ..) = app_with_projects(&["alpha"]);
+    let terminal = CardId::new();
+    Arc::make_mut(&mut app.durable)
+        .pending_terminal_creations
+        .insert(terminal);
+    assert!(!app.waits_for_disk_space(terminal));
+    drop(app.apply_workspace_model_update(ModelUpdate::DiskFull(true)));
+    let notice = app.status.clone().expect("the status bar says it");
+    assert!(
+        notice.message.starts_with("The disk is full."),
+        "{}",
+        notice.message
+    );
+    assert!(app.notice_stands(NoticeKey::ChangesUnsaved));
+    assert!(app.waits_for_disk_space(terminal));
+    assert!(!app.waits_for_disk_space(CardId::new()));
+    drop(app.apply_workspace_model_update(ModelUpdate::DiskFull(false)));
+    assert!(!app.notice_stands(NoticeKey::ChangesUnsaved));
+    assert!(!app.waits_for_disk_space(terminal));
+}
+
 /// Review of #4450: a move made over an arranged order must survive any
 /// reconciliation before the registry answers, rather than bounce back to the
 /// order the registry held before it.
@@ -12136,4 +12641,81 @@ fn cancel_racing_the_answer_reports_the_connection_it_ended() {
         drop(client);
         server.join().unwrap();
     }
+}
+
+/// A window that asks for the channel of panes in none hears of the one the
+/// daemon chose, after the model that holds it. A daemon that predates the
+/// question answers at once, and the window makes the channel itself.
+#[test]
+fn asking_for_a_strips_channel_reports_the_one_the_daemon_chose() {
+    use crate::terminal::ipc::named::{CheckoutChannel, CheckoutChannelReply};
+
+    let request = ChannelId::new();
+    let chosen = ChannelId::new();
+    let model = WorkspaceModel {
+        identity: uuid::Uuid::new_v4(),
+        sequence: 3,
+        ..WorkspaceModel::default()
+    };
+    let publication = ModelRequest {
+        strip_channel: true,
+        ..ModelEdit::CreateChannel {
+            id: request,
+            repository: "/repo/.git".into(),
+            title: "feature".into(),
+            title_source: crate::model::ChannelTitleSource::Manual,
+            checkout: Some("/feature".into()),
+        }
+        .into()
+    };
+
+    let (mut client, server) = test_server::checkout_channel_publisher(
+        CheckoutChannel {
+            id: request,
+            repository: "/repo/.git".into(),
+            checkout: Some("/feature".into()),
+            title: "feature".into(),
+        },
+        CheckoutChannelReply {
+            channel: chosen,
+            created: false,
+        },
+        model.clone(),
+    );
+    let (send_updates, updates) = async_channel::unbounded();
+    send_with_mirror(
+        &mut client,
+        &publication,
+        &send_updates,
+        &mut Mirror::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        updates.try_recv().unwrap(),
+        ModelUpdate::Read(read) if read == model
+    ));
+    assert!(matches!(
+        updates.try_recv().unwrap(),
+        ModelUpdate::StripChannelAnswered { request: asked, channel: Some(channel) }
+            if asked == request && channel == chosen
+    ));
+    assert!(updates.try_recv().is_err());
+    drop(client);
+    server.join().unwrap();
+
+    let (mut older, server) = test_server::publisher_connection(|_, _| {});
+    send_with_mirror(
+        &mut older,
+        &publication,
+        &send_updates,
+        &mut Mirror::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        updates.try_recv().unwrap(),
+        ModelUpdate::StripChannelAnswered { request: asked, channel: None } if asked == request
+    ));
+    assert!(updates.try_recv().is_err());
+    drop(older);
+    server.join().unwrap();
 }

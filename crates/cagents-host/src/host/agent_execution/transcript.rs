@@ -15,11 +15,11 @@ use crate::{
             Delegation, Entry as DirectoryEntry, Member, Owner, Relation, Scope,
             Surface as DirectorySurface,
         },
-        transcript::{Builder, Entry, MAX_LIMIT, Page, Query, matches_cursor},
+        transcript::{Builder, Entry, MAX_LIMIT, NO_SESSION, Page, Query, matches_cursor},
     },
     chat::{
         self, Item, ItemContent, Launch, Phase, Role,
-        protocol::codex::rollout::{Batch, CursorHints, IdHint, IdHints, Rollout},
+        protocol::codex::rollout::{Batch, CursorHints, Ending, IdHint, IdHints, Rollout},
     },
     model::TerminalId,
 };
@@ -39,6 +39,26 @@ const MIN_HANDLE: usize = 4;
 const MAX_PAGES: usize = 4_096;
 
 pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Result<Page, String> {
+    let refused = match read_current(host, authority, &query) {
+        Err(refused) if refused.starts_with(NO_SESSION) => refused,
+        read => return read,
+    };
+    let registry = super::registry(host)?;
+    for id in super::resume::successors(&registry, &query.session)? {
+        let query = Query {
+            session: id.to_string(),
+            ..query.clone()
+        };
+        match read_current(host, authority, &query) {
+            Err(refused) if refused.starts_with(NO_SESSION) => {}
+            read => return read,
+        }
+    }
+    Err(refused)
+}
+
+/// Reads a session listed now.
+fn read_current(host: &SharedHost, authority: &Authority, query: &Query) -> Result<Page, String> {
     if query.limit == 0 || query.limit > MAX_LIMIT {
         return Err(format!("A page holds between 1 and {MAX_LIMIT} messages"));
     }
@@ -87,7 +107,7 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
     };
     let recognizer = super::mailbox::recognizer(host, session.session.id);
     let rollouts = host.rollouts();
-    let (modified, (entries, earlier)) = source.page(rollouts, &query, |item| {
+    let (modified, (entries, earlier)) = source.page(rollouts, query, |item| {
         crate::chat::internal_prompt(item)
             .map(|content| crate::chat::Item {
                 content,
@@ -133,10 +153,17 @@ pub(super) fn latest_item(host: &SharedHost, id: TerminalId) -> Option<String> {
 /// says what a turn cost.
 pub(super) fn turn(
     host: &SharedHost,
-    chat: TerminalId,
+    chat: &chat::Session,
     key: &str,
-) -> Result<Option<ResultSummary>, String> {
-    source(host, chat, false, None)?.turn(key)
+) -> Result<Option<SavedTurn>, String> {
+    source(host, chat.id, false, Some(&chat.launch))?.turn(key)
+}
+
+pub(super) struct SavedTurn {
+    pub(super) did: ResultSummary,
+    /// Whether the provider saved that it completed the turn with an answer.
+    /// Only Codex does, so a Claude turn never says so.
+    pub(super) answered: bool,
 }
 
 /// `items`, oldest first, as the reply they make: what the agent said without
@@ -206,6 +233,8 @@ fn page(
     let mut seen = HashSet::new();
     let mut pages = 0;
     let mut exhausted = false;
+    // What the item after this one says of a turn stopped before it.
+    let mut stopped_by = None;
     'pages: loop {
         let skipped = match query.before.as_deref() {
             Some(before) if !builder.found_cursor() => history.skip_before(before, &mut seen)?,
@@ -227,7 +256,18 @@ fn page(
                 if !seen.insert(item.id.clone()) {
                     continue;
                 }
-                let recognized = recognize(item);
+                let mut recognized = recognize(item);
+                if let Some(notice) = stopped_by
+                    && crate::chat::is_stopped_notice(&item.content)
+                {
+                    crate::chat::explain_stop(
+                        recognized.get_or_insert_with(|| item.clone()),
+                        notice,
+                    );
+                    stopped_by = None;
+                } else if item.role != crate::chat::Role::System {
+                    stopped_by = crate::chat::stop_explained_by(item);
+                }
                 if !builder.push(recognized.as_ref().unwrap_or(item)) {
                     break 'pages;
                 }
@@ -348,7 +388,7 @@ fn resolve(
             Ok((**only).clone())
         }
         ([], _, _) => Err(format!(
-            "No session with a conversation matches {handle}; list them with `cagents ls --channel` or `cagents ls --all`"
+            "{NO_SESSION} {handle}; list them with `cagents ls --channel` or `cagents ls --all`"
         )),
         (many, _, _) => Err(format!(
             "{} sessions match {handle}; give more of the ID",
@@ -476,6 +516,7 @@ fn add_saved_consoles(
             context: None,
             request: None,
             background: None,
+            standing: None,
         };
         consoles.push((member, session.launch.clone()));
     }
@@ -565,6 +606,7 @@ fn add_exited_terminals(host: &SharedHost, listing: &mut directory::Listing) -> 
             context: None,
             request: None,
             background: None,
+            standing: None,
         });
     }
     Ok(())
@@ -699,16 +741,20 @@ pub(super) fn source(
                 match handle.observe_conversation() {
                     Ok(observation) => {
                         agent_seen = Some(observation.agent.is_some());
+                        // What was recorded before this look can be another
+                        // agent's.
+                        let last = host
+                            .presentation()
+                            .transcript_source(id)
+                            .and_then(|(_, last)| last)
+                            .filter(|hint| hinted_conversation(hint).is_some());
                         // Once the agent has left, only the conversation it
                         // was last seen in is still here to read.
-                        let left = observation.agent.is_none();
-                        let names_conversation =
-                            |hint: &String| hinted_conversation(hint).is_some();
-                        left.then(|| handle.last_agent_hint())
-                            .flatten()
-                            .filter(names_conversation)
-                            .or(observation.hint)
-                            .or_else(|| recorded.filter(names_conversation))
+                        if observation.agent.is_none() {
+                            last.or(observation.hint)
+                        } else {
+                            observation.hint.or(last)
+                        }
                     }
                     Err(_) => recorded,
                 }
@@ -762,11 +808,12 @@ fn terminal_launch(
         .and_then(observed_launch_from_hint)
         .and_then(|recipe| Some((Provider::recognize_launch(&recipe)?, recipe)))
     else {
-        return Err(
-            "No agent is running in this terminal now, so it has no conversation to read. \
-            Retry while its agent is in the foreground."
+        return Err(match terminal.cached_agent_process() {
+            Some(process) => unidentified(process.provider),
+            None => "No agent is running in this terminal now, so it has no conversation to read. \
+                Retry while its agent is in the foreground."
                 .into(),
-        );
+        });
     };
     if observe
         && provider == Provider::Antigravity
@@ -785,11 +832,15 @@ fn terminal_launch(
             ),
         };
     }
-    Err(format!(
+    Err(unidentified(provider))
+}
+
+fn unidentified(provider: Provider) -> String {
+    format!(
         "cagents can't tell which {} conversation this terminal is in. If it hasn't had \
         a message yet, send it one, then retry.",
         provider.label()
-    ))
+    )
 }
 
 impl Source {
@@ -831,9 +882,9 @@ impl Source {
     }
 
     /// See [`turn`].
-    fn turn(&self, key: &str) -> Result<Option<ResultSummary>, String> {
-        let (text, usage) = if let Some(prompt) = key.strip_prefix("claude:") {
-            let Some(items) = after_prompt(&mut Claude::open(&self.launch)?, prompt)? else {
+    fn turn(&self, key: &str) -> Result<Option<SavedTurn>, String> {
+        let (text, usage, answered) = if let Some(prompt) = key.strip_prefix("claude:") {
+            let Some(items) = self.read_claude(|history| after_prompt(history, prompt))? else {
                 return Ok(None);
             };
             let usage = cagents_conversation_history::usage::read::claude_turn(
@@ -841,26 +892,47 @@ impl Source {
                 prompt,
                 &AtomicBool::new(false),
             );
-            (reply(items.iter()), usage.unwrap_or_default())
+            (reply(items.iter()), usage.unwrap_or_default(), false)
         } else if let Some(message) = key.strip_prefix("codex:") {
             let rollout = Rollout::open(&self.path()?)?;
-            let Some(items) = rollout
+            let Some(after) = rollout
                 .after_message(message)
                 .map_err(|error| error.to_string())?
             else {
                 return Ok(None);
             };
-            (reply(items.iter()), chat::Usage::default())
+            let text = reply(after.items.iter());
+            (text, after.usage, after.answered)
         } else {
             return Ok(None);
         };
-        let mut turn = ResultSummary {
+        let mut did = ResultSummary {
             text,
             usage,
             ..Default::default()
         };
-        turn.bound();
-        Ok(Some(turn))
+        did.bound();
+        Ok(Some(SavedTurn { did, answered }))
+    }
+
+    /// Reads a Claude conversation from its end, indexing more of it only
+    /// when `read` needs what came before. The last read has all of it.
+    fn read_claude<T>(&self, read: impl Fn(&mut Claude) -> Result<T, String>) -> Result<T, String> {
+        const ENDINGS: [u64; 2] = [8 * 1024 * 1024, 64 * 1024 * 1024];
+        let length = std::fs::metadata(self.path()?).map_or(0, |metadata| metadata.len());
+        // One that is most of the file saves too little to be tried first.
+        for bytes in ENDINGS.into_iter().filter(|bytes| *bytes < length / 2) {
+            let ending = chat::protocol::create_claude_history_ending(&self.launch, bytes)
+                .and_then(Claude::new)
+                .and_then(|mut history| read(&mut history));
+            match ending {
+                Ok(found) => return Ok(found),
+                Err(error) => tracing::debug!(bytes, %error, "Reading more of a transcript"),
+            }
+        }
+        read(&mut Claude::new(chat::protocol::create_history(
+            &self.launch,
+        )?)?)
     }
 
     /// When the provider last saved this conversation, in Unix milliseconds.
@@ -927,10 +999,8 @@ impl Source {
     ) -> Result<(Option<u64>, Entries), String> {
         if self.launch.provider == Provider::Claude {
             let at = self.modified();
-            return Ok((
-                at,
-                page(&mut Claude::open(&self.launch)?, query, recognize)?,
-            ));
+            let entries = self.read_claude(|history| page(history, query, &recognize))?;
+            return Ok((at, entries));
         }
         if matches!(self.launch.provider, Provider::Antigravity | Provider::Muse) {
             return self.acp_page(query, recognize);
@@ -965,8 +1035,19 @@ pub(in crate::host) struct Rollouts(Mutex<VecDeque<Arc<CachedRollout>>>);
 
 struct CachedRollout {
     revision: FileRevision,
+    /// The same file as it was last read, until its index is carried over.
+    earlier: Mutex<Option<Arc<CachedRollout>>>,
     /// Same-revision readers share the index and recent small batches.
     snapshot: Mutex<Option<Snapshot>>,
+}
+
+impl CachedRollout {
+    fn index(&self) -> Option<Arc<Index>> {
+        match &*self.snapshot.lock().unwrap_or_else(|p| p.into_inner()) {
+            Some(Snapshot::Indexed(index)) => Some(index.clone()),
+            _ => None,
+        }
+    }
 }
 
 const BATCH_BYTES: u64 = 256 * 1024;
@@ -998,8 +1079,79 @@ impl Snapshot {
 
 struct Index {
     batches: Vec<Batch>,
+    ending: Ending,
     hints: Mutex<HintIndex>,
     replayed: Replayed,
+}
+
+impl Index {
+    fn new(rollout: &Rollout, capture_ids: bool) -> std::io::Result<Self> {
+        Ok(Self {
+            ending: rollout.ending()?,
+            batches: rollout.batches(BATCH_BYTES, capture_ids)?,
+            hints: Mutex::default(),
+            replayed: Replayed::default(),
+        })
+    }
+
+    /// The index of the same file once it has grown, reading only what is
+    /// new. `None` if the file is not a continuation of what was indexed.
+    fn grown(&self, rollout: &Rollout, capture_ids: bool) -> std::io::Result<Option<Self>> {
+        // Changed at the same length, it was rewritten rather than continued.
+        if rollout.metadata().len() <= self.ending.end() || !rollout.continues(&self.ending) {
+            return Ok(None);
+        }
+        let ending = rollout.ending()?;
+        let batches = rollout.grown_batches(&self.batches, BATCH_BYTES, capture_ids)?;
+        // The last batch was read again; those before it are as they were.
+        let kept = self.batches.len().saturating_sub(1);
+        let hints = {
+            let hints = self.hints.lock().unwrap_or_else(|p| p.into_inner());
+            let batches: HashMap<_, _> = hints
+                .batches
+                .iter()
+                .filter(|(index, _)| **index < kept)
+                .map(|(index, hints)| (*index, hints.clone()))
+                .collect();
+            HintIndex {
+                count: batches
+                    .values()
+                    .map(|hints| hints.cached_hint_count())
+                    .sum(),
+                batches,
+            }
+        };
+        let replayed = Replayed::default();
+        {
+            let mut visited = replayed.visited.lock().unwrap_or_else(|p| p.into_inner());
+            let known = self
+                .replayed
+                .visited
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for (index, ids) in known.ids.iter().filter(|(index, _)| **index < kept) {
+                visited.bytes += Visited::bytes(ids.iter());
+                visited.ids.insert(*index, ids.clone());
+            }
+        }
+        for (distance, slot) in replayed.recent.iter().enumerate() {
+            let known = batches
+                .len()
+                .checked_sub(distance + 1)
+                .filter(|index| *index < kept)
+                .and_then(|index| self.replayed.recent.get(self.batches.len() - 1 - index));
+            if let Some(known) = known {
+                *slot.lock().unwrap_or_else(|p| p.into_inner()) =
+                    known.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            }
+        }
+        Ok(Some(Self {
+            batches,
+            ending,
+            hints: Mutex::new(hints),
+            replayed,
+        }))
+    }
 }
 
 #[derive(Default)]
@@ -1042,16 +1194,18 @@ struct Visited {
 }
 
 impl Visited {
+    fn bytes<'a>(ids: impl Iterator<Item = &'a String>) -> usize {
+        ids.fold(std::mem::size_of::<usize>(), |bytes, id| {
+            bytes + std::mem::size_of::<String>() + id.len()
+        })
+    }
+
     fn remember(&mut self, batch: usize, items: &[Item]) {
         const MAX_BYTES: usize = 1024 * 1024;
         if self.ids.contains_key(&batch) {
             return;
         }
-        let bytes = items
-            .iter()
-            .fold(std::mem::size_of::<usize>(), |bytes, item| {
-                bytes + std::mem::size_of::<String>() + item.id.len()
-            });
+        let bytes = Self::bytes(items.iter().map(|item| &item.id));
         if bytes <= MAX_BYTES - self.bytes {
             self.ids
                 .insert(batch, items.iter().map(|item| item.id.clone()).collect());
@@ -1075,9 +1229,13 @@ impl Rollouts {
             let entry = known
                 .and_then(|index| entries.remove(index))
                 .unwrap_or_else(|| {
-                    entries.retain(|entry| !entry.revision.same_file(revision));
+                    let earlier = entries
+                        .iter()
+                        .position(|entry| entry.revision.same_file(revision))
+                        .and_then(|index| entries.remove(index));
                     Arc::new(CachedRollout {
                         revision,
+                        earlier: Mutex::new(earlier),
                         snapshot: Mutex::new(None),
                     })
                 });
@@ -1089,6 +1247,11 @@ impl Rollouts {
         if let Some(snapshot) = cached.as_ref() {
             return Ok(snapshot.history(rollout, revision));
         }
+        let earlier = entry
+            .earlier
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         if revision.len <= BATCH_BYTES {
             let (items, closing) = rollout.read();
             let items = Arc::new(items);
@@ -1097,11 +1260,17 @@ impl Rollouts {
             }
             return Ok(Box::new(Whole(items)));
         }
-        let snapshot = Snapshot::Indexed(Arc::new(Index {
-            batches: rollout.batches(BATCH_BYTES, capture_ids)?,
-            hints: Mutex::default(),
-            replayed: Replayed::default(),
-        }));
+        let index = match earlier
+            .as_ref()
+            .and_then(|earlier| earlier.index())
+            .map(|index| index.grown(&rollout, capture_ids))
+            .transpose()?
+            .flatten()
+        {
+            Some(index) => index,
+            None => Index::new(&rollout, capture_ids)?,
+        };
+        let snapshot = Snapshot::Indexed(Arc::new(index));
         let history = snapshot.history(rollout, revision);
         if !history.still_current() {
             return Err(std::io::Error::new(
@@ -1266,13 +1435,18 @@ impl History for Codex {
         Ok(())
     }
 
+    /// A conversation at work grows during a read, which leaves what was
+    /// indexed as it was.
     fn still_current(&self) -> bool {
         self.rollout
             .current_metadata()
             .ok()
             .as_ref()
             .and_then(FileRevision::of)
-            == Some(self.revision)
+            .is_some_and(|now| {
+                now == self.revision
+                    || (now.len > self.revision.len && self.rollout.continues(&self.index.ending))
+            })
     }
 }
 
@@ -1347,8 +1521,12 @@ impl History for Whole {
 struct Claude(Box<dyn chat::protocol::Adapter>);
 
 impl Claude {
-    fn open(launch: &Launch) -> Result<Self, String> {
-        let (spec, adapter) = chat::protocol::create_history(launch)?;
+    fn new(
+        (spec, adapter): (
+            chat::protocol::ProcessSpec,
+            Box<dyn chat::protocol::Adapter>,
+        ),
+    ) -> Result<Self, String> {
         if !matches!(spec.transport, chat::protocol::TransportSpec::History) {
             return Err("Claude history cannot be read without starting Claude".into());
         }
@@ -1451,11 +1629,70 @@ mod tests {
         ]
         .concat();
         std::fs::write(path, saved).unwrap();
-        let turn = |key: &str| source.turn(key).unwrap().map(|turn| turn.text);
+        let turn = |key: &str| source.turn(key).unwrap().map(|turn| turn.did.text);
         assert_eq!(turn("codex:second").as_deref(), Some("Half.\n\nMore."));
         assert_eq!(turn("codex:never-saved"), None);
         // As an older version named it.
         assert_eq!(turn("codex-request:cagents-3"), None);
+    }
+
+    /// Only the provider's own record that it completed the turn with an
+    /// answer says that it did, and what came later isn't part of it.
+    #[test]
+    fn a_codex_turn_is_answered_only_where_its_record_says_so() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, path) = codex_source(root.path());
+        let event = |payload: serde_json::Value| {
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"event_msg","payload":payload})
+            )
+        };
+        let asked = event(serde_json::json!({"type":"item_completed",
+            "item":{"type":"UserMessage","id":"item","client_id":"run","content":[]}}));
+        let complete = |answer: Option<&str>| {
+            event(serde_json::json!({"type":"task_complete","last_agent_message":answer}))
+        };
+        let used = |input: u64, output: u64| {
+            event(serde_json::json!({"type":"token_count","info":{
+                "total_token_usage":{"input_tokens":input,"output_tokens":output},
+                "last_token_usage":{"total_tokens":500},
+                "model_context_window":200_000}}))
+        };
+        let later = [
+            TURN,
+            &saved_message("z", "Later."),
+            &used(1_900, 90),
+            &complete(Some("Later.")),
+        ]
+        .concat();
+        let read = |ending: &str| {
+            let answer = saved_message("a", "Done.");
+            let saved = [TURN, &asked, &answer, &used(900, 40), ending, &later].concat();
+            std::fs::write(&path, saved).unwrap();
+            let turn = source.turn("codex:run").unwrap().unwrap();
+            assert_eq!(turn.did.text, "Done.", "{ending}");
+            assert_eq!(
+                (turn.did.usage.input_tokens, turn.did.usage.output_tokens),
+                (900, 40)
+            );
+            assert_eq!(turn.did.usage.context_tokens, 500);
+            turn.answered
+        };
+        assert!(read(&complete(Some("Done."))));
+        for ending in [
+            String::new(),
+            complete(None),
+            event(serde_json::json!({"type":"turn_aborted","reason":"interrupted"})),
+            event(serde_json::json!({"type":"error","message":"stream lost"}))
+                + &complete(Some("Done.")),
+            event(
+                serde_json::json!({"type":"task_complete","last_agent_message":"Done.",
+                "error":{"message":"stream lost"}}),
+            ),
+        ] {
+            assert!(!read(&ending), "{ending}");
+        }
     }
 
     #[test]
@@ -1511,6 +1748,43 @@ mod tests {
         }
     }
 
+    /// A saved transcript reads as the window shows it: a turn an update
+    /// stopped isn't the person's stop, and their own stop stays theirs.
+    #[test]
+    fn a_turn_an_update_stopped_is_not_read_as_the_persons_stop() {
+        let asked = |id: &str, text: &str| Item {
+            id: id.into(),
+            role: chat::Role::User,
+            content: ItemContent::Text {
+                text: text.into(),
+                thinking: false,
+                phase: chat::Phase::default(),
+            },
+            started_at: None,
+            at: None,
+        };
+        let items = Arc::new(vec![
+            chat::stopped_notice("theirs".into()),
+            asked("asked", "Try the other way"),
+            chat::stopped_notice("updated".into()),
+            asked("carried-on", chat::CONTINUE_AFTER_UPDATE),
+        ]);
+        let mut query = query(None);
+        query.limit = 10;
+        let (entries, _) = page(&mut Whole(items), &query, |_| None).unwrap();
+        let summary = |id: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .and_then(|entry| match &entry.content {
+                    Content::Delivery { summary, .. } => Some(summary.as_str()),
+                    _ => None,
+                })
+        };
+        assert_eq!(summary("theirs"), Some(chat::STOPPED_NOTICE));
+        assert_eq!(summary("updated"), Some(chat::STOPPED_BY_UPDATE_NOTICE));
+    }
+
     #[test]
     fn codex_batched_pages_match_whole_history_for_cold_and_warm_cursors() {
         use crate::agent_execution::transcript::cursor;
@@ -1540,15 +1814,11 @@ mod tests {
         drop(file);
         let whole = Arc::new(Rollout::open(&path).unwrap().read().0);
         let over_budget = Snapshot::Indexed(Arc::new(Index {
-            batches: Rollout::open(&path)
-                .unwrap()
-                .batches(BATCH_BYTES, true)
-                .unwrap(),
             hints: Mutex::new(HintIndex {
                 count: MAX_EXACT_ID_HINTS,
                 batches: HashMap::new(),
             }),
-            replayed: Replayed::default(),
+            ..Index::new(&Rollout::open(&path).unwrap(), true).unwrap()
         }));
         for before in [
             None,
@@ -1772,6 +2042,38 @@ mod tests {
     }
 
     #[test]
+    fn codex_page_of_a_conversation_at_work_keeps_its_index() {
+        use std::{cell::Cell, fs, io::Write as _};
+
+        let root = tempfile::tempdir().unwrap();
+        let (source, path) = codex_source(root.path());
+        let older = saved_message("older", &"x".repeat(BATCH_BYTES as usize));
+        let newer = saved_message("newer", "present at open");
+        fs::write(&path, format!("{TURN}{older}{TURN}{newer}")).unwrap();
+        let rollouts = Rollouts::default();
+        let read = |grows: bool| {
+            let grown = Cell::new(!grows);
+            let (_, (entries, _)) = source
+                .page(&rollouts, &query(None), |_| {
+                    if !grown.replace(true) {
+                        fs::OpenOptions::new()
+                            .append(true)
+                            .open(&path)
+                            .unwrap()
+                            .write_all(saved_message("next", "written meanwhile").as_bytes())
+                            .unwrap();
+                    }
+                    None
+                })
+                .unwrap();
+            entries.into_iter().map(|item| item.id).collect::<Vec<_>>()
+        };
+        // Starting over would have found the message written meanwhile.
+        assert_eq!(read(true), ["older", "newer"]);
+        assert_eq!(read(false), ["older", "newer", "next"]);
+    }
+
+    #[test]
     fn codex_archived_rewrite_during_page_resolves_the_session_again() {
         use std::{cell::Cell, fs};
 
@@ -1875,6 +2177,7 @@ mod tests {
             context: None,
             request: None,
             background: None,
+            standing: None,
         }
     }
 
@@ -2097,7 +2400,6 @@ mod tests {
                             },
                         },
                     },
-                    false,
                 )
                 .unwrap();
             agent
@@ -2414,6 +2716,77 @@ mod tests {
         println!(
             "{scenario}: {took:?}, rchar delta {read_bytes}, peak RSS {rss_kib} KiB, page SHA-256 {page_hash}"
         );
+    }
+
+    /// The newest page of a long Claude conversation, read from its end and
+    /// then as every page was read before: from an index of the whole file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "opt-in transcript measurement"]
+    fn measure_claude_page() {
+        use std::{io::Write as _, time::Instant};
+
+        let megabytes = std::env::var("CAGENTS_TRANSCRIPT_MEGABYTES").unwrap();
+        let bytes = megabytes.parse::<u64>().unwrap() * 1024 * 1024;
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let (mut source, _) = codex_source(&cwd);
+        source.launch.provider = Provider::Claude;
+        let id = source.launch.session_id.clone().unwrap();
+        source.launch.recipe.environment.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            cwd.join("claude").display().to_string(),
+        );
+        let project = cwd
+            .to_str()
+            .unwrap()
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+        let directory = cwd.join("claude/projects").join(project);
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut file = std::io::BufWriter::new(
+            std::fs::File::create(directory.join(format!("{id}.jsonl"))).unwrap(),
+        );
+        let (mut written, mut parent, mut count) = (0, None::<String>, 0_u64);
+        while written < bytes {
+            let uuid = uuid::Uuid::from_u128(u128::from(count) + 1).to_string();
+            let text = format!("{count} {}", "word ".repeat(800));
+            let message = if count.is_multiple_of(2) {
+                serde_json::json!({"role":"user","content":text})
+            } else {
+                serde_json::json!({"role":"assistant","id":format!("m{count}"),
+                    "content":[{"type":"text","text":text}]})
+            };
+            let record = serde_json::json!({"type":message["role"],"uuid":uuid,
+                "parentUuid":parent,"sessionId":id,"message":message});
+            let line = format!("{record}\n");
+            file.write_all(line.as_bytes()).unwrap();
+            written += line.len() as u64;
+            parent = Some(uuid);
+            count += 1;
+        }
+        file.into_inner().unwrap().sync_all().unwrap();
+        let mut query = query(None);
+        query.limit = 20;
+        let measure = |name: &str, read: &dyn Fn() -> Entries| {
+            let start = Instant::now();
+            let entries = read();
+            let took = start.elapsed();
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let peak = status.lines().find(|line| line.starts_with("VmHWM:"));
+            println!("{name}, {megabytes} MiB: {took:?}, {}", peak.unwrap());
+            serde_json::to_vec(&entries).unwrap()
+        };
+        let end = measure("from the end", &|| {
+            source
+                .page(&Rollouts::default(), &query, |_| None)
+                .unwrap()
+                .1
+        });
+        let whole = measure("whole file", &|| {
+            let history = chat::protocol::create_history(&source.launch).unwrap();
+            page(&mut Claude::new(history).unwrap(), &query, |_| None).unwrap()
+        });
+        assert_eq!(end, whole);
     }
 
     #[test]

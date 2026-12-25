@@ -10,7 +10,7 @@ use cosmic::{
 
 use crate::{
     design::{self, Tone, space},
-    interaction::{DisabledReason, TipBody, disabled_tooltip, tooltip},
+    interaction::{DisabledReason, TipBody, disabled_tooltip, tooltip, tooltip_above},
 };
 
 /// How large an icon target is.
@@ -66,6 +66,8 @@ pub struct IconButton<'a, Message> {
     tone: Option<Tone>,
     /// Drawn on [`design::soft_lift`] rather than the quiet surface.
     soft: bool,
+    /// Whether the tooltip opens above the control rather than below it.
+    tip_above: bool,
     on_press: Option<Message>,
     id: Option<widget::Id>,
 }
@@ -108,6 +110,7 @@ fn control<'a, Message>(glyph: Glyph, label: TipBody<'a>) -> IconButton<'a, Mess
         focus_stop: false,
         tone: None,
         soft: false,
+        tip_above: false,
         on_press: None,
         id: None,
     }
@@ -131,6 +134,13 @@ impl<'a, Message> IconButton<'a, Message> {
     /// one control there that stands for what pressing Enter does.
     pub fn soft(mut self) -> Self {
         self.soft = true;
+        self
+    }
+
+    /// Opens the tooltip above the control, for one just over a surface that
+    /// would cover it, such as a web page.
+    pub fn tip_above(mut self) -> Self {
+        self.tip_above = true;
         self
     }
 
@@ -240,6 +250,7 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             focus_stop,
             tone,
             soft,
+            tip_above,
             on_press,
             id,
         } = control;
@@ -300,6 +311,8 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
         disabled_reason.wrap(button, |button| {
             if focus_stop && !enabled {
                 disabled_tooltip(button, label)
+            } else if tip_above {
+                tooltip_above(button, label)
             } else {
                 tooltip(button, label)
             }
@@ -600,6 +613,24 @@ pub fn focus_ring(
     }
 }
 
+/// A [`focus_ring`] drawn just inside the control, for one that can sit flush
+/// with the edge of its scroll area, as a header pinned to the top does: that
+/// edge cuts what is drawn outside the control.
+pub fn focus_ring_within(
+    style: widget::button::Style,
+    focused: bool,
+    theme: &cosmic::Theme,
+) -> widget::button::Style {
+    if !focused {
+        return style;
+    }
+    widget::button::Style {
+        border_width: design::BORDER_WIDTH,
+        border_color: design::accent_color(theme),
+        ..style
+    }
+}
+
 /// The height of the count [`counted`] pins to a control.
 const COUNT_HEIGHT: f32 = 14.0;
 
@@ -797,6 +828,64 @@ mod tests {
                 "enabled: {enabled}"
             );
         }
+    }
+
+    /// A ring drawn inside a control, as a pinned header's is, stays while the
+    /// control is disabled, as one outside it does.
+    #[test]
+    fn a_ring_inside_a_control_stays_while_it_is_disabled() {
+        use cosmic::iced::advanced::{
+            Layout, Renderer as _, layout, mouse,
+            renderer::{Headless, Style},
+            widget::{Tree, operation::focusable},
+        };
+        use cosmic::iced::{Color, Rectangle, Size};
+
+        const WINDOW: Size<u32> = Size::new(60, 30);
+        let window = Size::new(WINDOW.width as f32, WINDOW.height as f32);
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let id = widget::Id::new("header");
+        let mut edge = |enabled: bool, focused: bool| {
+            let mut header: Element<'_, ()> = widget::button::custom(widget::Space::new())
+                .class(crate::sidebar::pinning_row_style(false))
+                .id(id.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .on_press_maybe(enabled.then_some(()))
+                .into();
+            let mut tree = Tree::new(header.as_widget());
+            let node = header.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, window),
+            );
+            let layout = Layout::new(&node);
+            if focused {
+                header.as_widget_mut().operate(
+                    &mut tree,
+                    layout,
+                    &renderer,
+                    &mut focusable::focus::<()>(id.clone()),
+                );
+            }
+            renderer.reset(Rectangle::with_size(window));
+            header.as_widget().draw(
+                &tree,
+                &mut renderer,
+                &cosmic::Theme::dark(),
+                &Style::default(),
+                layout,
+                mouse::Cursor::Unavailable,
+                &Rectangle::with_size(window),
+            );
+            let pixels = renderer.screenshot(WINDOW, 1.0, Color::BLACK);
+            let at = 4 * (WINDOW.height / 2 * WINDOW.width) as usize;
+            [pixels[at], pixels[at + 1], pixels[at + 2]]
+        };
+        let ring = edge(true, true);
+        assert_ne!(ring, [0, 0, 0]);
+        assert_eq!(edge(false, true), ring);
+        assert_eq!(edge(false, false), [0, 0, 0]);
     }
 
     /// Disabled between a press and its release, a control forgets the

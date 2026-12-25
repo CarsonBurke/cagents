@@ -44,8 +44,9 @@
 # `selection`, after `live /selection` in a 1600x1000 window, takes the page
 # over from bea and, as the person, middle-clicks selected words into the
 # page's fields and the sandboxed frame's, then drags them into the page's
-# field, shooting middle-click and dragged: nothing should be pasted, and
-# the dragged words should land. It reorders the page's list by dragging
+# field, shooting middle-click and dragged: the page's field should show its
+# word, the frame, which runs no scripts, should take nothing, and the
+# dragged words should land. It reorders the page's list by dragging
 # its first item onto its last, and drags the new first item out of the
 # pane onto bea's terminal, shooting reordered: the first should move and
 # the second should drop nowhere. It right-clicks the page's text, shooting

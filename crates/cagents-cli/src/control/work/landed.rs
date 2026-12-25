@@ -161,7 +161,7 @@ pub(super) fn remove(
         Scope::All => {
             return Err(AppError::new(
                 "work_removal_refused",
-                "Name the project to clear with --project, or run this in one of its checkouts",
+                "Name the project to clear with --project, or run this in one of its folders",
             ));
         }
         scope => scope,

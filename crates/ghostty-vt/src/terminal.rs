@@ -439,6 +439,9 @@ pub enum ScrollViewport {
     Delta(isize),
     /// To this row from the oldest scrollback.
     Row(usize),
+    /// By this many shell prompts from the top row, as far as there are any;
+    /// up is negative. Only a shell that marks its prompts (OSC 133) has some.
+    Prompts(isize),
 }
 
 impl From<ScrollViewport> for ffi::TerminalScrollViewport {
@@ -454,6 +457,10 @@ impl From<ScrollViewport> for ffi::TerminalScrollViewport {
             ScrollViewport::Row(row) => {
                 raw.tag = ffi::TerminalScrollViewportTag::ROW;
                 raw.value.row = row;
+            }
+            ScrollViewport::Prompts(prompts) => {
+                raw.tag = ffi::TerminalScrollViewportTag::DELTA_PROMPT;
+                raw.value.delta_prompt = prompts;
             }
         }
         raw
@@ -576,6 +583,53 @@ impl ColorScheme {
     }
 }
 
+/// A clipboard a program writes to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Clipboard {
+    /// The one Copy and Paste use.
+    Standard,
+    /// The primary selection.
+    Primary,
+}
+
+impl Clipboard {
+    fn of(location: ffi::ClipboardLocation::Type) -> Self {
+        match location {
+            ffi::ClipboardLocation::SELECTION | ffi::ClipboardLocation::PRIMARY => Self::Primary,
+            _ => Self::Standard,
+        }
+    }
+}
+
+/// The plain text of a clipboard write, or why it has none.
+trait WrittenText {
+    fn text(&self) -> std::result::Result<&str, ffi::ClipboardWriteResult::Type>;
+}
+
+impl WrittenText for ffi::ClipboardWrite {
+    fn text(&self) -> std::result::Result<&str, ffi::ClipboardWriteResult::Type> {
+        // SAFETY: the library lends these strings and the array as long as
+        // the request itself.
+        let bytes = |value: &ffi::String| match value.len {
+            0 => &[][..],
+            len => unsafe { std::slice::from_raw_parts(value.ptr, len) },
+        };
+        let contents = match self.contents_len {
+            0 => &[][..],
+            len => unsafe { std::slice::from_raw_parts(self.contents, len) },
+        };
+        let text = contents
+            .iter()
+            .find(|content| {
+                let mime = bytes(&content.mime);
+                let kind = mime.split(|byte| *byte == b';').next().unwrap_or(mime);
+                kind.eq_ignore_ascii_case(b"text/plain")
+            })
+            .ok_or(ffi::ClipboardWriteResult::UNSUPPORTED)?;
+        std::str::from_utf8(bytes(&text.data)).map_err(|_| ffi::ClipboardWriteResult::INVALID_DATA)
+    }
+}
+
 //---------------------------------------
 // Effects
 //---------------------------------------
@@ -665,6 +719,13 @@ effects! {
         effect(view);
     }
 
+    /// Runs when the program asks for a desktop notification, with OSC 9 or
+    /// OSC 777.
+    fn on_desktop_notification = DESKTOP_NOTIFICATION, DesktopNotificationFn();
+    extern fn(_request: *const ffi::TerminalDesktopNotification) |effect, view| {
+        effect(view);
+    }
+
     /// Runs when the program sets the title.
     fn on_title_changed = TITLE_CHANGED, TitleChangedFn();
     extern fn() |effect, view| {
@@ -675,6 +736,32 @@ effects! {
     fn on_pwd_changed = PWD_CHANGED, PwdChangedFn();
     extern fn() |effect, view| {
         effect(view);
+    }
+
+    /// Receives text the program puts on a clipboard, and says whether it
+    /// took it. A write that clears a clipboard, or holds no text, is refused
+    /// here. No effect answers a program that asks to read one.
+    fn on_clipboard_write = CLIPBOARD_WRITE, ClipboardWriteFn<'t>(Clipboard, &'t str) -> bool;
+    extern fn(write: *const ffi::ClipboardWrite) |effect, view| {
+        // SAFETY: the library lends the request, and all it points to, for
+        // the call.
+        let request = unsafe { &*write };
+        let result = match request.text() {
+            Ok(text) if effect(view, Clipboard::of(request.location), text) => {
+                ffi::ClipboardWriteResult::SUCCESS
+            }
+            Ok(_) => ffi::ClipboardWriteResult::DENIED,
+            Err(refusal) => refusal,
+        };
+        let reply = ffi::ClipboardWriteReply {
+            size: size_of::<ffi::ClipboardWriteReply>(),
+            result,
+            remember: false,
+        };
+        if let Some(answer) = request.reply {
+            // SAFETY: the request is answered once, inside its call.
+            unsafe { answer(write, &raw const reply) };
+        }
     }
 
     /// Answers the program's color scheme queries; `None` leaves one

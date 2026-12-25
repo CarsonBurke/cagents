@@ -20,6 +20,15 @@ pub(super) fn sidecar_meta(path: &Path) -> Option<Value> {
     serde_json::from_slice(&metadata).ok()
 }
 
+/// What the indexed end of a transcript has whole.
+pub(super) struct Ending {
+    /// The tool calls made in it.
+    pub(super) calls: HashSet<String>,
+    /// Its first message from Claude, which can have begun before it: each
+    /// block has a record of its own.
+    pub(super) first_message: Option<String>,
+}
+
 // Port of the official SDK's _build_conversation_chain, with a bounded offset
 // index rather than retaining the full transcript. Never scan other sessions.
 pub(super) struct History {
@@ -34,6 +43,9 @@ pub(super) struct History {
     pub(super) subagent_dir: Option<PathBuf>,
     /// Calls the permission check blocked, as cagents saved them.
     pub(super) blocked_calls: HashSet<ScopedId>,
+    /// Set when a reader asked for only the end of a transcript and something
+    /// precedes it.
+    pub(super) ending: Option<Ending>,
     /// Each Agent tool call, with the order it was made in.
     pub(super) agent_tools: HashMap<String, usize>,
     /// Provider IDs for historical call occurrences that needed a scope.
@@ -75,6 +87,8 @@ pub(super) struct History {
     /// The reader's messages that steered a turn the agent was at work on.
     pub(super) steers: HashSet<u64>,
     pub(super) stop_markers: HashMap<u64, Vec<String>>,
+    /// The records whose stop was an update's rather than the person's.
+    pub(super) update_stops: HashSet<u64>,
     pub(super) stopped_tools: HashMap<u64, HashMap<usize, u64>>,
     pub(super) unavailable_results: HashMap<u64, HashSet<usize>>,
     pub(super) tool_identities: history_branches::ToolIdentities,
@@ -105,6 +119,8 @@ pub(super) struct Gap {
     pub(super) at: u64,
     pub(super) damaged: usize,
     pub(super) oversized: usize,
+    /// The conversation goes further back than what was indexed.
+    pub(super) earlier: bool,
 }
 impl Link {
     pub(super) fn offset(&self) -> Option<u64> {
@@ -123,7 +139,7 @@ impl Gap {
         }
     }
     pub(super) fn is_empty(&self) -> bool {
-        self.damaged + self.oversized == 0
+        self.damaged + self.oversized == 0 && !self.earlier
     }
 }
 
@@ -149,7 +165,7 @@ impl PendingTail {
         gap_item(Gap {
             at: self.at,
             damaged: 1,
-            oversized: 0,
+            ..Gap::default()
         })
     }
 }
@@ -357,7 +373,7 @@ pub(super) enum HistoryUnavailable {
     /// an inaccessible or invalid location.
     Unconfirmed(super::super::SetupError),
     /// The transcript is there, but cagents cannot read it, for example
-    /// because it is too large to index. Claude Code may still resume from
+    /// because it is damaged. Claude Code may still resume from
     /// it.
     Unreadable(super::super::SetupError),
 }
@@ -368,6 +384,8 @@ pub(super) struct HistoryRecord {
     /// The reader's message here steered a turn the agent was at work on.
     pub(super) steered: bool,
     pub(super) stop_markers: Vec<String>,
+    /// An update made the stop shown here.
+    pub(super) stopped_by_update: bool,
     pub(super) stopped_tools: HashSet<usize>,
     pub(super) unavailable_results: HashSet<usize>,
     pub(super) tool_calls: HistoryCalls,

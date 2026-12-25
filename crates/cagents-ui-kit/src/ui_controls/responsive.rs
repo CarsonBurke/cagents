@@ -19,6 +19,9 @@ pub struct Responsive<'a, Message, Theme = cosmic::Theme, Renderer = cosmic::Ren
     width: Length,
     height: Length,
     content: Element<'a, Message, Theme, Renderer>,
+    /// The size `content` was built for, when that is all it depends on.
+    built: Option<Size>,
+    only_by_size: bool,
 }
 
 impl<'a, Message, Theme, Renderer> Responsive<'a, Message, Theme, Renderer>
@@ -37,7 +40,18 @@ where
             width: Length::Fill,
             height: Length::Fill,
             content: Element::new(space()),
+            built: None,
+            only_by_size: false,
         }
+    }
+
+    /// Says the view reads nothing that changes between two layouts, such as
+    /// a live scroll offset, except the size. A layout at the size it was last
+    /// built for then keeps it, so that a scroll or an animation elsewhere in
+    /// the window doesn't build it again.
+    pub fn only_by_size(mut self) -> Self {
+        self.only_by_size = true;
+        self
     }
 
     /// Sets the width of the [`Responsive`].
@@ -97,8 +111,11 @@ where
         let limits = limits.width(self.width).height(self.height);
         let size = limits.max();
 
-        self.content = (self.view)(size);
-        tree.diff_children(std::slice::from_mut(&mut self.content));
+        if !self.only_by_size || self.built != Some(size) || tree.children.is_empty() {
+            self.content = (self.view)(size);
+            tree.diff_children(std::slice::from_mut(&mut self.content));
+            self.built = Some(size);
+        }
 
         let node =
             self.content
@@ -262,6 +279,27 @@ pub fn responsive<'a, Message: 'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_view_that_depends_on_its_size_alone_is_built_once_per_size() {
+        let builds = |only_by_size: bool| {
+            let count = std::cell::Cell::new(0);
+            let mut responsive = Responsive::<(), cosmic::Theme, ()>::new(|_| {
+                count.set(count.get() + 1);
+                Element::new(space())
+            });
+            responsive.only_by_size = only_by_size;
+            let mut tree = Tree::empty();
+            for width in [80.0, 80.0, 100.0, 100.0] {
+                let limits = layout::Limits::new(Size::ZERO, Size::new(width, 40.0));
+                responsive.layout(&mut tree, &(), &limits);
+            }
+            count.get()
+        };
+        assert_eq!(builds(true), 2);
+        assert_eq!(builds(false), 4);
+    }
+
     #[test]
     fn responsive_preserves_accessibility_after_layout_and_retained_diffs() {
         let mut responsive =

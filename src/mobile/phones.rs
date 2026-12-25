@@ -1,7 +1,8 @@
 //! The person's changes to which phones may act for them here: what the
 //! daemon records ([`super::access`]) and the phone's line in
-//! `authorized_keys` ([`super::pairing`]), kept in step. Only the desktop
-//! and the CLI in the person's own terminal make them.
+//! `authorized_keys` ([`super::pairing`]), kept in step. Only the desktop,
+//! the CLI in the person's own terminal and, over the person's SSH, another
+//! of their computers ([`super::introductions`]) make them.
 //!
 //! The record is the one that allows a phone anything, so it changes first:
 //! a line without it lets nobody in, and a phone the daemon no longer allows
@@ -13,7 +14,55 @@ use super::{
     access::{Allowed, AllowedPhone, Reply, Request, standing},
     pairing::{AuthorizedKeys, Phone, PublicKey},
 };
-use crate::control::ControlClient;
+use crate::{
+    control::{ControlClient, ControlError},
+    terminal_ipc::ProtocolErrorCode,
+};
+
+/// The daemon's record of the phones the person allowed, as a connection to
+/// it reads and changes it.
+pub trait AccessRecord {
+    /// `None` from a daemon older than the record.
+    fn phone_access(&mut self, request: Request) -> Result<Option<Reply>, String>;
+
+    /// What it says if it takes no change from here, as from an agent. Any
+    /// other failure is not a refusal.
+    fn refusal(&mut self) -> Option<String> {
+        None
+    }
+}
+
+impl AccessRecord for ControlClient {
+    fn phone_access(&mut self, request: Request) -> Result<Option<Reply>, String> {
+        ControlClient::phone_access(self, request).map_err(|error| error.to_string())
+    }
+
+    fn refusal(&mut self) -> Option<String> {
+        match ControlClient::phone_access(self, Request::List) {
+            Err(
+                error @ (ControlError::Remote {
+                    code: ProtocolErrorCode::PermissionDenied,
+                    ..
+                }
+                | ControlError::ConnectionRejected {
+                    code: ProtocolErrorCode::PermissionDenied,
+                    ..
+                }),
+            ) => Some(error.to_string()),
+            _ => None,
+        }
+    }
+}
+
+impl<T: AccessRecord> AccessRecord for &mut T {
+    fn phone_access(&mut self, request: Request) -> Result<Option<Reply>, String> {
+        (**self).phone_access(request)
+    }
+
+    fn refusal(&mut self) -> Option<String> {
+        (**self).refusal()
+    }
+}
 
 /// A phone in `authorized_keys`, and what it may do here.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,15 +75,14 @@ pub struct Paired {
 const OLDER_DAEMON: &str = "The cagents service on this computer is older than this version. \
      Restart cagents, then try again.";
 
-fn ask(daemon: &mut ControlClient, request: Request) -> Result<Reply, String> {
+fn ask(daemon: &mut impl AccessRecord, request: Request) -> Result<Reply, String> {
     daemon
-        .phone_access(request)
-        .map_err(|error| error.to_string())?
+        .phone_access(request)?
         .ok_or_else(|| OLDER_DAEMON.into())
 }
 
 /// The phones the person allowed.
-pub fn recorded(daemon: &mut ControlClient) -> Result<Vec<AllowedPhone>, String> {
+pub fn recorded(daemon: &mut impl AccessRecord) -> Result<Vec<AllowedPhone>, String> {
     match ask(daemon, Request::List)? {
         Reply::Phones(allowed) => Ok(allowed),
         _ => Err("The cagents service gave an unexpected answer.".into()),
@@ -49,7 +97,7 @@ fn allowed(recorded: &[AllowedPhone], phone: &str) -> Option<Allowed> {
 }
 
 /// What each of `phones` may do.
-pub fn paired(daemon: &mut ControlClient, phones: Vec<Phone>) -> Result<Vec<Paired>, String> {
+pub fn paired(daemon: &mut impl AccessRecord, phones: Vec<Phone>) -> Result<Vec<Paired>, String> {
     let recorded = recorded(daemon)?;
     Ok(phones
         .into_iter()
@@ -63,7 +111,7 @@ pub fn paired(daemon: &mut ControlClient, phones: Vec<Phone>) -> Result<Vec<Pair
 /// Allows the phone with this key fingerprint exactly `allowed`, then pairs
 /// it with `line`. If that fails, the phone is allowed what it was before.
 pub fn pair<T>(
-    daemon: &mut ControlClient,
+    daemon: &mut impl AccessRecord,
     phone: &str,
     allowed: &Allowed,
     line: impl FnOnce() -> Result<T, String>,
@@ -84,7 +132,7 @@ pub fn pair<T>(
 }
 
 /// Allows the phone with this key fingerprint exactly `allowed`.
-pub fn allow(daemon: &mut ControlClient, phone: &str, allowed: &Allowed) -> Result<(), String> {
+pub fn allow(daemon: &mut impl AccessRecord, phone: &str, allowed: &Allowed) -> Result<(), String> {
     ask(
         daemon,
         Request::Allow {
@@ -99,7 +147,7 @@ pub fn allow(daemon: &mut ControlClient, phone: &str, allowed: &Allowed) -> Resu
 /// When the line can't be changed the phone stays allowed, and still does no
 /// more than its line says.
 pub fn allow_paired(
-    daemon: &mut ControlClient,
+    daemon: &mut impl AccessRecord,
     keys: &AuthorizedKeys,
     phone: &Phone,
     allowed: &Allowed,
@@ -116,28 +164,43 @@ pub fn allow_paired(
     })
 }
 
-/// Removes a phone, which ends its connection if it has one.
+/// Removes a phone, which ends its connection if it has one. An agent
+/// changes nothing.
 pub fn remove(
-    daemon: Result<ControlClient, String>,
+    mut daemon: Result<impl AccessRecord, String>,
     keys: &AuthorizedKeys,
     key: &PublicKey,
 ) -> Result<(), String> {
-    let removed = unpair(daemon, keys, key);
-    // The daemon stops waking a phone that is no longer paired in any case;
-    // this also deletes its push subscription at once.
-    if let Some(path) = super::push::enrolments_path() {
-        let _ = super::push::forget(&path, &key.fingerprint());
+    if let Some(refusal) = refusal(&mut daemon) {
+        return Err(refusal);
     }
+    let removed = unpair(daemon, keys, key);
+    forget_pushes(key);
     removed
 }
 
+/// Deletes a removed phone's push subscription at once. The daemon stops
+/// waking a phone that is no longer paired in any case.
+pub fn forget_pushes(key: &PublicKey) {
+    if let Some(path) = super::push::enrolments_path() {
+        let _ = super::push::forget(&path, &key.fingerprint());
+    }
+}
+
+fn refusal(daemon: &mut Result<impl AccessRecord, String>) -> Option<String> {
+    daemon.as_mut().ok().and_then(AccessRecord::refusal)
+}
+
 /// Has the daemon allow a phone nothing and takes out its line, each whether
-/// or not the other could be done.
+/// or not the other could be done. An agent does neither.
 pub fn unpair(
-    daemon: Result<ControlClient, String>,
+    mut daemon: Result<impl AccessRecord, String>,
     keys: &AuthorizedKeys,
     key: &PublicKey,
 ) -> Result<(), String> {
+    if let Some(refusal) = refusal(&mut daemon) {
+        return Err(refusal);
+    }
     let phone = key.fingerprint();
     let disallowed = disallow(daemon, &phone);
     let line = keys.remove_phone(key);
@@ -166,14 +229,17 @@ pub enum Disallowed {
 }
 
 /// Has the daemon allow the phone with this key fingerprint nothing.
-pub fn disallow(daemon: Result<ControlClient, String>, phone: &str) -> Result<Disallowed, String> {
+pub fn disallow(
+    daemon: Result<impl AccessRecord, String>,
+    phone: &str,
+) -> Result<Disallowed, String> {
     let request = Request::Remove {
         phone: phone.to_owned(),
     };
     match daemon?.phone_access(request) {
         Ok(Some(_)) => Ok(Disallowed::Recorded),
         Ok(None) => Ok(Disallowed::NoRecord),
-        Err(error) => Err(error.to_string()),
+        Err(error) => Err(error),
     }
 }
 

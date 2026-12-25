@@ -133,6 +133,22 @@ impl Knot {
     }
 }
 
+/// How many subagents a conversation at work has run on average.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Delegation {
+    /// By the account's cache key.
+    accounts: BTreeMap<String, f64>,
+    /// Over all of them. `None` where none worked.
+    pub overall: Option<f64>,
+}
+
+impl Delegation {
+    /// On the account at `key`. `None` where nothing worked there.
+    pub fn on(&self, key: &str) -> Option<f64> {
+        self.accounts.get(key).copied()
+    }
+}
+
 impl Series {
     /// Adds `worked` and `delegated` milliseconds measured from `since` to
     /// `at`, after which `load` is working. `steady` is the load that held
@@ -261,6 +277,29 @@ impl Series {
 }
 
 impl Workload {
+    /// How many subagents the conversations measured here ran.
+    pub fn delegation(&self) -> Delegation {
+        let ratio =
+            |worked: u64, delegated: u64| (worked > 0).then(|| delegated as f64 / worked as f64);
+        let mut total = (0_u64, 0_u64);
+        let accounts = self
+            .accounts
+            .iter()
+            .filter_map(|(key, series)| {
+                let (first, last) = (series.knots.first()?, series.knots.last()?);
+                let worked = last.worked.saturating_sub(first.worked);
+                let delegated = last.delegated.saturating_sub(first.delegated);
+                total.0 = total.0.saturating_add(worked);
+                total.1 = total.1.saturating_add(delegated);
+                Some((key.clone(), ratio(worked, delegated)?))
+            })
+            .collect();
+        Delegation {
+            accounts,
+            overall: ratio(total.0, total.1),
+        }
+    }
+
     /// Records that a daemon measured throughout `from` to `at`, Unix
     /// milliseconds. A stretch that begins where the last span ends extends
     /// it. Returns whether anything changed.

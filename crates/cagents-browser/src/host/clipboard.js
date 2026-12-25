@@ -1,10 +1,12 @@
 // Runs in every frame before the page's own scripts. `bridge` is native and
 // stays in this closure: bridge('copy', text, selection) puts text on the
 // system clipboard, selection saying it is the page's selection rather than
-// text the page chose; bridge('paste') asks for the system clipboard's text
+// text the page chose; bridge('paste') asks for the system clipboard's text,
+// bridge('paste', 'primary') for the primary selection's,
 // and bridge('read') asks the person whether the page may have it. Each
 // returns a token the returned function is later called with, with the text,
-// or null, and for a read, true.
+// or null, and for a read, true. bridge('unpasted') says that a middle click
+// began no paste.
 //
 // The page runs after this and may replace any built-in, so everything used
 // later is taken now and called through `apply`.
@@ -163,19 +165,23 @@
   // Paste: Chromium's own paste event carries Chromium's clipboard, not the
   // system's, so it stops here and a paste with the system's text follows.
   // A middle click pastes Chromium's selection buffer, which the whole
-  // browser would share, so that paste is refused outright.
+  // browser would share: that paste gets the system's primary selection.
   const pastes = create(null);
   // Reads waiting for the person's answer, by token.
   const reads = create(null);
   let middleClick = false;
+  let middlePasted = false;
   listen(
     'mouseup',
     (event) => {
       if (event.isTrusted && get(event, button) === 1) {
         middleClick = true;
+        middlePasted = false;
         apply(setTimer, view, [
           () => {
             middleClick = false;
+            // The browser holds input back for a paste that isn't coming.
+            if (!middlePasted) bridge('unpasted');
           },
           0,
         ]);
@@ -189,8 +195,8 @@
       if (!event.isTrusted) return;
       apply(stopImmediatePropagation, event, []);
       apply(preventDefault, event, []);
-      if (middleClick) return;
-      const token = bridge('paste');
+      const token = middleClick ? bridge('paste', 'primary') : bridge('paste');
+      middlePasted = middleClick;
       if (typeof token === 'number') {
         const path = apply(composedPath, event, []);
         pastes[token] = { target: path[0] || get(event, eventTarget), focus: activeElement() };

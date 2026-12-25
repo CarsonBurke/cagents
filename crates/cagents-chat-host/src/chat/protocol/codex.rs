@@ -19,14 +19,22 @@ use crate::chat::{
 use serde_json::{Value, json};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    path::PathBuf,
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    ffi::OsString,
+    path::{Path, PathBuf},
 };
 
 mod adapter;
+mod auto_review;
+mod errors;
 mod events;
+mod goal;
+mod hooks;
 mod images;
+mod outage;
+mod recorded_agents;
 mod reports;
+mod reroute;
 pub mod rollout;
 mod session;
 mod terminals;
@@ -143,6 +151,8 @@ const MAX_ACTIVE_ITEMS: usize = 128;
 const MAX_CHILD_HYDRATION_FRAMES: usize = 128;
 const MAX_CHILD_HYDRATION_BYTES: usize = 512 * 1024;
 const MAX_ITEM_BYTES: usize = 512 * 1024;
+/// The most of a command, or of what a search found, that is kept.
+const MAX_NAMED_BYTES: usize = 32 * 1024;
 // Reserve for every possible byte count, leaving the rest for real output.
 const OUTPUT_MARKER_BYTES: usize =
     "\n[...  bytes omitted ...]\n".len() + usize::MAX.ilog10() as usize + 1;
@@ -295,6 +305,10 @@ pub fn align_resume_identity(arguments: &mut [String], id: &str) -> Result<(), S
 /// Where an account's shared Codex daemon listens, relative to its home.
 const SHARED_CONTROL_SOCKET: &str = "app-server-control/app-server-control.sock";
 
+/// Why a new chat can't start on an account Codex has never run with. Worded
+/// so [`crate::chat::requires_sign_in`] offers the sign-in for it.
+const NEVER_SIGNED_IN: &str = "Codex is not logged in. Sign in, then send your message again.";
+
 /// The account home a Codex process launched from `spec` keeps its state in.
 fn account_home(spec: &ProcessSpec) -> Result<PathBuf, &'static str> {
     let home = spec
@@ -316,13 +330,23 @@ fn account_home(spec: &ProcessSpec) -> Result<PathBuf, &'static str> {
     })
 }
 
+/// Whether `home` is the one Codex uses when nobody chose another.
+fn is_default_home(spec: &ProcessSpec, home: &Path) -> bool {
+    spec.environment
+        .get("HOME")
+        .map(OsString::from)
+        .or_else(|| std::env::var_os("HOME"))
+        .is_some_and(|user| home == Path::new(&user).join(".codex"))
+}
+
 /// The account's shared daemon endpoint, when `launch` would join it.
 ///
 /// A bare `unix://` remote, without a socket named after it, selects the
-/// shared daemon of the account home the launch runs under. Any named
+/// shared daemon of the account home the launch runs under. So does a begun
+/// thread that names no remote, as one run by hand in a terminal. Any named
 /// endpoint is a request for that exact server, so none is reported.
 pub fn shared_daemon_socket(launch: &Launch) -> Option<PathBuf> {
-    let mut shared = false;
+    let mut shared = launch.session_id.is_some();
     let mut named = false;
     let mut args = launch.recipe.arguments.iter();
     while let Some(arg) = args.next() {
@@ -369,14 +393,46 @@ pub(super) fn create_history_for_start(
     launch: &Launch,
     reason: &str,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    struct SavedHistory(Step);
+    struct SavedHistory {
+        pages: rollout::Pages,
+        initial: Step,
+    }
+    impl SavedHistory {
+        fn page(&mut self) -> Result<Event, super::SetupError> {
+            let items = self
+                .pages
+                .earlier()
+                .map_err(|error| super::SetupError::Unavailable(error.to_string()))?;
+            Ok(Event::History {
+                items,
+                has_earlier: self.pages.has_earlier(),
+                unfetched: None,
+            })
+        }
+    }
     impl Adapter for SavedHistory {
         fn initialize(&mut self) -> Result<Step, String> {
-            Ok(std::mem::take(&mut self.0))
+            self.initialize_for_start()
+                .map_err(|error| error.to_string())
         }
 
-        fn command(&mut self, _: Command) -> Result<Step, String> {
-            Err("The saved Codex conversation is read-only".into())
+        fn initialize_for_start(&mut self) -> Result<Step, super::SetupError> {
+            let page = self.page()?;
+            let mut step = std::mem::take(&mut self.initial);
+            step.events.insert(0, page);
+            Ok(step)
+        }
+
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            match command {
+                Command::LoadEarlier if self.pages.has_earlier() => Ok(Step {
+                    events: vec![self.page().map_err(|error| error.to_string())?],
+                    ..Step::default()
+                }),
+                Command::LoadEarlier => Err("Codex has no earlier saved history".into()),
+                Command::Refresh => Ok(Step::default()),
+                _ => Err("The saved Codex conversation is read-only".into()),
+            }
         }
 
         fn receive(&mut self, _: Value) -> Result<Step, String> {
@@ -395,12 +451,14 @@ pub(super) fn create_history_for_start(
     let path = crate::agent::codex_rollout(&home, id)
         .or_else(|error| crate::agent::codex_archived_rollout(&home, id).map_err(|_| error))
         .map_err(super::SetupError::Unavailable)?;
-    let items = rollout::read(&path).map_err(super::SetupError::Unavailable)?;
-    let mut events = vec![Event::History {
-        items,
-        has_earlier: false,
-        unfetched: None,
-    }];
+    let pages = rollout::Pages::open(&path).map_err(super::SetupError::Unavailable)?;
+    let mut events = Vec::new();
+    // The first page need not reach the prompt that names the conversation.
+    if pages.are_several()
+        && let Some(title) = rollout::opening_title_at(&path, id)
+    {
+        events.push(Event::OpeningTitle(title));
+    }
     if let Some(steps) = rollout::last_turn_plan_at(&path, Some(id)) {
         events.push(Event::Plan { steps });
     }
@@ -414,7 +472,7 @@ pub(super) fn create_history_for_start(
     };
     let mut spec = ProcessSpec::from(&launch.recipe);
     spec.transport = TransportSpec::History;
-    Ok((spec, Box::new(SavedHistory(initial))))
+    Ok((spec, Box::new(SavedHistory { pages, initial })))
 }
 
 pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
@@ -580,10 +638,24 @@ fn create_inner(
         identity.canonical_home.clone()
     } else {
         std::fs::canonicalize(&home).map_err(|e| {
-            super::SetupError::Unavailable(format!(
-                "Cannot verify Codex account directory {}: {e}",
-                home.display()
-            ))
+            // Without the default folder Codex has never run here, so a new
+            // chat needs a sign-in first. A saved chat had a folder, and a
+            // linked account names one: those are missing, not unmade.
+            super::SetupError::Unavailable(
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && launch.session_id.is_none()
+                    && is_default_home(&spec, &home)
+                    // A link whose target is gone isn't a first sign-in.
+                    && std::fs::symlink_metadata(&home).is_err()
+                {
+                    NEVER_SIGNED_IN.into()
+                } else {
+                    format!(
+                        "Cannot verify Codex account directory {}: {e}",
+                        home.display()
+                    )
+                },
+            )
         })?
     };
     // Joining a thread that already exists means joining whichever process
@@ -667,6 +739,7 @@ fn create_inner(
         spec,
         Box::new(Codex {
             permission_mode: None,
+            mode_unreported: None,
             cache_reading_total: 0,
             context_config: ContextConfig::default(),
             usage: None,
@@ -675,9 +748,11 @@ fn create_inner(
             thread: launch.session_id.clone(),
             name_revision: 0,
             start,
+            projects: None,
             alias,
             cwd: launch.recipe.working_directory.clone(),
             expected_home,
+            stopped_by_updates: super::turns_stopped_by_updates(),
             next_id: 0,
             pending: BTreeMap::new(),
             requests: BTreeMap::new(),
@@ -708,6 +783,7 @@ fn create_inner(
             turn_pricing: Default::default(),
             history_turn: None,
             held_stop: HeldStop::None,
+            stopped: None,
             turn_boundary: NamedTurnBoundary::default(),
             notification_revision: 0,
             activity: ParentActivity::default(),
@@ -717,6 +793,8 @@ fn create_inner(
             compaction_attribution_lost: false,
             lifecycle_revision: 0,
             suggestion_turn: None,
+            submissions: Default::default(),
+            queue_inputs: Vec::new(),
             prediction_turn: None,
             predictions_unsupported: false,
             latest_turn: None,
@@ -738,6 +816,7 @@ fn create_inner(
             history_loading: false,
             history_refresh: false,
             queue_available: true,
+            queue_delete_unsupported: false,
             queue_stale: false,
             queue_listing: Vec::new(),
             queue_cursors: std::collections::BTreeSet::new(),
@@ -753,6 +832,8 @@ fn create_inner(
             branch_points: Vec::new(),
             is_child: false,
             child_failure: None,
+            outage: None,
+            reroute: None,
             child_buffer: BTreeMap::new(),
             reports: reports::Reports::default(),
             waiting_child_resumes: BTreeMap::new(),
@@ -760,6 +841,7 @@ fn create_inner(
             parent_child: None,
             listed_unloaded: BTreeMap::new(),
             idle_retirement: IdleRetirement::default(),
+            goals: goal::Goals::default(),
             retired_children: VecDeque::new(),
             spawn_calls: std::collections::BTreeSet::new(),
             turn_diffs: BTreeMap::new(),
@@ -880,6 +962,16 @@ fn side_prompt(question: &chat::SideQuestion) -> String {
 /// which asks to be retried later.
 const SERVER_OVERLOADED: i64 = -32001;
 
+/// A stop, which leaves the queue for the reader. Codex starts nothing from it
+/// after an interrupted turn, not even a message added since, until asked for
+/// one by name; a message written since asks for all of it.
+struct Stopped {
+    /// The last request sent before it. One since that starts a turn ends it.
+    after: u64,
+    /// The `clientUserMessageId`s of the messages queued since.
+    written: Vec<String>,
+}
+
 #[derive(Clone)]
 enum Pending {
     LoginRecovery {
@@ -890,6 +982,19 @@ enum Pending {
     Initialize,
     IdleGoal {
         revision: u64,
+    },
+    /// A typed `/goal`, whose answer settles what the composer sent.
+    Goal(goal::Request),
+    /// The pause that goes with an interrupt, or Codex would start the goal's
+    /// next turn.
+    GoalStop {
+        /// The turn that interrupt named.
+        turn: Option<String>,
+        /// What becomes of a turn that begins before the answer.
+        next_turn: goal::NextTurn,
+        /// When it stops holding anything up. `None` once it has: the entry
+        /// stays for an answer that comes after all.
+        until: Option<std::time::Instant>,
     },
     Attach {
         /// A verified connection may set or clear the name before resume answers.
@@ -923,8 +1028,18 @@ enum Pending {
     /// history/context refresh. The provider reports the turn separately.
     Compact,
     Other,
-    /// A `thread/settings/update` for permissions, until Codex answers.
-    PermissionMode,
+    /// A `thread/settings/update` for the permission `mode`, until Codex
+    /// answers.
+    PermissionMode {
+        mode: String,
+    },
+    /// The model and effort asked for the rest of `turn`, whose answer says
+    /// whether Codex took them into it.
+    TurnModel {
+        turn: String,
+        model: String,
+        reasoning: Option<String>,
+    },
     /// The person's steer of the turn, whose answer says whether Codex took
     /// the message.
     Steer,
@@ -1007,6 +1122,9 @@ const SANDBOXES: [(&str, &str); 3] = [
 ];
 
 const APPROVALS: [&str; 4] = ["untrusted", "on-request", "on-failure", "never"];
+
+/// How long a permission mode Codex took is still expected in its report.
+const MODE_REPORT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The permission mode a thread's approval policy and sandbox make: a named
 /// mode for its pair, and otherwise the pair as a launch spells it, such as
@@ -1161,8 +1279,13 @@ impl IdleRetirement {
 #[derive(Default)]
 struct Codex {
     idle_retirement: IdleRetirement,
+    goals: goal::Goals,
     /// The thread's permission mode, as [`permission_mode`] names it.
     permission_mode: Option<String>,
+    /// The mode Codex last took without reporting it yet, and when. Its
+    /// answer comes before the report, which may never come when the choice
+    /// changed nothing, so this counts only for [`MODE_REPORT_WAIT`].
+    mode_unreported: Option<(String, std::time::Instant)>,
     /// The total input of the latest usage reading, which tells a new
     /// request's reading from a repeated one.
     cache_reading_total: u64,
@@ -1178,9 +1301,14 @@ struct Codex {
     /// A rename notification can arrive while a metadata request is in flight.
     name_revision: u64,
     start: Value,
+    /// Whether the project is trusted, as the thread's own configuration says
+    /// it. Only for a server this conversation starts itself.
+    projects: Option<Value>,
     alias: Option<PathBuf>,
     cwd: PathBuf,
     expected_home: PathBuf,
+    /// The turns updates interrupted, in any conversation.
+    stopped_by_updates: HashSet<String>,
     next_id: u64,
     pending: BTreeMap<String, Pending>,
     requests: BTreeMap<String, PendingRequest>,
@@ -1226,6 +1354,8 @@ struct Codex {
     /// A stop asked for while this thread's `turn/start` was unanswered,
     /// sent as `turn/interrupt` once the turn's ID is known.
     held_stop: HeldStop,
+    /// The stop of the running turn, or of the last, until another starts.
+    stopped: Option<Stopped>,
     /// Exact live notice authority. Scalar status and paged history must not
     /// replace it; they can arrive after a newer turn's start.
     turn_boundary: NamedTurnBoundary,
@@ -1244,6 +1374,8 @@ struct Codex {
     compaction_attribution_lost: bool,
     lifecycle_revision: u64,
     suggestion_turn: Option<String>,
+    submissions: hooks::Submissions,
+    queue_inputs: Vec<hooks::Queued>,
     prediction_turn: Option<String>,
     predictions_unsupported: bool,
     /// The thread's newest turn, finished or not, which `thread/sample`
@@ -1264,8 +1396,8 @@ struct Codex {
     ready: bool,
     attached: bool,
     direct_input: bool,
-    /// Codex's answer to the courier's last steer, until the actor takes it.
-    courier_steer: Option<Result<(), String>>,
+    /// What became of the courier's last steer, until the actor takes it.
+    courier_steer: Option<Result<(), crate::chat::runtime::Rejection>>,
     /// The turn that last refused a courier's steer, which is not asked
     /// again: Codex refuses a review or compaction turn for as long as it
     /// runs.
@@ -1276,6 +1408,8 @@ struct Codex {
     history_loading: bool,
     history_refresh: bool,
     queue_available: bool,
+    /// The app-server has a queue but no way to take a message out of it.
+    queue_delete_unsupported: bool,
     queue_stale: bool,
     queue_listing: Vec<chat::QueuedMessage>,
     queue_cursors: std::collections::BTreeSet<String>,
@@ -1306,6 +1440,10 @@ struct Codex {
     /// The turn and message of the last final error a child reported, which
     /// Codex repeats in that turn's failed completion: one failure, one item.
     child_failure: Option<(String, String)>,
+    /// The latest outage told of, whose row its next attempt updates.
+    outage: Option<outage::Outage>,
+    /// The latest reroute told of, until the warning that explains it comes.
+    reroute: Option<reroute::Reroute>,
     child_buffer: BTreeMap<String, ChildFrameBuffer>,
     /// What this conversation's subagents reported back, for its report rows.
     reports: reports::Reports,
@@ -1470,15 +1608,11 @@ fn unloaded_notice_id(child: &str) -> String {
 }
 
 /// Advisory provider messages belong to the transcript, at their arrival
-/// position. Each occurrence has its own identity so later work and retries
-/// cannot move an old notice to the end or overwrite a previous one.
+/// position. Each occurrence has its own identity so later work cannot move an
+/// old notice to the end or overwrite a previous one.
 fn session_notice(text: String) -> Event {
-    transcript_notice("codex-notice", text)
-}
-
-fn transcript_notice(id_prefix: &str, text: String) -> Event {
     Event::Item(Item {
-        id: format!("{id_prefix}:{}", uuid::Uuid::new_v4()),
+        id: format!("codex-notice:{}", uuid::Uuid::new_v4()),
         role: Role::System,
         content: ItemContent::Text {
             text,
@@ -1501,6 +1635,21 @@ fn provider_error_notice(text: String) -> Event {
 }
 
 impl Codex {
+    /// The item for a failure this child reported in `turn`. Codex gives a
+    /// repeated error no ID of its own, so only the turn's first can be known
+    /// again in its history.
+    fn child_failed(&mut self, turn: &str, message: String) -> Event {
+        let first = self
+            .child_failure
+            .as_ref()
+            .is_none_or(|(failed, _)| failed != turn);
+        self.child_failure = Some((turn.to_owned(), message.clone()));
+        if first {
+            Event::Item(failed_marker(turn, message))
+        } else {
+            provider_error_notice(message)
+        }
+    }
     fn observe_thread_status(&mut self, status: &Value, step: &mut Step) -> bool {
         let kind = status["type"].as_str();
         if self.subagent_detail == chat::UNLOADED_CHILD_RUNNING
@@ -1710,6 +1859,24 @@ fn stopped_marker(turn: &str) -> Item {
     crate::chat::stopped_notice(format!("codex-stopped:{turn}"))
 }
 
+/// What turn `turn` failed on: one item, whether the turn is seen failing or
+/// read back from history.
+fn failed_marker(turn: &str, text: String) -> Item {
+    let mut failure = Item {
+        id: format!("codex-notice:failed:{turn}"),
+        role: Role::System,
+        content: ItemContent::Text {
+            text,
+            thinking: false,
+            phase: Phase::Commentary,
+        },
+        started_at: None,
+        at: None,
+    };
+    chat::failure::mark_provider_error(crate::agent::Provider::Codex, &mut failure);
+    failure
+}
+
 /// A turn status as a line a reader can act on.
 ///
 /// The successful states are silent: an in-progress turn is already drawn as
@@ -1766,6 +1933,29 @@ fn sent_request(step: &Step, method: &str) -> Result<String, String> {
         .and_then(|frame| frame["id"].as_str())
         .map(str::to_owned)
         .ok_or_else(|| format!("Codex did not create the {method} request"))
+}
+/// Makes a refusal one a person can read. Codex's releases answer a method they
+/// don't know as an invalid request, naming every method they do; it becomes
+/// JSON-RPC's own error for that.
+fn plain_refusal(error: &mut Value) {
+    const LONGEST: usize = 1_000;
+    let Some(message) = error["message"].as_str() else {
+        return;
+    };
+    // A method has a slash; a parameter's value that Codex doesn't know hasn't.
+    let method = message
+        .split_once("unknown variant `")
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .map(|(name, _)| name)
+        .filter(|name| name.contains('/'));
+    if let Some(method) = method {
+        let message =
+            format!("This version of Codex doesn't know {method}. Update Codex to use it.");
+        *error = json!({"code":-32601,"message":message});
+    } else if let Some((end, _)) = message.char_indices().nth(LONGEST) {
+        let message = format!("{}…", &message[..end]);
+        error["message"] = json!(message);
+    }
 }
 fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     value[key]
@@ -2224,6 +2414,24 @@ fn image_url_file_name(url: &str) -> Option<String> {
     }
 }
 
+/// What a step's own `status` says of it, in the app-server's spelling or a
+/// rollout's.
+fn step_status(status: Option<&str>, done: bool) -> ToolStatus {
+    match status {
+        Some("failed") => ToolStatus::Failed,
+        Some("declined") => ToolStatus::Denied,
+        // A collaboration call cut short with its turn.
+        Some("interrupted") => ToolStatus::Stopped,
+        // Still in progress when its item or turn ended: the turn ended it
+        // unfinished, as a stop does, and nothing will finish it later.
+        Some("inProgress" | "in_progress") if done => ToolStatus::Stopped,
+        Some("inProgress" | "in_progress") => ToolStatus::Running,
+        Some("completed") => ToolStatus::Succeeded,
+        _ if done => ToolStatus::Succeeded,
+        _ => ToolStatus::Running,
+    }
+}
+
 fn parse_item(value: &Value, done: bool, turn: &str) -> Result<Vec<Item>, String> {
     parse_item_with_windows(value, done, turn, |_, _| {})
 }
@@ -2256,19 +2464,10 @@ fn parse_item_with_windows(
     // detail line, which is where a reader who needs it looks, and only what
     // Codex itself reports as an error - a failed status, an error payload, an
     // explicit `success: false` - marks the step failed.
-    let status = match value["status"].as_str() {
-        _ if value["success"] == false || value["error"].is_object() => ToolStatus::Failed,
-        Some("failed") => ToolStatus::Failed,
-        Some("declined") => ToolStatus::Denied,
-        // A collaboration call cut short with its turn.
-        Some("interrupted") => ToolStatus::Stopped,
-        // Still in progress when its item or turn ended: the turn ended it
-        // unfinished, as a stop does, and nothing will finish it later.
-        Some("inProgress") if done => ToolStatus::Stopped,
-        Some("inProgress") => ToolStatus::Running,
-        Some("completed") => ToolStatus::Succeeded,
-        _ if done => ToolStatus::Succeeded,
-        _ => ToolStatus::Running,
+    let status = if value["success"] == false || value["error"].is_object() {
+        ToolStatus::Failed
+    } else {
+        step_status(value["status"].as_str(), done)
     };
     let tool_call = |name: String, input: String, output: String| {
         vec![Item {
@@ -2299,7 +2498,7 @@ fn parse_item_with_windows(
         "userMessage" => {
             let mut items = Vec::new();
             let contents = array(value, "content")?;
-            let mut synthetic = std::collections::HashSet::new();
+            let mut synthetic = HashSet::new();
             let mut references = std::collections::HashMap::new();
             let mut unverified = std::collections::HashMap::new();
             for (index, pair) in contents.windows(2).enumerate() {
@@ -2684,32 +2883,7 @@ fn parse_item_with_windows(
     };
     for item in &mut items {
         let mut window = OutputWindow::default();
-        let bytes = item.content.byte_len();
-        let limit = if matches!(&item.content, ItemContent::Image { path, .. } if path.starts_with("data:image/"))
-        {
-            chat::MAX_INLINE_IMAGE_URL_BYTES + 1024
-        } else {
-            MAX_ITEM_BYTES
-        };
-        if bytes > MAX_ITEM_BYTES {
-            match &mut item.content {
-                ItemContent::Tool { output, .. } | ItemContent::Command { output, .. } => {
-                    let limit = MAX_ITEM_BYTES.saturating_sub(bytes.saturating_sub(output.len()));
-                    // Completed items replace streamed items, so apply the same bound.
-                    let full = std::mem::take(output);
-                    if done {
-                        clip_display_output(output, &full, limit, &mut window);
-                    } else {
-                        // A running item keeps streaming, so it leaves room to append.
-                        append_display_output(output, &full, limit, &mut window);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if item.content.byte_len() > limit {
-            return Err("Codex item exceeds native client size bound".into());
-        }
+        fit_item(&mut item.content, kind, status, done, &mut window);
         if matches!(
             &item.content,
             ItemContent::Tool { .. } | ItemContent::Command { .. }
@@ -2718,6 +2892,97 @@ fn parse_item_with_windows(
         }
     }
     Ok(items)
+}
+
+/// Shortens a step too large to hold, saying where: a file handed to a tool
+/// whole is one item among the turn's others, and refusing it would end the
+/// conversation it is part of and keep it from opening again.
+fn fit_item(
+    content: &mut ItemContent,
+    kind: &str,
+    status: ToolStatus,
+    done: bool,
+    window: &mut OutputWindow,
+) {
+    fn shorten(text: &mut String, limit: usize) {
+        if text.len() <= limit {
+            return;
+        }
+        let keep = limit - OUTPUT_MARKER_BYTES;
+        let head = text.floor_char_boundary(keep / 4);
+        let tail = text.ceil_char_boundary(text.len() - (keep - head));
+        *text = format!(
+            "{}\n[... {} bytes omitted ...]\n{}",
+            &text[..head],
+            tail - head,
+            &text[tail..]
+        );
+    }
+    match content {
+        // The store pages a message of any length, and part of one would be
+        // sent again, or compared with what was sent, as if it were all of it.
+        // Of a change it keeps the files that fit.
+        ItemContent::Text { .. } | ItemContent::Changes { .. } => return,
+        // What was asked for leaves room for what came of it.
+        ItemContent::Tool { input, output, .. }
+            if input.len().saturating_add(output.len()) > MAX_ITEM_BYTES =>
+        {
+            shorten(input, MAX_ITEM_BYTES / 2);
+        }
+        // The store keeps these whole with the item or cuts them short
+        // without a word, so they stay well within its 64 KiB for that.
+        ItemContent::Command { label, command, .. } => {
+            shorten(label, MAX_NAMED_BYTES / 4);
+            shorten(command, MAX_NAMED_BYTES);
+        }
+        ItemContent::WebSearch { query, results } => {
+            shorten(query, MAX_NAMED_BYTES / 4);
+            let mut room = MAX_NAMED_BYTES;
+            results.retain(|result| {
+                let size = result.title.len() + result.url.len() + result.snippet.len();
+                let fits = size <= room;
+                if fits {
+                    room -= size;
+                }
+                fits
+            });
+        }
+        _ => {}
+    }
+    let bytes = content.byte_len();
+    if bytes > MAX_ITEM_BYTES
+        && let ItemContent::Tool { output, .. } | ItemContent::Command { output, .. } = content
+    {
+        let limit = MAX_ITEM_BYTES.saturating_sub(bytes.saturating_sub(output.len()));
+        // Completed items replace streamed items, so apply the same bound.
+        let full = std::mem::take(output);
+        if done {
+            clip_display_output(output, &full, limit, window);
+        } else {
+            // A running item keeps streaming, so it leaves room to append.
+            append_display_output(output, &full, limit, window);
+        }
+    }
+    let bytes = content.byte_len();
+    // An image carried in its own address may be larger than text.
+    if matches!(content, ItemContent::Image { path, .. } if path.starts_with("data:image/")) {
+        if bytes > chat::MAX_INLINE_IMAGE_URL_BYTES + 1024 {
+            *content = ItemContent::Image {
+                reference: None,
+                path: String::new(),
+                description: "This image is too large to show.".into(),
+                steered: false,
+            };
+        }
+    } else if bytes > MAX_ITEM_BYTES {
+        *window = OutputWindow::default();
+        *content = ItemContent::Tool {
+            name: kind.into(),
+            input: String::new(),
+            output: "This step is too large to show.".into(),
+            status,
+        };
+    }
 }
 
 /// A skill a message names, as Codex finds it in the text.

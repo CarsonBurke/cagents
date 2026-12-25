@@ -16,7 +16,68 @@ fn remembered_model<'a>(
         .then_some((model, choice.reasoning.as_deref()))
 }
 
+/// A key that is for the list or menu open over the composer rather than for
+/// the draft: it moves through the list, or would send the message from under
+/// it. Letters go on into the draft.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MenuKey {
+    Up,
+    Down,
+    Home,
+    End,
+    Enter,
+}
+
+impl MenuKey {
+    /// Shift+Enter breaks a line and sends nothing, so it stays the draft's.
+    pub(super) fn of(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Self> {
+        use keyboard::key::Named;
+        let keyboard::Key::Named(key) = key else {
+            return None;
+        };
+        match key {
+            Named::Enter if !modifiers.alt() && (modifiers.command() || !modifiers.shift()) => {
+                Some(Self::Enter)
+            }
+            _ if !modifiers.is_empty() => None,
+            Named::ArrowUp => Some(Self::Up),
+            Named::ArrowDown => Some(Self::Down),
+            Named::Home => Some(Self::Home),
+            Named::End => Some(Self::End),
+            _ => None,
+        }
+    }
+}
+
 impl Runtime {
+    /// Answers `key` for an open menu whose rows are not a picker's ring: the
+    /// `+` menu, its fork chooser, the models, and the permission forms.
+    fn other_menu_key(&self, key: MenuKey) -> Option<Task<Message>> {
+        use crate::ui_controls::FocusStep;
+        let card = self.target.card;
+        if self.composer_actions || self.branch_picker {
+            let step = match key {
+                MenuKey::Enter | MenuKey::Home => FocusStep::First,
+                MenuKey::Down => FocusStep::Next,
+                MenuKey::Up => FocusStep::Previous,
+                MenuKey::End => FocusStep::Last,
+            };
+            return Some(
+                crate::ui_controls::focus_within(card_control_id(card, COMPOSER_MENU), step)
+                    .map(cosmic::Action::App),
+            );
+        }
+        if key != MenuKey::Enter {
+            return None;
+        }
+        if self.model_picker.is_some() {
+            // Its search takes the keyboard as it opens.
+            let search = card_control_id(card, SearchPicker::Model.search_control());
+            return Some(iced::widget::operation::focus(search).map(cosmic::Action::App));
+        }
+        None
+    }
+
     /// Why what waits here can't go through the composer.
     fn queue_submit_refusal(&self) -> Option<&'static str> {
         let text = self.combined_followups().0;
@@ -66,8 +127,7 @@ impl Cagents {
     /// pane no longer shown, a hidden channel's for example, is not drawn
     /// and must not hold the pointer's focus everywhere.
     pub(in crate::app) fn chat_menu_open(&self) -> bool {
-        self.workspace
-            .focused()
+        self.composing_card()
             .and_then(|card| self.cards.get(&card))
             .is_some_and(
                 |runtime| matches!(runtime, CardRuntime::Chat(runtime) if runtime.has_open_menu()),
@@ -130,10 +190,7 @@ impl Cagents {
                 runtime.is_draft()
                     || (capabilities.model_selection && !runtime.snapshot.models.is_empty())
             }
-            GlobalShortcut::ChatPermissions => {
-                !capabilities.permission_modes.is_empty()
-                    && !runtime.permission_change_waits_for_turn()
-            }
+            GlobalShortcut::ChatPermissions => !capabilities.permission_modes.is_empty(),
             _ => false,
         }
     }
@@ -145,7 +202,7 @@ impl Cagents {
         command: crate::workspace_widget::GlobalShortcut,
     ) -> Task<Message> {
         use crate::workspace_widget::GlobalShortcut;
-        let Some(card) = self.workspace.focused() else {
+        let Some(card) = self.composing_card() else {
             return Task::none();
         };
         if self.pane_content_inputs_blocked(card) {
@@ -154,10 +211,11 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return Task::none();
         };
+        let target = runtime.target;
         if runtime.awaiting_admission() {
+            self.say_chat_takes_nothing(card, &Action::ModelPicker(target, true));
             return Task::none();
         }
-        let target = runtime.target;
         // A shortcut for a picker the pane can't open says why there, as a
         // press on it would.
         if let Some(note) = self.chat_settings_unavailable(card) {
@@ -187,14 +245,22 @@ impl Cagents {
                         }
                         format!("This is your only {provider} account. Accounts adds another.")
                     }
-                    None => "This chat's account can't be changed from here.".into(),
+                    None => match self.accounts_to_continue_on(runtime) {
+                        Some(offer) if runtime.limit_wait_shown() => {
+                            format!("To move this chat, press “{}” above.", offer.label())
+                        }
+                        _ => refused::ACCOUNT_STAYS.into(),
+                    },
                 };
                 self.say_in_chat(card, note);
                 return Task::none();
             }
             GlobalShortcut::ChatModel => {
-                let note = if runtime.snapshot.capabilities.model_selection {
-                    format!("{provider} hasn't listed its models yet.")
+                let note = if !runtime.snapshot.ready && runtime.connected() {
+                    // What it can choose from comes with its start.
+                    format!("{provider} was still starting. Choose the model once it's ready.")
+                } else if runtime.snapshot.capabilities.model_selection {
+                    format!("{provider} hasn't listed its models yet. Try again in a moment.")
                 } else {
                     format!("{provider} can't change this chat's model.")
                 };
@@ -202,12 +268,7 @@ impl Cagents {
                 return Task::none();
             }
             GlobalShortcut::ChatPermissions => {
-                let note = if runtime.snapshot.capabilities.permission_modes.is_empty() {
-                    format!("{provider} offers no permissions here.")
-                } else {
-                    runtime.permission_change_turn_refusal()
-                };
-                self.say_in_chat(card, note);
+                self.say_in_chat(card, format!("{provider} offers no permissions here."));
                 return Task::none();
             }
             _ => return Task::none(),
@@ -255,13 +316,7 @@ impl Cagents {
             (0, card_control_id(card, first))
         } else if runtime.permission_picker {
             let controls = self.permission_picker_controls(runtime);
-            let current = runtime
-                .snapshot
-                .permission_mode
-                .as_ref()
-                .map(|mode| card_control_id(card, &format!("chat-permission-mode-{mode}")))
-                .and_then(|mode| controls.iter().position(|control| *control == mode))
-                .unwrap_or(0);
+            let current = self.chat_picker_choice(runtime, &controls).unwrap_or(0);
             let Some(control) = controls.into_iter().nth(current) else {
                 return Task::none();
             };
@@ -282,14 +337,13 @@ impl Cagents {
         runtime.permission_controls(
             !self.chat_start_pending(runtime.target.card)
                 && !runtime.disconnected
-                && (!runtime.snapshot.exited || runtime.silently_parked())
+                && (!runtime.snapshot.exited || runtime.can_send_after_idle_resume())
                 && runtime.queued.is_none(),
         )
     }
 
     pub(in crate::app) fn chat_picker_owns_keyboard(&self) -> bool {
-        self.workspace
-            .focused()
+        self.composing_card()
             .filter(|card| !self.pane_content_inputs_blocked(*card))
             .and_then(|card| self.cards.get(&card))
             .is_some_and(|card| {
@@ -307,7 +361,7 @@ impl Cagents {
         if !self.chat_picker_owns_keyboard() {
             return None;
         }
-        let card = self.workspace.focused()?;
+        let card = self.composing_card()?;
         if self.pane_content_inputs_blocked(card) {
             return None;
         }
@@ -326,19 +380,41 @@ impl Cagents {
             },
             _ => None,
         })?;
-        let ring: Vec<_> = if runtime.scope_picker.is_some() {
-            self.scope_ring(runtime)
-        } else if runtime.account_picker {
-            let accounts = self
+        let ring = self.chat_picker_ring(runtime);
+        if ring.is_empty() {
+            return None;
+        }
+        let target = runtime.target;
+        let current = runtime.picker_focus.min(ring.len() - 1);
+        let next = if backwards {
+            (current + ring.len() - 1) % ring.len()
+        } else {
+            (current + 1) % ring.len()
+        };
+        self.focus_chat_picker(target, next, ring[next].clone())
+    }
+
+    /// The controls the arrows walk in `runtime`'s open account, permission,
+    /// project or device choice, as drawn. Empty where there is none.
+    fn chat_picker_ring(&self, runtime: &Runtime) -> Vec<widget::Id> {
+        let card = runtime.target.card;
+        if runtime.scope_picker.is_some() {
+            return self.scope_ring(runtime);
+        }
+        if runtime.account_picker {
+            let Some(accounts) = self
                 .chat_accounts(
                     runtime.session.launch.provider,
                     &runtime.session.launch.recipe,
                 )
-                .filter(|accounts| accounts.choosable)?;
+                .filter(|accounts| accounts.choosable)
+            else {
+                return Vec::new();
+            };
             // The search leads, as it does on screen, then the accounts it
             // finds.
             let query = runtime.account_query.as_deref();
-            query
+            return query
                 .map(|_| card_control_id(card, ACCOUNT_SEARCH_CONTROL))
                 .into_iter()
                 .chain(
@@ -352,56 +428,154 @@ impl Cagents {
                     card,
                     "chat-manage-accounts",
                 )))
-                .collect()
-        } else {
-            self.permission_picker_controls(runtime)
-        };
-        if ring.is_empty() {
-            return None;
+                .collect();
         }
-        let target = runtime.target;
-        let current = runtime.picker_focus.min(ring.len() - 1);
-        let next = if backwards {
-            (current + ring.len() - 1) % ring.len()
+        if runtime.permission_picker && runtime.permissions_form.page == permissions::Page::Blocked
+        {
+            return self.permission_picker_controls(runtime);
+        }
+        Vec::new()
+    }
+
+    /// Where in `ring` the choice in use is.
+    fn chat_picker_choice(&self, runtime: &Runtime, ring: &[widget::Id]) -> Option<usize> {
+        let card = runtime.target.card;
+        let control = if let Some(picker) = &runtime.scope_picker {
+            let index = self
+                .scope_rows(runtime, picker.kind)
+                .iter()
+                .position(|row| row.selected)?;
+            new_chat_scope::scope_row_control(card, index)
+        } else if runtime.account_picker {
+            let accounts = self.chat_accounts(
+                runtime.session.launch.provider,
+                &runtime.session.launch.recipe,
+            )?;
+            let index = accounts.choices.iter().position(|choice| choice.selected)?;
+            card_control_id(card, &format!("chat-account-choice-{index}"))
         } else {
-            (current + 1) % ring.len()
+            let mode = runtime.snapshot.permission_mode.as_ref()?;
+            card_control_id(card, &format!("chat-permission-mode-{mode}"))
         };
-        self.chat_runtime_mut(target)?.picker_focus = next;
+        ring.iter().position(|id| *id == control)
+    }
+
+    /// Puts the keyboard on `control`, at `place` in the open choice's ring,
+    /// and brings it into view.
+    fn focus_chat_picker(
+        &mut self,
+        target: Target,
+        place: usize,
+        control: widget::Id,
+    ) -> Option<Task<Message>> {
+        let card = target.card;
         let runtime = self.chat_runtime_mut(target)?;
+        runtime.picker_focus = place;
         let task = if runtime.permission_picker {
             iced::advanced::widget::operate(iced::advanced::widget::operation::scoped(
                 card_control_id(card, "chat-permissions-surface"),
-                iced::advanced::widget::operation::focusable::focus(ring[next].clone()),
+                iced::advanced::widget::operation::focusable::focus(control),
             ))
         } else if runtime.scope_picker.is_some() {
             crate::ui_controls::focus_and_reveal(
-                ring[next].clone(),
+                control,
                 card_control_id(card, new_chat_scope::SCOPE_LIST),
             )
         } else if runtime.account_query.is_some() {
             // A long list scrolls, and the keyboard's row comes into view.
-            crate::ui_controls::focus_and_reveal(
-                ring[next].clone(),
-                card_control_id(card, ACCOUNT_LIST),
-            )
+            crate::ui_controls::focus_and_reveal(control, card_control_id(card, ACCOUNT_LIST))
         } else {
-            iced::widget::operation::focus(ring[next].clone())
+            iced::widget::operation::focus(control)
         };
         Some(task.map(cosmic::Action::App))
     }
 
+    /// Answers `event` for the list or menu open over the composer, whichever
+    /// way it was opened. A click opens one without giving it the keyboard,
+    /// which would ring a row for someone on the pointer, so the composer
+    /// leaves these keys alone while one is open ([`MenuKey`]): the first of
+    /// them puts the keyboard in the list, and none of them sends the draft.
+    ///
+    /// The arrows go on from the choice in use, as they do in a list a key
+    /// opened. Enter goes to it and chooses nothing, as nobody has seen yet
+    /// which row it would take.
+    pub(in crate::app) fn chat_menu_key(
+        &mut self,
+        event: &keyboard::Event,
+        captured: bool,
+    ) -> Option<Task<Message>> {
+        if let Some(task) = self.chat_picker_key(event) {
+            return Some(task);
+        }
+        let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+            return None;
+        };
+        // Whatever took the key has answered it.
+        let key = MenuKey::of(key, *modifiers).filter(|_| !captured)?;
+        let card = self.composing_card()?;
+        if self.pane_content_inputs_blocked(card) {
+            return None;
+        }
+        let CardRuntime::Chat(runtime) = self.cards.get(&card)? else {
+            return None;
+        };
+        let target = runtime.target;
+        let ring = self.chat_picker_ring(runtime);
+        let Some(last) = ring.len().checked_sub(1) else {
+            return runtime.other_menu_key(key);
+        };
+        let entered = runtime.picker_keyboard;
+        // Beside a search, the list starts beneath it.
+        let searches = runtime.account_query.is_some()
+            || runtime
+                .scope_picker
+                .as_ref()
+                .is_some_and(|picker| picker.query.is_some());
+        let first = usize::from(searches).min(last);
+        let current = if entered {
+            Some(runtime.picker_focus.min(last))
+        } else {
+            self.chat_picker_choice(runtime, &ring)
+        };
+        let next = match (key, current) {
+            (MenuKey::Enter, current) => current.unwrap_or(first),
+            (MenuKey::Down, Some(current)) => (current + 1) % ring.len(),
+            (MenuKey::Up, Some(current)) => (current + last) % ring.len(),
+            (MenuKey::Home, _) | (MenuKey::Down, None) => first,
+            (MenuKey::End, _) | (MenuKey::Up, None) => last,
+        };
+        if !entered {
+            // Escape goes back to the message being written.
+            let opener = self.card_keyboard_focus(card);
+            let runtime = self.chat_runtime_mut(target)?;
+            runtime.picker_keyboard = true;
+            runtime.picker_opener = Some(opener);
+        }
+        self.focus_chat_picker(target, next, ring[next].clone())
+    }
+
     pub(in crate::app) fn open_chat_find(&mut self) -> Option<Task<Message>> {
         let card = self.workspace.focused()?;
+        if self.chat_awaiting_admission(card) {
+            // Nothing of the chat is shown yet, so there is nothing to find.
+            self.say_chat_not_searched(card);
+            return Some(Task::none());
+        }
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return None;
         };
-        runtime.find.get_or_insert_with(String::new);
+        let target = runtime.target;
         // Find shows its matches in the transcript the viewer covers.
         runtime.dismiss_image_viewer();
-        Some(
-            iced::widget::operation::focus(card_control_id(card, "chat-find"))
+        let field = card_control_id(card, "chat-find");
+        Some(Task::batch([
+            self.open_find(target),
+            // What was searched for last is there to be searched for again,
+            // or to be typed over.
+            iced::widget::operation::focus(field.clone())
+                .chain(iced::widget::operation::select_all(field))
                 .map(cosmic::Action::App),
-        )
+        ]))
     }
 
     pub(super) fn refresh_file_suggestions(
@@ -574,8 +748,8 @@ impl Cagents {
     }
 
     /// Starts the next conversation of `provider` on `model` at `reasoning`,
-    /// or on the provider's default where no model is named, unless new ones
-    /// start with defaults set for them.
+    /// or on the provider's default where no model is named, unless the
+    /// person made a default.
     pub(super) fn remember_chat_model(
         &mut self,
         provider: Provider,
@@ -583,7 +757,7 @@ impl Cagents {
         reasoning: Option<String>,
     ) -> Task<Message> {
         self.chat_ui.rejected_draft_models.remove(&provider);
-        if !self.remembers_chat_choices() {
+        if self.new_chat_defaults().sets_model(provider) {
             return Task::none();
         }
         self.settings
@@ -592,18 +766,17 @@ impl Cagents {
     }
 
     /// Starts new conversations of `provider` in `mode`, which the reader
-    /// chose for one of its conversations, unless they start with defaults
-    /// set for them. Plan mode is a stance taken for
-    /// one task, and leaving it returns to the mode it replaced, so a new
-    /// conversation never starts in it. Nor does an approval and sandbox
-    /// pair a Codex thread was already running in, which a draft doesn't
-    /// offer, so the mode remembered before stays.
+    /// chose for one of its conversations, unless they made a default. Plan
+    /// mode is a stance taken for one task, and leaving it returns to the
+    /// mode it replaced, so a new conversation never starts in it. Nor does
+    /// an approval and sandbox pair a Codex thread was already running in,
+    /// which a draft doesn't offer, so the mode remembered before stays.
     pub(super) fn remember_chat_permission_mode(
         &mut self,
         provider: Provider,
         mode: &str,
     ) -> Task<Message> {
-        if !self.remembers_chat_choices()
+        if self.new_chat_defaults().sets_permission_mode(provider)
             || mode == PLAN_MODE
             || provider == Provider::Codex
                 && !draft_permission_modes(provider)
@@ -694,7 +867,7 @@ impl Cagents {
             return Task::none();
         };
         let refusal = if !runtime.is_draft() {
-            Some("This chat's account can't be changed from here.".into())
+            Some(refused::ACCOUNT_STAYS.into())
         } else if account
             .as_ref()
             .is_none_or(|account| account.provider != runtime.session.launch.provider)
@@ -805,7 +978,7 @@ impl Cagents {
         if account.provider != runtime.session.launch.provider {
             return Err((
                 SendRefusal::AccountProviderMismatch,
-                "That account belongs to a different provider. Choose an account for this draft’s provider and try again.".into(),
+                "That account is for another agent. Choose one of this chat’s accounts and try again.".into(),
             ));
         }
         let mut session = runtime.session.clone();
@@ -1086,7 +1259,7 @@ impl Cagents {
     }
 
     pub(super) fn recover_chat_account(&mut self, card: CardId, id: AccountId) -> Task<Message> {
-        self.change_chat_account(card, id, None, None)
+        self.change_chat_account(card, id, None)
     }
 
     // For an existing Antigravity chat this finds the account a new chat
@@ -1165,6 +1338,34 @@ impl Cagents {
         (runtime.reported_account_limit()
             || self.routing_account_blocked_since(&current, runtime.signed_in_at))
         .then_some((current, runtime))
+    }
+
+    /// Where `runtime`'s conversation can go on while its account is out.
+    pub(super) fn limit_ways(&self, runtime: &Runtime) -> limit_wait::Ways {
+        if !runtime.failure_ui.active_account_limit() && !runtime.limit_wait_shown() {
+            return limit_wait::Ways::default();
+        }
+        limit_wait::Ways {
+            next_message_moves: !runtime.is_draft()
+                && runtime.session.launch.provider != Provider::Antigravity
+                && self.card_device(runtime.target.card) == crate::device::DeviceKey::Primary
+                && self.account_to_leave(runtime).is_some_and(|current| {
+                    self.available_routing_account(
+                        &current,
+                        self.chat_account_limited_to(runtime).as_ref(),
+                        runtime.chosen_model().id,
+                    )
+                    .is_some()
+                }),
+            another_account: self
+                .chat_account(
+                    runtime.session.launch.provider,
+                    &runtime.session.launch.recipe,
+                )
+                .and_then(|id| self.known_account(&id))
+                .is_some_and(|current| self.another_account(&current)),
+            offer: self.accounts_to_continue_on(runtime),
+        }
     }
 
     /// The account `runtime`'s conversation leaves with its next message once
@@ -1284,11 +1485,14 @@ impl Cagents {
         self.reread_signed_out_account(&id)
     }
 
-    pub(super) fn refresh_alternates_for_limit(&mut self, target: Target) -> Task<Message> {
+    /// Reads the other accounts again where none is known to have room, for
+    /// what the conversation does next or what the person can choose for it.
+    pub(super) fn refresh_alternates(&mut self, target: Target) -> Task<Message> {
         let Some(runtime) = self.chat_runtime(target) else {
             return Task::none();
         };
-        if !runtime.reported_account_limit() || self.chat_holds_account(runtime) {
+        let signed_out = runtime.auth_error().is_some();
+        if !runtime.reported_account_limit() && !signed_out {
             return Task::none();
         }
         let launch = &runtime.session.launch;
@@ -1298,7 +1502,11 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let only = self.chat_account_limited_to(runtime);
+        // The person can leave an account that is signed out for any other,
+        // whichever one its project has chosen.
+        let only = self
+            .chat_account_limited_to(runtime)
+            .filter(|_| !signed_out);
         if self
             .available_routing_account(&current, only.as_ref(), runtime.chosen_model().id)
             .is_some()
@@ -1312,16 +1520,12 @@ impl Cagents {
         &self,
         target: Target,
         mode: PromptMode,
-    ) -> Option<(Account, Option<u64>, u64)> {
+    ) -> Option<(Account, u64)> {
         let (current, runtime) = self.automatic_chat_source(target, mode)?;
         let only = self.chat_account_limited_to(runtime);
         let alternate =
             self.available_routing_account(&current, only.as_ref(), runtime.chosen_model().id)?;
-        Some((
-            alternate,
-            (!runtime.is_draft()).then_some(runtime.snapshot.generation),
-            runtime.revision,
-        ))
+        Some((alternate, runtime.revision))
     }
 
     pub(super) fn wait_for_routing_usage(
@@ -1463,7 +1667,10 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) else {
             return Task::none();
         };
-        if runtime.target != target {
+        if runtime.target != target
+            || runtime.revision != send.revision
+            || runtime.snapshot.turn_generation != send.turn_generation
+        {
             // Such as one the daemon moved to another account meanwhile.
             let target = runtime.target;
             if !runtime.composer_has_draft() {
@@ -1474,11 +1681,6 @@ impl Cagents {
                 SendRefusal::StaleComposer,
                 "The chat changed while checking usage. Your message is kept. Press Send again.",
             );
-        }
-        if runtime.revision != send.revision
-            || runtime.snapshot.turn_generation != send.turn_generation
-        {
-            return Task::none();
         }
         if runtime.chosen_permission_mode() != send.settings.permission_mode.as_deref() {
             return self.decline_send(
@@ -1512,7 +1714,7 @@ impl Cagents {
                 "An update is being prepared. Your message is kept; send it again afterwards.",
             );
         }
-        if self.modal_is_open() {
+        if self.modal_holds_sends() {
             return self.decline_send(target, SendRefusal::DialogOpen, DIALOG_OPEN_REFUSAL);
         }
         let mode = PromptMode::Send;
@@ -1542,19 +1744,17 @@ impl Cagents {
                 self.no_alternate_note(&send.source, only.as_ref(), send.settings.model.as_deref());
             return self.decline_send(target, SendRefusal::AccountUnavailable, note);
         };
-        let generation = (!runtime.is_draft()).then_some(runtime.snapshot.generation);
-        self.send_on_automatic_account(target, account, generation, runtime.revision, mode)
+        self.send_on_automatic_account(target, account, runtime.revision, mode)
     }
 
     pub(super) fn send_on_automatic_account(
         &mut self,
         target: Target,
         account: Account,
-        generation: Option<u64>,
         revision: u64,
         mode: PromptMode,
     ) -> Task<Message> {
-        if generation.is_none() {
+        if self.chat_runtime(target).is_some_and(Runtime::is_draft) {
             let held_for_update = self.chat_held_for_update(target);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 runtime.update_holds = held_for_update;
@@ -1583,7 +1783,7 @@ impl Cagents {
             cancel: SwitchCancel::default(),
             cancelled: None,
         };
-        self.change_chat_account(target.card, account.id(), generation, Some(send))
+        self.change_chat_account(target.card, account.id(), Some(send))
     }
 
     /// Starts a draft's conversation on the account the daemon chooses for
@@ -1621,6 +1821,7 @@ impl Cagents {
             cancel: cancel.clone(),
         };
         self.chat_ui.capacity_routes.insert(target, route);
+        self.note_send_waits(target.card, true);
         cosmic::task::future(async move {
             let outcome = tokio::task::spawn_blocking(move || {
                 use crate::control::ControlError;
@@ -1718,7 +1919,7 @@ impl Cagents {
 
     /// Whether `runtime`'s conversation stays on its account while that
     /// account is out.
-    fn chat_holds_account(&self, runtime: &Runtime) -> bool {
+    pub(super) fn chat_holds_account(&self, runtime: &Runtime) -> bool {
         let launch = &runtime.session.launch;
         self.account_reach(launch.provider, &launch.recipe) == Reach::Stays
     }
@@ -1806,6 +2007,7 @@ impl Cagents {
             .capacity_routes
             .remove(&target)
             .expect("matching route");
+        self.note_send_waits(target.card, false);
         let Some(runtime) = self.chat_runtime(target) else {
             return Task::none();
         };
@@ -1846,7 +2048,7 @@ impl Cagents {
                 "An update is being prepared. Your message is kept; send it again afterwards.",
             );
         }
-        if self.modal_is_open() {
+        if self.modal_holds_sends() {
             return self.decline_send(target, SendRefusal::DialogOpen, DIALOG_OPEN_REFUSAL);
         }
         if self.chat_submit_blocked(&Action::Submit(target, PromptMode::Send))
@@ -1933,7 +2135,7 @@ impl Cagents {
         {
             self.say_in_chat(
                 target.card,
-                "A new chat can start once the shared workspace is ready. Try again then.",
+                "A new chat can start once your projects have loaded. Try again then.",
             );
             return Task::none();
         }
@@ -1946,7 +2148,9 @@ impl Cagents {
         if runtime.target != target || runtime.composer_note() != Some(ANTIGRAVITY_NEW_CHAT_NOTE) {
             return Task::none();
         }
-        let Some((account, Some(_), _)) = self.automatic_chat_account(target, PromptMode::Send)
+        let Some((account, _)) = self
+            .automatic_chat_account(target, PromptMode::Send)
+            .filter(|_| !runtime.is_draft())
         else {
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 runtime.note_attempt(
@@ -2023,11 +2227,10 @@ impl Cagents {
         &mut self,
         card: CardId,
         id: AccountId,
-        generation: Option<u64>,
         submit: Option<AutomaticSend>,
     ) -> Task<Message> {
         if self.chat_retry_blocked(card)
-            || (generation.is_none() && !self.chat_ui.removed_accounts.contains(&card))
+            || (submit.is_none() && !self.chat_ui.removed_accounts.contains(&card))
             || self.chat_start_pending(card)
             || self
                 .chat_ui
@@ -2050,6 +2253,17 @@ impl Cagents {
             return Task::none();
         };
         let source = source.clone();
+        // A send moves the conversation it was typed in, as it showed there.
+        let automatic = match (&submit, self.cards.get(&card)) {
+            (None, _) => None,
+            (Some(send), Some(CardRuntime::Chat(runtime))) => {
+                let Some(original) = runtime.handle().cloned() else {
+                    return Task::none();
+                };
+                Some((original, runtime.snapshot.clone(), send.cancel.clone()))
+            }
+            (Some(_), _) => return Task::none(),
+        };
         let mut replacement = source.account_successor();
         if let Err(error) = bind_chat_account(&mut replacement.launch.recipe, &account) {
             self.say_in_chat(
@@ -2086,7 +2300,6 @@ impl Cagents {
             runtime.error = None;
         }
         let target = self.chat_ui.next_target(card);
-        let automatic = generation.zip(submit.as_ref().map(|send| send.cancel.clone()));
         self.chat_ui.phases.insert(
             card,
             Phase::Starting(Box::new(Attempt {
@@ -2116,11 +2329,11 @@ impl Cagents {
                             let _ = sender.try_send((target, wake));
                         };
                         match automatic {
-                            Some((generation, cancel)) => ClientHandle::switch_account(
+                            Some((original, shown, cancel)) => original.switch_account(
                                 endpoint?,
                                 source,
                                 replacement,
-                                generation,
+                                &shown,
                                 cancel,
                                 wake,
                             ),
@@ -2230,12 +2443,17 @@ impl Cagents {
         }
         // As a wake read now would have left it.
         let session = runtime.session.clone();
+        let target = runtime.target;
         if disconnected {
             self.decision_inbox
-                .note_disconnected(card, session.id, pending_before_disconnect);
+                .note_disconnected(session.id, pending_before_disconnect);
         }
         self.commit_chat_session(card, session);
-        self.observe_agent_activity_for_card(card, None);
+        if disconnected {
+            self.observe_agent_activity_for_card(card, None);
+        } else {
+            self.reread_chat_activity(target);
+        }
         self.sync_decision_inbox_summary();
     }
 
@@ -2305,8 +2523,8 @@ impl Cagents {
         Task::none()
     }
 
-    /// Tells the daemon whether `card`'s message waits for an account, so it
-    /// asks the conversation nothing ahead of it.
+    /// Notes whether `card`'s message waits for an account, and tells the
+    /// daemon, so it asks the conversation nothing ahead of it.
     fn note_send_waits(&mut self, card: CardId, waits: bool) {
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
             && runtime.send_waits != waits
@@ -2626,9 +2844,9 @@ impl Cagents {
                 } else if waiting_for_workspace && !choices.is_empty() {
                     WAITING_FOR_WORKSPACE
                 } else if restoring.is_some() {
-                    "Or continue on another account. The chat's identity stays unchanged until the agent confirms it."
+                    "Or continue on another account. The chat stays on this account until the agent confirms the switch."
                 } else {
-                    "Continue this saved chat on another account. Its identity stays unchanged until the agent confirms it."
+                    "Continue this saved chat on another account. It stays on this account until the agent confirms the switch."
                 })
                 .into(),
             );
@@ -2680,6 +2898,7 @@ impl Cagents {
     pub(super) fn load_draft_details(&mut self, target: Target) -> Task<Message> {
         Task::batch([
             self.load_draft_permission(target),
+            self.load_configured_model(target),
             self.load_draft_skills(target),
             self.load_draft_models(target, false),
         ])
@@ -2868,6 +3087,39 @@ impl Cagents {
         })
     }
 
+    /// Reads the model draft `target` runs on while nobody has chosen one,
+    /// from its provider's settings on the machine that will run it, once for
+    /// each launch it takes.
+    pub(super) fn load_configured_model(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self
+            .chat_card_runtime_mut(target)
+            .filter(|runtime| runtime.is_draft())
+        else {
+            return Task::none();
+        };
+        let launch = runtime.session.launch.clone();
+        // Every other provider's list names its configured model.
+        if launch.provider != Provider::Claude || !runtime.configured_model.ask(&launch) {
+            return Task::none();
+        }
+        let device = crate::device::is_remote();
+        cosmic::task::future(async move {
+            let source = launch.clone();
+            let model = tokio::task::spawn_blocking(move || {
+                if !device {
+                    return Ok(chat::draft_model::configured(
+                        &source.recipe,
+                        source.provider,
+                    ));
+                }
+                cagents_conversation_history::remote::draft_model(source)
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+            action(Action::DraftModelConfigured(target, launch, model))
+        })
+    }
+
     pub(super) fn refresh_draft_permissions(&mut self) -> Task<Message> {
         let targets: Vec<_> = self
             .cards
@@ -3053,9 +3305,7 @@ impl Cagents {
                 .unwrap_or_else(|| "This account".into());
             let named = self.account_ui.model_label(provider, model);
             let note = if kept {
-                format!(
-                    "{label} doesn't list {named}. Choose another model, or send to try it anyway."
-                )
+                format!("{label} doesn't list {named}. Choose another model.")
             } else {
                 format!("{label} doesn't list {named}, so this chat uses its default model.")
             };
@@ -3182,7 +3432,10 @@ impl Cagents {
             self.load_draft_details(target)
         } else {
             // The skills still match this provider's home and directory.
-            self.load_draft_permission(target)
+            Task::batch([
+                self.load_draft_permission(target),
+                self.load_configured_model(target),
+            ])
         }
     }
 

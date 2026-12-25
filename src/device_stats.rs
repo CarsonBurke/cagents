@@ -273,7 +273,34 @@ fn disk(path: &std::ffi::CStr) -> Option<Disk> {
     // nor available to the user, so they leave the total.
     let used = blocks.saturating_sub(free).saturating_mul(unit);
     let total = used.saturating_add(available.saturating_mul(unit));
+    #[cfg(target_os = "linux")]
+    let total = platform::file_records(path)
+        .map_or(total, |records| total_with_records(used, total, records));
     (total > 0).then_some(Disk { used, total })
+}
+
+/// The total a disk reaches at the present size of its files, once the room
+/// for its file records, of which `records` says what is used and there is, is
+/// within a twentieth of running out before the room for their content does.
+/// Many small files, such as the checkouts of a hundred worktrees, fill it
+/// first, and then nothing more can be written. Btrfs itself says so only at
+/// the very end, by counting no space as available.
+///
+/// It gives records more room only when some four fifths of what they have is
+/// used, so until then a high share says nothing about the disk.
+#[cfg(all(feature = "host", target_os = "linux"))]
+fn total_with_records(used: u64, total: u64, records: (u64, u64)) -> u64 {
+    let (records_used, records_total) = (u128::from(records.0), u128::from(records.1));
+    let running_out = records_used * 20 >= records_total * 19;
+    if records_used == 0
+        || !running_out
+        || records_used * u128::from(total) <= u128::from(used) * records_total
+    {
+        return total;
+    }
+    u64::try_from(u128::from(used) * records_total / records_used)
+        .unwrap_or(total)
+        .clamp(used, total.max(used))
 }
 
 /// The block size and the total, free and user-available blocks of the file
@@ -410,9 +437,74 @@ mod platform {
         })
     }
 
+    /// How much of the room for file records (Btrfs calls them metadata) the
+    /// file system holding `path` uses, and how much there is. `None` where
+    /// records and content share one room, as on every other file system.
+    pub fn file_records(path: &std::ffi::CStr) -> Option<(u64, u64)> {
+        use std::os::unix::ffi::OsStrExt;
+        let directory = std::fs::File::open(std::ffi::OsStr::from_bytes(path.to_bytes())).ok()?;
+        records_in(&std::path::Path::new("/sys/fs/btrfs").join(btrfs_id(&directory)?))
+    }
+
+    /// The id a Btrfs file system goes by, asked of an open `file` on it.
+    fn btrfs_id(file: &std::fs::File) -> Option<String> {
+        use std::os::fd::AsRawFd;
+        /// `BTRFS_IOC_FS_INFO`, which anyone may ask and any other file
+        /// system refuses.
+        const FS_INFO: u32 = 0x8400_941f;
+        /// `struct btrfs_ioctl_fs_info_args`: two counts, the id, and more.
+        #[repr(C, align(8))]
+        struct FsInfo([u8; 1024]);
+        let mut info = FsInfo([0; 1024]);
+        // SAFETY: the request fills a buffer of exactly this size.
+        let asked = unsafe { libc::ioctl(file.as_raw_fd(), FS_INFO as _, &raw mut info) };
+        if asked != 0 {
+            return None;
+        }
+        Some(
+            uuid::Uuid::from_slice(&info.0[16..32])
+                .ok()?
+                .hyphenated()
+                .to_string(),
+        )
+    }
+
+    /// Reads what [`file_records`] answers from the file system's directory
+    /// in sysfs.
+    pub fn records_in(directory: &std::path::Path) -> Option<(u64, u64)> {
+        let number = |name: &std::path::Path| read(name)?.trim().parse::<u64>().ok();
+        let allocation = directory.join("allocation");
+        let of = |kind: &str, figure: &str| number(&allocation.join(kind).join(figure));
+        let (given, given_on_disk) = (
+            of("metadata", "total_bytes")?,
+            of("metadata", "disk_total")?,
+        );
+        // The kernel keeps this much back for itself, so that files can still
+        // be deleted once there is no room.
+        let reserve = number(&allocation.join("global_rsv_size"))?;
+        let used = of("metadata", "bytes_used")?
+            .saturating_add(reserve)
+            .min(given);
+        let mut unallocated = 0_u64;
+        for device in std::fs::read_dir(directory.join("devices")).ok()? {
+            let sectors = number(&device.ok()?.path().join("size"))?;
+            unallocated = unallocated.saturating_add(sectors.saturating_mul(512));
+        }
+        for kind in ["data", "metadata", "system"] {
+            unallocated = unallocated.saturating_sub(of(kind, "disk_total")?);
+        }
+        // Records are usually kept twice, so they take up twice their size.
+        let more = u128::from(unallocated) * u128::from(given)
+            / u128::from(given_on_disk.max(given).max(1));
+        Some((
+            used,
+            given.saturating_add(u64::try_from(more).unwrap_or(u64::MAX)),
+        ))
+    }
+
     /// The small kernel files read here are generated on read; one bounded
     /// read keeps a sample to a few system calls.
-    fn read(path: &str) -> Option<String> {
+    fn read(path: impl AsRef<std::path::Path>) -> Option<String> {
         use std::io::Read;
         let mut text = String::with_capacity(4096);
         std::fs::File::open(path)
@@ -634,6 +726,47 @@ mod tests {
         let mut hot = warm;
         hot.cpu.as_mut().unwrap().percent = 80;
         assert!(warm.superseded_by(&hot));
+    }
+
+    #[cfg(all(feature = "host", target_os = "linux"))]
+    #[test]
+    fn a_disk_without_room_for_file_records_is_full() {
+        const GB: u64 = 1_000_000_000;
+        // Room for records runs out at the size the files have now.
+        assert_eq!(total_with_records(600, 1000, (100, 100)), 600);
+        assert_eq!(total_with_records(600, 1000, (96, 100)), 625);
+        // Btrfs lets the room it gave records fill this far before it gives
+        // them more, on a disk that is nowhere near full.
+        assert_eq!(total_with_records(250, 500, (90, 100)), 500);
+        assert_eq!(total_with_records(318, 1000, (38, 100)), 1000);
+        // The room for content is the tighter one, or there are no records.
+        assert_eq!(total_with_records(600, 1000, (60, 100)), 1000);
+        assert_eq!(total_with_records(600, 1000, (10, 100)), 1000);
+        assert_eq!(total_with_records(0, 1000, (0, 0)), 1000);
+
+        let sysfs = tempfile::tempdir().unwrap();
+        let write = |name: &str, number: u64| {
+            let path = sysfs.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("{number}\n")).unwrap();
+        };
+        let layout = |data: u64| {
+            write("allocation/data/disk_total", data);
+            write("allocation/metadata/disk_total", 200 * GB);
+            write("allocation/metadata/total_bytes", 100 * GB);
+            write("allocation/metadata/bytes_used", 95 * GB);
+            write("allocation/system/disk_total", 0);
+            write("allocation/global_rsv_size", GB);
+            write("devices/disk1/size", 1000 * GB / 512);
+            platform::records_in(sysfs.path())
+        };
+        // With 100 GB given to neither, records kept twice can have 50 more.
+        assert_eq!(layout(700 * GB), Some((96 * GB, 150 * GB)));
+        assert_eq!(layout(800 * GB), Some((96 * GB, 100 * GB)));
+        std::fs::remove_dir_all(sysfs.path().join("allocation/metadata")).unwrap();
+        assert_eq!(platform::records_in(sysfs.path()), None);
+        // Whatever this runs on, no more is used than there is.
+        assert!(platform::file_records(c"/").is_none_or(|(used, total)| used <= total));
     }
 
     #[cfg(all(feature = "host", target_os = "linux"))]

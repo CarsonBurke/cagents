@@ -174,6 +174,7 @@ impl Fixture {
             branch: ValidatedBranchName::parse("feature").unwrap(),
             head_repository: GitHubRepoKey::new("fixture.invalid", None, "owner", "repo").unwrap(),
             head_branch: ValidatedBranchName::parse("feature").unwrap(),
+            head_branch_deleted: false,
             expected_head,
             remote: "origin".into(),
             tracking: PrCheckoutTracking::RemoteBranch,
@@ -523,6 +524,46 @@ fn repeated_current_checkout_is_verified_without_fetch_or_losing_local_edits() {
     );
 }
 
+/// Reads use the monitor built into Git when the person turned it on, and the
+/// transaction never does, but both must list the same configuration.
+#[test]
+fn a_running_file_monitor_does_not_refuse_the_checkout() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::",
+        stringify!(a_running_file_monitor_does_not_refuse_the_checkout)
+    )) {
+        return;
+    }
+    let fixture = Fixture::new(true);
+    let global = fixture.temporary.path().join("gitconfig");
+    fs::write(&global, "[core]\n\tfsmonitor = true\n").unwrap();
+    // SAFETY: this process runs only this test, which has started no thread
+    // that reads the environment.
+    unsafe { std::env::set_var("GIT_CONFIG_GLOBAL", &global) };
+    let monitor = fixture.root.join(".git/fsmonitor--daemon.ipc");
+    let monitor = std::os::unix::net::UnixListener::bind(&monitor).unwrap();
+    // It answers every question as Git's own does when it can't tell what
+    // changed: a token, then `/` for everything, in one packet.
+    std::thread::spawn(move || {
+        let changed = "builtin:fixture:0\0/\0";
+        let answer = format!("{:04x}{changed}0000", changed.len() + 4);
+        for mut asked in monitor.incoming().flatten() {
+            let mut question = Vec::new();
+            let mut part = [0; 256];
+            while !question.ends_with(b"0000") {
+                match std::io::Read::read(&mut asked, &mut part) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => question.extend_from_slice(&part[..read]),
+                }
+            }
+            let _ = std::io::Write::write_all(&mut asked, answer.as_bytes());
+        }
+    });
+    let plan = fixture.prepare(&fixture.request(fixture.original.clone()));
+    fixture.apply(&plan).unwrap();
+}
+
 #[test]
 fn readonly_pr_branch_updates_exact_head_without_configuring_upstream() {
     if isolated_fixture_case(concat!(
@@ -757,6 +798,56 @@ fn hidden_submodule_edits_refuse_checkout_advance_without_changing_display_prefe
             "all"
         );
     }
+}
+
+#[test]
+fn a_submodule_the_pr_replaces_with_a_file_keeps_its_repository() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::",
+        stringify!(a_submodule_the_pr_replaces_with_a_file_keeps_its_repository)
+    )) {
+        return;
+    }
+    let fixture = Fixture::new(true);
+    // A repository added in place keeps its history in its own folder.
+    let child = fixture.root.join("module");
+    fs::create_dir(&child).unwrap();
+    run_git(&child, &["init", "--initial-branch=main"]);
+    fs::write(child.join("tracked"), "child\n").unwrap();
+    run_git(&child, &["add", "tracked"]);
+    run_git(&child, &["commit", "-qm", "child"]);
+    fs::write(
+        fixture.root.join(".gitmodules"),
+        "[submodule \"module\"]\n\tpath = module\n\turl = ./module\n",
+    )
+    .unwrap();
+    run_git(&fixture.root, &["add", ".gitmodules", "module"]);
+    run_git(&fixture.root, &["commit", "-qm", "add child"]);
+    run_git(&fixture.root, &["push", "origin", "feature"]);
+    let original = git_text(&fixture.root, &["rev-parse", "HEAD"]);
+    let new = fixture.advance(|root| {
+        run_git(root, &["rm", "-q", "module"]);
+        fs::write(root.join("module"), "a file\n").unwrap();
+    });
+    let request = fixture.request(new.clone());
+
+    let failure = fixture.apply(&fixture.prepare(&request)).unwrap_err();
+    assert_eq!(failure.kind, PrCheckoutFailureKind::Refused, "{failure:?}");
+    assert!(
+        failure.detail.contains("replaces the submodule module"),
+        "{failure:?}"
+    );
+    assert_eq!(git_text(&fixture.root, &["rev-parse", "HEAD"]), original);
+    assert!(child.join(".git").is_dir());
+
+    let moved = fixture.temporary.path().join("moved");
+    fs::rename(&child, &moved).unwrap();
+    fs::create_dir(&child).unwrap();
+    let verified = fixture.apply(&fixture.prepare(&request)).unwrap();
+    assert_eq!(verified.head(), &new);
+    assert_eq!(fs::read(&child).unwrap(), b"a file\n");
+    assert!(moved.join(".git").is_dir());
 }
 
 // Both the root and intermediate repository deliberately hide child changes.
@@ -1702,6 +1793,12 @@ fn ignored_collision_refuses_and_preserves_original_secret() {
         .apply(&fixture.prepare(&fixture.request(new)))
         .unwrap_err();
     assert_eq!(failure.kind, PrCheckoutFailureKind::Refused);
+    assert!(
+        failure
+            .detail
+            .starts_with("What is at secret here is in the way of a file the PR adds."),
+        "{failure:?}"
+    );
     assert_eq!(
         fs::read(fixture.root.join("secret")).unwrap(),
         b"local ignored secret\n"
@@ -1747,11 +1844,11 @@ fn ignored_symlink_ancestor_refuses_without_touching_its_external_target() {
 }
 
 #[test]
-fn plan_debug_never_formats_configuration_bytes_or_credential_urls() {
+fn a_confirmed_plan_never_carries_configuration_or_credential_urls() {
     if isolated_fixture_case(concat!(
         module_path!(),
         "::",
-        stringify!(plan_debug_never_formats_configuration_bytes_or_credential_urls)
+        stringify!(a_confirmed_plan_never_carries_configuration_or_credential_urls)
     )) {
         return;
     }
@@ -1768,12 +1865,25 @@ fn plan_debug_never_formats_configuration_bytes_or_credential_urls() {
         ],
     );
     let plan = fixture.prepare(&fixture.request(fixture.original.clone()));
-    let debug = format!("{plan:?}");
+    // The plan is logged in application messages and, for a checkout on
+    // another computer, sent to the window that confirms it.
+    for shown in [format!("{plan:?}"), serde_json::to_string(&plan).unwrap()] {
+        assert!(!shown.contains(secret), "{shown}");
+        assert!(!shown.contains(token), "{shown}");
+    }
+    let evidence = RepositoryService::system("git")
+        .recheck_existing_pr_checkout(
+            plan.request(),
+            plan.disposition(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    let debug = format!("{evidence:?}");
     assert!(!debug.contains(secret));
     assert!(!debug.contains(token));
     // Derived Vec<u8> Debug prints decimal bytes, not the original secret.
     // Rejecting the complete byte-vector representation catches that leak.
-    assert!(!debug.contains(&format!("{:?}", plan.config)));
+    assert!(!debug.contains(&format!("{:?}", evidence.config)));
     assert!(debug.contains("config_bytes"));
 }
 
@@ -1980,7 +2090,12 @@ fn original_policy_is_chained_with_its_hook_configuration_and_aborted_effects_ar
                 );
             }
             "prepared" => {
-                assert_eq!(outcome.unwrap_err().kind, PrCheckoutFailureKind::Refused);
+                let failure = outcome.unwrap_err();
+                assert_eq!(failure.kind, PrCheckoutFailureKind::Refused);
+                assert!(
+                    failure.detail.starts_with("fixture policy refusal."),
+                    "{failure:?}"
+                );
                 assert_eq!(fs::read(fixture.root.join("file")).unwrap(), b"old\n");
             }
             "committed" => {
@@ -2157,6 +2272,39 @@ fn unsupported_native_transaction_refuses_before_any_checkout_effect() {
         git_text(&fixture.root, &["rev-parse", "HEAD"]),
         fixture.original.as_str()
     );
+}
+
+/// Maintenance goes on in the background after the fetch that started it, and
+/// would hold the lease that says whether the checkout is over.
+#[test]
+fn updating_a_checkout_starts_no_maintenance() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::updating_a_checkout_starts_no_maintenance"
+    )) {
+        return;
+    }
+    let fixture = Fixture::new(true);
+    let new = fixture.advance(|root| fs::write(root.join("file"), "new\n").unwrap());
+    let plan = fixture.prepare(&fixture.request(new.clone()));
+    let fetches = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&fetches);
+    fixture.intercept(move |command| {
+        if command.arguments.iter().any(|argument| argument == "fetch") {
+            seen.lock().unwrap().push(command.arguments.clone());
+        }
+    });
+    assert_eq!(fixture.apply(&plan).unwrap().head(), &new);
+    let fetches = fetches.lock().unwrap();
+    assert!(!fetches.is_empty());
+    for fetch in fetches.iter() {
+        assert!(
+            fetch
+                .iter()
+                .any(|argument| argument == "--no-auto-maintenance"),
+            "{fetch:?}"
+        );
+    }
 }
 
 #[test]
@@ -3143,6 +3291,81 @@ fn new_pr_creation_keeps_exact_reviewed_commit_tracking_and_setup_on_restart() {
     }
 }
 
+/// A merged pull request's branch is often deleted, and its commit may never
+/// have been fetched here by name.
+#[test]
+#[cfg(feature = "ui")]
+fn a_deleted_branch_is_checked_out_at_the_reviewed_commit_without_an_upstream() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::a_deleted_branch_is_checked_out_at_the_reviewed_commit_without_an_upstream"
+    )) {
+        return;
+    }
+    let fixture = Fixture::new(false);
+    let (mut request, _, store) = creation_request(&fixture, false);
+    let head = fixture.advance(|producer| fs::write(producer.join("file"), "reviewed\n").unwrap());
+    run_git(&fixture.bare, &["update-ref", "-d", "refs/heads/feature"]);
+    request.base = BaseRevision::object_id(head.as_str()).unwrap();
+    let consent = PrWorktreeCreationConsent::of_deleted_branch(
+        GitHubRepoKey::new("fixture.invalid", None, "owner", "repo").unwrap(),
+        ValidatedBranchName::parse("feature").unwrap(),
+        head.clone(),
+        "origin".into(),
+    )
+    .unwrap();
+    let report = create_reviewed(&fixture, &request, &consent, &store);
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    assert_eq!(
+        git_text(&request.destination, &["rev-parse", "HEAD"]),
+        head.as_str()
+    );
+    assert!(
+        fixture
+            .service
+            .pr_values(
+                &request.destination,
+                "branch.reviewed.remote",
+                &CancellationToken::new(),
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fixture
+            .service
+            .rehydrate_worktree_operations(&store)
+            .unwrap()[0]
+            .state,
+        WorktreeOperationState::Created
+    );
+}
+
+/// The person's own clean checkout of a deleted branch still catches up with
+/// what was merged.
+#[test]
+fn an_existing_checkout_of_a_deleted_branch_fast_forwards_to_the_reviewed_commit() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::an_existing_checkout_of_a_deleted_branch_fast_forwards_to_the_reviewed_commit"
+    )) {
+        return;
+    }
+    let fixture = Fixture::new(true);
+    let head = fixture.advance(|producer| fs::write(producer.join("file"), "reviewed\n").unwrap());
+    run_git(&fixture.bare, &["update-ref", "-d", "refs/heads/feature"]);
+    let plan = fixture.prepare(&ExistingPrCheckoutRequest {
+        head_branch_deleted: true,
+        ..fixture.request(head.clone())
+    });
+    assert_eq!(plan.disposition(), PrCheckoutDisposition::FastForward);
+    fixture.apply(&plan).unwrap();
+    assert_eq!(
+        git_text(&fixture.root, &["rev-parse", "HEAD"]),
+        head.as_str()
+    );
+}
+
 #[test]
 #[cfg(feature = "ui")]
 fn new_pr_creation_refuses_remote_advance_before_any_worktree_effect() {
@@ -3191,6 +3414,58 @@ fn new_pr_creation_refuses_remote_advance_before_any_worktree_effect() {
                 .unwrap()[0]
                 .state,
             WorktreeOperationState::NotCreated
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "ui")]
+fn new_pr_creation_follows_a_rewritten_branch() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::new_pr_creation_follows_a_rewritten_branch"
+    )) {
+        return;
+    }
+    for track in [true, false] {
+        let fixture = Fixture::new(false);
+        run_git(&fixture.root, &["fetch", "origin"]);
+        assert_eq!(
+            git_text(&fixture.root, &["rev-parse", "origin/feature"]),
+            fixture.original.as_str()
+        );
+        let producer = fixture.temporary.path().join("producer");
+        run_git(
+            fixture.temporary.path(),
+            &[
+                "clone",
+                fixture.bare.to_str().unwrap(),
+                producer.to_str().unwrap(),
+            ],
+        );
+        run_git(&producer, &["commit", "--amend", "-qm", "rewritten"]);
+        run_git(&producer, &["push", "--force"]);
+        let head = git_text(&producer, &["rev-parse", "HEAD"]);
+        assert_ne!(head, fixture.original.as_str());
+
+        let (mut request, _, store) = creation_request(&fixture, track);
+        if !track {
+            request.base = BaseRevision::object_id(&head).unwrap();
+        }
+        let consent = PrWorktreeCreationConsent::new(
+            GitHubRepoKey::new("fixture.invalid", None, "owner", "repo").unwrap(),
+            ValidatedBranchName::parse("feature").unwrap(),
+            Oid::parse_object(head.clone()).unwrap(),
+            "origin".into(),
+            track,
+        )
+        .unwrap();
+        let report = create_reviewed(&fixture, &request, &consent, &store);
+        assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+        assert_eq!(git_text(&request.destination, &["rev-parse", "HEAD"]), head);
+        assert_eq!(
+            git_text(&fixture.root, &["rev-parse", "feature"]),
+            fixture.original.as_str()
         );
     }
 }

@@ -1,4 +1,6 @@
 //! Windows mirror attention and report focus; only the daemon delivers alerts.
+mod device_desktop;
+
 use super::automation_ui::transport;
 use super::request_failure::{Activity, Failure};
 use super::update_resume::out_of_usage;
@@ -7,7 +9,7 @@ use crate::{
     automation_ui::RunRead,
     control::ControlClient,
     model::RunId,
-    notifications::{Kind, Preferences, Presence, Snapshot, Target, TestOutcome, Update},
+    notifications::{Kind, Preferences, Presence, Side, Snapshot, Target, TestOutcome, Update},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,6 +20,11 @@ use std::{
 #[derive(Debug, Clone)]
 pub enum Action {
     Snapshot(Snapshot),
+    /// Whose windows the daemon says are in use, ahead of the notices that
+    /// may have come since; see [`crate::terminal_ipc::named::AttendedSide`].
+    Attended(Option<Side>),
+    /// Someone pressed something in a window that was left in front.
+    Used,
     /// What stopped chats left unfinished changed.
     Unfinished(crate::chat::unfinished::Reply),
     /// What waits for usage changed.
@@ -61,13 +68,15 @@ pub enum Action {
         result: Result<Box<TerminalSession>, ()>,
     },
     ReviewsReported(Result<(), String>),
+    /// Where the notices of this window's device appear, when that changes.
+    DeviceNoticesAppear(device_desktop::Place),
     Test,
     Tested(Result<TestOutcome, String>),
     Failed(String),
 }
 
-/// Unavailable receipts retain the existing historical fallback. A permission
-/// refusal instead explains why this window cannot read the notice.
+/// Why the pause a notice is about couldn't be read: it is no longer kept, or
+/// this window may not read it, which the refusal explains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LifecycleReadError {
     Unavailable,
@@ -98,6 +107,19 @@ fn lifecycle_backend() -> Option<(String, String, String)> {
 // Publication can trail a receipt even after the reader leaves it. Keep a
 // bounded working set of explicit reads for the notification watcher.
 const MAX_VIEWED_RUN_RECEIPTS: usize = 128;
+
+/// What unread journal news says about the agents the sidebar shows, and about
+/// those it doesn't.
+#[derive(Default)]
+struct AttentionUpdates {
+    /// The cards with news.
+    unread: BTreeSet<CardId>,
+    /// For each card whose news says a run failed or ended without an
+    /// outcome, the worst it says.
+    concerns: BTreeMap<CardId, crate::sidebar::UpdateConcern>,
+    /// The notices of failed runs that no card shows, each with its run.
+    background_failures: BTreeMap<uuid::Uuid, RunId>,
+}
 
 struct ViewedRun {
     run: RunRead,
@@ -194,9 +216,27 @@ struct ManagedActivation {
     session: crate::agent_execution::HostedSession,
 }
 
+impl ManagedActivation {
+    /// The session the daemon knows this agent by, which a pane reading a
+    /// finished run's transcript no longer names.
+    fn owner(&self) -> &crate::agent_execution::HostedSession {
+        use crate::agent_execution::HostedSession;
+        match (&self.session, &self.agent.session) {
+            (HostedSession::Chat(reader), Some(original))
+                if crate::workspace_model::views::reads_finished_run(&self.agent, reader) =>
+            {
+                original
+            }
+            _ => &self.session,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Pending {
     presence: Option<Presence>,
+    /// When someone came back to this window without its focus changing.
+    used: Option<Instant>,
     preferences: Option<Preferences>,
     acknowledged: BTreeSet<uuid::Uuid>,
     /// Chats the person says left nothing to do, each with what they saw.
@@ -219,14 +259,21 @@ struct VisiblePane {
 
 pub(super) struct State {
     pub snapshot: Snapshot,
+    /// Whose windows are in use, once another computer shows the notices.
+    attended: Option<Side>,
     /// Derived once per broker snapshot, never searched during row rendering.
     pub previews: HashMap<TerminalId, Preview>,
     pub(super) unfinished: Unfinished,
+    /// The chats off screen that could not start or send their message, and
+    /// why.
+    refused_starts: BTreeMap<CardId, crate::chat::unfinished::Fact>,
     preview_generation: u64,
     presence: Arc<Mutex<Presence>>,
     pending: Arc<Mutex<Pending>>,
     wake: Option<crossbeam_channel::Sender<()>>,
     receiver: async_channel::Receiver<Action>,
+    /// The workspace the last published presence was derived from. Emptied to
+    /// publish again without anyone having moved.
     last_workspace: Weak<WorkspaceState>,
     /// What the last published presence was derived from, past the durable
     /// workspace: the focused card, window focus, whether the card's pane is
@@ -236,9 +283,13 @@ pub(super) struct State {
     visible_notices: BTreeSet<uuid::Uuid>,
     visible_acknowledged: bool,
     acknowledged: BTreeSet<uuid::Uuid>,
+    /// See [`AttentionUpdates::background_failures`].
+    background_failures: BTreeMap<uuid::Uuid, RunId>,
     shown_merged_worktrees: BTreeSet<uuid::Uuid>,
     /// Whether a test notification is waiting on the desktop's answer.
     pub testing: bool,
+    /// In a device window, how its notices reach this computer's desktop.
+    device_desktop: Option<device_desktop::DeviceDesktop>,
     lifecycle_activation: Option<LifecycleActivation>,
     lifecycle_read: Option<u64>,
     pending_run_read: Option<(CardId, ViewedRun)>,
@@ -271,8 +322,10 @@ impl Default for State {
     fn default() -> Self {
         Self {
             snapshot: Snapshot::default(),
+            attended: None,
             previews: HashMap::new(),
             unfinished: Unfinished::default(),
+            refused_starts: BTreeMap::new(),
             preview_generation: 0,
             presence: Arc::new(Mutex::new(Presence::default())),
             pending: Arc::new(Mutex::new(Pending::default())),
@@ -284,8 +337,10 @@ impl Default for State {
             visible_notices: BTreeSet::new(),
             visible_acknowledged: false,
             acknowledged: BTreeSet::new(),
+            background_failures: BTreeMap::new(),
             shown_merged_worktrees: BTreeSet::new(),
             testing: false,
+            device_desktop: None,
             lifecycle_activation: None,
             lifecycle_read: None,
             pending_run_read: None,
@@ -320,8 +375,23 @@ impl State {
         self.acknowledged.contains(&id)
     }
 
+    /// Tells the daemon whose desktop these settings are for: this computer's,
+    /// even in a window that works with a device.
     pub fn preferences(&self, preferences: Preferences) {
-        self.changed(|pending| pending.preferences = Some(preferences));
+        match &self.device_desktop {
+            Some(desktop) => desktop.preferences(preferences),
+            None => self.changed(|pending| pending.preferences = Some(preferences)),
+        }
+    }
+
+    /// Where a device's notices appear, for a window that works with one.
+    pub(super) fn device_explanation(&self) -> Option<String> {
+        let desktop = self.device_desktop.as_ref()?;
+        let device = crate::device::selected()?;
+        Some(device_desktop::explanation(
+            &device.name,
+            desktop.place.as_ref(),
+        ))
     }
 
     /// Preferences queued for the daemon and not yet sent.
@@ -404,6 +474,13 @@ fn connect() -> Result<ControlClient, String> {
     ControlClient::connect(&socket).map_err(|error| error.to_string())
 }
 
+/// This computer's own daemon, whichever computer the window works with.
+fn connect_here() -> Result<ControlClient, String> {
+    let socket =
+        crate::terminal_ipc::local_daemon_socket_path().map_err(|error| error.to_string())?;
+    ControlClient::connect(&socket).map_err(|error| error.to_string())
+}
+
 /// Resolve only the current, unambiguous live terminal owner. This is a
 /// directory/descriptor read on an existing daemon, never an inbox read.
 fn resolve_inbox(lineage: crate::agent_execution::Lineage) -> Result<TerminalSession, ()> {
@@ -445,6 +522,25 @@ fn same_live_terminal(current: &TerminalSession, fresh: &TerminalSession) -> boo
         && current.continuity.live_proof() == fresh.continuity.live_proof()
 }
 
+/// Tells the window whose windows are in use. Asked after a snapshot is read
+/// and told before it, so it is never older than the notices.
+fn observe_attended(
+    client: &mut ControlClient,
+    sender: &async_channel::Sender<Action>,
+) -> Result<(), String> {
+    let side = match client.attended_side(None) {
+        Ok(side) => side,
+        Err(error @ crate::control::ControlError::Remote { .. }) => {
+            tracing::debug!(%error, "the background service did not say whose windows are in use");
+            None
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    sender
+        .send_blocking(Action::Attended(side))
+        .map_err(|error| error.to_string())
+}
+
 fn observe(
     sender: &async_channel::Sender<Action>,
     presence: &Mutex<Presence>,
@@ -462,6 +558,7 @@ fn observe(
         .send_blocking(Action::HostBound(proof))
         .map_err(|error| error.to_string())?;
     *bound = true;
+    observe_attended(&mut client, sender)?;
     sender
         .send_blocking(Action::Snapshot(snapshot))
         .map_err(|error| error.to_string())?;
@@ -487,6 +584,7 @@ fn observe(
                 let snapshot = client
                     .read_notifications()
                     .map_err(|error| error.to_string())?;
+                observe_attended(&mut client, sender)?;
                 unfinished::observe(&mut client, sender, unfinished)?;
                 out_of_usage::observe(&mut client, sender, waits)?;
                 Action::Snapshot(snapshot)
@@ -565,6 +663,7 @@ fn deliver_control(
             // focus/settings update win.
             let mut newer = pending.lock().unwrap_or_else(|p| p.into_inner());
             newer.presence = newer.presence.take().or(requests.presence);
+            newer.used = newer.used.or(requests.used);
             newer.preferences = newer.preferences.or(requests.preferences);
             newer.acknowledged.extend(requests.acknowledged);
             for (chat, seen) in requests.settled {
@@ -648,6 +747,15 @@ fn deliver(client: &mut ControlClient, requests: &Pending) -> Result<(), Undeliv
             .notification_presence(presence)
             .map_err(|error| Undelivered::of(&error, presence_refusal_notice(&error)))?;
     }
+    if let Some(at) = requests.used {
+        match client.attended_side(Some((instance::window_slot(), at))) {
+            Ok(_) => {}
+            Err(error @ crate::control::ControlError::Remote { .. }) => {
+                tracing::debug!(%error, "the background service did not note that the window is in use");
+            }
+            Err(error) => return Err(Undelivered::of(&error, None)),
+        }
+    }
     if requests.preferences.is_some() {
         client
             .notification_preferences(requests.preferences)
@@ -700,6 +808,13 @@ impl Cagents {
                     thread::sleep(crate::daemon_health::retry_delay());
                 }
             });
+        if let Some(device) = crate::device::selected() {
+            self.notification_ui.device_desktop = Some(device_desktop::DeviceDesktop::start(
+                device.name.clone(),
+                sender.clone(),
+            ));
+            self.report_device_desktop_focus();
+        }
         let (wake, receiver) = crossbeam_channel::bounded(1);
         self.notification_ui.wake = Some(wake);
         let pending = self.notification_ui.pending.clone();
@@ -708,6 +823,38 @@ impl Cagents {
             .spawn(move || deliver_control(&receiver, &pending, &sender, connect));
         self.notification_ui
             .preferences(self.settings.notifications);
+    }
+
+    fn report_device_desktop_focus(&self) {
+        if let Some(desktop) = &self.notification_ui.device_desktop {
+            desktop.focused(self.refresh_ui.focused);
+        }
+    }
+
+    /// Opens what a clicked notice of this window's device is about. The
+    /// device's own list says what that is, so the click carries nothing
+    /// else.
+    pub(super) fn open_device_notice(
+        &mut self,
+        notice: uuid::Uuid,
+        token: Option<String>,
+    ) -> Task<Message> {
+        let target = self
+            .notification_ui
+            .snapshot
+            .notices
+            .iter()
+            .find(|current| current.id == notice)
+            .map(|notice| notice.event.target.clone());
+        let raise = self.activate_main_window(token);
+        let Some(target) = target else {
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "That notification was already read or replaced.",
+            ));
+            return raise;
+        };
+        Task::batch([self.update_notifications(Action::Activated(target)), raise])
     }
 
     pub(super) fn acknowledge_card_notices(&mut self, card: CardId) {
@@ -794,19 +941,25 @@ impl Cagents {
             })
             .map(|notice| notice.id)
             .collect();
+        if ids.is_empty() {
+            return;
+        }
         for id in ids {
             self.notification_ui.acknowledge(id);
         }
+        self.refresh_automation_attention();
     }
 
-    /// Counts on Automations the automations the system paused until the
-    /// user acts whose pause nobody has looked at, which no channel or pane
-    /// row can show: one per automation, however often it paused. The
-    /// Automations list marks the same ones. The daemon retires their
-    /// notices once the automation is edited, enabled or removed, and
-    /// opening the automation in the list acknowledges them; see
-    /// [`Self::acknowledge_automation_pauses`]. Opening a historical receipt
-    /// doesn't.
+    /// Counts on Automations what nobody has looked at and no channel or pane
+    /// row can show: the automations the system paused until the user acts,
+    /// that wait for a sign-in or that skipped a scheduled run, each once
+    /// however often it happened, and the runs that failed. The Automations
+    /// list marks the paused ones. The daemon retires the first once the
+    /// automation is edited, enabled or removed, and opening the automation in
+    /// the list acknowledges them; see [`Self::acknowledge_automation_pauses`].
+    /// It retires a failed run once a
+    /// later one of the same work ends, and seeing the run listed or opening
+    /// it acknowledges it; see [`Self::acknowledge_listed_failures`].
     fn refresh_automation_attention(&mut self) {
         let state = &self.notification_ui;
         let unseen = state
@@ -819,7 +972,13 @@ impl Cagents {
                 _ => None,
             })
             .collect::<BTreeSet<_>>();
-        self.sidebar_state.set_automation_attention(unseen.len());
+        let failed = state
+            .background_failures
+            .keys()
+            .filter(|notice| !state.acknowledged.contains(*notice))
+            .count();
+        self.sidebar_state
+            .set_automation_attention(unseen.len() + failed);
         self.automation_ui.set_unseen_pauses(unseen);
     }
 
@@ -917,6 +1076,27 @@ impl Cagents {
         self.refresh_automation_attention();
     }
 
+    /// Seeing `runs` listed with how each ended is seeing those that failed,
+    /// where no pane shows them.
+    pub(super) fn acknowledge_listed_failures(&mut self, runs: &[RunId]) {
+        let ids: Vec<_> = self
+            .notification_ui
+            .background_failures
+            .iter()
+            .filter(|(notice, run)| {
+                runs.contains(run) && !self.notification_ui.acknowledged.contains(*notice)
+            })
+            .map(|(notice, _)| *notice)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.notification_ui.acknowledge(id);
+        }
+        self.refresh_automation_attention();
+    }
+
     fn visible_attention_owner(&self) -> Option<VisiblePane> {
         self.workspace
             .focused()
@@ -989,6 +1169,9 @@ impl Cagents {
         if visible.is_none() || self.notification_ui.visible_pane != visible {
             return self.sync_visible_attention();
         }
+        if self.left_in_front() {
+            return Task::none();
+        }
         // The timer owns the notices present at its visibility boundary. A
         // newer opted-in alert must survive an older parent's pending dwell.
         self.notification_ui.visible_acknowledged = true;
@@ -1015,6 +1198,14 @@ impl Cagents {
         self.acknowledge_active_pane_with_notices(false)
     }
 
+    /// Whether someone works from another computer, so isn't reading what is
+    /// left in front here. It waits until this window is used again.
+    pub(super) fn left_in_front(&self) -> bool {
+        self.notification_ui
+            .attended
+            .is_some_and(|side| side != Side::of_window(instance::window_slot()))
+    }
+
     pub(super) fn sync_notification_presence(&mut self) {
         let focused_card = self.workspace.focused();
         let qualified = focused_card.is_some_and(|card| self.pane_is_active(card));
@@ -1030,7 +1221,19 @@ impl Cagents {
         {
             return;
         }
+        let used = self
+            .notification_ui
+            .last_focus
+            .is_some_and(|(card, focused, _, review)| {
+                (card, focused, review) != (focus.0, focus.1, focus.3)
+            });
+        if used && focus.1 && self.notification_ui.attended.is_some() {
+            // Someone moved here just now. The daemon hears of it from the
+            // presence below, and says so in turn.
+            self.notification_ui.attended = Some(Side::of_window(instance::window_slot()));
+        }
         self.notification_ui.last_focus = Some(focus);
+        self.report_device_desktop_focus();
         self.notification_ui.last_workspace = Arc::downgrade(&self.durable);
         let mut sessions = self
             .durable
@@ -1075,19 +1278,23 @@ impl Cagents {
             *previous = presence.clone();
             changed
         };
+        let unattended = self.left_in_front();
+        let keep_fresh = self.settings.notifications.while_focused || unattended;
+        // What the window shows can change with nobody there to read it.
+        let returned = focus_changed && !unattended;
         let mut read = crate::notifications::focused_notice_ids(
             &self.notification_ui.snapshot,
             presence.focused_target.as_ref(),
             None,
-            focus_changed,
-            self.settings.notifications.while_focused,
+            returned,
+            keep_fresh,
         );
         let session_read = crate::notifications::focused_notice_ids(
             &self.notification_ui.snapshot,
             None,
             focused,
-            focus_changed,
-            self.settings.notifications.while_focused,
+            returned,
+            keep_fresh,
         );
         // Delivery presence changes immediately, but implicit Session reads on
         // a visibility return share the sidebar's qualified dwell. Preserve
@@ -1106,7 +1313,7 @@ impl Cagents {
     }
 
     pub(super) fn review_alert_focus_changed(&mut self) {
-        self.notification_ui.last_focus = None;
+        self.notification_ui.last_workspace = Weak::new();
         self.sync_notification_presence();
     }
 
@@ -1125,6 +1332,7 @@ impl Cagents {
             self.notification_ui.inbox_activation = None;
         }
         if matches!(&action, Action::Activated(_)) {
+            self.asked_from_outside();
             self.notification_ui.lifecycle_activation = None;
             self.notification_ui.session_activation = None;
             self.notification_ui.merged_worktree_activation = None;
@@ -1164,7 +1372,7 @@ impl Cagents {
                 if !self.can_open_lifecycle_notice() {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "Return to the workspace and finish any open edit or request, then find this automation in Automations.",
+                        "Close any open dialog and finish any open edit, then find this automation in Automations.",
                     ));
                     return self.activate_main_window(None);
                 }
@@ -1187,7 +1395,7 @@ impl Cagents {
                 {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "This automation notice can't be opened in the current workspace. The automation's current state is in Automations.",
+                        "This automation notice can't be opened here. The automation's current state is in Automations.",
                     ));
                     return self.activate_main_window(None);
                 }
@@ -1235,23 +1443,14 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                let result = match result {
-                    Err(LifecycleReadError::Refused(failure)) => {
-                        self.status = Some(failure.into_notice(Raised::Asked));
-                        return self.activate_main_window(None);
-                    }
-                    result => result.map_err(|_| ()),
-                };
-                if !self.automation_ui.show_lifecycle_receipt(
-                    activation.id,
-                    activation.sequence,
-                    result,
-                ) {
-                    return Task::none();
+                if let Err(LifecycleReadError::Refused(failure)) = result {
+                    self.status = Some(failure.into_notice(Raised::Asked));
+                    return self.activate_main_window(None);
                 }
-                // Reading a historical receipt is not run attention retirement
-                // or a claim that this system condition still holds now.
-                let open = self.open_utility_card(CardKind::Automations);
+                // Its page says why it is paused, or what it waits for, as it
+                // stands now. A receipt that is gone changes nothing of that.
+                self.automation_ui.make_way();
+                let open = self.open_automation(activation.id);
                 Task::batch([open, self.activate_main_window(None)])
             }
             Action::AutomationRequestsChanged(repository) => {
@@ -1259,7 +1458,7 @@ impl Cagents {
             }
             Action::AutomationsChanged => {
                 self.automations_changed(true);
-                Task::none()
+                self.read_steward_queue()
             }
             Action::CandidatesChanged => self.candidates_changed(),
             Action::AutomationsUnwatched => {
@@ -1276,7 +1475,42 @@ impl Cagents {
                 self.limit_waits_told(waits);
                 Task::none()
             }
+            Action::DeviceNoticesAppear(place) => {
+                if let Some(desktop) = &mut self.notification_ui.device_desktop {
+                    desktop.place = Some(place);
+                }
+                Task::none()
+            }
+            Action::Attended(side) => {
+                let left = self.left_in_front();
+                // Losing touch with the other computer brings nobody here.
+                if !left || side.is_some() {
+                    self.notification_ui.attended = side;
+                }
+                if left && !self.left_in_front() {
+                    // The dwell that ended meanwhile read nothing.
+                    self.notification_ui.visible_pane = None;
+                }
+                Task::none()
+            }
+            Action::Used => {
+                if self.left_in_front() {
+                    self.notification_ui.attended = Some(Side::of_window(instance::window_slot()));
+                    self.notification_ui.visible_pane = None;
+                    match &self.notification_ui.device_desktop {
+                        Some(desktop) => desktop.used(),
+                        None => self
+                            .notification_ui
+                            .changed(|pending| pending.used = Some(Instant::now())),
+                    }
+                }
+                Task::none()
+            }
             Action::Snapshot(snapshot) => {
+                // Also sent when only what belongs on this desktop changed.
+                if let Some(desktop) = &self.notification_ui.device_desktop {
+                    desktop.look();
+                }
                 self.notification_ui.snapshot_host = self.notification_ui.host.clone();
                 self.notification_ui.snapshot_backend = lifecycle_backend();
                 if snapshot.diagnostic != self.notification_ui.snapshot.diagnostic
@@ -1295,11 +1529,15 @@ impl Cagents {
                 });
                 self.notification_ui.snapshot = snapshot;
                 self.sync_read_run_attention();
-                self.refresh_automation_attention();
                 self.sync_merged_worktree_notices();
-                let (unread, concerns) =
-                    self.notification_attention_updates(&self.notification_ui.snapshot);
+                let AttentionUpdates {
+                    unread,
+                    concerns,
+                    background_failures,
+                } = self.notification_attention_updates(&self.notification_ui.snapshot);
                 self.sidebar_state.set_update_concerns(concerns);
+                self.notification_ui.background_failures = background_failures;
+                self.refresh_automation_attention();
                 for card in unread {
                     self.observe_agent_update_for_card(card);
                 }
@@ -1339,7 +1577,7 @@ impl Cagents {
                     .previews
                     .retain(|_, cached| cached.seen == generation);
                 self.refresh_sidebar_channels();
-                self.notification_ui.last_focus = None;
+                self.notification_ui.last_workspace = Weak::new();
                 self.sync_notification_presence();
                 Task::none()
             }
@@ -1513,9 +1751,10 @@ impl Cagents {
                 }
                 // Its own connection, so the answer is not queued behind the
                 // presence and acknowledgement traffic of the control thread.
+                // The desktop tested is the one these settings are for.
                 cosmic::task::future(async {
                     let outcome = tokio::task::spawn_blocking(|| {
-                        connect()?
+                        connect_here()?
                             .send_test_notification()
                             .map_err(|error| error.to_string())
                     })
@@ -1657,7 +1896,12 @@ impl Cagents {
         }
         let existing = if let Some(activation) = &managed {
             let canonical = CardId::from_uuid(activation.agent.id.as_uuid());
-            self.durable.cards.iter().find(|card| card.id == canonical)
+            // One a save only left out is mounted again like one never shown.
+            self.durable
+                .cards
+                .iter()
+                .find(|card| card.id == canonical)
+                .filter(|card| !cagents_window_store::chat_may_return(card))
         } else {
             // Inventory-only aliases have no model AgentId yet. An open exact
             // session is usable; an older closed alias must not shadow it.
@@ -1699,7 +1943,7 @@ impl Cagents {
             )
             && let Some(open) = self.open_automation_pane_before(
                 CardId::from_uuid(activation.agent.id.as_uuid()),
-                activation.session.clone(),
+                activation.owner().clone(),
                 super::automation_pane::Interaction::Notification(
                     self.notification_ui.activation_generation,
                 ),
@@ -1780,20 +2024,11 @@ impl Cagents {
         opened
     }
 
-    /// The cards with unread journal news, and for each whose news says a
-    /// run failed or ended without an outcome, the worst it says.
-    fn notification_attention_updates(
-        &self,
-        snapshot: &Snapshot,
-    ) -> (
-        BTreeSet<CardId>,
-        BTreeMap<CardId, crate::sidebar::UpdateConcern>,
-    ) {
+    fn notification_attention_updates(&self, snapshot: &Snapshot) -> AttentionUpdates {
         use crate::{notifications::Kind, sidebar::UpdateConcern};
-        let mut unread = BTreeSet::new();
-        let mut concerns = BTreeMap::new();
+        let mut updates = AttentionUpdates::default();
         if snapshot.notices.is_empty() {
-            return (unread, concerns);
+            return updates;
         }
         let cards = self.notification_attention_cards();
         for notice in &snapshot.notices {
@@ -1805,28 +2040,42 @@ impl Cagents {
                 .source_session()
                 .and_then(|session| cards.get(&session).copied().flatten())
             else {
+                if let Target::AgentRun(run) = notice.event.target
+                    && matches!(notice.event.evidence.kind, Kind::Failed | Kind::Interrupted)
+                {
+                    updates.background_failures.insert(notice.id, run);
+                }
                 continue;
             };
-            unread.insert(card);
+            updates.unread.insert(card);
             let concern = match notice.event.evidence.kind {
                 Kind::Failed => UpdateConcern::Failed,
                 Kind::Interrupted => UpdateConcern::Unconfirmed,
                 _ => continue,
             };
-            concerns
+            updates
+                .concerns
                 .entry(card)
-                .and_modify(|kept: &mut UpdateConcern| *kept = (*kept).max(concern))
+                .and_modify(|kept| *kept = (*kept).max(concern))
                 .or_insert(concern);
         }
-        (unread, concerns)
+        updates
     }
 
     /// Journal and workspace-model watches are independent. Reconsider retained
     /// unread evidence after canonical pane/scope reconciliation, without
     /// waiting for a second journal snapshot or adopting/reading a pane.
     pub(super) fn reproject_notification_unread(&mut self) {
-        let (cards, concerns) = self.notification_attention_updates(&self.notification_ui.snapshot);
+        let AttentionUpdates {
+            unread: cards,
+            concerns,
+            background_failures,
+        } = self.notification_attention_updates(&self.notification_ui.snapshot);
         let concerns_changed = self.sidebar_state.set_update_concerns(concerns);
+        if self.notification_ui.background_failures != background_failures {
+            self.notification_ui.background_failures = background_failures;
+            self.refresh_automation_attention();
+        }
         if cards.is_empty() && !concerns_changed {
             return;
         }

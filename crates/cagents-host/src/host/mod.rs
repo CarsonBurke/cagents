@@ -17,6 +17,7 @@ mod browser_cdp;
 mod candidates;
 mod chat;
 mod chat_activity;
+mod checkout_watch;
 mod client;
 mod commands;
 mod control_gate;
@@ -66,6 +67,7 @@ mod user_fixture;
 mod wake;
 mod work;
 mod workspace;
+mod worktree_creation;
 mod worktree_removal;
 
 use std::{
@@ -1155,7 +1157,7 @@ fn open_workspace(
         Ok(setting) => registry.use_concurrency(setting),
         Err(error) => tracing::warn!(
             %error,
-            "the agent concurrency limits cannot be configured; the defaults apply"
+            "the agent concurrency limit cannot be configured; the default applies"
         ),
     }
     // A failed best-effort repair leaves the old strips readable. Only the
@@ -1184,6 +1186,10 @@ fn open_workspace(
             false
         }
     };
+    // Best effort: a title left behind goes at the next start or page load.
+    if let Err(error) = registry.forget_page_titles() {
+        tracing::warn!(%error, "saved page titles were not cleared");
+    }
     let workspace = state::WorkspaceConnections::open(registry);
     let durable = repaired && workspace.durable();
     if (require_durable_workspace && !durable)
@@ -1300,7 +1306,7 @@ fn initialize_serving_host(
         }
     }
     let codex_listeners = chat::CodexListenerRoots::in_runtime_directory(&paths.directory);
-    let native_chat_capacity = crate::native_chat_capacity::load()? as usize;
+    let native_chat_capacity = crate::native_chat_capacity::load_or_default() as usize;
     let (chat_deliveries, durable_deliveries) = open_chat_deliveries(require_durable_workspace)?;
     let prompt_cache = Arc::new(agent_execution::prompt_cache::Calibration::installation());
     host.services().set_chat_deliveries(chat_deliveries);
@@ -1361,7 +1367,15 @@ fn initialize_serving_host(
         }
     };
     collect_transcript_caches(&paths.directory);
-    if let Err(error) = daemon::codex_temp::sweep() {
+    // There can be thousands, and nothing waits for them.
+    let swept = std::thread::Builder::new()
+        .name("cagents-codex-temp".into())
+        .spawn(|| {
+            if let Err(error) = daemon::codex_temp::sweep() {
+                tracing::warn!(%error, "stale Codex temporary directories could not be swept");
+            }
+        });
+    if let Err(error) = swept {
         tracing::warn!(%error, "stale Codex temporary directories could not be swept");
     }
     if let Err(error) = start_scope_collection() {
@@ -1516,9 +1530,15 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut state = HostState::new(proof);
     if saved_state_claim.is_some() {
-        state
-            .device_id
-            .set(Some(crate::device::load_or_create_id(&receipt_root)?));
+        // Only other computers need the ID, and they refuse a daemon that
+        // reports none. Everything on this one opens without it.
+        match crate::device::load_or_create_id(&receipt_root) {
+            Ok(id) => state.device_id.set(Some(id)),
+            Err(error) => tracing::error!(
+                %error,
+                "this computer's device ID cannot be read; computers that saved it cannot connect until the next start that can read it"
+            ),
+        }
     }
     state
         .exited_queue_archive
@@ -1655,6 +1675,13 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         && let Err(error) = model::floor::restore_rollback_history(&host)
     {
         tracing::warn!(%error, "Cannot restore protected chat history after downgrade");
+    }
+    // Read while the update's own record is there, before a conversation it
+    // interrupted opens again and shows who stopped it.
+    if saved_state_claim.is_some()
+        && let Err(error) = crate::update::stopped_turns::keep()
+    {
+        tracing::warn!(%error, "could not keep which turns the update stopped");
     }
     let mut recovered_prepared = false;
     #[cfg(target_os = "macos")]
@@ -1896,6 +1923,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         }
     };
+    // Before anything that starts work: it goes by what these say.
+    agent_execution::account_selection::recall_reported_limits(&host);
     let mut automation_broker = if recovery_only || workspace_reopening(&host) {
         None
     } else {
@@ -1940,6 +1969,16 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         work::merged_notices::start(&host)
             .inspect_err(|error| tracing::warn!(%error, "merged worktree alerts are unavailable"))
             .ok()
+    };
+    let mut finished_worktrees = if recovery_only || workspace_reopening(&host) {
+        None
+    } else {
+        work::finished::start(&host)
+            .inspect_err(
+                |error| tracing::warn!(%error, "deleting finished worktrees is unavailable"),
+            )
+            .ok()
+            .flatten()
     };
     let mut schedule_service = if recovery_only || workspace_reopening(&host) {
         None
@@ -2143,6 +2182,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                         |error| tracing::warn!(%error, "merged worktree alerts are unavailable"),
                     )
                     .ok();
+                finished_worktrees = work::finished::start(&host)
+                    .inspect_err(
+                        |error| tracing::warn!(%error, "deleting finished worktrees is unavailable"),
+                    )
+                    .ok()
+.flatten();
                 schedule_service = schedules::start(&host)
                     .inspect_err(|error| tracing::warn!(%error, "scheduled runs are unavailable"))
                     .ok();
@@ -2237,6 +2282,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     drop(prompt_answering.take());
                     drop(merge_automations.take());
                     drop(merged_worktree_notices.take());
+                    drop(finished_worktrees.take());
                     drop(automation_broker.take());
                     drop(schedule_service.take());
                     drop(courier.take());
@@ -2370,6 +2416,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         drop(prompt_answering);
         drop(merge_automations);
         drop(merged_worktree_notices);
+        drop(finished_worktrees);
         drop(automation_broker);
         drop(schedule_service);
         drop(courier);
@@ -2586,6 +2633,12 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
             state.has_committed_upgrade(),
         )
     };
+    if !upgrading && let Some(registry) = host.services().execution_registry() {
+        registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_stopping();
+    }
     let mut result = state::finish_upgrade(host);
     for (session, chat, instance) in chats {
         #[cfg(target_os = "linux")]

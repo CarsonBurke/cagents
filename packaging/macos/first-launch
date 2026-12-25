@@ -6,6 +6,7 @@
 # Exit status, for the launcher:
 #   0   open the selected release
 #   64  (EX_USAGE) the app is not in Applications
+#   70  (EX_SOFTWARE) the installation failed, and an alert said why
 #   75  (EX_TEMPFAIL) the person chose to update; the updater opens Cagents
 #   any other: the installation could not be prepared
 set -eu
@@ -127,6 +128,19 @@ alert() {
         "$@" 2>/dev/null || say "could not show the alert \"$1\""
 }
 
+# The installation failed because of $1. Shows that until the person closes
+# it. Any other exit than 70 leaves the launcher to say that it failed.
+failed() {
+    say "installation failed: ${1:-the installer stopped without saying why}"
+    [ -n "$1" ] && interactive || exit 1
+    "$osascript" -e 'on run argv' \
+        -e 'activate' \
+        -e 'display alert (item 1 of argv) message (item 2 of argv) as critical' \
+        -e 'end run' \
+        "Cagents could not be installed" "$1" > /dev/null 2>&1 || exit 1
+    exit 70
+}
+
 quote() {
     printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
@@ -153,7 +167,7 @@ cannot_update() {
 
 $(quote "$cli") daemon upgrade --version $bundled"
     else
-        instead="Cagents opens $current. To update, close every terminal and agent session, quit cagents, then run these in Terminal. The first stops the cagents daemon, and refuses while sessions remain.
+        instead="Cagents opens $current. To update, close every chat and terminal, quit cagents, then run these in Terminal. The first stops the cagents background service, and refuses while chats or terminals are open.
 
 $(quote "$cli") --no-start daemon stop --require-empty
 curl -fsSL https://github.com/CarsonBurke/cagents/releases/download/v$bundled/install-macos.sh | sh -s -- --version $bundled"
@@ -178,7 +192,7 @@ update() {
     else
         verified_installer || { rm -rf "$directory"; cannot_update "The installer in this copy of Cagents is incomplete or changed."; }
         update="CAGENTS_ARCHIVE=$(quote "$archive") CAGENTS_CHECKSUMS=$(quote "$checksums") /bin/sh $(quote "$resources/install-macos.sh") --version $(quote "$bundled") --prefix $(quote "$prefix")"
-        retry="Close every terminal and agent session, quit cagents, and open Cagents again; it runs the installer for you."
+        retry="Close every chat and terminal, quit cagents, and open Cagents again; it runs the installer for you."
     fi
     # Any release's window, and nothing else, runs PREFIX/versions/*/bin/cagents-ui.
     # Windows run from the real path the launcher resolves.
@@ -192,9 +206,9 @@ update() {
             # The login item keeps this release's daemon running; the installer
             # refuses beside it, and stopping it refuses while sessions remain.
             printf 'if %s --no-start daemon status --json 2>/dev/null | grep -Eq %s; then\n' "$cli_quoted" "$(quote '"(running|daemon_present)": *true')"
-            printf '    printf "%%s\\n" %s\n' "$(quote "Stopping the cagents daemon. It refuses while terminals or agents are still running.")"
+            printf '    printf "%%s\\n" %s\n' "$(quote "Stopping the cagents background service. It refuses while terminals or agents are still running.")"
             printf '    if ! %s --no-start daemon stop --require-empty; then\n' "$cli_quoted"
-            printf '        printf "\\n%%s\\n" %s\n' "$(quote "The daemon is still running, so nothing was changed. $retry")"
+            printf '        printf "\\n%%s\\n" %s\n' "$(quote "The background service is still running, so nothing was changed. $retry")"
             printf '        exit 1\n'
             printf '    fi\n'
             printf 'fi\n'
@@ -268,7 +282,7 @@ offer_newer() {
     if [ "$route" = updater ]; then
         how="The update downloads cagents $bundled and runs in Terminal. It shows which terminals and agents it stops or restarts, and asks before changing anything. Cagents then opens on $bundled."
     else
-        how="cagents $current cannot update itself, so this app's installer runs in Terminal. Before you continue, save your work, close every terminal and agent session, and quit cagents. Terminal then stops the cagents daemon (this is refused while sessions remain) and installs $bundled. Cagents then opens on $bundled."
+        how="cagents $current cannot update itself, so this app's installer runs in Terminal. Before you continue, save your work, close every chat and terminal, and quit cagents. Terminal then stops the cagents background service (this is refused while chats or terminals are open) and installs $bundled. Cagents then opens on $bundled."
     fi
     choice=$(alert "Update cagents to $bundled?" "cagents $current is installed. This copy of Cagents contains $bundled.
 
@@ -293,11 +307,9 @@ choose() {
     case $order in
         1) offer_newer ;;
         -1)
+            # Every update leaves the copy in Applications behind, so this is
+            # an ordinary launch.
             say "this app contains cagents $bundled; opening the newer installed release $current"
-            interactive || exit 0
-            alert "Cagents opens $current, the newer installed release" \
-                "This copy of Cagents contains $bundled, which is older than the installed $current." \
-                "Open $current" > /dev/null
             ;;
     esac
     exit 0
@@ -307,10 +319,40 @@ bundled=
 IFS= read -r bundled < "$resources/release-version" || :
 installed && choose
 
-valid_version "$bundled" && verified_installer || exit 1
+valid_version "$bundled" && verified_installer \
+    || failed "This copy of Cagents is incomplete or changed. Download it again, then replace the copy in Applications."
 export CAGENTS_ARCHIVE="$archive" CAGENTS_CHECKSUMS="$checksums"
 # The window starts or adopts the daemon after acquiring its window lease.
 # Another first launch may have finished while this installer was waiting,
 # perhaps with another release, which the person hears about as above.
-/bin/sh "$resources/install-macos.sh" --version "$bundled" --prefix "$prefix" --no-start --bootstrap \
-    || { installed && choose; } || exit 1
+# What the installer says is kept in memory, as a full disk couldn't hold it.
+install_status=0
+{
+    errors=$(/bin/sh "$resources/install-macos.sh" --version "$bundled" --prefix "$prefix" \
+        --no-start --bootstrap 2>&1 >&3) || install_status=$?
+} 3>&1
+[ -z "$errors" ] || printf '%s\n' "$errors" >&2
+[ "$install_status" -ne 0 ] || exit 0
+installed && choose
+
+# The installer names the cause first, with any lines on what to do about it
+# below. The coordinator that runs it adds that it failed. A full disk shows
+# only in the words of the tool that met it.
+case $errors in
+    *'No space left on device'*)
+        failed "The disk is full. Free some space, then open Cagents again."
+        ;;
+esac
+reason=$(printf '%s\n' "$errors" \
+    | awk 'sub(/^cagents-install: /, "") { if (said++) exit } /^cagents: / { if (said) exit } said')
+case $reason in
+    '') ;;
+    *"
+"*) reason="The installer said: $reason
+
+Then open Cagents again." ;;
+    *) reason="The installer said: ${reason%.}.
+
+Open Cagents again to retry." ;;
+esac
+failed "$reason"

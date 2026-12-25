@@ -23,8 +23,7 @@ fn rendered(runtime: &mut Runtime, width: f32, expanded: bool) {
     let item = runtime.active_item("provider-context").unwrap();
     let cached = &runtime.presentation_cache()[&item.id];
     assert_eq!(turn::slot_of(item), turn::Slot::Commentary);
-    assert_eq!(cached.preview.text, "Claude context");
-    assert!(cached.preview.tail.is_empty());
+    assert_eq!(turn::step_label(&item.content), "Claude context");
     let mut element = runtime.step_view(
         item,
         cached,

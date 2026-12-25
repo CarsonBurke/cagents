@@ -1,0 +1,156 @@
+#!/bin/bash
+# Run on a Mac what only a Mac can answer. The build host type-checks the macOS
+# code (`mise run check:macos:LANE`) but can't run it.
+#
+#   scripts/test-macos STEP [OUTPUT]
+#
+#   system  files, folders, volumes, ports, watching and finding tools
+#   daemon  starting, stopping and losing processes
+#   ui      the interface's libraries and the Trash
+#   app     build the app and open its window, with pictures in OUTPUT
+#
+# .github/workflows/macos.yml runs each step nightly. Every suite in a step runs
+# whether or not one before it failed. Written for macOS's own Bash 3.2.
+set -uo pipefail
+fail() { printf 'test-macos: %s\n' "$1" >&2; exit 2; }
+
+[ "$(uname -s)" = Darwin ] || fail 'needs a Mac; mise run check:macos:LANE type-checks one from Linux'
+cd "$(dirname "$0")/.." || exit
+STEP=${1:-}
+OUTPUT=${2:-target/test-macos}
+mkdir -p "$OUTPUT" || exit
+OUTPUT=$(cd "$OUTPUT" && pwd)
+FAILED=
+
+# suite NAME PACKAGE FEATURES [LIBTEST ARGS...]: one library's tests.
+suite() {
+    local name=$1 package=$2 features=$3
+    shift 3
+    printf '::group::%s\n' "$name"
+    if cargo test --locked --no-default-features --package "$package" --features "$features" --lib \
+        --no-fail-fast -- ${1+"$@"} 2>&1 | tee "$OUTPUT/$name.log" &&
+        ! grep -q '^test result: ok. 0 passed' "$OUTPUT/$name.log"; then
+        printf '::endgroup::\n%s passed\n' "$name"
+    else
+        printf '::endgroup::\n::error::%s failed\n' "$name"
+        FAILED="$FAILED $name"
+    fi
+}
+
+# A folder shared over the loopback, as a network volume the Trash may refuse.
+# It changes what the Mac exports, so only a runner, which is thrown away, does it.
+SHARE=
+share_folder() {
+    local export=/private/tmp/cagents-share mount=$HOME/cagents-share
+    [ "${GITHUB_ACTIONS:-}" = true ] || return 0
+    [ ! -e /etc/exports ] && [ ! -e "$export" ] && [ ! -e "$mount" ] || return 0
+    mkdir "$export" "$mount" || return 0
+    printf '%s -alldirs -mapall=%s localhost\n' "$export" "$(id -un)" | sudo -n tee /etc/exports >/dev/null
+    sudo -n nfsd enable || :
+    sudo -n nfsd start || :
+    sleep 3
+    if sudo -n mount -t nfs -o resvport,soft,timeo=50,locallocks localhost:"$export" "$mount"; then
+        SHARE=$mount
+        export CAGENTS_TEST_NETWORK_SHARE=$mount
+    else
+        echo 'No network share here; the Trash is not asked about one.'
+        unshare_folder "$export" "$mount"
+    fi
+}
+unshare_folder() {
+    sudo -n umount -f "$2" 2>/dev/null
+    sudo -n nfsd disable >/dev/null 2>&1
+    sudo -n rm -f /etc/exports
+    rm -rf -- "$1"
+    rmdir "$2"
+}
+
+windows() {
+    /usr/bin/swift - "$1" <<'SWIFT'
+import CoreGraphics
+import Foundation
+let owner = Int(CommandLine.arguments[1])!
+let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+for window in list where window[kCGWindowOwnerPID as String] as? Int == owner {
+    print(window[kCGWindowNumber as String] ?? "", window[kCGWindowBounds as String] ?? "")
+}
+SWIFT
+}
+
+# Opens the window as the Dock would: few variables, launchd's PATH and its limit
+# on open files.
+open_app() {
+    local home=$1 name=$2 pid shown=
+    (
+        ulimit -Sn 256
+        exec env -i CAGENTS_DEVELOPMENT_INSTANCE=test-macos HOME="$home" USER="$(id -un)" LOGNAME="$(id -un)" SHELL=/bin/zsh TMPDIR="$TMPDIR" \
+            PATH=/usr/bin:/bin:/usr/sbin:/sbin RUST_BACKTRACE=1 "$PWD/target/debug/cagents-ui"
+    ) >"$OUTPUT/$name.log" 2>&1 &
+    pid=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        sleep 5
+        kill -0 "$pid" 2>/dev/null || break
+        shown=$(windows "$pid")
+        [ -z "$shown" ] || break
+    done
+    sleep 5
+    # Only the app's own window: a person's Mac shows other things too.
+    if [ -n "$shown" ]; then
+        screencapture -x -l "${shown%% *}" "$OUTPUT/$name.png" || echo 'No picture could be taken.'
+    fi
+    printf '%s window: %s\n' "$name" "${shown:-none}"
+    ps -axo pid,ppid,stat,command | grep '[c]agents' | tee "$OUTPUT/$name-processes.txt"
+    if [ -z "$shown" ] || ! kill -0 "$pid" 2>/dev/null; then
+        tail -50 "$OUTPUT/$name.log"
+        FAILED="$FAILED $name"
+    fi
+    kill "$pid" 2>/dev/null
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$pid" 2>/dev/null || return 0
+        sleep 1
+    done
+    echo "::error::$name ignored a request to quit"
+    FAILED="$FAILED $name-quit"
+    kill -KILL "$pid" 2>/dev/null
+}
+
+case $STEP in
+    system)
+        suite os cagents-os host
+        suite git-watch cagents-git-watch cagents/host
+        suite tools cagents host account::probe::
+        suite loopback cagents ui device::loopback::
+        suite folders cagents-host '' --include-ignored host::automations::target::
+        ;;
+    daemon)
+        # Tests of a chat's helper process start this one.
+        cargo build --locked --no-default-features --package cagents-host --bin cagentsd ||
+            FAILED="$FAILED cagentsd"
+        export CAGENTS_TEST_RETAINED_ACTOR_HELPER=$PWD/target/debug/cagentsd
+        suite recovery cagents host daemon:: upgrade::
+        suite chat-host cagents-chat-host ''
+        suite terminal-host cagents-terminal-host ''
+        suite host cagents-host ''
+        ;;
+    ui)
+        share_folder
+        suite trash cagents-ui-kit '' --include-ignored --nocapture trash
+        [ -z "$SHARE" ] || unshare_folder /private/tmp/cagents-share "$SHARE"
+        suite ui-kit cagents-ui-kit ''
+        ;;
+    app)
+        cargo build --locked --no-default-features --package cagents-cli --bin cagents &&
+            cargo build --locked --no-default-features --package cagents-host --bin cagentsd &&
+            cargo build --locked --no-default-features --package cagents-ui --bin cagents-ui || exit
+        home=$(mktemp -d "$TMPDIR/cagents-home.XXXXXX")
+        open_app "$home" first-open
+        open_app "$home" second-open
+        find "$home" -name '*.log' -exec cp {} "$OUTPUT/" \;
+        # The daemon outlives its window; stop the one this checkout started.
+        ps -axo pid=,command= | while read -r pid command _; do
+            [ "$command" != "$PWD/target/debug/cagentsd" ] || kill "$pid"
+        done
+        ;;
+    *) fail 'usage: scripts/test-macos system|daemon|ui|app [OUTPUT]' ;;
+esac
+[ -z "$FAILED" ] || { echo "test-macos: failed:$FAILED" >&2; exit 1; }

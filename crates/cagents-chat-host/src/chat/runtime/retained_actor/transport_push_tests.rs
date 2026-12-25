@@ -365,6 +365,7 @@ fn a_helper_that_hangs_up_and_runs_on_is_not_lost() {
     actor.publish_hung_up("Retained actor readiness connection closed");
     assert!(actor.state().failure.is_some());
     assert!(!actor.state().helper_lost);
+    assert!(actor.state().attachment_lost, "nobody can say what it does");
 }
 
 #[test]

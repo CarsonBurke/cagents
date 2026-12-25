@@ -39,6 +39,9 @@ pub(super) struct State {
     /// Whether the window's saved view, which holds the workspace, has been
     /// restored, so the strip may follow it.
     pub(super) ready: bool,
+    /// Whether a slot's pane gave way to another that shows the same session,
+    /// which the strip and the saved view have yet to show; see [`Cagents::replace_slot_pane`].
+    replaced: bool,
 }
 
 #[cfg(test)]
@@ -599,12 +602,24 @@ impl Cagents {
         &self,
         event: &keyboard::Event,
     ) -> Option<workspace_widget::GlobalShortcut> {
-        workspace_widget::global_shortcut(
-            event,
-            &self.settings.keyboard_shortcuts,
-            self.focused_pane(),
-        )
-        .filter(|command| !self.withheld_shortcuts().contains(*command))
+        let shortcuts = &self.settings.keyboard_shortcuts;
+        // The terminal's find field answers to what the terminal does, so
+        // the chord that opened it finds there again, and to all the rest.
+        let in_find = (self.settings.terminal_keeps_shell_keys
+            && !self.input_focus.input_trace.keyboard(event).in_field()
+            && self
+                .workspace
+                .focused()
+                .is_some_and(|card| self.finding_in_terminal(card)))
+        .then_some(workspace_widget::FocusedPane::Terminal {
+            keeps_shell_keys: true,
+        });
+        in_find
+            .and_then(|pane| workspace_widget::global_shortcut(event, shortcuts, pane))
+            .or_else(|| {
+                workspace_widget::global_shortcut(event, shortcuts, self.pressed_pane(event))
+            })
+            .filter(|command| !self.withheld_shortcuts().contains(*command))
     }
 
     /// Whether the window is to show its workspace.
@@ -1060,6 +1075,23 @@ impl Cagents {
         self.install_slots_strip(strip, DurableChange::Navigation)
     }
 
+    /// Gives the slot showing `replaced` to `card`, which shows the same
+    /// session in its place, as a shared pane does this window's own.
+    pub(super) fn replace_slot_pane(&mut self, replaced: CardId, card: CardId) {
+        let slots = &mut self.slots_ui.slots;
+        let Some(slot) = slots.cards.iter().position(|id| *id == replaced) else {
+            return;
+        };
+        if slots.contains(card) {
+            return;
+        }
+        slots.replace(slot, card);
+        self.slots_ui.replaced = true;
+        if self.slots_shown() && self.workspace.focused() == Some(replaced) {
+            self.slots_ui.arrival = Some(Arrival::Card(card));
+        }
+    }
+
     /// Brings the strip in line with the mode: shows the workspace while it
     /// is on, shows the place the window returns to once it is off (the
     /// person left it, or turned the experiment off), and otherwise follows
@@ -1070,6 +1102,16 @@ impl Cagents {
             return None;
         }
         let on = self.slots_on();
+        let replaced = std::mem::take(&mut self.slots_ui.replaced);
+        if on && self.slots_ui.installed && replaced {
+            return Some(Task::batch([
+                self.install_slots(),
+                self.save_window_view_soon(),
+            ]));
+        }
+        if !on && !self.slots_ui.installed && replaced {
+            return Some(self.save_window_view_soon());
+        }
         if on != self.slots_ui.installed {
             return Some(if on {
                 // The scope keeps its camera, focus and order as the

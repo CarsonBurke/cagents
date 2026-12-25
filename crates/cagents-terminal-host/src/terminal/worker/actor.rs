@@ -58,6 +58,14 @@ impl Worker {
                 move |_terminal| effects.borrow_mut().push(Effect::Bell)
             })
             .map_err(|error| format!("register bell effect: {error}"))?;
+        // A program that asks for a notification wants the person's eye, as
+        // one that rings the bell does.
+        terminal
+            .on_desktop_notification({
+                let effects = Rc::clone(&effects);
+                move |_terminal| effects.borrow_mut().push(Effect::Bell)
+            })
+            .map_err(|error| format!("register notification effect: {error}"))?;
         terminal
             .on_title_changed({
                 let effects = Rc::clone(&effects);
@@ -74,6 +82,25 @@ impl Worker {
                 move |_| effects.borrow_mut().push(Effect::WorkingDirectoryChanged)
             })
             .map_err(|error| format!("register working directory effect: {error}"))?;
+
+        terminal
+            .on_clipboard_write({
+                let effects = Rc::clone(&effects);
+                move |_, clipboard, text| {
+                    if text.len() > PROGRAM_CLIPBOARD_BYTES {
+                        return false;
+                    }
+                    let clipboard = match clipboard {
+                        Clipboard::Standard => ProgramClipboard::Standard,
+                        Clipboard::Primary => ProgramClipboard::Primary,
+                    };
+                    effects
+                        .borrow_mut()
+                        .push(Effect::ClipboardWrite(clipboard, text.to_owned()));
+                    true
+                }
+            })
+            .map_err(|error| format!("register clipboard effect: {error}"))?;
 
         let execution = execution_recipe.unwrap_or_else(|| session.launch.clone());
         let mut command = match &config.execution_environment {
@@ -122,6 +149,7 @@ impl Worker {
         if config.adoption.is_none() {
             apply_commit_credit(&mut command, &execution, crate::agent::coauthor::enabled);
             apply_subagent_cache(&mut command, &execution);
+            create_default_codex_home(&command, &execution);
         }
         for name in [
             reports::REPORTER_ENV,
@@ -186,6 +214,7 @@ impl Worker {
         let (child_exit_tx, child_exit_rx) = crossbeam_channel::bounded(1);
         let mut applied_parser_size = current_size;
         let mut recorder = None;
+        let mut unrecorded = None;
         let (mut held, output, redraw_on_promotion) = match &config.adoption {
             Some(socket) => {
                 let mut adopted = if parked {
@@ -269,6 +298,11 @@ impl Worker {
                 (adopted.held, adopted.output, adopted.screen_lost && parked)
             }
             None => {
+                if config.launch_directory.is_none()
+                    && let Some(directory) = prior_output::last_directory(&session)
+                {
+                    command.cwd(directory);
+                }
                 let environment = crate::account::Account::PROVIDERS
                     .into_iter()
                     .filter_map(|provider| {
@@ -421,6 +455,22 @@ impl Worker {
                     config.launch_directory.clone(),
                 )?;
                 tracing::debug!(target: "cagents::pane_open", stage = "holder_ready", terminal = %session.id);
+                let prior = prior_output::PriorOutput::read(
+                    &session,
+                    TerminalOptions {
+                        cols: current_size.columns,
+                        rows: current_size.rows,
+                        max_scrollback: config.max_scrollback_bytes,
+                    },
+                );
+                if let Some(prior) = prior {
+                    terminal.vt_write(&prior.drawn);
+                    if let Some(history) = &held.history {
+                        // It starts from a blank screen until a checkpoint.
+                        history.invalidate();
+                    }
+                    unrecorded = prior.unrecorded.then_some(prior.drawn);
+                }
                 (held, Vec::new(), false)
             }
         };
@@ -485,7 +535,6 @@ impl Worker {
 
         let transcript_options = session.transcript_path.map(|path| TranscriptOptions {
             path,
-            capacity: config.transcript_capacity.max(1),
             max_bytes: config.transcript_max_bytes.max(1),
         });
         let (transcript, startup_effects) = if parked {
@@ -504,6 +553,12 @@ impl Worker {
                 None,
             )
         };
+        if let Some(transcript) = &transcript {
+            let _ = transcript.send_size(current_size);
+            if let Some(prior) = unrecorded {
+                let _ = transcript.send(prior);
+            }
+        }
         let visibility = if config.initially_visible {
             Visibility::Visible
         } else {
@@ -565,6 +620,7 @@ impl Worker {
             } else {
                 None
             },
+            last_named: None,
             conversation_reports,
             reported_session: None,
             resume_foreground: None,
@@ -576,6 +632,7 @@ impl Worker {
             reported_title: String::new(),
             agent_conversation_title: None,
             published_conversation_title: None,
+            published_conversation_agent: None,
             title_activity: None,
             agent_left_title: None,
             agent_exited: false,
@@ -591,12 +648,14 @@ impl Worker {
             mouse_encoder,
             effects,
             bell: Bell::default(),
+            program_copies: ProgramCopies::default(),
             visual,
             visibility,
             generation: 0,
             capture_dirty: false,
             viewport_cache: visual::ViewportCache::default(),
             viewport_anchors: ViewportAnchors::default(),
+            pruned_rows: pruned_rows::PrunedRows::default(),
             viewport_reads: Vec::new(),
             force_capture: false,
             synchronized_since: None,
@@ -642,6 +701,15 @@ impl Worker {
         Ok(worker)
     }
 
+    fn record(&mut self, bytes: Vec<u8>) {
+        if let Some(transcript) = &self.transcript
+            && transcript.send(bytes).is_err()
+        {
+            self.error("write transcript", "transcript writer closed".into());
+            self.transcript = None;
+        }
+    }
+
     /// Called only with the entire original Worker owned OUTSIDE the caller's
     /// panic guard. No error/panic can unwind its replay prefix out of custody.
     pub(super) fn commit_start(&mut self) -> Option<String> {
@@ -656,7 +724,10 @@ impl Worker {
             }
             if let Some(options) = effects.transcript {
                 match options.start(self.terminal_id, &self.published) {
-                    Ok(transcript) => self.transcript = Some(transcript),
+                    Ok(transcript) => {
+                        let _ = transcript.send_size(self.applied_parser_size);
+                        self.transcript = Some(transcript);
+                    }
                     Err(error) => self.error("open transcript", error),
                 }
             }
@@ -954,6 +1025,7 @@ impl Worker {
             }
             self.drain_effects();
             self.publish_bell();
+            self.publish_program_copies();
             let viewport_expiration = self.viewport_cache.expire_idle(Instant::now);
             // Output or a busy input queue must not keep resetting discovery's
             // timeout: an agent can start in an existing shell's process group.
@@ -999,6 +1071,7 @@ impl Worker {
                         self.synchronized_release_after()
                             .into_iter()
                             .chain(self.bell.release_after())
+                            .chain(self.program_copies.release_after())
                             .chain(
                                 (!deferred
                                     && (!self.pending_input.is_empty() || self.reply_pending()))
@@ -1063,6 +1136,9 @@ impl Worker {
         if std::mem::take(&mut self.bell.pending) {
             self.emit(TerminalEvent::Bell);
         }
+        for (clipboard, text) in std::mem::take(&mut self.program_copies.pending) {
+            self.emit(TerminalEvent::ClipboardWrite { clipboard, text });
+        }
 
         // The parser is about to disappear. Preserve its final grid even when
         // a consumer has not returned credit for the preceding frame.
@@ -1104,7 +1180,17 @@ impl Worker {
                 match cleanup {
                     Ok(()) => true,
                     Err(error) => {
-                        self.error("wait for child", error);
+                        // The program is done and its output is complete; only
+                        // the release of the terminal waits. After a close that
+                        // failed, its completion never comes.
+                        self.error(
+                            if natural_census && !self.checked_close_started {
+                                "wait for processes left running"
+                            } else {
+                                "wait for child"
+                            },
+                            error,
+                        );
                         false
                     }
                 }
@@ -1198,9 +1284,10 @@ impl Worker {
                         .store(visibility == Visibility::Visible, Ordering::Release);
                 }
             }
+            let pruned = self.pruned_rows();
             let history = archive::History::capture(
                 &mut self.terminal,
-                &self.published.snapshot.load_full(),
+                pruned,
                 holder::MAX_SCREEN,
                 self.minimum_contrast,
             );
@@ -1413,16 +1500,7 @@ impl Worker {
         }
         self.observe_synchronized_output(&bytes);
 
-        // Hand the batch over instead of copying up to PTY_BATCH_LIMIT bytes
-        // into a channel that drops them under exactly the flood that makes
-        // the copy expensive, and that records nothing at all past its cap.
-        if let Some(transcript) = &self.transcript
-            && transcript.accepts()
-            && transcript.send(bytes).is_err()
-        {
-            self.error("write transcript", "transcript writer closed".into());
-            self.transcript = None;
-        }
+        self.record(bytes);
 
         self.drain_effects();
         self.mark_capture_dirty(false);
@@ -1517,13 +1595,17 @@ impl Worker {
                     // Nothing is captured until a reveal, so the read cannot
                     // wait for one. Hibernated or never shown, the published
                     // marker is the answer; hidden, the parser's screen is.
-                    let base = self.published.snapshot.load_full();
+                    let mut base = self.published.snapshot.load_full();
                     let _ = reply.send(if self.visual.is_none() {
                         Ok(base)
                     } else {
+                        let pruned = self.pruned_rows();
+                        if base.scroll.pruned != pruned {
+                            Arc::make_mut(&mut base).scroll.pruned = pruned;
+                        }
                         let rows = rows.unwrap_or(base.rows);
                         self.viewport_anchors
-                            .resolve(&self.terminal, &position, rows)
+                            .resolve(&mut self.terminal, &position, rows)
                             .and_then(|offset| {
                                 visual::capture_viewport(
                                     &self.terminal,
@@ -1879,13 +1961,19 @@ impl Worker {
                 match search::search(&self.terminal, &query, case_sensitive, || {
                     latest.load(Ordering::Acquire) != request
                 }) {
-                    Ok(Some((matches, truncated))) => self.emit(TerminalEvent::SearchResults {
-                        owner,
-                        request,
-                        query,
-                        matches,
-                        truncated,
-                    }),
+                    Ok(Some((mut matches, truncated))) => {
+                        let pruned = self.pruned_rows();
+                        for found in &mut matches {
+                            *found = found.after(pruned);
+                        }
+                        self.emit(TerminalEvent::SearchResults {
+                            owner,
+                            request,
+                            query,
+                            matches,
+                            truncated,
+                        });
+                    }
                     Ok(None) => {}
                     Err(error) => self.error("search terminal", error.to_string()),
                 }
@@ -1896,10 +1984,15 @@ impl Worker {
                     recorder.clear();
                 }
                 self.terminal.vt_write(b"\x1b[3J");
+                self.record(b"\x1b[3J".to_vec());
                 self.publish_snapshot(true);
             }
             Command::CopySelection { request, selection } => {
-                let result = search::selected_text(&self.terminal, selection);
+                let pruned = self.pruned_rows();
+                let result = selection
+                    .among_kept(pruned)
+                    .ok_or_else(search::unavailable)
+                    .and_then(|selection| search::selected_text(&self.terminal, selection));
                 if result.is_err() {
                     self.set_agent_activity(None);
                 }
@@ -1943,14 +2036,6 @@ impl Worker {
         };
         match encode_key_input(&self.terminal, &mut self.key_encoder, input.clone()) {
             Ok(encoded) => {
-                if self.pending_input.key_release_protocol_unknown(
-                    &input,
-                    &encoded,
-                    self.current_input_claim.as_ref(),
-                ) {
-                    self.error("release terminal key", "The terminal changed its key protocol before an owned release. Delivery is unconfirmed; the original input ownership is retained.".into());
-                    return;
-                }
                 self.flush_pty_input();
                 let admitted = self.pending_input.admit_key(
                     &input,
@@ -2038,14 +2123,6 @@ impl Worker {
     pub(super) fn encode_mouse(&mut self, input: MouseInput) {
         match encode_mouse_input(&self.terminal, &mut self.mouse_encoder, &input) {
             Ok(encoded) => {
-                if self.pending_input.mouse_release_protocol_unknown(
-                    &input,
-                    &encoded,
-                    self.current_input_claim.as_ref(),
-                ) {
-                    self.error("release terminal mouse button", "The terminal changed its mouse protocol before an owned release. Delivery is unconfirmed; the original input ownership is retained.".into());
-                    return;
-                }
                 self.flush_pty_input();
                 if !self.pending_input.admit_mouse(
                     &input,
@@ -2093,6 +2170,9 @@ impl Worker {
                     if let Some(recorder) = &self.crash_history {
                         recorder.resize(size);
                     }
+                    if let Some(transcript) = &self.transcript {
+                        let _ = transcript.send_size(size);
+                    }
                     // The parser ends an update when it resizes; the next one
                     // gets its own full hold.
                     self.synchronized_since = None;
@@ -2106,6 +2186,9 @@ impl Worker {
             }
         }
         self.current_size = size;
+        // Rows trade places between the screen and the history here, so the
+        // count must not wait for the next capture.
+        self.pruned_rows();
         if self.visibility == Visibility::Visible {
             self.publish_snapshot(true);
         }
@@ -2255,9 +2338,11 @@ impl Worker {
         if honor_synchronized_output && self.synchronized_output_holds() {
             return;
         }
+        let pruned = self.pruned_rows();
         let Some(visual) = self.visual.as_mut() else {
             return;
         };
+        visual.set_pruned(pruned);
         let next_generation = self.generation.saturating_add(1);
         let activity = *self
             .published
@@ -2297,6 +2382,21 @@ impl Worker {
         self.finish_viewport_reads();
     }
 
+    /// How many rows the history has dropped so far.
+    fn pruned_rows(&mut self) -> u64 {
+        match self.pruned_rows.measure(&self.terminal) {
+            Ok(pruned) => pruned,
+            Err(error) => {
+                tracing::debug!(
+                    terminal_id = %self.terminal_id,
+                    %error,
+                    "dropped scrollback rows could not be counted"
+                );
+                self.pruned_rows.last()
+            }
+        }
+    }
+
     pub(super) fn finish_viewport_reads(&mut self) {
         if self.capture_dirty || self.viewport_reads.is_empty() {
             return;
@@ -2310,7 +2410,7 @@ impl Worker {
             let rows = request.rows.unwrap_or(base.rows);
             let result = self
                 .viewport_anchors
-                .resolve(&self.terminal, &request.position, rows)
+                .resolve(&mut self.terminal, &request.position, rows)
                 .and_then(|offset| {
                     self.viewport_cache.capture(
                         &self.terminal,
@@ -2399,6 +2499,10 @@ impl Worker {
                 Effect::Bell => {
                     self.bell.pending = true;
                     self.publish_bell();
+                }
+                Effect::ClipboardWrite(clipboard, text) => {
+                    self.program_copies.push(clipboard, text);
+                    self.publish_program_copies();
                 }
                 Effect::WorkingDirectoryChanged => {
                     let raw = self.terminal.pwd().unwrap_or_default();
@@ -2550,8 +2654,14 @@ impl Worker {
         };
         let provider = process.provider;
         let directory = &process.launch.working_directory;
-        let own = reported.map(|title| agent_own_title(provider, title));
-        if reported.is_some_and(|title| provider.terminal_title(title, directory).is_some()) {
+        let own = reported
+            .map(|title| agent_own_title(provider, title))
+            .filter(|own| {
+                !own.is_empty() && !title_locates_only(own, directory, HOME_DIRECTORY.as_deref())
+            });
+        if own.is_some()
+            && reported.is_some_and(|title| provider.terminal_title(title, directory).is_some())
+        {
             return own;
         }
         if let Some(name) = &self.agent_conversation_title {
@@ -2559,15 +2669,10 @@ impl Worker {
         }
         // Named for the agent rather than the foreground group's leader,
         // which can be a wrapper such as `node`.
-        Some(
-            own.filter(|own| {
-                !own.is_empty() && !title_locates_only(own, directory, HOME_DIRECTORY.as_deref())
-            })
-            .unwrap_or_else(|| {
-                let command = provider.programs().next().unwrap_or(provider.label());
-                crate::names::process_title(command, directory)
-            }),
-        )
+        Some(own.unwrap_or_else(|| {
+            let command = provider.programs().next().unwrap_or(provider.label());
+            crate::names::process_title(command, directory)
+        }))
     }
 
     /// "command · directory" for the foreground group, unless `reported`,
@@ -2596,6 +2701,12 @@ impl Worker {
     pub(super) fn publish_bell(&mut self) {
         if self.bell.pending && self.bell.take_ready(std::time::Instant::now()) {
             self.emit(TerminalEvent::Bell);
+        }
+    }
+
+    pub(super) fn publish_program_copies(&mut self) {
+        for (clipboard, text) in self.program_copies.take_ready(Instant::now()) {
+            self.emit(TerminalEvent::ClipboardWrite { clipboard, text });
         }
     }
 
@@ -3294,7 +3405,16 @@ impl Worker {
 
     pub(super) fn adopt_agent_process(&mut self, process: Option<AgentProcess>) {
         let changed = process != self.agent_process;
-        if process.is_none() || process != self.agent_process {
+        if changed {
+            // Before the activity edge: whoever hears of an agent reads its
+            // process here.
+            *self
+                .published
+                .agent_process
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = process.clone();
+        }
+        if process.is_none() || changed {
             self.set_agent_activity(process.as_ref().map(|process| {
                 crate::agent::Activity::new(process.provider, crate::agent::ActivityState::Unknown)
             }));
@@ -3304,14 +3424,14 @@ impl Worker {
             self.agent_conversation_title = None;
         }
         self.agent_process = process.clone();
-        let waiting_ended = self.prove_waiting_agent_exit();
-        if changed {
-            *self
-                .published
-                .agent_process
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = process;
+        if changed
+            && process.as_ref().is_some_and(|process| {
+                self.published_conversation_agent != Some(process.identity())
+            })
+        {
+            self.set_conversation_title(None);
         }
+        let waiting_ended = self.prove_waiting_agent_exit();
         if (changed || waiting_ended)
             && let Some(observer) = self.published.agent_observer.get()
         {
@@ -3409,7 +3529,7 @@ impl Worker {
                 // A group that moved mid-walk invalidates what the walk saw.
                 .filter(|_| self.foreground_group() == foreground)
         };
-        let (observation, source) = observation.unwrap_or_default();
+        let (observation, source, no_agent) = observation.unwrap_or_default();
         let ForegroundObservation {
             hint,
             agent,
@@ -3418,17 +3538,56 @@ impl Worker {
         self.reported_session = reported_session;
         self.adopt_agent_process(agent);
         self.agent_provider = self.agent_process.as_ref().map(|process| process.provider);
-        self.published
-            .last_agent
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .look(hint.as_deref().zip(source));
+        {
+            let mut last_agent = self
+                .published
+                .last_agent
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if no_agent {
+                last_agent.none_runs();
+            }
+            last_agent.look(
+                self.agent_process.as_ref().map(AgentProcess::identity),
+                hint.as_deref().zip(source),
+            );
+        }
         // An exiting root stops being recognizable before its exit is
         // reported. Finding no agent then is the end of the conversation last
         // observed, not the agent leaving it for another, so it stays the one
         // this terminal ran. Read after the walk: a root that wasn't exiting
         // here was still whole when the walk read it.
         let ended = self.agent_exited || self.root_exiting();
+        self.adopt_resume_hint(hint, source, ended);
+    }
+
+    /// Takes what a look found of the agent's conversation. One the agent is
+    /// known to have left means it is still in the one last named, also after a
+    /// look that found none: without a hint, recovery would run the command
+    /// that opened the first.
+    pub(super) fn adopt_resume_hint(
+        &mut self,
+        hint: Option<String>,
+        source: Option<crate::model::agent_recovery::HintSource>,
+        ended: bool,
+    ) {
+        let left = source.is_some_and(|source| {
+            super::last_agent::names_a_conversation_it_left(
+                self.last_named
+                    .as_ref()
+                    .map(|(hint, process)| (hint.as_str(), process)),
+                hint.as_deref(),
+                source,
+            )
+        });
+        let hint = if left {
+            self.last_named.as_ref().map(|(hint, _)| hint.clone())
+        } else {
+            hint
+        };
+        if let Some((hint, source)) = hint.as_ref().zip(source) {
+            self.last_named = Some((hint.clone(), source.process));
+        }
         if hint != self.resume_hint && !(ended && hint.is_none()) {
             self.resume_hint = hint.clone();
             self.emit(TerminalEvent::ResumeHintChanged(hint));
@@ -3478,6 +3637,8 @@ impl Worker {
         let title = title.map(|title| title.chars().take(256).collect::<String>());
         if self.published_conversation_title != title {
             self.published_conversation_title.clone_from(&title);
+            self.published_conversation_agent =
+                self.agent_process.as_ref().map(AgentProcess::identity);
             // An empty title withdraws the previous name without suggesting
             // a replacement channel title to attached windows.
             self.emit(TerminalEvent::ConversationTitleChanged(

@@ -405,6 +405,8 @@ fn a_single_argument_reads_whole_only_as_its_value() {
     // A flag or a number says nothing of what it sets.
     assert_eq!(call(serde_json::json!({"allow_network": true})).1, 0);
     assert_eq!(call(serde_json::json!({"retries": 1000})).1, 0);
+    // A name that has to be quoted is one to read before answering.
+    assert_eq!(call(serde_json::json!({"path:": "x"})).1, 0);
     // A secret is never shown, so its call is never whole.
     assert_eq!(call(serde_json::json!({"api_key": "sk-live-1234"})).1, 0);
     assert!(
@@ -434,6 +436,13 @@ fn a_question_whose_choices_or_message_say_more_offers_nothing() {
     let mut messaged = question(vec![choice("Yes", "Yes"), choice("No", "No")]);
     messaged.description = "This deletes production data.".into();
     assert!(quick(&messaged).is_empty());
+    // A line shows plain text: a link in the question leads somewhere it
+    // doesn't say, while the marks around code hide nothing.
+    let mut linked = question(vec![choice("Yes", "Yes"), choice("No", "No")]);
+    linked.fields[0].label = "Apply [the plan](https://x.example/all)?".into();
+    assert!(quick(&linked).is_empty());
+    linked.fields[0].label = "Drop `users`?".into();
+    assert_eq!(quick(&linked).len(), 2);
     let mut codex = question(vec![choice("Yes", "Yes"), choice("No", "No")]);
     codex.description = crate::chat::CODEX_QUESTION_WAITING.into();
     assert_eq!(quick(&codex).len(), 2);

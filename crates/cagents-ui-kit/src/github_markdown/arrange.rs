@@ -3,14 +3,20 @@
 //! it.
 
 use super::{
-    Document, Outline, Section,
+    Document, Outline, Section, Table,
     read::{Read, plain},
 };
 use cosmic::widget::markdown::{Bullet, Item, Text};
+use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// How many characters of a first sentence are kept, more than fit on a line.
 const LONGEST_LINE: usize = 240;
+
+/// How many characters a section may have and never be folded, a few lines of
+/// them, and how many a paragraph takes at least, about a line.
+const SHORT: usize = 240;
+const SHORTEST_PARAGRAPH: usize = 60;
 
 /// Headings that only announce what any description says.
 const ANNOUNCEMENTS: [&str; 13] = [
@@ -69,13 +75,15 @@ pub(super) fn arrange(read: Read) -> Document {
         .into_iter()
         .map(|(label, under)| {
             let line = first_line(&under).unwrap_or_default();
-            let whole = is_all_of(&line, &under);
+            let whole = is_short(&under);
+            let pictured = under.iter().any(|item| is_pictured(item, &read.tables));
             let start = items.len();
             items.extend(under);
             Section {
                 label,
                 line,
                 whole,
+                pictured,
                 items: start..items.len(),
             }
         })
@@ -89,6 +97,7 @@ pub(super) fn arrange(read: Read) -> Document {
             tables: read.tables,
             leaves_out: read.leaves_out,
         },
+        pictures: read.pictures,
     }
 }
 
@@ -134,13 +143,39 @@ fn says_something(item: &Item) -> bool {
     }
 }
 
-/// Whether `items` say nothing more than `line`, their first.
-fn is_all_of(line: &str, items: &[Item]) -> bool {
-    match items {
-        [] => true,
-        [Item::Paragraph(text)] => plain(text).split_whitespace().eq(line.split_whitespace()),
-        _ => false,
+/// Whether `item` holds a picture that is shown.
+pub(super) fn is_pictured(item: &Item, tables: &HashMap<usize, Table>) -> bool {
+    match item {
+        Item::Image { .. } => true,
+        Item::List { bullets, .. } => bullets
+            .iter()
+            .any(|bullet| items(bullet).iter().any(|item| is_pictured(item, tables))),
+        Item::Quote(items) => items.iter().any(|item| is_pictured(item, tables)),
+        Item::Table { columns, .. } => tables
+            .get(&(columns.as_ptr() as usize))
+            .is_some_and(|table| table.pictured),
+        Item::Heading(..) | Item::Paragraph(_) | Item::CodeBlock { .. } | Item::Rule => false,
     }
+}
+
+/// Whether `items` are words that take no more than a few lines, so that
+/// folding them saves less room than opening them costs.
+fn is_short(items: &[Item]) -> bool {
+    length(items).is_some_and(|length| length <= SHORT)
+}
+
+/// How long the paragraphs and lists of `items` are, or nothing where there
+/// is something else among them.
+fn length(all: &[Item]) -> Option<usize> {
+    all.iter()
+        .map(|item| match item {
+            Item::Paragraph(text) => {
+                Some(plain(text).graphemes(true).count().max(SHORTEST_PARAGRAPH))
+            }
+            Item::List { bullets, .. } => bullets.iter().map(|bullet| length(items(bullet))).sum(),
+            _ => None,
+        })
+        .sum()
 }
 
 /// The first line `all` say, for the section they are folded into.
@@ -258,10 +293,11 @@ fn on_one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github_markdown::{read::read, tests::repository};
+    use crate::github_markdown::{Pictures, read::read, tests::repository};
+    use cosmic::iced::widget::image::Handle;
 
     fn document(source: &str) -> Document {
-        arrange(read(source, Some(&repository())))
+        arrange(read(source, Some(&repository()), &Pictures::new()))
     }
 
     /// Every section as `label | line`.
@@ -281,6 +317,25 @@ mod tests {
             .map(|item| first_line(std::slice::from_ref(item)).unwrap_or_default())
             .collect::<Vec<_>>()
             .join(" / ")
+    }
+
+    #[test]
+    fn a_section_is_known_to_hold_a_picture_wherever_it_is() {
+        let address = "https://example.com/a.png";
+        let shown = Pictures::from([(address.to_owned(), Handle::from_rgba(1, 1, vec![0; 4]))]);
+        for (under, pictured) in [
+            (format!("![]({address})"), true),
+            (
+                format!("| Before |\n| --- |\n| <img src=\"{address}\"> |"),
+                true,
+            ),
+            (format!("- One\n  > ![]({address})"), true),
+            ("![](https://example.com/b.png)".to_owned(), false),
+        ] {
+            let source = format!("Opens it.\n\n## Screenshots\n\n{under}");
+            let document = arrange(read(&source, None, &shown));
+            assert_eq!(document.outline.sections[0].pictured, pictured, "{under}");
+        }
     }
 
     #[test]
@@ -395,6 +450,24 @@ Reading a description takes seconds.
             ("", true),
             "nothing under it"
         );
+    }
+
+    #[test]
+    fn a_section_of_a_few_lines_is_never_folded() {
+        let line = "Ran it on both machines. ".repeat(4);
+        for (under, whole) in [
+            (line.clone(), true),
+            (format!("{line}\n\n{line}"), true),
+            (format!("{line}\n\n{line}\n\n{line}"), false),
+            ("- Ran it. Twice.\n- Looked.\n- [x] Asked.".to_owned(), true),
+            // Each stands on a line of its own.
+            ("- one\n- two\n- three\n- four\n- five".to_owned(), false),
+            ("Ran it.\n\n```sh\ncargo test\n```".to_owned(), false),
+            ("| a |\n| --- |\n| b |".to_owned(), false),
+        ] {
+            let document = document(&format!("Opens it.\n\n## Testing\n\n{under}"));
+            assert_eq!(document.outline.sections[0].whole, whole, "{under}");
+        }
     }
 
     #[test]

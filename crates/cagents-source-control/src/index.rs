@@ -7,12 +7,12 @@ use cagents::{
     git_marker,
     repository::{
         CancellationToken, CommandSpec, DiscardCheckout, DiscardRequest, Discarded, GITLINK_MODE,
-        GitParseError, IndexPatchRequest, MutationFailure, MutationOutcome, MutationScope, Oid,
-        PathSelection, ProcessExecutor, ProcessFailureKind, ProcessOutput, RepoPath,
-        RepositoryError, RepositoryService, SavedDiscard, StageRequest, TreeEntry, UnstageRequest,
-        ValidationError, bounded_pathspec_batches, git_failure, invalid_output, log_git_failure,
-        parse_index_entries, parse_tagged_index_paths, parse_tree_entries, pathspec_input,
-        physical_worktree, read_options, selection_pathspecs,
+        GitParseError, IndexPatchRequest, IndexTag, MutationFailure, MutationOutcome,
+        MutationScope, Oid, PathSelection, ProcessExecutor, ProcessFailureKind, ProcessOutput,
+        RepoPath, RepositoryError, RepositoryService, SavedDiscard, StageRequest, TreeEntry,
+        UnstageRequest, ValidationError, bounded_pathspec_batches, git_failure, invalid_output,
+        log_git_failure, parse_index_entries, parse_tagged_index_paths, parse_tree_entries,
+        pathspec_input, physical_worktree, read_options, selection_pathspecs,
     },
     worktree_cleanup,
 };
@@ -345,7 +345,21 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                 false,
                 cancellation,
             )?;
-            let skip_worktree = membership.iter().any(|(_, skip)| *skip);
+            // One entry in place of a conflict's would mark it resolved, and
+            // the other side's version would be gone from the index.
+            if let Some((path, _)) = membership
+                .iter()
+                .find(|(_, tag)| *tag == IndexTag::Unmerged)
+            {
+                return Ok(MutationOutcome::NotApplied {
+                    failure: MutationFailure::Rejected {
+                        reason: format!("{path} is in conflict now. Resolve it first."),
+                    },
+                });
+            }
+            let skip_worktree = membership
+                .iter()
+                .any(|(_, tag)| *tag == IndexTag::SkipWorktree);
             let indexed: HashSet<_> = membership.into_iter().map(|(path, _)| path).collect();
             let in_head: HashMap<_, _> = self
                 .head_tree_entries(&request.worktree, &head, &paths, cancellation)?
@@ -555,14 +569,14 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
     }
 
     /// The selected paths the index contains, in the caller's order, each
-    /// with whether its entry is skip-worktree.
+    /// with its entry's tag.
     fn index_membership(
         &self,
         index_listing: &CommandSpec,
         paths: &[RepoPath],
         require_complete: bool,
         cancellation: &CancellationToken,
-    ) -> Result<Vec<(RepoPath, bool)>, RepositoryError> {
+    ) -> Result<Vec<(RepoPath, IndexTag)>, RepositoryError> {
         let parse = |output: &ProcessOutput| {
             if require_complete && !output.stderr.is_empty() {
                 return Err(GitParseError::IndexListingDiagnostics);

@@ -592,6 +592,7 @@ mod tests {
                 visibility: None,
                 session_mode: SessionMode::Reuse,
                 reuse_minutes: None,
+                account_chosen: false,
                 precheck: None,
             },
             100,
@@ -833,6 +834,8 @@ mod tests {
                 "chat_limit_waits",
                 "chat_owed_modes",
                 "chat_accounts_left",
+                "automation_sign_in_waits",
+                "automation_sign_in_notices",
                 "scope_retired_panes",
                 "detached_view_operations",
                 "project_close_sequences",
@@ -846,6 +849,7 @@ mod tests {
                 "automation_builtins_added",
                 "automation_merge_arms",
                 "automation_merge_starts",
+                "automation_steward_queue",
             ]
             .into_iter()
             .chain(super::super::command_schema::TABLE_NAMES)

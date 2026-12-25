@@ -39,6 +39,20 @@ impl Cagents {
         else {
             return Task::none();
         };
+        if result.is_err()
+            && let Some(recovery) = &attempt.recovery
+            && self.workspace_model.views.iter().any(|view| {
+                view.panes.iter().any(|pane| {
+                    pane.id == target.card
+                        && matches!(&pane.kind, CardKind::Chat(shown)
+                            if recovery.opened(&attempt.session, shown))
+                })
+            })
+        {
+            // The conversation did move, and only the answer was lost. Attach
+            // to it, with what is typed here.
+            return self.reconcile_shared_views();
+        }
         let (account_source, account_committed, automatic_submit) = match attempt.recovery.take() {
             Some(recovery) => (Some(recovery.source), recovery.committed, recovery.submit),
             None => (None, false, None),
@@ -225,7 +239,7 @@ impl Cagents {
                             .as_ref()
                             .ok_or_else(|| {
                                 crate::session::ChatRebindError::Failed(
-                                    "Session storage is unavailable".into(),
+                                    "cagents can't save right now".into(),
                                 )
                             })
                             .and_then(|writer| {
@@ -270,7 +284,7 @@ impl Cagents {
                             .as_ref()
                             .ok_or_else(|| {
                                 crate::session::ChatRebindError::Failed(
-                                    "Session storage is unavailable".into(),
+                                    "cagents can't save right now".into(),
                                 )
                             })
                             .and_then(|writer| {
@@ -315,7 +329,7 @@ impl Cagents {
                             .as_ref()
                             .ok_or_else(|| {
                                 crate::session::ChatRebindError::Failed(
-                                    "Session storage is unavailable".into(),
+                                    "cagents can't save right now".into(),
                                 )
                             })
                             .and_then(|writer| {
@@ -386,12 +400,17 @@ impl Cagents {
                         || other_daemon
                         || resumed_source.is_some()
                     {
+                        runtime.end_recalls(&previous);
                         for message in runtime.waiting_messages_in(&previous) {
                             if !waiting.iter().any(|saved| saved.id == message.id) {
                                 waiting.push(message);
                             }
                         }
                     } else {
+                        runtime.doubt_recalls();
+                        // What the daemon says of them already is taken here:
+                        // a chat out of sight reads no snapshot until shown.
+                        runtime.settle_recalls(&snapshot);
                         waiting.clear();
                     }
                     runtime.preparation.clear();
@@ -410,8 +429,7 @@ impl Cagents {
                     runtime.retarget(target);
                     runtime.changes.reconnected();
                     runtime.connection = Connection::Live(handle);
-                    runtime.model_picker = None;
-                    runtime.close_account_picker();
+                    runtime.close_start_pickers();
                     if runtime.session.id != session.id {
                         runtime.restored_queue = None;
                         runtime.forget_limit_wait();
@@ -428,8 +446,11 @@ impl Cagents {
                     if let Some(mut pending) = runtime.commands.doubt_in_flight() {
                         runtime.let_go_as_unconfirmed(&mut pending);
                     }
+                    let boot = runtime.session.proof.as_ref().map(|proof| &proof.boot_id);
+                    runtime.commands.keep_accepted_before_restart(boot);
                     runtime.commands.ask_all_unconfirmed_again();
                     let after = runtime.commands.reconnecting_draft_position();
+                    runtime.doubt_sent_answers();
                     let unsent = runtime.commands.abandon();
                     if !unsent.is_empty() {
                         runtime.restore_outgoing(unsent);
@@ -470,16 +491,8 @@ impl Cagents {
                     if folder_still_missing {
                         runtime.note_attempt(FOLDER_STILL_MISSING);
                     }
-                    let reconnected_requests = runtime.snapshot.requests.clone();
-                    let reconnected_hydrated = runtime.is_hydrated_live();
                     self.decision_inbox.clear_disconnected(cleared_previous);
                     self.decision_inbox.clear_disconnected(cleared_current);
-                    self.decision_inbox.note_reconnected(
-                        target.card,
-                        cleared_current,
-                        &reconnected_requests,
-                        reconnected_hydrated,
-                    );
                     self.sync_decision_inbox_summary();
                 } else {
                     let mut runtime = Runtime::new(
@@ -490,21 +503,14 @@ impl Cagents {
                         self.settings.syntax_theme(),
                     );
                     // Whatever was typed before this card last left the
-                    // chat surface comes back with it.
+                    // chat surface comes back with it, and what waited to
+                    // be sent waits again.
                     self.restore_saved_draft(target.card, &mut runtime);
-                    // Prompts an update held were written before
-                    // anything this window can send here, so they
-                    // are queued before anything can be.
-                    if let Some(prompts) = self.chat_ui.held_for_update.remove(&target.card) {
-                        runtime.hold_update_prompts(prompts);
-                    }
                     runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
                     runtime.awaits_answer = activity.state.waits_on_user().then(warm::stamp);
                     runtime.show(visible);
                     // It may have asked since it was attached.
                     runtime.follow_waiting(activity.state);
-                    let reconnected_requests = runtime.snapshot.requests.clone();
-                    let reconnected_hydrated = runtime.is_hydrated_live();
                     if let Some(CardRuntime::Terminal(terminal)) = self
                         .cards
                         .insert(target.card, CardRuntime::Chat(Box::new(runtime)))
@@ -512,12 +518,6 @@ impl Cagents {
                         self.retire_switched_terminal(terminal, &session);
                     }
                     self.decision_inbox.clear_disconnected(session.id);
-                    self.decision_inbox.note_reconnected(
-                        target.card,
-                        session.id,
-                        &reconnected_requests,
-                        reconnected_hydrated,
-                    );
                     self.sync_decision_inbox_summary();
                     // The same daemon still hosts the provider that
                     // held the saved queue, and lists what it holds.
@@ -599,6 +599,8 @@ impl Cagents {
                     chat::Intent::Restore
                         | chat::Intent::RestoreExisting
                         | chat::Intent::RetryStart
+                        // A saved chat starts its provider this way.
+                        | chat::Intent::Start
                 ) && snapshot.read_only_reason.is_none()
                     && (!snapshot.exited || snapshot.provider_parked)
                     && session.launch.session_id == attempt.session.launch.session_id;
@@ -698,34 +700,19 @@ impl Cagents {
                     // is taken back.
                     self.note_cancelled_account_send(target);
                 }
-                let idle_resume_action = match self.cards.get_mut(&target.card) {
-                    Some(CardRuntime::Chat(runtime))
-                        if (confirmed_idle_resume || confirmed_reconnect) && !disconnected =>
-                    {
-                        let matches = runtime
-                            .idle_resume
-                            .as_ref()
-                            .is_some_and(|(attempt_target, _)| *attempt_target == target);
-                        if !matches {
-                            runtime.idle_resume = None;
-                            None
-                        } else if runtime.snapshot.ready || runtime.can_send_after_idle_resume() {
-                            runtime.idle_resume.take().map(|(_, pending)| pending)
-                        } else {
-                            // Wait for the resumed provider's first ready Wake::Changed.
-                            None
-                        }
+                let confirmed = (confirmed_idle_resume || confirmed_reconnect) && !disconnected;
+                let mut idle_resume_action = None;
+                if let Some(runtime) = self.chat_card_runtime_mut(target)
+                    && let Some(&(attempted, _)) = runtime.idle_resume.as_ref()
+                {
+                    if !confirmed || attempted != target {
+                        self.end_idle_resume(attempted);
+                    } else if runtime.snapshot.ready || runtime.silently_parked() {
+                        idle_resume_action = runtime.take_idle_resume(target);
                     }
-                    Some(CardRuntime::Chat(runtime)) => {
-                        if let Some((_, IdleResumeAction::Submit { .. })) =
-                            runtime.idle_resume.take()
-                        {
-                            runtime.note_attempt(super::super::draft_start::NOT_CONNECTED_NOT_SENT);
-                        }
-                        None
-                    }
-                    _ => None,
-                };
+                    // Otherwise it waits for the resumed provider's first
+                    // ready Wake::Changed.
+                }
                 let automatic_mode = automatic_submit
                     .filter(|send| !disconnected && send.cancelled.is_none())
                     .and_then(|send| self.automatic_send_after_switch(target, send));
@@ -1060,12 +1047,10 @@ impl Cagents {
                     // the actor the resume may already have ended.
                     runtime.resume_failed =
                         attempt.intent == chat::Intent::Resume && runtime.resumes_in_place();
-                    runtime
-                        .idle_resume
-                        .take_if(|(attempt_target, _)| *attempt_target == target);
                     runtime.set_disconnected(!runtime.resume_failed);
                     runtime.connect.fail();
                     runtime.retry_saved_view();
+                    self.end_idle_resume(target);
                     self.observe_agent_activity_for_card(target.card, None);
                     Task::none()
                 } else if matches!(
@@ -1121,8 +1106,21 @@ impl Cagents {
                     Task::none()
                 } else {
                     // Failed recognition/attachment must never replace or
-                    // tear down the user's still-running terminal.
-                    self.report_switch_failed(target.card, failure.message, failure.recovery)
+                    // tear down the user's still-running terminal. The daemon
+                    // may have switched the pane all the same, which was held
+                    // back for this switch and shows now.
+                    let report =
+                        self.report_switch_failed(target.card, failure.message, failure.recovery);
+                    let shown = self.reconcile_shared_views();
+                    let switched = self
+                        .card_state(target.card)
+                        .is_some_and(|card| matches!(card.kind, CardKind::Chat(_)));
+                    if switched {
+                        self.resolve_notice(NoticeKey::ChatAttach(target.card));
+                        shown
+                    } else {
+                        Task::batch([report, shown])
+                    }
                 };
                 let cleanup = if account_source.is_some() {
                     self.retire_chat(target.card, None, Some(attempt.session.clone()))

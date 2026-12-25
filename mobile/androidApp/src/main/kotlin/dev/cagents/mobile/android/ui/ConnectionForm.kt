@@ -53,8 +53,9 @@ internal data class ConnectionForm(
             advanced = saved.command != ConnectionSettings.DEFAULT_COMMAND,
         )
 
-        /** [saved] without its host keys, which aren't typed and may be learned while the fields are open. */
-        private fun fieldsOf(saved: ConnectionSettings) = saved.copy(name = "", hostKeys = emptyMap(), ownPins = false)
+        /** [saved] without what isn't typed, some of which may be learned while the fields are open. */
+        private fun fieldsOf(saved: ConnectionSettings) =
+            saved.copy(name = "", hostKeys = emptyMap(), ownPins = false, byCode = false, reachedAt = "")
 
         val Saver = listSaver<ConnectionForm, Any>(
             save = {

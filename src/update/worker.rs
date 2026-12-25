@@ -81,7 +81,9 @@ pub(super) fn restart_selected_after_worker(
             }
         }
         Ok(None) => {}
-        Err(error) => eprintln!("Could not verify the selected daemon restart: {error}"),
+        Err(error) => {
+            eprintln!("Could not verify the selected background service restart: {error}")
+        }
     }
 }
 
@@ -177,7 +179,7 @@ pub(super) fn unattached_after_update(
         store.unattached()
     };
     read().unwrap_or_else(|error| {
-        eprintln!("Could not read the conversations the update could not reattach: {error}");
+        eprintln!("Could not read the chats the update could not reattach: {error}");
         Vec::new()
     })
 }
@@ -498,7 +500,7 @@ pub(super) fn perform_update(
             state,
             job,
             UpdatePhase::Installing,
-            "Checkpointing sessions and switching the installation",
+            "Saving chats and terminals and switching the installation",
         )?;
         #[cfg(target_os = "linux")]
         if handoff.is_some() {
@@ -861,7 +863,7 @@ pub(super) fn write_job_log(job: &UpdateJob, line: &str) {
 /// Shrinking or settling churn proceeds without interruption; widening impact
 /// records the exact uncovered delta in the job log, releases prepared windows,
 /// and returns to `AwaitingConfirmation` with the delta shown instead of
-/// failing the job.
+/// failing the job. That review treats turns as the last answer chose to.
 pub(super) fn confirm_and_inspect_panes<O, I, T>(
     state: &Path,
     job: &mut UpdateJob,
@@ -877,13 +879,20 @@ pub(super) fn confirm_and_inspect_panes<O, I, T>(
     ) -> Result<(impact::Preview, I, T), UpdateError>,
 ) -> Result<(impact::Preview, I, T), UpdateError> {
     let mut review_notice: Option<String> = None;
+    let mut chosen = confirmation::DEFAULT_POLICY;
     loop {
         let (confirmed, drain) = confirmation::wait_draining_with_notice(
             state,
             job,
             terminal,
+            chosen,
             review_notice.take(),
-            |policy| observe_review(observer, policy, &inspection),
+            |policy| {
+                // The service may be gone from the review that is confirmed,
+                // so its preview need not say.
+                chosen = policy;
+                observe_review(observer, policy, &inspection)
+            },
         )?;
         let (latest, next_inspection, prepared) =
             prepare_and_inspect(observer, job, &confirmed, drain)?;
@@ -891,14 +900,14 @@ pub(super) fn confirm_and_inspect_panes<O, I, T>(
             write_job_log(
                 job,
                 &format!(
-                    "Session ownership changed during pane inspection ({gap}); existing windows were kept open and returning to review"
+                    "Chats or terminals changed during pane inspection ({gap}); existing windows were kept open and returning to review"
                 ),
             );
             drop(prepared);
             windows::forget_slots(state, job);
             inspection = next_inspection;
             review_notice = Some(format!(
-                "Session ownership changed during pane inspection; review the update again: {gap}"
+                "Chats or terminals changed during pane inspection; review the update again: {gap}"
             ));
             continue;
         }
@@ -1034,7 +1043,7 @@ pub(super) fn pane_inspection_gap(
                     || !session.interrupted_subagents.is_empty()
                 {
                     return Some(format!(
-                        "new session {} requires review ({}: {})",
+                        "new chat or terminal {} requires review ({}: {})",
                         session.title,
                         session.disposition.label(),
                         session.reason
@@ -1444,7 +1453,7 @@ pub(super) fn finish_handoff(
                 state,
                 job,
                 invalid(format!(
-                    "No daemon was serving, but the update could not record that result: {}",
+                    "No background service was serving, but the update could not record that result: {}",
                     recording_errors.join("; ")
                 )),
             );
@@ -1619,7 +1628,7 @@ pub(super) fn finish_handoff(
                 state,
                 job,
                 invalid(format!(
-                    "The daemon is Ready and its original inventory was verified, but its startup command reported failure: {error}. Run `cagents --no-start daemon status` and inspect the update log before retrying.",
+                    "The background service is Ready and its original inventory was verified, but its startup command reported failure: {error}. Run `cagents --no-start daemon status` and inspect the update log before retrying.",
                     error = error.error,
                 )),
             );
@@ -1760,7 +1769,7 @@ pub(super) fn preflight_recovery_shell(shell: &Path) -> Result<(), UpdateError> 
     .map(|_| ())
     .map_err(|error| {
         invalid(format!(
-            "The update needs /bin/bash to preserve recovery ownership: {error}. The source daemon and panes are still running; nothing was changed in the installation"
+            "The update needs /bin/bash to preserve recovery ownership: {error}. The background service and its panes are still running; nothing was changed in the installation"
         ))
     })
 }
@@ -1774,7 +1783,7 @@ pub(super) fn supports_workspace_candidate(cli: &Path) -> bool {
     unsafe { probe.pre_exec(crate::daemon::seal_inherited_descriptors) };
     let help = bounded_command(
         &mut probe,
-        "Checking managed daemon startup support",
+        "Checking managed background service startup support",
         SMALL_ASSET_LIMIT,
         Duration::from_secs(5),
         &CancellationToken::new(),
@@ -1814,7 +1823,7 @@ pub(super) fn preflight_candidate_preparation(installer: &File) -> Result<(), Up
         &mut command, "Checking retained candidate support", 4096,
         Duration::from_secs(10), &CancellationToken::new(),
     ).map(|_| ()).map_err(|error| invalid(format!(
-        "This release installer cannot retain a recovery target before shutdown: {error}. The source daemon and panes are still running; choose a release with prepared-candidate support"
+        "This release installer cannot retain a recovery target before shutdown: {error}. The background service and its panes are still running; choose a release with prepared-candidate support"
     )))
 }
 

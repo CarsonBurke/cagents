@@ -1061,6 +1061,19 @@ impl Registry {
         Some(removed)
     }
 
+    /// Lists an archived account again under its original key, so it keeps
+    /// its home and saved conversations. `false`, changing nothing, for one
+    /// that isn't archived or is still being signed out.
+    pub fn unarchive(&mut self, key: Uuid) -> bool {
+        match self.archive_state(key) {
+            Some(ArchiveState::Duplicate | ArchiveState::SignedOut) => {
+                self.clear_archive(key);
+                true
+            }
+            Some(ArchiveState::SignOutPending) | None => false,
+        }
+    }
+
     fn clear_archive(&mut self, key: Uuid) {
         self.archived.retain(|archived| *archived != key);
         self.sign_out_pending.retain(|pending| *pending != key);
@@ -1179,6 +1192,10 @@ pub enum LaunchAccountError {
         provider: Provider,
         key: Uuid,
         restorable_home: bool,
+        /// Whether its sign-in was given up, which
+        /// [`Homes::sign_in_was_released`] says, rather than its account
+        /// removed.
+        released: bool,
     },
     Archived {
         provider: Provider,
@@ -1201,6 +1218,9 @@ impl std::fmt::Display for LaunchAccountError {
                 "This {} account isn't in the account list, but its files and history are still on this device. It can be restored while its provider still reports a sign-in to it.",
                 provider.label()
             ),
+            Self::Removed { provider, released: true, .. } => {
+                formatter.write_str(&released_sign_in(*provider))
+            }
             Self::Removed { provider: Provider::Antigravity, .. } => formatter.write_str(
                 "This Antigravity account was removed. Link its original home again to resume the conversation.",
             ),
@@ -1225,6 +1245,15 @@ impl std::fmt::Display for LaunchAccountError {
 }
 
 impl std::error::Error for LaunchAccountError {}
+
+/// Why nothing starts on an account of `provider` whose sign-in was given up
+/// while its home was kept.
+pub fn released_sign_in(provider: Provider) -> String {
+    format!(
+        "This sign-in to {} wasn't kept: it wasn't finished, or its account was already in the list. Choose another account before continuing.",
+        provider.label()
+    )
+}
 
 impl LaunchAccountError {
     #[cfg(any(feature = "ui", feature = "host"))]
@@ -1579,6 +1608,7 @@ impl Store {
                     provider,
                     key,
                     restorable_home: homes.is_restorable(&registry, provider, key),
+                    released: homes.sign_in_was_released(&registry, provider, key),
                 });
             }
         }

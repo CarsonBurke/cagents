@@ -48,6 +48,18 @@ internal suspend fun prepareImage(context: Context, uri: Uri): ImageAttachment =
     error("The selected image can’t be compressed to 512 KiB.")
 }
 
+/** A picture to draw [width] pixels wide, turned as its file says; null when the phone can't read it. */
+internal fun pictureBitmap(bytes: ByteArray, width: Int): Bitmap? = try {
+    ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(bytes))) { decoder, info, _ ->
+        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        decoder.setTargetSampleSize(sampleFor(info.size.width, info.size.height, width))
+    }
+} catch (_: IOException) {
+    null
+} catch (_: IllegalArgumentException) {
+    null
+}
+
 /** Decode at display size and preserve the orientation recorded by the camera. */
 internal fun boundedBitmap(bytes: ByteArray, edge: Int): Bitmap? = try {
     ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(bytes))) { decoder, info, _ ->

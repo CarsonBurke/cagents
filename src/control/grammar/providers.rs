@@ -12,7 +12,7 @@ pub enum ProviderCommand {
         #[arg(value_parser = agents::parse_provider, value_name = "NAME")]
         provider: Provider,
     },
-    /// Install a provider CLI that the daemon can keep current.
+    /// Install a provider CLI that the background service can keep current.
     Manage {
         /// Provider to install under Cagents management, such as claude.
         #[arg(value_parser = agents::parse_provider, value_name = "NAME")]

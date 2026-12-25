@@ -545,7 +545,7 @@ fn recovery_chat_requests_preserve_ordinary_exit_and_committed_shutdown_fences()
                 } else if ordinary_exit {
                     "The daemon is already shutting down. It is waiting for its session processes to exit."
                 } else {
-                    "Daemon upgrade/shutdown is committed; no further control mutations are accepted"
+                    "The background service is stopping or updating, so it isn't taking requests. Try again in a moment."
                 }
             );
             let state = host.lock().unwrap();
@@ -706,7 +706,7 @@ fn admission_refusing_an_automatic_switch_marks_it_not_admitted() {
         assert_eq!(failure.code, code, "{idle_generation:?}");
         assert_eq!(
             failure.message,
-            "Daemon upgrade/shutdown is committed; no further control mutations are accepted"
+            "The background service is stopping or updating, so it isn't taking requests. Try again in a moment."
         );
         assert!(!failure.retryable);
         let state = host.lock().unwrap();
@@ -5989,6 +5989,219 @@ fn named_project_reopen_checks_the_registry_close_at_publication() {
     daemon.join().unwrap();
 }
 
+/// Windows that hold the same panes outside any channel ask at once, each with
+/// an identity of its own, and all get the one channel.
+#[test]
+fn windows_asking_for_a_checkouts_channel_get_the_same_one() {
+    use crate::{
+        control::ControlClient,
+        model::{ChannelId, ChannelTitleSource},
+        terminal_ipc::named::CheckoutChannel,
+        workspace_model::ModelEdit,
+    };
+
+    let (_, host) = panic_test_host("named-checkout-channel");
+    let directory = crate::fixture_tempdir().unwrap();
+    host.lock().unwrap().install_model(
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+    );
+    let repository = directory.path().canonicalize().unwrap().join("project");
+    let mut daemons = Vec::new();
+    let mut connect = |id| {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let host = Arc::clone(&host);
+        daemons.push(thread::spawn(move || serve_fixture_user(peer, id, host)));
+        ControlClient::from_stream(stream).unwrap()
+    };
+    let mut first = connect(1);
+    let mut second = connect(2);
+    first
+        .apply_workspace_edit(ModelEdit::OpenProject {
+            repository: repository.clone(),
+            name: "Project".into(),
+            kind: crate::model::ProjectKind::Folder,
+        })
+        .unwrap();
+    // A conversation the person named is no place for the panes.
+    let conversation = ChannelId::new();
+    first
+        .apply_workspace_edit(ModelEdit::CreateChannel {
+            id: conversation,
+            repository: repository.clone(),
+            title: "Conversation".into(),
+            title_source: ChannelTitleSource::Manual,
+            checkout: None,
+        })
+        .unwrap();
+    let ask = |client: &mut ControlClient| {
+        let id = ChannelId::new();
+        let reply = client
+            .checkout_channel(CheckoutChannel {
+                id,
+                repository: repository.clone(),
+                checkout: None,
+                title: String::new(),
+            })
+            .unwrap()
+            .expect("this daemon answers it");
+        (id, reply)
+    };
+
+    let (made, answer) = ask(&mut first);
+    assert_eq!((answer.channel, answer.created), (made, true));
+    let (_, answer) = ask(&mut second);
+    assert_eq!((answer.channel, answer.created), (made, false));
+    let (_, again) = ask(&mut first);
+    assert_eq!((again.channel, again.created), (made, false));
+
+    let mut channels: Vec<_> = second
+        .read_workspace_model()
+        .unwrap()
+        .channels
+        .iter()
+        .map(|channel| channel.id)
+        .collect();
+    channels.sort();
+    let mut expected = vec![conversation, made];
+    expected.sort();
+    assert_eq!(channels, expected);
+    drop((first, second));
+    for daemon in daemons {
+        daemon.join().unwrap();
+    }
+}
+
+/// Each window seeds the panes it saved into their worktree's strip before it
+/// asks. The answer comes once they are in the channel, in their order, and a
+/// window that seeds them again afterwards moves none of them back.
+#[test]
+fn a_checkouts_channel_takes_the_panes_windows_seeded_into_its_strip() {
+    use crate::{
+        control::ControlClient,
+        model::{
+            BrowserId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, ChannelId,
+            ProjectKind,
+        },
+        terminal_ipc::named::CheckoutChannel,
+        workspace_model::{
+            CheckoutFixture, ModelEdit,
+            views::{Pane, Scope},
+        },
+    };
+
+    let (_, host) = panic_test_host("named-checkout-strip");
+    let directory = crate::fixture_tempdir().unwrap();
+    host.lock().unwrap().install_model(
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+    );
+    let checkout = CheckoutFixture::new();
+    let strip = |path: &std::path::Path| Scope::Worktree {
+        repository: checkout.repository.clone(),
+        path: path.to_path_buf(),
+    };
+    let pane = |path: &std::path::Path| Pane {
+        id: CardId::new(),
+        title: "browser".into(),
+        user_title: None,
+        agent_title: None,
+        pending_terminal_start: false,
+        width_fraction: 0.5,
+        scope: Some(path.to_path_buf()),
+        kind: CardKind::Browser(BrowserSession {
+            id: BrowserId::new(),
+            current_url: "https://example.com".parse().unwrap(),
+            history: vec![],
+            history_index: 0,
+            scroll_x: 0.,
+            scroll_y: 0.,
+            fidelity: BrowserRestoreFidelity::UrlOnly,
+        }),
+    };
+    let mut daemons = Vec::new();
+    let mut connect = |id| {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let host = Arc::clone(&host);
+        daemons.push(thread::spawn(move || serve_fixture_user(peer, id, host)));
+        ControlClient::from_stream(stream).unwrap()
+    };
+    let mut first = connect(1);
+    let mut second = connect(2);
+    first
+        .apply_workspace_edit(ModelEdit::OpenProject {
+            repository: checkout.repository.clone(),
+            name: "Project".into(),
+            kind: ProjectKind::Git,
+        })
+        .unwrap();
+    let seed = |client: &mut ControlClient, path: &std::path::Path, panes: Vec<Pane>| {
+        client
+            .apply_workspace_edit(ModelEdit::SeedView {
+                scope: strip(path),
+                panes,
+                closed: vec![],
+            })
+            .unwrap();
+    };
+    let ask = |client: &mut ControlClient| {
+        client
+            .checkout_channel(CheckoutChannel {
+                id: ChannelId::new(),
+                repository: checkout.repository.clone(),
+                checkout: Some(checkout.linked.clone()),
+                title: "feature".into(),
+            })
+            .unwrap()
+            .expect("this daemon answers it")
+    };
+    let listed = |client: &mut ControlClient, scope: &Scope| -> Vec<CardId> {
+        client
+            .read_workspace_model()
+            .unwrap()
+            .views
+            .iter()
+            .filter(|view| &view.scope == scope)
+            .flat_map(|view| view.panes.iter().map(|pane| pane.id))
+            .collect()
+    };
+
+    let linked = checkout.linked.as_path();
+    let both = [pane(linked), pane(linked)];
+    let main_checkouts = pane(&checkout.main);
+    seed(&mut first, linked, both.to_vec());
+    seed(&mut first, &checkout.main, vec![main_checkouts.clone()]);
+    let answer = ask(&mut first);
+    assert!(answer.created);
+    let channel = Scope::Channel(answer.channel);
+    let moved = [both[0].id, both[1].id];
+    assert_eq!(listed(&mut first, &channel), moved);
+    assert!(listed(&mut first, &strip(linked)).is_empty());
+    assert_eq!(
+        listed(&mut first, &strip(&checkout.main)),
+        [main_checkouts.id],
+        "another checkout's panes stay where they are"
+    );
+
+    // The second window saved the same panes, and one more of its own.
+    let own = pane(linked);
+    seed(
+        &mut second,
+        linked,
+        vec![both[0].clone(), own.clone(), both[1].clone()],
+    );
+    assert_eq!(listed(&mut second, &channel), moved);
+    let again = ask(&mut second);
+    assert_eq!((again.channel, again.created), (answer.channel, false));
+    assert_eq!(
+        listed(&mut second, &channel),
+        [both[0].id, both[1].id, own.id]
+    );
+    assert!(listed(&mut second, &strip(linked)).is_empty());
+    drop((first, second));
+    for daemon in daemons {
+        daemon.join().unwrap();
+    }
+}
+
 #[test]
 fn checked_terminal_attach_refuses_before_subscribing_to_another_worker() {
     use crate::terminal_ipc::{
@@ -6982,6 +7195,98 @@ fn a_phones_watch_lasts_as_long_as_the_bridge_connection_that_reported_it() {
 }
 
 #[test]
+fn only_the_person_moves_notices_between_desktops() {
+    use crate::{
+        control::{ControlClient, ControlError},
+        terminal_ipc::named::{CarriedNotice, PresentNotices, ShowDeviceNotices},
+    };
+
+    let (_, host) = panic_test_host("named-device-notices");
+    host.client_standing()
+        .lock()
+        .agent_clients
+        .insert(2, crate::agent_execution::Lineage(TerminalId::new()));
+    let connect = |client_id| {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let daemon_host = Arc::clone(&host);
+        let daemon = thread::spawn(move || serve_fixture_user(peer, client_id, daemon_host));
+        (ControlClient::from_stream(stream).unwrap(), daemon)
+    };
+    let offer = PresentNotices {
+        window: uuid::Uuid::new_v4(),
+        idle_ms: 0,
+        preferences: Some("{}".into()),
+        posted: Vec::new(),
+        declined: Vec::new(),
+    };
+    let show = ShowDeviceNotices {
+        device: "build-host".into(),
+        window: "device-0123456789abcdef".into(),
+        notices: Vec::new(),
+        posted: Vec::new(),
+    };
+    let code = |error| match error {
+        ControlError::Remote { code, .. } => code,
+        error => panic!("{error}"),
+    };
+
+    let (mut agent, daemon) = connect(2);
+    assert_eq!(
+        code(agent.present_notices(offer.clone()).unwrap_err()),
+        ProtocolErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        code(agent.show_device_notices(show.clone()).unwrap_err()),
+        ProtocolErrorCode::PermissionDenied
+    );
+    drop(agent);
+    daemon.join().unwrap();
+
+    let (mut person, daemon) = connect(1);
+    let shown = person.show_device_notices(show.clone()).unwrap().unwrap();
+    assert_eq!(
+        shown.problem.as_deref(),
+        Some("The background service here can't show notifications")
+    );
+    let notice = CarriedNotice {
+        id: uuid::Uuid::new_v4(),
+        event: "{}".into(),
+    };
+    for refused in [
+        ShowDeviceNotices {
+            device: "This computer".into(),
+            ..show.clone()
+        },
+        ShowDeviceNotices {
+            window: "../main".into(),
+            ..show.clone()
+        },
+        ShowDeviceNotices {
+            notices: vec![notice; crate::terminal_ipc::named::MAX_CARRIED_NOTICES + 1],
+            ..show
+        },
+    ] {
+        assert_eq!(
+            code(person.show_device_notices(refused).unwrap_err()),
+            ProtocolErrorCode::InvalidRequest
+        );
+    }
+    assert_eq!(
+        code(
+            person
+                .present_notices(PresentNotices {
+                    preferences: Some("not json".into()),
+                    ..offer
+                })
+                .unwrap_err()
+        ),
+        ProtocolErrorCode::InvalidRequest
+    );
+    drop(person);
+    daemon.join().unwrap();
+}
+
+#[test]
 fn a_phones_watch_requires_a_negotiated_capability() {
     use crate::terminal_ipc::{
         capabilities::Capability,
@@ -7149,6 +7454,75 @@ fn only_the_persons_connection_reaches_phone_access_and_a_removed_phones_closes(
     for daemon in [agent_daemon, person_daemon, bridge_daemon] {
         daemon.join().unwrap();
     }
+}
+
+#[test]
+fn an_agents_session_lets_in_no_phone_another_computer_introduces() {
+    use crate::{
+        agent_execution::{Authority, Lineage},
+        control::ControlClient,
+        mobile::{
+            access::Allowed,
+            introductions,
+            pairing::{self, AuthorizedKeys, PublicKey},
+            phones,
+        },
+    };
+
+    let (_, host) = panic_test_host("introduced-phone-access");
+    let home = tempfile::tempdir().unwrap();
+    let keys = AuthorizedKeys::in_home(home.path());
+    let record = home.path().join("data").join("phones.json");
+    host.phone_access().open(record, Ok(keys.clone()));
+    let connect = |client_id| {
+        let (client, peer) = UnixStream::pair().unwrap();
+        let host = Arc::clone(&host);
+        let daemon = thread::spawn(move || serve(peer, client_id, host));
+        (ControlClient::from_stream(client).unwrap(), daemon)
+    };
+    host.client_standing()
+        .bind_agent(1, Lineage(TerminalId::new()), Authority::default())
+        .unwrap();
+    let (mut agent, daemon) = connect(1);
+
+    let introduced = home.path().join("introduced").join("phones.json");
+    let key = PublicKey::ed25519(&[1; 32]);
+    let own: crate::device::DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    let request = serde_json::json!({
+        "version": 1, "device": own, "key": key.openssh(), "name": "Pixel 9",
+        "allowed": Allowed::asked(),
+    })
+    .to_string();
+    introductions::receive(
+        &introduced,
+        &mut agent,
+        Some(own),
+        &keys,
+        std::path::Path::new("/x/cagents"),
+        request.as_bytes(),
+        || unreachable!("it is refused before anything is read"),
+    )
+    .unwrap_err();
+    let request =
+        serde_json::json!({ "version": 1, "device": own, "key": key.openssh() }).to_string();
+    introductions::give_up(
+        &introduced,
+        &mut agent,
+        Some(own),
+        &keys,
+        request.as_bytes(),
+    )
+    .unwrap_err();
+    // Neither can it take a phone out of `authorized_keys`.
+    let line = pairing::bridge_command(std::path::Path::new("/x/cagents"), &key).unwrap();
+    keys.add_phone(&key, "Pixel 9", &line).unwrap();
+    phones::unpair(Ok(&mut agent), &keys, &key).unwrap_err();
+    assert_eq!(keys.phones().unwrap().len(), 1);
+    std::fs::remove_file(keys.path()).unwrap();
+    assert!(!introduced.parent().unwrap().exists());
+    assert!(!keys.path().exists());
+    drop(agent);
+    daemon.join().unwrap();
 }
 
 /// When something else manages `authorized_keys`, the person can still allow

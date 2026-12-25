@@ -1,4 +1,9 @@
 //! Commit a user's claim to an automatic pane before applying its chat actions.
+//!
+//! A background run is shown only because it waits for the person, so reading
+//! and answering it leave the conversation with its automation. Its pane then
+//! stays for as long as it is in view, whatever the shared view says, and goes
+//! once the person has left it.
 
 use super::automation_ui::transport;
 use super::request_failure::Activity;
@@ -10,6 +15,8 @@ use crate::model::ChannelId;
 pub(super) struct State {
     pending: HashMap<CardId, Pending>,
     opened: HashSet<CardId>,
+    /// The background runs' panes in view, which their automations keep.
+    reading: HashSet<CardId>,
     pub(super) offscreen_keyboard: Option<CardId>,
 }
 
@@ -46,6 +53,8 @@ pub struct Opened {
     pub(super) card: CardId,
     pub(super) registry: uuid::Uuid,
     pub(super) request: uuid::Uuid,
+    /// The automation keeps the conversation, which was only read.
+    pub(super) kept: bool,
     pub(super) result: Arc<
         Result<Option<crate::workspace_model::WorkspaceModel>, super::request_failure::Failure>,
     >,
@@ -57,15 +66,17 @@ impl State {
     }
 
     pub(super) fn observe_agent(&mut self, agent: &crate::agent_execution::Agent) {
-        if !self.opened.is_empty()
+        if !(self.opened.is_empty() && self.reading.is_empty())
             && (agent.closed || !matches!(agent.origin, Origin::Automation { .. }))
         {
-            self.opened.remove(&CardId::from_uuid(agent.id.as_uuid()));
+            let card = CardId::from_uuid(agent.id.as_uuid());
+            self.opened.remove(&card);
+            self.reading.remove(&card);
         }
     }
 
     pub(super) fn observe_agents(&mut self, agents: &[crate::agent_execution::Agent]) {
-        if !self.opened.is_empty() {
+        if !(self.opened.is_empty() && self.reading.is_empty()) {
             for agent in agents {
                 self.observe_agent(agent);
             }
@@ -78,8 +89,21 @@ impl State {
             card,
             registry,
             request: self.pending.get(&card)?.request,
+            kept: false,
             result: Arc::new(Ok(None)),
         })
+    }
+}
+
+impl Interaction {
+    /// Whether this makes a background run's conversation the person's, as a
+    /// message of their own does and reading or answering it doesn't.
+    fn claims(&self) -> bool {
+        match self {
+            Self::Chat(action) => !action.reads_or_answers(),
+            Self::Move { .. } | Self::Reorder { .. } => true,
+            Self::Notification(_) | Self::Read => false,
+        }
     }
 }
 
@@ -182,13 +206,104 @@ impl Cagents {
     }
 
     pub(super) fn automation_pane_needs_open(&self, card: CardId) -> bool {
+        let state = &self.shared_views.automation_interaction;
         !self.workspace_write_held()
-            && !self
-                .shared_views
-                .automation_interaction
-                .opened
-                .contains(&card)
+            && !state.opened.contains(&card)
+            && !state.reading.contains(&card)
             && self.automation_pane_source(card).is_some()
+    }
+
+    fn automation_pane_in_view(&self, card: CardId) -> bool {
+        self.workspace.focused() == Some(card)
+            || self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+    }
+
+    /// Whether `card` stays here though the shared view no longer lists it:
+    /// it is the person's, or on its way to them, or they can be reading it.
+    pub(super) fn holds_automation_pane(&self, card: CardId) -> bool {
+        let state = &self.shared_views.automation_interaction;
+        state.protects(card) || state.reading.contains(&card) && self.automation_pane_in_view(card)
+    }
+
+    /// Asks whether the automation keeps the run in `card`, which came into
+    /// view, so that it stays there for as long as it is, focused or not.
+    /// Unlike [`Self::claim_automation_pane`], this never makes it the
+    /// person's.
+    pub(super) fn look_at_automation_pane(&self, card: CardId) -> Task<Message> {
+        let registry = self.workspace_model.identity;
+        let state = &self.shared_views.automation_interaction;
+        if registry == crate::workspace_model::NO_REGISTRY
+            || state.protects(card)
+            || state.reading.contains(&card)
+            || !matches!(
+                self.automation_pane_source(card),
+                Some(HostedSession::Chat(_))
+            )
+        {
+            return Task::none();
+        }
+        let Some(automation) = self.automation_for_card(card) else {
+            return Task::none();
+        };
+        let context = transport::Context::capture();
+        iced::Task::future(async move {
+            let kept = tokio::task::spawn_blocking(move || {
+                let mut client = context
+                    .connect_existing_for(Activity::ViewAutomations)
+                    .ok()?;
+                if client.workspace_registry_identity().ok()? != registry {
+                    return None;
+                }
+                let agent = crate::model::AgentId::from_uuid(card.as_uuid());
+                client.background_run_keeps(automation, agent).ok()
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+            Message::AutomationPaneSeen {
+                card,
+                registry,
+                kept,
+            }
+        })
+        .map(cosmic::Action::App)
+    }
+
+    /// Holds a pane still in view that its automation keeps.
+    pub(super) fn automation_pane_seen(&mut self, card: CardId, registry: uuid::Uuid, kept: bool) {
+        if kept
+            && self.workspace_model.identity == registry
+            && self.automation_pane_in_view(card)
+            && self.automation_pane_source(card).is_some()
+            && !self.shared_views.automation_interaction.protects(card)
+        {
+            self.shared_views
+                .automation_interaction
+                .reading
+                .insert(card);
+        }
+    }
+
+    /// Stops holding the panes the person has left. One whose run ended while
+    /// it was in view goes now.
+    pub(super) fn leave_automation_panes(&mut self) -> Task<Message> {
+        if self.shared_views.automation_interaction.reading.is_empty() {
+            return Task::none();
+        }
+        let mut reading = std::mem::take(&mut self.shared_views.automation_interaction.reading);
+        let mut withdrawn = false;
+        reading.retain(|card| {
+            let read = self.automation_pane_in_view(*card);
+            withdrawn |= !read && pane_view_revision(&self.workspace_model, *card).is_none();
+            read
+        });
+        self.shared_views.automation_interaction.reading = reading;
+        if withdrawn {
+            cosmic::task::message(Message::AutomationPaneLeft)
+        } else {
+            Task::none()
+        }
     }
 
     /// Claim the pane in the same update that handles the user's selection.
@@ -233,6 +348,28 @@ impl Cagents {
         {
             return None;
         }
+        // A run with no pane here is shown for good by opening it, as from a
+        // notification.
+        let shown = self
+            .card_state(card)
+            .is_some_and(|state| state.existence.is_open());
+        let reads = shown && !interaction.claims();
+        if reads
+            && self
+                .shared_views
+                .automation_interaction
+                .reading
+                .contains(&card)
+        {
+            return None;
+        }
+        // Only a conversation tells reading from writing: what is typed in a
+        // terminal goes straight to its program.
+        let read_of = if reads && matches!(source, HostedSession::Chat(_)) {
+            self.automation_for_card(card)
+        } else {
+            None
+        };
         let pending = &mut self.shared_views.automation_interaction.pending;
         if let Some(pending) = pending.get_mut(&card) {
             pending.hold(interaction);
@@ -255,7 +392,7 @@ impl Cagents {
         let context = transport::Context::capture();
         Some(
             iced::Task::future(async move {
-                let result = tokio::task::spawn_blocking(move || {
+                let outcome = tokio::task::spawn_blocking(move || {
                     let activity = Activity::ViewAutomations;
                     let scoped = context.is_scoped();
                     // Its refusal comes already told, and parts as it was.
@@ -267,11 +404,18 @@ impl Cagents {
                         .map_err(|error| super::request_failure::Failure::of(activity, error))?
                         != registry
                     {
-                        return Err(
-                            "The automation's workspace changed. Open the agent again.".into()
-                        );
+                        return Err("Your projects changed meanwhile. Open the agent again.".into());
                     }
                     let agent = crate::model::AgentId::from_uuid(card.as_uuid());
+                    // Without an answer, opening it for good loses nothing the
+                    // person sees.
+                    if let Some(automation) = read_of
+                        && client
+                            .background_run_keeps(automation, agent)
+                            .unwrap_or(false)
+                    {
+                        return Ok((true, None));
+                    }
                     let opened = client
                         .open_automation_pane(agent, source)
                         .map_err(failure)?;
@@ -282,7 +426,7 @@ impl Cagents {
                     } else {
                         None
                     };
-                    Ok(model)
+                    Ok((false, model))
                 })
                 .await
                 .unwrap_or_else(|error| {
@@ -291,10 +435,15 @@ impl Cagents {
                         error,
                     ))
                 });
+                let (kept, result) = match outcome {
+                    Ok((kept, model)) => (kept, Ok(model)),
+                    Err(error) => (false, Err(error)),
+                };
                 Opened {
                     card,
                     registry,
                     request,
+                    kept,
                     result: Arc::new(result),
                 }
             })
@@ -343,15 +492,22 @@ impl Cagents {
                 return Task::batch(tasks);
             }
         };
-        state.opened.insert(opened.card);
+        if opened.kept {
+            state.reading.insert(opened.card);
+        } else {
+            state.reading.remove(&opened.card);
+            state.opened.insert(opened.card);
+        }
         let mut tasks = Vec::new();
         // A swap and explicit republication can both finish between view
         // reads. The saved descriptor does not show that its original
         // subscription was retired. A changed view (or lost follow-up read)
         // cannot certify that attachment even though the Open is committed.
-        let may_have_republished = model
-            .as_ref()
-            .is_none_or(|model| pane_view_revision(model, opened.card) != pending.view_revision);
+        // One the automation keeps wasn't opened, so nothing republished it.
+        let may_have_republished = !opened.kept
+            && model.as_ref().is_none_or(|model| {
+                pane_view_revision(model, opened.card) != pending.view_revision
+            });
         if let Some(model) = model {
             tasks.push(self.apply_workspace_model_update(
                 super::workspace_model_sync::ModelUpdate::Read(model),
@@ -372,6 +528,8 @@ impl Cagents {
         } else {
             None
         };
+        // Of a kept pane, the first that claims it asks again and holds back
+        // those after it.
         let mut retry_action = false;
         for interaction in pending.interactions {
             match interaction {
@@ -426,6 +584,8 @@ impl Cagents {
                 "The automation chat is reconnecting. Your draft is kept. Retry the action once it’s open.",
             ));
         }
+        // The person can have left it before the answer came.
+        tasks.push(self.leave_automation_panes());
         Task::batch(tasks)
     }
 }

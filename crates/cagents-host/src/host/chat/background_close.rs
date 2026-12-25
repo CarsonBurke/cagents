@@ -483,7 +483,7 @@ fn stop(host: &SharedHost, source: &Session, target: Option<CloseTarget>) -> Res
     if agent_remains || (!was_resident && may_be_retained) {
         close_retained_from_pane(host, &retired_source)?;
     }
-    super::super::unfinished::closed(host, source.id);
+    super::super::agent_execution::continuation::closed_for_good(host, source.id);
     Ok(())
 }
 
@@ -504,6 +504,7 @@ mod tests {
             state::{ClientId, HostLock, HostState},
         },
         model::{BootId, HostIncarnation, HostSessionId, HostSessionProof, LaunchRecipe},
+        terminal_ipc::ClientRequest,
     };
     use std::{os::unix::net::UnixStream, thread};
 
@@ -806,6 +807,49 @@ mod tests {
             ChatCloseOutcome::Finished(Err(reason)) if reason.contains("conversation is changing")
         ));
         assert!(host.lock().unwrap().chat_spawning.contains_key(&source.id));
+        drop(client);
+        server.join().unwrap();
+    }
+
+    /// Closing a chat is the person's Stop. A window that only stops showing
+    /// it, or whose process ends without that, is none.
+    #[test]
+    fn a_chat_the_person_closed_is_stopped() {
+        let root = tempfile::tempdir().unwrap();
+        let (host, source, _retry) = host(root.path());
+        let (chats, _writer) =
+            crate::host::unfinished::Handle::at(&root.path().join("chats.sqlite3")).unwrap();
+        host.services().set_unfinished(Some(chats));
+        let registry =
+            crate::host::model::Registry::at(&root.path().join("registry.sqlite3")).unwrap();
+        let halted = || crate::host::unfinished::is_halted(&host, &registry, source.id).unwrap();
+        let (handle, _) =
+            crate::host::chat::tests::direct_completion_actor("exec /bin/cat", root.path(), |_| {});
+        install(&host, source.clone(), handle);
+
+        let (mut client, server) = connect(&host, 1);
+        let window = 2;
+        host.lock()
+            .unwrap()
+            .chats
+            .get_mut(&source.id)
+            .unwrap()
+            .stream()
+            .subscribers
+            .insert(window, true);
+        let detach = ClientRequest::ChatDetach { chat_id: source.id };
+        crate::host::chat::process(&host, window, detach).unwrap();
+        assert_eq!(halted(), Some(false));
+        client.close_chat(source.clone()).unwrap();
+        assert_eq!(halted(), Some(false));
+
+        let receipt = Uuid::new_v4();
+        client.begin_chat_close(receipt, source.clone()).unwrap();
+        assert_eq!(
+            client.read_chat_close(receipt).unwrap(),
+            ChatCloseOutcome::Finished(Ok(()))
+        );
+        assert_eq!(halted(), Some(true));
         drop(client);
         server.join().unwrap();
     }

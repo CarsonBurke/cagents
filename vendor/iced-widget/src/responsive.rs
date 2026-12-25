@@ -191,6 +191,27 @@ where
         );
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        tree: &Tree,
+        cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        // The content is built, and given its state, by the first layout.
+        let Some((content, state)) =
+            layout.children().next().zip(tree.children.first())
+        else {
+            return iced_accessibility::A11yTree::default();
+        };
+
+        self.content.as_widget().a11y_nodes(
+            content.with_virtual_offset(layout.virtual_offset()),
+            state,
+            cursor,
+        )
+    }
+
     fn overlay<'a>(
         &'a mut self,
         tree: &'a mut Tree,

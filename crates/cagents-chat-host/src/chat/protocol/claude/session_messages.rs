@@ -276,6 +276,13 @@ impl Claude {
             if let Some(message) = message {
                 let start = step.events.len();
                 self.apply_message(message, &mut step, true, false);
+                if record.stopped_by_update {
+                    for event in &mut step.events[start..] {
+                        if let Event::Item(item) = event {
+                            chat::explain_stop(item, chat::STOPPED_BY_UPDATE_NOTICE);
+                        }
+                    }
+                }
                 if record.steered {
                     for event in &mut step.events[start..] {
                         if let Event::Item(item) = event {
@@ -796,6 +803,12 @@ impl Claude {
                         } = call;
                         // The call is whole now, however its stream ends.
                         self.streams.carried(child.unwrap_or(""), &tool_id);
+                        // A replayed command ran in an earlier process's
+                        // shell, but a worktree entered may last beyond it.
+                        let lasts = !history || matches!(name, "EnterWorktree" | "ExitWorktree");
+                        if lasts && child.is_none_or(str::is_empty) {
+                            self.shell_place.saw(&tool_id, name, input, &self.cwd);
+                        }
                         let item = Item {
                             id: tool_id.clone(),
                             role: Role::Assistant,

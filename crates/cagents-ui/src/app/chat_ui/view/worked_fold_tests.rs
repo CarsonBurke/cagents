@@ -645,11 +645,10 @@ fn a_message_into_a_turn_a_report_began_leaves_the_answer_before_it_in_view() {
     assert_eq!(shown[6..], ["worked", "s1", "a2", "p3"]);
 }
 
-/// Nothing says that the reader had been answered before a report, rather
-/// than told what the agent was waiting for, so what it said last is taken
-/// for the answer, wherever that is.
+/// Nothing says whether what the agent says of a report replaces what it
+/// answered before, or only adds that nothing changed, so both stay.
 #[test]
-fn what_the_agent_says_of_a_report_is_the_answer_to_what_came_before() {
+fn an_answer_stays_in_view_when_a_report_has_the_agent_speak_again() {
     let mut items = exchange();
     items.extend([
         report("report", "Surveyed the suite.", 70_000),
@@ -657,8 +656,105 @@ fn what_the_agent_says_of_a_report_is_the_answer_to_what_came_before() {
         says("a2", "The survey found two more, now fixed.", 80_000),
         asked("p2", "Thanks", 90_000),
     ]);
+    let (mut runtime, _handle) = prepared_runtime_for_test(&items);
+    assert_eq!(rows(&runtime), ["p1", "worked", "a1", "a2", "p2"]);
+    // Opened, the line shows the report and its work where they happened.
+    let key = fold_key(&runtime);
+    runtime.toggle_fold(&key);
+    let open = rows(&runtime);
+    assert_eq!(open[open.len() - 5..], ["a1", "report", "c4", "a2", "p2"]);
+}
+
+/// The harness telling the agent that a background command ended.
+fn command_ended(id: &str, at: u64) -> chat::Item {
+    stamped(
+        id,
+        chat::Role::User,
+        ItemContent::Delivery {
+            kind: chat::DeliveryKind::Notice,
+            from: String::new(),
+            sender: String::new(),
+            summary: "Run the suite · finished".into(),
+            body: "cargo test suite".into(),
+        },
+        at,
+    )
+}
+
+/// Each background command that ends has the agent say something, if only
+/// that it still waits: the answer to the reader's own message stays beside
+/// the last of that, and what was said between folds.
+#[test]
+fn an_answer_stays_in_view_through_the_turns_background_work_began() {
+    let mut items = exchange();
+    items.extend([
+        command_ended("d1", 70_000),
+        says("w1", "One suite is still running.", 71_000),
+        command_ended("d2", 80_000),
+        command("c4", chat::ToolStatus::Succeeded, 81_000),
+        says("w2", "Nothing new.", 82_000),
+    ]);
     let (runtime, _handle) = prepared_runtime_for_test(&items);
-    assert_eq!(rows(&runtime), ["p1", "worked", "a2", "p2"]);
+    assert!(
+        runtime.turns.iter().all(|turn| turn.fold.is_none()),
+        "the exchange just answered stays open"
+    );
+    items.push(asked("p2", "Thanks", 90_000));
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert_eq!(rows(&runtime), ["p1", "worked", "a1", "w2", "p2"]);
+}
+
+/// What the agent said before a steer, or on its way to more work, answered
+/// nothing, and a notice that lands among its work ended no turn.
+#[test]
+fn only_words_that_ended_the_readers_turn_stay_as_its_first_answer() {
+    let mut items = steered();
+    items.extend([
+        command_ended("d1", 70_000),
+        says("w1", "Still fixed.", 71_000),
+        asked("p2", "Thanks", 90_000),
+    ]);
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert_eq!(
+        rows(&runtime),
+        ["p1", "worked", "s1", "s2", "a1", "w1", "p2"]
+    );
+    let mut items = exchange();
+    items.insert(6, command_ended("d1", 30_000));
+    items.push(asked("p2", "Thanks", 90_000));
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert_eq!(rows(&runtime), ["p1", "worked", "a1", "p2"]);
+}
+
+/// Where the reader's own turn ended on something other than words, what the
+/// agent says as later work ends is not shown as the answer to them.
+#[test]
+fn a_later_turns_words_never_stand_in_for_the_readers_answer() {
+    let mut items = exchange();
+    items.extend([
+        command("late", chat::ToolStatus::Succeeded, 65_000),
+        command_ended("d1", 70_000),
+        says("w1", "Still waiting on one suite.", 71_000),
+        command_ended("d2", 80_000),
+        says("w2", "Nothing new.", 82_000),
+        asked("p2", "Thanks", 90_000),
+    ]);
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert_eq!(rows(&runtime), ["p1", "worked", "w2", "p2"]);
+}
+
+/// Thinking after the words says the turn went on, though it draws nothing.
+#[test]
+fn words_the_agent_went_on_from_are_not_its_first_answer() {
+    let mut items = exchange();
+    items.extend([
+        thinks("thought", "", 65_000),
+        command_ended("d1", 70_000),
+        says("w1", "All of it passes.", 71_000),
+        asked("p2", "Thanks", 90_000),
+    ]);
+    let (runtime, _handle) = prepared_runtime_for_test(&items);
+    assert_eq!(rows(&runtime), ["p1", "worked", "w1", "p2"]);
 }
 
 #[test]
@@ -1666,6 +1762,110 @@ fn nothing_a_reader_scrolled_back_to_moves_as_the_conversation_goes_on() {
             }
         });
     }
+}
+
+/// The newest exchange's helper finishes and reports what it found, in the
+/// same update as `reader`'s conversation takes it.
+fn helper_reports(reader: &mut Reader) {
+    let id = format!("helper-{}", EXCHANGES - 1);
+    let mut item = report("report", "Two suites share it.", 9_000_000);
+    let ItemContent::Delivery { sender, .. } = &mut item.content else {
+        unreachable!("a report is a delivery");
+    };
+    sender.clone_from(&id);
+    reader.pane.items.push(item);
+    reader.lists(chat::ToolStatus::Succeeded);
+    assert!(reader.pane.runtime.reports.contains_key(&id));
+}
+
+/// How tall the row of the newest exchange's helper is, while in view.
+fn helper_height(reader: &Reader) -> Option<f32> {
+    let id = format!("helper-{}", EXCHANGES - 1);
+    let places = reader.places();
+    places
+        .iter()
+        .find(|(row, ..)| *row == id)
+        .map(|(.., height)| *height)
+}
+
+#[test]
+fn a_helpers_result_waits_until_its_row_is_out_of_the_readers_view() {
+    let helper = format!("helper-{}", EXCHANGES - 1);
+    let mut reader = Reader::scrolled_to(&helper);
+    reader.lists(chat::ToolStatus::Running);
+    let before = reader.places();
+    let height = helper_height(&reader).expect("the helper's row is in view");
+    helper_reports(&mut reader);
+    let after = reader.places();
+    for (id, y, _) in &before {
+        let now = after.iter().find(|(row, ..)| row == id);
+        assert!(
+            now.is_some_and(|(_, now, _)| (now - y).abs() <= 1.0),
+            "{id} was at {y} and is now {now:?}"
+        );
+    }
+    // Still in view at the next update, it still waits.
+    reader.publishes();
+    assert_eq!(helper_height(&reader), Some(height));
+
+    // Out of view it takes its line, for when the reader comes back, though
+    // nothing new is published meanwhile.
+    for _ in 0..400 {
+        if helper_height(&reader).is_none() && reader.pane.runtime.held_results.is_empty() {
+            break;
+        }
+        reader.pane.wheel(-60.0);
+    }
+    assert!(reader.pane.runtime.held_results.is_empty());
+    for _ in 0..400 {
+        if helper_height(&reader).is_some() {
+            break;
+        }
+        reader.pane.wheel(60.0);
+    }
+    let shown = helper_height(&reader).expect("the reader came back to it");
+    assert!(shown > height + 5.0, "{height} grew to {shown}");
+}
+
+#[test]
+fn opening_a_helpers_row_no_longer_holds_its_result_back() {
+    let helper = format!("helper-{}", EXCHANGES - 1);
+    let mut reader = Reader::scrolled_to(&helper);
+    reader.lists(chat::ToolStatus::Running);
+    let height = helper_height(&reader).expect("the helper's row is in view");
+    helper_reports(&mut reader);
+    for _ in 0..2 {
+        // As pressing the row does.
+        let runtime = &mut reader.pane.runtime;
+        let item = runtime.active_item(&helper).unwrap().clone();
+        let expanded = runtime.expanded.edit();
+        if !expanded.remove(&helper) {
+            expanded.insert(helper.clone());
+        }
+        runtime.note_disclosure_item(&item);
+        reader.pane.settle_geometry();
+        for _ in 0..3 {
+            reader.pane.frame();
+        }
+    }
+    let shown = helper_height(&reader).expect("the row stays in view");
+    assert!(shown > height + 5.0, "{height} grew to {shown}");
+}
+
+/// A result in the call itself has its row read again, in which time the
+/// conversation can be grouped anew.
+#[test]
+fn a_result_still_waits_once_its_changed_call_is_read_again() {
+    let helper = format!("helper-{}", EXCHANGES - 1);
+    let mut reader = Reader::scrolled_to(&helper);
+    reader.lists(chat::ToolStatus::Running);
+    reader.publishes();
+    let runtime = &mut reader.pane.runtime;
+    assert!(runtime.held_results.contains_key(&helper));
+    let held = runtime.held_results[&helper].clone();
+    runtime.cache.edit().get_mut(&helper).unwrap().coordination = None;
+    runtime.regroup();
+    assert_eq!(runtime.held_results.get(&helper), Some(&held));
 }
 
 #[test]

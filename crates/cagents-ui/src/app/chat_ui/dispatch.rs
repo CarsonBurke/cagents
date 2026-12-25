@@ -6,6 +6,11 @@ impl Cagents {
     pub(super) fn apply_chat_ui_action(&mut self, action: Action) -> Task<Message> {
         // A refusal said since the last update answers the draft as it is.
         self.settle_composer_notes();
+        if let Some(target) = action.writes_or_answers()
+            && let Some(runtime) = self.chat_runtime(target)
+        {
+            runtime.find_navigation.reader_moved();
+        }
         if matches!(action, Action::ReopeningReady(..)) {
             return self.handle_chat_ui_inner(action);
         }
@@ -103,8 +108,29 @@ impl Cagents {
             | Action::SubmitDraftWithPermission(target, ..) => Some(*target),
             _ => action.mutation_target(),
         };
+        let draft_before = match &action {
+            Action::DictationDiscard(target) => Some(*target),
+            // Saves at once itself.
+            Action::DiscardClosedDraft(..) => None,
+            _ => mutation,
+        }
+        .map(|target| (target, self.draft_mark(target)));
+        // The file behind an attachment can change without the draft's own
+        // count of its edits.
+        let attached = matches!(
+            action,
+            Action::ImageSaved(..) | Action::AttachmentsPrepared(..) | Action::DropPrepared(..)
+        );
+        let answers = matches!(
+            action,
+            Action::Field(..)
+                | Action::Choice(..)
+                | Action::DenialNote(..)
+                | Action::CloseDenialNote(..)
+        );
         let recovery_target = match &action {
             Action::CommandFinished(target, ..)
+            | Action::StopCameLate(target, _)
             | Action::ProviderParkedBeforeSend(target, _)
             | Action::UnconfirmedBecame(target, _)
             | Action::AskDeliveringAgain(target) => Some(*target),
@@ -189,6 +215,27 @@ impl Cagents {
         } else {
             task
         };
+        // Nothing else saves what is typed: a quiet window would hold a long
+        // message in memory alone until it was sent.
+        let task = match draft_before {
+            Some((target, before)) if attached || self.draft_mark(target) != before => {
+                // Written in, a placeholder is a chat that every window shows.
+                let save = if self.chat_ui.default_chats.contains(&target.card)
+                    && !self.chat_is_unused(target.card)
+                {
+                    self.save_navigation_soon()
+                } else {
+                    self.save_snapshot_soon()
+                };
+                Task::batch([task, save])
+            }
+            _ => task,
+        };
+        let task = if answers {
+            Task::batch([task, self.save_unsent_text_soon()])
+        } else {
+            task
+        };
         let task = match reattach_answer {
             Some((target, refused, current)) => Task::batch([
                 task,
@@ -236,6 +283,8 @@ impl Cagents {
             && runtime.model_picker.is_none()
         {
             runtime.picker_keyboard = false;
+            // The key that chose, pressed twice, sends no draft.
+            runtime.rest_composer_keys();
             return Task::batch([
                 task,
                 iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
@@ -243,6 +292,13 @@ impl Cagents {
             ]);
         }
         task
+    }
+
+    /// What changes with the target's unsent message: the count of its edits
+    /// and how many attachments it holds.
+    fn draft_mark(&mut self, target: Target) -> Option<(u64, usize)> {
+        self.chat_runtime_mut(target)
+            .map(|runtime| (runtime.revision, runtime.attachments.len()))
     }
 
     /// Ties each refusal said during an update to the draft it left (see
@@ -256,6 +312,7 @@ impl Cagents {
         for runtime in shown.chain(parked) {
             runtime.settle_composer_note();
         }
+        self.forget_answered_move_notes();
     }
 
     pub(in crate::app) fn reconcile_chat_failure_presentations(&mut self) {
@@ -325,38 +382,60 @@ impl Cagents {
         let (batch, provider) = runtime.begin_take_back_all()?;
         if held != runtime.followups.len() {
             let _ = runtime.present();
+            self.persist();
         }
         let mut tasks = Vec::with_capacity(provider.len());
         // Each of the provider's goes the way a single take-back does: it
         // returns only once the provider has let go of it, and one it has
         // begun on stays the turn it became.
         for (place, message) in provider {
-            let Some(runtime) = self.chat_runtime_mut(target) else {
-                break;
-            };
-            let id = message.id.clone();
-            let answered = runtime
-                .snapshot
-                .queue_removals
-                .iter()
-                .filter(|removal| removal.id == id)
-                .count();
-            let sent = runtime.next_command;
-            tasks.push(self.chat_send(target, Command::RemoveQueued { id: id.clone() }, false));
-            if let Some(runtime) = self.chat_runtime_mut(target)
-                && runtime.next_command != sent
-                && let Some(pending) = runtime.commands.newest_mut()
-            {
-                pending.recall = Some(id);
-                runtime.recalling.push(Recall {
-                    message,
-                    answered,
-                    returns: true,
-                    batch: Some(BatchMember { batch, place }),
-                });
-            }
+            let member = BatchMember { batch, place };
+            tasks.push(self.recall_queued(target, message, true, Some(member)));
         }
         Some(Task::batch(tasks))
+    }
+
+    /// Asks the provider to let go of its queued `message`, whose text comes
+    /// back to the composer once it has if `returns`. Asking again for one
+    /// whose answer was lost takes the place of having asked before.
+    fn recall_queued(
+        &mut self,
+        target: Target,
+        message: chat::QueuedMessage,
+        returns: bool,
+        batch: Option<BatchMember>,
+    ) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        let id = message.id.clone();
+        let answered = runtime
+            .snapshot
+            .queue_removals
+            .iter()
+            .filter(|removal| removal.id == id)
+            .count();
+        let sent = runtime.next_command;
+        let task = self.chat_send(target, Command::RemoveQueued { id: id.clone() }, false);
+        if let Some(runtime) = self.chat_runtime_mut(target)
+            && runtime.next_command != sent
+            && let Some(pending) = runtime.commands.newest_mut()
+        {
+            let asked = runtime.recalling.len();
+            runtime.recalling.retain(|recall| recall.message.id != id);
+            let again = runtime.recalling.len() != asked;
+            pending.recall = Some(id);
+            runtime.recalling.push(Recall {
+                message,
+                answered,
+                returns,
+                batch,
+                doubtful: false,
+                again,
+                asked: Instant::now(),
+            });
+        }
+        task
     }
 
     /// Has each conversation whose pane changed device since it was last
@@ -537,12 +616,17 @@ impl Cagents {
                     .card_state(target.card)
                     .is_none_or(|state| !state.existence.is_open()))
         {
+            self.say_chat_takes_nothing(target.card, &action);
             return Task::none();
         }
         if let Some(card) = action.starts_session()
-            && (self.chat_awaiting_admission(card)
-                || self.chat_closed_elsewhere(card)
-                || self.refuse_chat_for_deleting_card(card))
+            && (self.chat_awaiting_admission(card) || self.chat_closed_elsewhere(card))
+        {
+            self.say_chat_takes_nothing(card, &action);
+            return Task::none();
+        }
+        if let Some(card) = action.starts_session()
+            && self.refuse_chat_for_deleting_card(card)
         {
             return Task::none();
         }
@@ -554,13 +638,21 @@ impl Cagents {
             Action::ReattachDue(due) => return self.reattach_due(due, Instant::now()),
             Action::UpdateRecoveryReady => return self.release_update_recovery(),
             Action::SendAgain(target) => {
+                // The message is still in the box: Send says why it waits, or
+                // sends it once nothing holds it.
                 if self.workspace_holds_chat_start(target.card) {
+                    let _ = self.refuse_send(target);
                     return Task::none();
                 }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
                 if !runtime.update_restore_released() {
+                    runtime.note_attempt(if runtime.update_wait.holds() {
+                        runtime.update_wait.guidance(true)
+                    } else {
+                        "The update has finished. Press Send to send your message.".into()
+                    });
                     return Task::none();
                 }
                 // Pressed with nothing to send, it still lets the refusal go.
@@ -736,6 +828,9 @@ impl Cagents {
             Action::NewChatOnAvailableAccount(target) => {
                 return self.new_chat_on_available_account(target);
             }
+            Action::MoveDraftToNewChat(target) => {
+                return self.move_draft_to_new_chat(target);
+            }
             Action::RecoverAccount(card, id) => return self.recover_chat_account(card, id),
             Action::RestoreAccount(card) => return self.restore_chat_account(card),
             Action::AccountRestored(card, request, result) => {
@@ -782,6 +877,13 @@ impl Cagents {
                         }
                     }
                 }
+            }
+            Action::DraftModelConfigured(target, launch, model) => {
+                if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                    runtime.configured_model.answer(&launch, model);
+                }
+                // What stands in for a model that isn't listed may be this.
+                self.note_draft_stand_ins(Some(target.card));
             }
             Action::RefreshDraftPermissions => return self.refresh_draft_permissions(),
             Action::DraftSkills(target, launch, skills) => {
@@ -892,10 +994,10 @@ impl Cagents {
                 }
                 return self.dispatch_queued(target);
             }
-            Action::RestoredPromptHistory(target, id, delivered) => {
+            Action::RestoredPromptHistory(target, id, look) => {
                 let Some(dropped) = self
                     .chat_card_runtime_mut(target)
-                    .and_then(|runtime| runtime.accept_restored_history(id, delivered))
+                    .and_then(|runtime| runtime.accept_restored_history(id, look))
                 else {
                     return Task::none();
                 };
@@ -1003,7 +1105,7 @@ impl Cagents {
                         // The failed start then closes the replacement by its
                         // chat ID, as for any account recovery that failed.
                         drop(ready.fail(format!(
-                            "The account change was not saved: {failure}. The original chat is retained."
+                            "The account change was not saved: {failure}. The chat stays on its original account."
                         )));
                     }
                 }
@@ -1020,6 +1122,12 @@ impl Cagents {
             }
             Action::LocalDraftStartPermissionChecked(checked, result) => {
                 return self.local_draft_start_permission_checked(*checked, result);
+            }
+            Action::ProjectTrustChecked(checked) => {
+                return self.project_trust_checked(*checked);
+            }
+            Action::AnswerProjectTrust(target, trusted) => {
+                return self.answer_project_trust(target, trusted);
             }
             Action::ReadyAfterExitedQueue(target, source, messages, ready) => {
                 if matches!(self.chat_ui.phases.get(&target.card),
@@ -1072,7 +1180,11 @@ impl Cagents {
                     self.finish_reopening_chat(target, result)
                 });
             }
-            Action::Ready(target, ready) => return self.handle_chat_ready(target, ready),
+            Action::Ready(target, ready) => {
+                let task = self.handle_chat_ready(target, ready);
+                self.end_unstarted_idle_resume(target);
+                return task;
+            }
             Action::ChatCloseAccepted(target, handoff) => {
                 return self.background_close_accepted(target, handoff);
             }
@@ -1325,6 +1437,7 @@ impl Cagents {
                 {
                     return self.reattach_now(target.card, Instant::now());
                 }
+                self.keep_unanswered_over_restart(target.card);
                 // Attaching again to an actor whose provider exited would only
                 // bring back the same stopped snapshot. Its conversation is
                 // resumed instead; the card keeps its transcript and draft
@@ -1368,10 +1481,8 @@ impl Cagents {
                     return Task::none();
                 };
                 let session = runtime.session.clone();
-                if !runtime.commands.is_idle()
-                    || runtime.choosing_attachments()
-                    || runtime.attachment_inserts.count() > 0
-                {
+                if let Some(refusal) = runtime.resume_saved_refusal() {
+                    runtime.note_attempt(refusal);
                     return Task::none();
                 }
                 let saved_reader = self.is_saved_history_reader(target.card, &session);
@@ -1399,11 +1510,7 @@ impl Cagents {
                     };
                     return self.start_chat(target.card, session, intent, None, false);
                 }
-                if !runtime.is_saved_history_snapshot(&snapshot)
-                    || snapshot.history_loading
-                    || !runtime.commands.is_idle()
-                    || runtime.choosing_attachments()
-                {
+                if !runtime.is_saved_history_snapshot(&snapshot) || snapshot.history_loading {
                     return Task::none();
                 }
                 // What the last press was told no longer answers this one.
@@ -1464,7 +1571,7 @@ impl Cagents {
                     .is_some_and(|blocked| blocked.source == source)
                     && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
                 {
-                    let text = runtime.unsent_text();
+                    let text = runtime.unsent_drafts_text();
                     if !text.trim().is_empty() {
                         text_copy::invalidate();
                         self.status =
@@ -1490,6 +1597,7 @@ impl Cagents {
                     return Task::none();
                 };
                 if runtime.history.is_browsing() {
+                    runtime.find_navigation.reader_moved();
                     runtime.recall(true);
                     return Task::none();
                 }
@@ -1507,6 +1615,7 @@ impl Cagents {
                     && before.position.line == 0
                     && runtime.composer.cursor() == before
                 {
+                    runtime.find_navigation.reader_moved();
                     runtime.recall(true);
                 }
                 return task;
@@ -1515,7 +1624,7 @@ impl Cagents {
                 if !action.is_edit()
                     && let Some(runtime) = self.chat_runtime_mut(target)
                 {
-                    runtime.composer.perform(action);
+                    runtime.composer_action(action);
                 }
             }
             Action::Composer(target, action) => {
@@ -1524,7 +1633,7 @@ impl Cagents {
                 let stop = if action.is_edit()
                     && let Some(id) = self.dictation_listening(target)
                 {
-                    self.dictation_stop(target, id, None);
+                    self.dictation_stop(id, None);
                     dictation::focus_composer(target)
                 } else {
                     Task::none()
@@ -1581,6 +1690,9 @@ impl Cagents {
             | Action::PasteRefused(..)
             | Action::ImageSaved(..)
             | Action::AttachmentProgress(..)
+            | Action::CancelAttachmentTransfers(..)
+            | Action::RetryUnsentAttachments(..)
+            | Action::DiscardUnsentAttachments(..)
             | Action::AttachmentsPrepared(..)
             | Action::DropPrepared(..)) => return self.handle_attachment_action(action),
             Action::AppendProviderDraft(target) => {
@@ -1588,11 +1700,17 @@ impl Cagents {
                     && let Some(provided) = &runtime.snapshot.composer
                 {
                     let mut text = runtime.composer.text();
+                    let end = text.len();
                     if !text.trim().is_empty() {
                         text.push('\n');
                     }
                     text.push_str(provided);
-                    runtime.replace_edited_draft(text_editor::Content::with_text(&text));
+                    runtime.adopt_recalled_prompt();
+                    runtime.insert_in_draft(
+                        text_editor::Content::with_text(&text),
+                        end,
+                        attachment_draft::Side::Before,
+                    );
                 }
             }
             Action::SubmitControl(target, mode) => {
@@ -1660,15 +1778,23 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                runtime.drop_waiting_message_note();
+                // From its row, where a second press would send it again. Up
+                // in the composer names no message.
+                if entry.is_some() {
+                    runtime.rest_composer_keys();
+                }
                 let Some(entry) = entry.or_else(|| runtime.newest_take_back()) else {
                     // Up while the latest is already coming back: its row
                     // says it is leaving, and it lands in the composer.
-                    if runtime.recalling.iter().any(|recall| recall.returns) {
-                        runtime.note_attempt(
+                    if runtime.awaited_recalls().any(|recall| recall.returns) {
+                        runtime.note_while(
+                            composer_note::Cause::Recalling,
                             "That message is already on its way back to the composer.",
                         );
-                    } else if !runtime.recalling.is_empty() {
-                        runtime.note_attempt(
+                    } else if runtime.awaits_recall() {
+                        runtime.note_while(
+                            composer_note::Cause::Recalling,
                             "That message is being removed from the queue, so it can't be taken back.",
                         );
                     }
@@ -1680,7 +1806,8 @@ impl Cagents {
                 match entry {
                     QueueEntry::Local(id) => {
                         if runtime.followup_sending(id) {
-                            runtime.note_attempt(
+                            runtime.note_while(
+                                composer_note::Cause::Sending(id),
                                 "That message is already being sent, so it can't be taken back.",
                             );
                             return Task::none();
@@ -1690,22 +1817,28 @@ impl Cagents {
                             .iter()
                             .position(|followup| followup.id == id)
                         else {
-                            runtime.note_attempt(
-                                "That message has already been sent, so it can't be taken back.",
+                            // Sent, or taken back or removed by another press.
+                            runtime.note_waiting_message(
+                                "That message has left the queue, so it can't be taken back.",
                             );
                             return Task::none();
                         };
                         let followup = runtime.followups.remove(index);
                         runtime.take_back(&followup.text, followup.attachments, PromptMode::Queue);
                         let _ = runtime.present();
+                        // Storage would have the next window send it.
+                        self.persist();
                         return focus;
                     }
                     QueueEntry::Provider(id) => {
                         let label = runtime.session.launch.provider.label();
                         if runtime.provider_stopped() {
-                            runtime.note_attempt(format!(
-                                "{label} isn't running, so that message can't be taken back now."
-                            ));
+                            runtime.note_while(
+                                composer_note::Cause::ProviderStopped,
+                                format!(
+                                    "{label} isn't running, so that message can't be taken back now."
+                                ),
+                            );
                             return Task::none();
                         }
                         let Some(message) = runtime
@@ -1717,7 +1850,7 @@ impl Cagents {
                         else {
                             // Started on, or taken back elsewhere, since the
                             // press was offered.
-                            runtime.note_attempt(
+                            runtime.note_waiting_message(
                                 "That message has left the queue, so it can't be taken back.",
                             );
                             return Task::none();
@@ -1730,27 +1863,7 @@ impl Cagents {
                         // The message returns to the composer only once the
                         // provider has let go of it: one it has already begun
                         // on stays the turn it became.
-                        let answered = runtime
-                            .snapshot
-                            .queue_removals
-                            .iter()
-                            .filter(|removal| removal.id == id)
-                            .count();
-                        let sent = runtime.next_command;
-                        let task =
-                            self.chat_send(target, Command::RemoveQueued { id: id.clone() }, false);
-                        if let Some(runtime) = self.chat_runtime_mut(target)
-                            && runtime.next_command != sent
-                            && let Some(pending) = runtime.commands.newest_mut()
-                        {
-                            pending.recall = Some(id);
-                            runtime.recalling.push(Recall {
-                                message,
-                                answered,
-                                returns: true,
-                                batch: None,
-                            });
-                        }
+                        let task = self.recall_queued(target, message, true, None);
                         return Task::batch([task, focus]);
                     }
                 }
@@ -1761,7 +1874,11 @@ impl Cagents {
                     // still coming back goes on as it was.
                     if let Some(runtime) = self.chat_runtime_mut(target) {
                         let refusal = runtime.take_back_all_refusal();
-                        runtime.note_attempt(refusal);
+                        if runtime.awaits_recall() {
+                            runtime.note_while(composer_note::Cause::Recalling, refusal);
+                        } else {
+                            runtime.note_waiting_message(refusal);
+                        }
                     }
                     return Task::none();
                 };
@@ -1786,16 +1903,22 @@ impl Cagents {
                     let Some(runtime) = self.chat_runtime_mut(target) else {
                         return Task::none();
                     };
+                    runtime.drop_waiting_message_note();
+                    // The keyboard goes from its row to the composer, where a
+                    // second press would send what is written.
+                    runtime.rest_composer_keys();
                     if runtime.followup_sending(id) {
-                        runtime.note_attempt(
+                        runtime.note_while(
+                            composer_note::Cause::Sending(id),
                             "That message is already being sent, so it can't be removed.",
                         );
                     } else if runtime.followups.iter().any(|followup| followup.id == id) {
                         runtime.followups.retain(|followup| followup.id != id);
                         let _ = runtime.present();
+                        self.persist();
                     } else {
-                        runtime.note_attempt(
-                            "That message has already been sent, so it can't be removed.",
+                        runtime.note_waiting_message(
+                            "That message has left the queue, so it can't be removed.",
                         );
                     }
                 }
@@ -1803,6 +1926,8 @@ impl Cagents {
                     let Some(runtime) = self.chat_runtime_mut(target) else {
                         return Task::none();
                     };
+                    runtime.drop_waiting_message_note();
+                    runtime.rest_composer_keys();
                     // One already leaving says so on its own row.
                     if runtime.is_recalling(&id) {
                         return Task::none();
@@ -1816,35 +1941,14 @@ impl Cagents {
                     else {
                         // Started on, or taken back elsewhere, since the
                         // press was offered.
-                        runtime.note_attempt(
+                        runtime.note_waiting_message(
                             "That message has left the queue, so it can't be removed.",
                         );
                         return Task::none();
                     };
                     // Removing races the agent starting on the message as
                     // taking it back does, and is answered the same way.
-                    let answered = runtime
-                        .snapshot
-                        .queue_removals
-                        .iter()
-                        .filter(|removal| removal.id == id)
-                        .count();
-                    let sent = runtime.next_command;
-                    let task =
-                        self.chat_send(target, Command::RemoveQueued { id: id.clone() }, false);
-                    if let Some(runtime) = self.chat_runtime_mut(target)
-                        && runtime.next_command != sent
-                        && let Some(pending) = runtime.commands.newest_mut()
-                    {
-                        pending.recall = Some(id);
-                        runtime.recalling.push(Recall {
-                            message,
-                            answered,
-                            returns: false,
-                            batch: None,
-                        });
-                    }
-                    return task;
+                    return self.recall_queued(target, message, false, None);
                 }
             },
             Action::HistoryOlder(target) => {
@@ -1918,8 +2022,8 @@ impl Cagents {
                 }
             }
             Action::MakeDefault(target, part) => return self.make_default(target, part),
-            Action::UndoDefault(target) => return self.undo_default(target),
-            Action::OpenNewChatsSettings => return self.open_new_chats_settings(),
+            Action::RemoveDefault(target, part) => return self.remove_default(target, part),
+            Action::OpenAgentSettings => return self.open_agent_settings(),
             Action::PermissionRuleText(target, text) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.permissions_form.rule = text;
@@ -1961,7 +2065,8 @@ impl Cagents {
                         draft.push_str("\n\n");
                     }
                     draft.push_str(&retry);
-                    runtime.replace_edited_draft(text_editor::Content::with_text(&draft));
+                    runtime.replace_draft(text_editor::Content::with_text(&draft));
+                    runtime.adopt_recalled_prompt();
                     runtime.permission_picker = false;
                     return iced::widget::operation::focus(card_control_id(
                         target.card,
@@ -1997,12 +2102,57 @@ impl Cagents {
                         .map(cosmic::Action::App),
                 ]);
             }
-            Action::FindRetry(target) => return self.retry_find(target),
-            Action::FindTryAgain(target) => return self.try_whole_find_again(target),
+            Action::FindArrow(target, forward) => return self.find_arrow(target, forward),
+            Action::FindEnter(target) => return self.find_enter(target),
+            // The list is pressed with the pointer, and the keyboard stays in
+            // the field for the same reason.
+            Action::FindChoose(target, item) => {
+                return Task::batch([
+                    self.find_choose(target, &item),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
+                        .map(cosmic::Action::App),
+                ]);
+            }
+            Action::FindSteps(target) => {
+                return Task::batch([
+                    self.find_steps(target),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
+                        .map(cosmic::Action::App),
+                ]);
+            }
+            Action::FindListScrolled(target, delta) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.scroll_find_list(delta);
+                }
+            }
+            Action::FindRoomChanged(target, room, list) => {
+                return self.find_room_changed(target, room, list);
+            }
+            Action::FindRoomSettled(target) => return self.find_room_settled(target),
+            // The button goes while it searches again, and the keyboard goes
+            // to the field, as from the other buttons beside it.
+            Action::FindRetry(target) => {
+                return Task::batch([
+                    self.retry_find(target),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
+                        .map(cosmic::Action::App),
+                ]);
+            }
+            Action::FindTryAgain(target) => {
+                return Task::batch([
+                    self.try_whole_find_again(target),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
+                        .map(cosmic::Action::App),
+                ]);
+            }
             Action::FindWhole(target, epoch, ask, found) => {
                 return self.find_whole(target, epoch, ask, found);
             }
+            Action::SeekFiledTurn(ticket, answer) => return self.seek_filed_turn(ticket, answer),
             Action::FindFrom(target, seen) => return self.find_from(target, seen),
+            Action::OwnMessage(target, intent, side, found) => {
+                return self.own_message_found(target, intent, side, found);
+            }
             Action::FindAvailable => return self.find_available(),
             Action::FindGroups(target, epoch, query_epoch, run, result) => {
                 return self.find_groups(target, epoch, query_epoch, run, result);
@@ -2043,19 +2193,20 @@ impl Cagents {
             Action::CloseFind(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.keep_find_place();
-                    runtime.find_navigation.cancel_all();
-                    runtime.cancel_find_jump();
-                    runtime.find_navigation.whole.clear();
-                    runtime.restore_find_disclosures();
-                    runtime.find = None;
-                    runtime.refresh_failure_previews();
-                    runtime.find_matches.edit().clear();
+                    runtime.close_find();
                 }
                 return iced::widget::operation::focus(card_control_id(
                     target.card,
                     "chat-composer",
                 ))
                 .map(cosmic::Action::App);
+            }
+            Action::LeaveFind(target) => {
+                return Task::batch([
+                    self.leave_find(target),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
+                        .map(cosmic::Action::App),
+                ]);
             }
             Action::HistoryNewer(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -2086,7 +2237,7 @@ impl Cagents {
                 {
                     runtime.close_footer_menus();
                 }
-                if command_wakes_parked_chat(&command)
+                if command.resumes_parked()
                     && self
                         .chat_runtime(target)
                         .is_some_and(Runtime::can_send_after_idle_resume)
@@ -2181,6 +2332,11 @@ impl Cagents {
                     return Task::none();
                 };
                 if runtime.provider_stopped() {
+                    let provider = runtime.session.launch.provider.label();
+                    runtime.note_while(
+                        composer_note::Cause::ProviderStopped,
+                        format!("{provider} isn't running, so there is nothing to stop."),
+                    );
                     return Task::none();
                 }
                 // Stop pressed again, as with Escape, while the first is on
@@ -2188,8 +2344,10 @@ impl Cagents {
                 // until that stop has gone.
                 if runtime.commands.stopping() {
                     let provider = runtime.session.launch.provider.label();
-                    runtime
-                        .note_still_stopping(format!("{provider} is already stopping this turn."));
+                    runtime.note_while(
+                        composer_note::Cause::Stopping,
+                        format!("{provider} is already stopping this turn."),
+                    );
                     return Task::none();
                 }
                 if runtime.interrupt_casualties() > 0 && runtime.interrupt_armed.is_none() {
@@ -2201,10 +2359,12 @@ impl Cagents {
                     });
                 }
                 runtime.interrupt_armed = None;
+                runtime.forget_late_stop();
                 // Before the turn has begun, Stop also takes back what was
                 // lined up behind it. The provider is still told to stop, so
                 // the turn ends as it begins.
                 let turn = runtime.snapshot.turn_generation;
+                let asked = runtime.next_command;
                 let written = (runtime.composer.text(), runtime.attachments.len());
                 let before = runtime.withdraw_before_turn();
                 let returned = written != (runtime.composer.text(), runtime.attachments.len());
@@ -2214,7 +2374,15 @@ impl Cagents {
                 // the queue comes back too. The provider hears of the Stop
                 // first, and starts nothing it still holds.
                 let stop = self.chat_send(target, Command::Interrupt, false);
+                if let Some(runtime) = self.chat_runtime_mut(target)
+                    && runtime.next_command != asked
+                {
+                    runtime.stopped_turn = Some(turn.wrapping_add(u64::from(before)));
+                }
                 let back = self.take_back_queue(target);
+                if returned {
+                    self.persist();
+                }
                 // The keyboard goes where the text went, as when the queue
                 // is taken back without a Stop.
                 let focus = if (returned || back.is_some())
@@ -2227,20 +2395,39 @@ impl Cagents {
                 return Task::batch([stop, focus, back.unwrap_or_else(Task::none)]);
             }
             Action::SendQueuedNow(target) => {
-                let Some(runtime) = self
-                    .chat_runtime_mut(target)
-                    .filter(|runtime| runtime.can_send_now())
-                else {
+                let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                runtime.rest_composer_keys();
+                if !runtime.can_send_now() {
+                    // The control was drawn before the queue or the chat
+                    // changed beneath it.
+                    let provider = runtime.session.launch.provider.label();
+                    let waiting = runtime.send_now_count() > 0;
+                    let waits = runtime.send_now_waits().map(Cow::into_owned);
+                    let why = waits
+                        .or_else(|| self.command_refusal(target, &Command::SendQueuedNow))
+                        .unwrap_or_else(|| {
+                            if waiting {
+                                format!(
+                                    "{provider} can't take queued messages early, so they go once this turn ends."
+                                )
+                            } else {
+                                "Nothing is waiting to be sent.".into()
+                            }
+                        });
+                    self.say_in_chat(target.card, why);
+                    return Task::none();
+                }
                 if runtime.send_now_skips_usage() {
                     return self.send_queue_before_usage(target);
                 }
                 if runtime.followups_wait_for_reader() {
-                    runtime.release_followups(runtime.snapshot.turn_generation);
+                    runtime.send_followups();
                     // What the provider holds has waited longer: the turn it
                     // starts sends these when it ends.
                     if !runtime.snapshot.send_now_askable() {
+                        self.chat_ui.start_first.remove(&target.card);
                         let sent = self.dispatch_queued(target);
                         return Task::batch([sent, self.follow_sent_message(target)]);
                     }
@@ -2252,6 +2439,7 @@ impl Cagents {
                     None,
                     LatestReader::Follow,
                 ) else {
+                    self.say_command_refused(target, &Command::SendQueuedNow);
                     return Task::none();
                 };
                 return Task::batch([sent, self.follow_sent_message(target)]);
@@ -2395,7 +2583,21 @@ impl Cagents {
             }
             Action::ChangePatchView(target, event) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.changes.patch_view.apply(event);
+                    let place = runtime.patch_place();
+                    if event
+                        == patch_view::Event::Text(repository_widget::DiffTextCommand::AskAgent)
+                    {
+                        return match runtime.changes.quote(&place.folder) {
+                            Some(quote) => self.quote_in_chat(target, quote),
+                            None => Task::none(),
+                        };
+                    }
+                    return runtime.changes.update_patch(event, &place);
+                }
+            }
+            Action::DetailColoured(target, key, coloured) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.detail_coloured(&key, &coloured);
                 }
             }
             Action::ChangesRecoloured(target, id, models, theme) => {
@@ -2662,23 +2864,22 @@ impl Cagents {
                     // cagents keeps this schedule, and stops it at once
                     // without involving the agent.
                     let items = stop.items(&schedule, now);
-                    if items.is_empty()
-                        || runtime
-                            .commands
-                            .repeats(&Command::StopScheduled(stop.clone()))
+                    if runtime
+                        .commands
+                        .repeats(&Command::StopScheduled(stop.clone()))
                     {
                         return Task::none();
                     }
-                    for item in items {
-                        if !runtime.schedule_stops.contains(&item) {
-                            runtime.schedule_stops.push(item);
-                        }
+                    if items.is_empty() {
+                        runtime.note_attempt(refused::NO_LONGER_SCHEDULED);
+                        return Task::none();
                     }
-                    return self.chat_send(target, Command::StopScheduled(stop), false);
+                    return self.send_schedule_stop(target, items, Command::StopScheduled(stop));
                 }
                 // A conversation whose provider keeps its own schedule can
                 // only be asked to cancel it.
                 let Some(text) = view::stop_prompt(&schedule, &stop, now) else {
+                    runtime.note_attempt(refused::NO_LONGER_SCHEDULED);
                     return Task::none();
                 };
                 // Asked while a turn runs, the request steers it where the
@@ -2690,20 +2891,12 @@ impl Cagents {
                 } else {
                     PromptMode::Queue
                 };
-                for stop in stop.items(&schedule, now) {
-                    if !runtime.schedule_stops.contains(&stop) {
-                        runtime.schedule_stops.push(stop);
-                    }
-                }
-                return self.chat_send(
-                    target,
-                    Command::Prompt {
-                        text,
-                        attachments: Vec::new(),
-                        mode,
-                    },
-                    false,
-                );
+                let command = Command::Prompt {
+                    text,
+                    attachments: Vec::new(),
+                    mode,
+                };
+                return self.send_schedule_stop(target, stop.items(&schedule, now), command);
             }
             Action::ProviderParkedBeforeSend(target, id) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -2737,6 +2930,26 @@ impl Cagents {
                 };
                 return Task::batch([restored, submit]);
             }
+            Action::StopCameLate(target, id) => {
+                let pending = self
+                    .chat_runtime_mut(target)
+                    .is_some_and(|runtime| runtime.commands.iter().any(|pending| pending.id == id));
+                if !pending {
+                    return Task::none();
+                }
+                let finished =
+                    self.handle_chat_ui_inner(Action::CommandFinished(target, id, Ok(())));
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    // The reader stopped no turn: one stopped elsewhere holds
+                    // back what is written next, as it would have.
+                    runtime.followups_go = None;
+                    if let Some((_, late)) = &mut runtime.stop_named {
+                        *late = true;
+                    }
+                    runtime.note_stop_came_late();
+                }
+                return finished;
+            }
             Action::UnconfirmedBecame(target, answers) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
@@ -2744,9 +2957,10 @@ impl Cagents {
                 let changed = answers
                     .iter()
                     .any(|(_, became)| *became != chat::sent::Became::Pending);
+                let boot = runtime.session.proof.as_ref().map(|proof| &proof.boot_id);
                 let returned: Vec<_> = answers
                     .into_iter()
-                    .filter_map(|(key, became)| runtime.commands.became(key, became))
+                    .filter_map(|(key, became)| runtime.commands.became(key, became, boot))
                     .collect();
                 let came_back = !returned.is_empty();
                 if came_back {
@@ -2804,6 +3018,7 @@ impl Cagents {
                 // the turn ends: someone else may still stop it.
                 if result.is_err() && pending.stops_turn() {
                     runtime.followups_go = None;
+                    runtime.stopped_turn = None;
                 }
                 // Nobody asked for this check. One refused, as when another
                 // window's had already mended the conversation, says nothing.
@@ -2852,11 +3067,9 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return remember;
                 };
-                let answered_request = pending.request.clone();
-                let answer_session = runtime.session.id;
-                let answer_ok = result.is_ok();
                 let mut followups_sent = false;
                 let mut resave = false;
+                let mut save_accepted = false;
                 let mut due = Task::none();
                 // A message whose outcome is unknown, with what the
                 // provider said of it, where it said anything. A copy of
@@ -2873,6 +3086,15 @@ impl Cagents {
                         }
                     }
                     Ok(()) => None,
+                };
+                let answer_failed = match (&pending.request, &result) {
+                    // A connection that went took the reply with it.
+                    (Some(request), Err(error)) => Some((
+                        request.clone(),
+                        chat::failure::unacknowledged(error)
+                            || !runtime.handle().is_some_and(|handle| handle.is_connected()),
+                    )),
+                    _ => None,
                 };
                 let first_prompt = match (result, unconfirmed) {
                     (Ok(()), _) => {
@@ -2897,18 +3119,32 @@ impl Cagents {
                         }
                         if let Some(request) = &pending.request {
                             runtime.answers.retain(|(id, _), _| id != request);
+                            runtime.doubtful_answers.remove(request);
+                            // One that was never sent belongs to another
+                            // question, which had this ID before a restart.
+                            runtime
+                                .saved_answers
+                                .retain(|answer| &answer.request != request || !answer.sent);
                         }
                         runtime.refresh();
+                        resave |= std::mem::take(&mut runtime.draft_echo_settled);
                         let snapshot = runtime.snapshot.clone();
                         runtime.commands.accept(&mut pending, &snapshot);
                         let items = runtime.presents();
                         runtime.settle_commands(&snapshot, items);
                         runtime.prepare_local_prompt();
-                        if runtime.commands.turn_coming(&snapshot) {
+                        if runtime.commands.turn_coming(&snapshot)
+                            || (matches!(pending.choice, Some(commands::Choice::PermissionMode(_)))
+                                && runtime.commands.permission_mode_coming())
+                        {
                             due = commands_due(target);
                         }
+                        save_accepted = runtime.commands.take_accepted_changed();
                         if pending.page == Some(view::Page::Latest)
-                            && runtime.deferred_page == Some(HistoryNavigation::Latest)
+                            && matches!(
+                                runtime.deferred_page,
+                                Some(HistoryNavigation::Latest | HistoryNavigation::CatchUp)
+                            )
                         {
                             runtime.deferred_page = None;
                         }
@@ -2968,27 +3204,14 @@ impl Cagents {
                     // answers the reader, said where they asked, and is not
                     // the conversation's failure.
                     (Err(error), None) if pending.recall.is_some() => {
-                        let id = pending.recall.as_deref();
-                        if let Some(index) = runtime
-                            .recalling
-                            .iter()
-                            .position(|recall| Some(recall.message.id.as_str()) == id)
-                        {
-                            let recall = runtime.recalling.remove(index);
-                            let listed = runtime
-                                .snapshot
-                                .queued_messages
-                                .iter()
-                                .any(|queued| queued.id == recall.message.id);
-                            let label = runtime.session.launch.provider.label();
-                            let note = recall.refused(label, listed, Some(&error));
-                            runtime.note_attempt(note);
+                        if let Some(id) = &pending.recall {
+                            runtime.recall_failed(id, &error);
                         }
                         None
                     }
                     (Err(error), None)
                         if provider == Provider::Omp
-                            && error.starts_with(chat::failure::OMP_PROMPT_REFUSED) =>
+                            && chat::failure::omp_prompt_returned(&error) =>
                     {
                         if let Some(source) = pending.prompt_source.as_ref()
                             && source != runtime.history.recovery_source()
@@ -3005,6 +3228,14 @@ impl Cagents {
                             runtime.take_back_lined_up(later);
                         }
                         if let Some(outgoing) = pending.outgoing.take() {
+                            // A refusal is said in the transcript already.
+                            if error == chat::failure::OMP_PROMPT_STOPPED
+                                && pending.prompt_source.as_ref().is_none_or(|source| {
+                                    source == runtime.history.recovery_source()
+                                })
+                            {
+                                runtime.note_attempt(error);
+                            }
                             runtime.restore_refused_omp_prompt(
                                 outgoing.prompt,
                                 pending.prompt_source.take(),
@@ -3059,6 +3290,7 @@ impl Cagents {
                             runtime.earlier_asked = None;
                             runtime.later_asked = None;
                             runtime.sought = None;
+                            runtime.own_message_seek_failed();
                             // Stop the failed request's own continuation.
                             // A newer gesture still gets to choose the next window.
                             if runtime.deferred_page != Some(HistoryNavigation::Seek) {
@@ -3078,12 +3310,14 @@ impl Cagents {
                             (Some(changes), Some(plan)) => {
                                 runtime.return_plan_changes(plan, changes);
                                 runtime.prepare_local_prompt();
+                                resave = true;
                             }
                             (Some(outgoing), None) => {
                                 let mut messages = vec![outgoing];
                                 messages.extend(runtime.commands.withdraw_messages());
                                 runtime.take_back_lined_up(messages);
                                 runtime.prepare_local_prompt();
+                                resave = true;
                             }
                             (None, _) if !pending.followups.is_empty() => {
                                 runtime.restore_followups();
@@ -3092,33 +3326,30 @@ impl Cagents {
                             (None, _) => {}
                         }
                         runtime.fork_requested = false;
+                        // A setting the provider said no to, such as
+                        // permissions as a turn began, is answered where it
+                        // was chosen: the chat goes on as it was. One nobody
+                        // answered may have been taken, which stays its error.
+                        let refused_choice = pending.choice.as_ref().filter(|_| {
+                            runtime.connected() && !chat::failure::unacknowledged(&error)
+                        });
+                        if let Some(choice) = refused_choice {
+                            let note = runtime.choice_refused(choice, &error);
+                            runtime.note_attempt(note);
                         // A page that didn't come leaves a chat as
                         // unconnected as it was, for the reason it was.
-                        if !(reading && runtime.disconnected) {
+                        } else if !(reading && runtime.disconnected) {
                             runtime.note(error.clone());
                             runtime.error = Some(error);
                         }
                         None
                     }
                 };
-                let (live_requests, hydrated) = self
-                    .chat_runtime(target)
-                    .map(|runtime| {
-                        (
-                            runtime.snapshot.requests.clone(),
-                            runtime.is_hydrated_live(),
-                        )
-                    })
-                    .unwrap_or_default();
-                if let Some(request_id) = answered_request {
-                    self.decision_inbox.note_answer_finished(
-                        answer_session,
-                        &request_id,
-                        answer_ok,
-                        &live_requests,
-                        hydrated,
-                    );
-                    self.sync_decision_inbox_summary();
+                if let Some((request, in_doubt)) = answer_failed
+                    && let Some(runtime) = self.chat_runtime_mut(target)
+                {
+                    runtime.answer_failed(&request, in_doubt);
+                    resave |= std::mem::take(&mut runtime.draft_echo_settled);
                 }
                 // Sent follow-ups were saved with the draft, so a restart
                 // before the next save would offer them to send again. So
@@ -3126,6 +3357,10 @@ impl Cagents {
                 // Those that came back are the draft's again.
                 if followups_sent || resave {
                     self.persist();
+                } else if save_accepted {
+                    // Soon rather than now: the conversation shows most of
+                    // what a provider takes at once.
+                    due = Task::batch([due, self.save_snapshot_soon()]);
                 }
                 if let Some((prompt, has_image)) = first_prompt {
                     self.name_channel_from_prompt(target, &prompt, has_image);
@@ -3150,8 +3385,8 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                // Taken out only where it can go. Should it wait and be
-                // withdrawn or abandoned, it comes back as not confirmed.
+                // Should it wait and be withdrawn or abandoned, it comes back
+                // as not confirmed.
                 let Some(unconfirmed) = runtime
                     .commands
                     .find_unconfirmed(key)
@@ -3168,13 +3403,11 @@ impl Cagents {
                         super::super::device_refusals::attachments_elsewhere_reason(device),
                     );
                 }
-                let Some((outgoing, command)) = runtime.commands.take_unconfirmed(key) else {
-                    return Task::none();
-                };
+                let command = unconfirmed.command.clone();
                 return self.chat_send_step(
                     target,
                     command,
-                    Carrying::Again(outgoing),
+                    Carrying::Again(key),
                     None,
                     LatestReader::Follow,
                 );
@@ -3261,7 +3494,7 @@ impl Cagents {
                         let snapshot = runtime.snapshot.clone();
                         runtime.prepare_transcript_cache(&snapshot);
                     }
-                    refresh_item_detail_cache(runtime, item, detail_open);
+                    return refresh_item_detail_cache(runtime, item, detail_open);
                 }
             }
             Action::ToggleTurn(target, key) => return self.disclose_turn(target, key, false),
@@ -3487,6 +3720,11 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && let Some(item) = runtime.action_item(&row)
                 {
+                    if let Some(index) = prompt::quote_index(&part) {
+                        let item = item.clone();
+                        runtime.toggle_quote(&item, index);
+                        return Task::none();
+                    }
                     let step_part_toggled = coordination::is_step_open_part(&part);
                     if requires_row_identity(&runtime.colliding_row_ids, &item.id) {
                         let choice = (runtime.row_target(item), part);
@@ -3498,13 +3736,7 @@ impl Cagents {
                         let removed_find = runtime.find_unfolded_rows.contains(&choice)
                             && runtime.find_unfolded_rows.edit().remove(&choice);
                         if !removed_find && !runtime.row_unfolded.edit().remove(&choice) {
-                            let unfolded = runtime.row_unfolded.edit();
-                            if prompt::is_quote_part(&choice.1) {
-                                unfolded.retain(|(row, part)| {
-                                    row != &choice.0 || !prompt::is_quote_part(part)
-                                });
-                            }
-                            unfolded.insert(choice);
+                            runtime.row_unfolded.edit().insert(choice);
                         }
                         runtime.note_disclosure_item(&item);
                         if step_part_toggled {
@@ -3516,7 +3748,7 @@ impl Cagents {
                                 let snapshot = runtime.snapshot.clone();
                                 runtime.prepare_transcript_cache(&snapshot);
                             }
-                            refresh_item_detail_cache(runtime, item, detail_open);
+                            return refresh_item_detail_cache(runtime, item, detail_open);
                         }
                         return Task::none();
                     }
@@ -3530,23 +3762,16 @@ impl Cagents {
                         if let Some(disclosure) = runtime.child_find_disclosure.get_mut(child) {
                             disclosure.manual_part(&key);
                         }
-                        runtime.child_unfolded.entry(child.clone()).or_default()
+                        runtime
+                            .child_unfolded
+                            .entry(child.clone())
+                            .or_default()
+                            .edit()
                     } else {
                         runtime.find_disclosure.manual_part(&key);
                         runtime.unfolded.edit()
                     };
                     if !unfolded.remove(&key) {
-                        // A message shows one of its quotes at a time.
-                        if let Some(row) = key
-                            .rsplit_once('#')
-                            .and_then(|(row, part)| prompt::is_quote_part(part).then_some(row))
-                        {
-                            unfolded.retain(|open| {
-                                open.rsplit_once('#').is_none_or(|(other, part)| {
-                                    other != row || !prompt::is_quote_part(part)
-                                })
-                            });
-                        }
                         unfolded.insert(key);
                     }
                     runtime.note_disclosure_item(&item);
@@ -3559,7 +3784,7 @@ impl Cagents {
                                 runtime.prepare_transcript_cache(&snapshot);
                             }
                         }
-                        refresh_item_detail_cache(runtime, item, detail_open);
+                        return refresh_item_detail_cache(runtime, item, detail_open);
                     }
                 }
             }
@@ -3592,7 +3817,7 @@ impl Cagents {
             }
             Action::OpenArtifact(target, shown) => {
                 if self.chat_runtime_mut(target).is_some() {
-                    return self.open_artifact(&shown);
+                    return self.open_artifact(&shown, target.card);
                 }
             }
             Action::OpenDocument(target, raw) => {
@@ -3712,10 +3937,13 @@ impl Cagents {
                         _ => None,
                     });
                 if let Some(reference) = stored {
-                    return self.open_image_externally(images::External::Stored {
-                        reference,
-                        remote: crate::device::is_remote(),
-                    });
+                    return self.open_image_externally(
+                        images::External::Stored {
+                            reference,
+                            remote: crate::device::is_remote(),
+                        },
+                        Some(target.card),
+                    );
                 }
             }
             Action::OpenAttachedFile(target, row) => {
@@ -3725,11 +3953,12 @@ impl Cagents {
                     .and_then(|item| item.content.attached_file())
                     .map(PathBuf::from);
                 if let Some(path) = path {
-                    return self.open_in_system(path);
+                    return self.open_in_system(path, Some(target.card));
                 }
             }
             Action::OpenImage(..)
             | Action::FocusImage(_)
+            | Action::ImageKeyboard(..)
             | Action::CloseImage(_)
             | Action::EscapeImageDialog
             | Action::ImageNext(..)
@@ -3767,6 +3996,18 @@ impl Cagents {
                     runtime.dismiss_composer_note();
                 }
             }
+            Action::ContinueOn(target, account) => return self.continue_chat_on(target, account),
+            Action::ContinuedOn(card, result) => {
+                let goes_on = matches!(
+                    result,
+                    Ok(crate::terminal_ipc::named::ChatContinueOnReply::Continued)
+                );
+                self.chat_continued_on(card, result);
+                if !goes_on {
+                    return self.start_was_refused(card);
+                }
+            }
+            Action::ToggleContinueOn(target) => self.toggle_continue_on(target),
             Action::ChangeLimitWait(target, change) => {
                 return self.change_limit_wait(target, change);
             }
@@ -3796,6 +4037,7 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                let mut cut = false;
                 let text: Option<Arc<str>> = match source {
                     QueueCopy::Initial(source) => runtime
                         .local_prompt_by_source(&source)
@@ -3811,7 +4053,16 @@ impl Cagents {
                         {
                             return Task::none();
                         }
-                        current.map(|current| Arc::from(current.source.text()))
+                        let beginning = runtime
+                            .snapshot
+                            .queued_messages
+                            .iter()
+                            .find(|message| message.id == id)
+                            .and_then(chat::QueuedMessage::cut_text);
+                        cut = beginning.is_some();
+                        beginning
+                            .map(Arc::from)
+                            .or_else(|| current.map(|current| Arc::from(current.source.text())))
                     }
                     QueueCopy::Local(id) => runtime
                         .followups
@@ -3822,10 +4073,14 @@ impl Cagents {
                 let Some(text) = text else {
                     return Task::none();
                 };
-                self.status = Some(TransientNotice::success(
-                    Raised::Asked,
-                    "Copied queued message",
-                ));
+                self.status = Some(if cut {
+                    TransientNotice::warning(
+                        Raised::Asked,
+                        "Copied only the beginning. This message is too long to copy whole while it waits.",
+                    )
+                } else {
+                    TransientNotice::success(Raised::Asked, "Copied queued message")
+                });
                 return text_copy::write_shared_literal(text);
             }
             Action::CopySharedCode(target, text) => {
@@ -3852,7 +4107,7 @@ impl Cagents {
                     .schedules_change_at()
                     .is_some_and(|at| at <= now)
                 {
-                    self.refresh_sidebar_channels();
+                    self.refresh_limit_rows();
                 }
             }
             Action::RelabelTimes => {
@@ -3988,10 +4243,21 @@ impl Cagents {
                         })
                         .map(cosmic::Action::App);
                     }
-                    _ => return iced::widget::operation::focus(composer).map(cosmic::Action::App),
+                    _ => {
+                        runtime.rest_composer_keys();
+                        return iced::widget::operation::focus(composer).map(cosmic::Action::App);
+                    }
                 }
             }
             Action::Quote(target, quote) => self.quote_in_draft(target, &quote),
+            Action::TakeSelection(target, purpose) => {
+                return self
+                    .chat_runtime(target)
+                    .map_or_else(Task::none, |runtime| runtime.take_selection(purpose));
+            }
+            Action::QuoteWords(target, words) => {
+                return self.quote_words_in_draft(target, &words);
+            }
             Action::RemoveQuote(target, index, removal) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
@@ -4004,7 +4270,10 @@ impl Cagents {
                 let next = runtime.composer.quotes().len().checked_sub(1);
                 let focused = match (removal, next) {
                     (Removal::Key, Some(last)) => view::quote_tile_id(target.card, index.min(last)),
-                    _ => card_control_id(target.card, "chat-composer"),
+                    _ => {
+                        runtime.rest_composer_keys();
+                        card_control_id(target.card, "chat-composer")
+                    }
                 };
                 return iced::widget::operation::focus(focused).map(cosmic::Action::App);
             }
@@ -4049,7 +4318,11 @@ impl Cagents {
                     return Task::none();
                 };
                 let request = uuid::Uuid::new_v4();
-                runtime.opening_attachment = Some((request, attachment.clone()));
+                runtime.opening_attachment = Some(OpeningAttachment {
+                    request,
+                    attachment: attachment.clone(),
+                    opener: crate::interaction::key_pressed_control(),
+                });
                 return cosmic::task::future(async move {
                     let loaded =
                         images::worker(move || images::attachment_preview(&attachment)).await;
@@ -4065,9 +4338,11 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                let Some((_, attachment)) = runtime
+                let Some(OpeningAttachment {
+                    attachment, opener, ..
+                }) = runtime
                     .opening_attachment
-                    .take_if(|(active, _)| *active == request)
+                    .take_if(|opening| opening.request == request)
                 else {
                     return Task::none();
                 };
@@ -4078,11 +4353,12 @@ impl Cagents {
                     images::Loaded::Ready(handle) => {
                         // Over the pane's transcript, as its own images open,
                         // so the composer stays usable while it shows.
-                        runtime.show_image(images::Gallery::attachment(
+                        let gallery = images::Gallery::attachment(
                             runtime.selected_subagent.clone(),
                             attachment,
                             handle,
-                        ));
+                        );
+                        runtime.show_image(gallery, opener);
                         return self.focus_image_viewer(target);
                     }
                     images::Loaded::Failed(error) => runtime.error = Some(error),
@@ -4138,10 +4414,7 @@ impl Cagents {
                 };
                 // The effort is a setting beside the model list, as fast mode
                 // is, so the picker stays open showing the level now chosen.
-                let Some(model) = runtime
-                    .chosen_model()
-                    .model(&runtime.snapshot)
-                    .filter(|model| model.id == model_id)
+                let Some(model) = runtime.effort_model().filter(|model| model.id == model_id)
                 else {
                     runtime.model_picker = None;
                     runtime.note_attempt(
@@ -4175,16 +4448,19 @@ impl Cagents {
                         runtime.note_attempt(refusal);
                         return Task::none();
                     }
+                    // Only the effort was chosen, so settings that name the
+                    // model go on naming it.
+                    let chosen = (!runtime.keeps_configured_model()).then(|| model.clone());
                     runtime.draft_model_chosen = true;
                     let snapshot = Arc::make_mut(&mut runtime.snapshot);
-                    snapshot.selected_model = Some(model.clone());
-                    snapshot.reasoning = reasoning.clone();
-                    draft_choice::set(
-                        &mut runtime.session,
-                        &(Some(model.clone()), reasoning.clone()),
-                    );
+                    snapshot.selected_model.clone_from(&chosen);
+                    snapshot.reasoning.clone_from(&reasoning);
+                    draft_choice::set(&mut runtime.session, &(chosen.clone(), reasoning.clone()));
                     let session = runtime.session.clone();
-                    let remember = self.remember_chat_model(provider, Some(model), reasoning);
+                    // An effort is remembered with a model, and none was chosen.
+                    let remember = chosen.map_or_else(Task::none, |model| {
+                        self.remember_chat_model(provider, Some(model), reasoning)
+                    });
                     self.replace_chat_conversation(target.card, session);
                     return Task::batch([self.save_snapshot_soon(), remember, refocus]);
                 }
@@ -4346,7 +4622,10 @@ impl Cagents {
             }
             Action::RequestFile(target, serial, file, event) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.request_cards.change_file(serial, file, event);
+                    let place = runtime.patch_place();
+                    return runtime
+                        .request_cards
+                        .change_file(serial, file, event, &place);
                 }
             }
             Action::RequestEndSeen(target, serial) => {
@@ -4449,7 +4728,14 @@ impl Cagents {
                 }
             }
             Action::RevealRequestAnswer(target) => return self.reveal_request_answer(target),
+            Action::LinkCardClosed(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.rest_all_keys();
+                }
+            }
             Action::RequestKeyIgnored => {}
+            // Being heard is enough: it starts the wait for the composer.
+            Action::ComposerRests => {}
             Action::PromptAnswering(target, enabled) => {
                 let Some(runtime) = self.chat_runtime(target) else {
                     return Task::none();
@@ -4470,22 +4756,31 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                // Offered only into an empty composer, for a turn still
-                // without an outcome: a draft written since is the reader's,
-                // and a turn begun since has made the question moot.
-                if !runtime.composer_is_untouched()
-                    || (runtime.finished_outcome() != view::TurnOutcome::Unknown
-                        && runtime.unanswered() != Some(unanswered::Unanswered::Unfinished))
+                // Sent only from an empty composer, for a chat that was cut
+                // off or whose turn is still without an outcome: a draft
+                // written since is the reader's, and a turn begun since has
+                // made the question moot.
+                let request = if let Some(request) = runtime.cut_off_request() {
+                    request
+                } else if runtime.composer_is_untouched()
+                    && (runtime.finished_outcome() == view::TurnOutcome::Unknown
+                        || runtime.unanswered() == Some(unanswered::Unanswered::Unfinished))
                 {
+                    chat::CHECK_AND_CONTINUE.into()
+                } else if let Some(request) = runtime.cut_off_request_beside_draft() {
+                    // Read together with what is there, and sent by the reader.
+                    runtime.prepend_to_draft(&request, Vec::new());
+                    self.persist();
+                    return self.key_goes_to_composer(target.card);
+                } else {
                     return Task::none();
-                }
-                runtime.replace_edited_draft(text_editor::Content::with_text(
-                    chat::CHECK_AND_CONTINUE,
-                ));
+                };
+                runtime.replace_edited_draft(text_editor::Content::with_text(&request));
                 // Sent as the reader's own message would be, so it is routed,
                 // queued or refused the same way, and a refusal leaves it in
                 // the composer to send.
-                return self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send));
+                let sent = self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send));
+                return Task::batch([sent, self.key_goes_to_composer(target.card)]);
             }
             Action::SendUnanswered(target) => return self.send_unanswered_again(target),
             Action::TryAgain(target) => return self.try_reply_again(target),
@@ -4639,6 +4934,11 @@ impl Cagents {
                     return self.resume_history_navigation(target);
                 }
             }
+            Action::ReadingMoved(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.hold_results_in_view();
+                }
+            }
             Action::Scrolled(target, subagent, scroll, direction) => {
                 return self.handle_chat_scrolled(target, subagent, scroll, direction);
             }
@@ -4745,8 +5045,14 @@ impl<T: 'static> iced::advanced::widget::Operation<T> for FocusNearest {
 }
 
 /// Rebuilds the cached detail for `item` to match `open` without discarding a
-/// placeholder that is still being prepared in the background.
-fn refresh_item_detail_cache(runtime: &mut Runtime, item: Arc<chat::Item>, open: bool) {
+/// placeholder that is still being prepared in the background. An opened step
+/// whose colours need grammars that aren't loaded opens plain, and the task
+/// brings them.
+fn refresh_item_detail_cache(
+    runtime: &mut Runtime,
+    item: Arc<chat::Item>,
+    open: bool,
+) -> Task<Message> {
     if CachedItem::prose(&item.content).is_none() || runtime.coordination_for(&item).is_some() {
         // A collapsed item can still be awaiting authenticated
         // bookmark-prefix verification. Opening it must not
@@ -4764,7 +5070,7 @@ fn refresh_item_detail_cache(runtime: &mut Runtime, item: Arc<chat::Item>, open:
                         .is_some_and(|owner| !Arc::ptr_eq(owner, &item))
             })
         {
-            return;
+            return Task::none();
         }
         if runtime.selected_subagent.is_none() {
             runtime.ensure_cache_synced();
@@ -4779,9 +5085,46 @@ fn refresh_item_detail_cache(runtime: &mut Runtime, item: Arc<chat::Item>, open:
             None,
         );
         cached.item = Some(item);
+        let colours = if open && !crate::diff_view::syntaxes_loaded() {
+            colour_detail(runtime.target, &key, &mut cached, runtime.syntax_theme)
+        } else {
+            Task::none()
+        };
         runtime.presentation_cache_mut().insert(key, cached);
         if runtime.selected_subagent.is_none() {
             runtime.mark_cache_synced();
         }
+        return colours;
     }
+    Task::none()
+}
+
+/// Reads the colours of an opened step's texts on a worker, which loads the
+/// grammars they need.
+fn colour_detail(
+    target: Target,
+    key: &str,
+    cached: &mut CachedItem,
+    theme: crate::settings::SyntaxTheme,
+) -> Task<Message> {
+    let texts: Vec<_> = cached
+        .tool_texts_mut()
+        .filter_map(|text| text.await_colours(theme))
+        .collect();
+    if texts.is_empty() {
+        return Task::none();
+    }
+    let key = key.to_owned();
+    cosmic::task::future(async move {
+        let coloured = tokio::task::spawn_blocking(move || {
+            texts
+                .into_iter()
+                .map(tool_text::Uncoloured::colour)
+                .collect()
+        })
+        .await
+        // The texts then colour themselves as they are drawn.
+        .unwrap_or_else(|_| Arc::from([]));
+        Message::ChatUi(Action::DetailColoured(target, key, coloured))
+    })
 }

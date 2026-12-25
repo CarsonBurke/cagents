@@ -54,7 +54,27 @@ enum Member {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Activation {
     destination: Arc<Destination>,
-    heading: Option<ProjectPrimary>,
+    heading: Option<Heading>,
+}
+
+/// What a project's heading does, and what the list drew under it when that
+/// was decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Heading {
+    primary: ProjectPrimary,
+    listed: Listed,
+}
+
+/// What the list draws under a project's heading besides its channels, which
+/// it always lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Listed {
+    /// A search shows its matches there, folded or not.
+    pub search: bool,
+    /// Its checkouts have rows.
+    pub checkouts: bool,
+    /// An open pane has a row: its own, or its checkout's.
+    pub panes: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +85,7 @@ enum ProjectPrimary {
 }
 
 impl ProjectPrimary {
-    fn of(project: &SidebarProject) -> Option<Self> {
+    fn of(project: &SidebarProject, listed: Listed) -> Option<Self> {
         match project.stand_in() {
             Some(super::StandIn::Unreadable(_)) => {
                 return (!project.reloading).then_some(Self::Retry);
@@ -76,13 +96,24 @@ impl ProjectPrimary {
             // What it last listed folds as any project's does.
             None => {}
         }
-        let empty =
-            project.worktrees.is_empty() && project.channels.is_empty() && project.panes.is_empty();
-        Some(if project.kind == ProjectKind::Folder && empty {
-            Self::OpenFolder
-        } else {
-            Self::Fold
-        })
+        // The heading stands for the project's own checkout, so with no other
+        // row under it there is nothing to fold. Nor is there in a search,
+        // where folding would show only once the search ends.
+        let empty = project.channels.is_empty()
+            && (!listed.panes || project.panes.is_empty())
+            && project.operations.is_empty()
+            && (!listed.checkouts
+                || project
+                    .worktrees
+                    .iter()
+                    .all(|worktree| project.is_primary_worktree(&worktree.path)));
+        if !empty && !listed.search {
+            return Some(Self::Fold);
+        }
+        if project.read_failure().is_some() {
+            return (!project.reloading).then_some(Self::Retry);
+        }
+        Some(Self::OpenFolder)
     }
 
     fn action(self, project: &SidebarProject) -> SidebarAction {
@@ -105,10 +136,15 @@ impl Activation {
         }
     }
 
-    pub fn project_heading(project: &SidebarProject) -> Option<Self> {
+    /// `listed` says what the list draws under the heading; see
+    /// [`super::SidebarState::listed_under`].
+    pub fn project_heading(project: &SidebarProject, listed: Listed) -> Option<Self> {
         Some(Self {
             destination: Arc::new(Current::Project(project).destination()),
-            heading: Some(ProjectPrimary::of(project)?),
+            heading: Some(Heading {
+                primary: ProjectPrimary::of(project, listed)?,
+                listed,
+            }),
         })
     }
 
@@ -117,13 +153,14 @@ impl Activation {
     }
 
     pub fn opens_workspace(&self) -> bool {
-        matches!(self.heading, None | Some(ProjectPrimary::OpenFolder))
+        self.heading
+            .is_none_or(|heading| heading.primary == ProjectPrimary::OpenFolder)
     }
 
     pub fn resolve<'a>(&self, model: &'a SidebarModel) -> Option<Current<'a>> {
         let current = self.destination.resolve(model)?;
         if let Some(heading) = self.heading
-            && ProjectPrimary::of(current.project()) != Some(heading)
+            && ProjectPrimary::of(current.project(), heading.listed) != Some(heading.primary)
         {
             return None;
         }
@@ -132,7 +169,7 @@ impl Activation {
 
     pub fn heading_action(&self, current: &Current<'_>) -> Option<SidebarAction> {
         self.heading
-            .map(|heading| heading.action(current.project()))
+            .map(|heading| heading.primary.action(current.project()))
     }
 }
 

@@ -468,6 +468,31 @@ mod tests {
         }
     }
 
+    /// While the agent works a command goes as it was typed, for the adapter
+    /// to act on or hand over as words.
+    #[test]
+    fn a_command_is_run_when_sent_and_a_message_when_steered() {
+        let snapshot = Snapshot {
+            commands: vec![command("goal")],
+            ..Snapshot::default()
+        };
+        let text = "/goal Fix the build";
+        assert_eq!(
+            submission(text, &snapshot, &[], PromptMode::Send),
+            Ok(Command::Slash {
+                command: text.into()
+            })
+        );
+        assert_eq!(
+            submission(text, &snapshot, &[], PromptMode::Steer),
+            Ok(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            })
+        );
+    }
+
     /// `/permissions` belongs to the client's controls only where there are
     /// permissions to manage; elsewhere it is whatever the provider makes of it.
     #[test]

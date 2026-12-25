@@ -108,6 +108,51 @@ fn a_p256_phone_signature_made_elsewhere_verifies_with_either_s() {
     );
 }
 
+#[test]
+fn a_p256_signature_is_two_minimal_positive_numbers() {
+    const ECDSA: &[u8] = b"ecdsa-sha2-nistp256";
+    let (key, _) = p256_phone([3; 32]);
+    let check = |algorithm: &[u8], raw: &[u8]| key.verify(b"proof", &ssh_blob(&[algorithm, raw]));
+    let one: &[u8] = &[1];
+    // Well-formed, but not this key's; zero, which no signature holds, is
+    // written as no bytes.
+    let zero: &[u8] = &[];
+    for (r, s) in [(one, one), (zero, one), (one, zero)] {
+        assert_eq!(
+            check(ECDSA, &ssh_blob(&[r, s])),
+            Err(SignatureError::Wrong),
+            "{r:?} {s:?}"
+        );
+    }
+    let malformed: [&[u8]; 5] = [
+        // Zero, and one, with a leading zero they don't need.
+        &[0],
+        &[0, 1],
+        // Negative.
+        &[0x80, 1],
+        // Longer than a P-256 number, without and with a leading zero.
+        &[1; 33],
+        &[&[0u8][..], &[0x80; 33]].concat(),
+    ];
+    for number in malformed {
+        for raw in [ssh_blob(&[number, one]), ssh_blob(&[one, number])] {
+            assert_eq!(
+                check(ECDSA, &raw),
+                Err(SignatureError::Malformed),
+                "{number:?}"
+            );
+        }
+    }
+    let trailing = [ssh_blob(&[one, one]), vec![0]].concat();
+    assert_eq!(check(ECDSA, &trailing), Err(SignatureError::Malformed));
+    assert_eq!(
+        check(ECDSA, &ssh_blob(&[one])),
+        Err(SignatureError::Malformed)
+    );
+    // Another algorithm's signature is another key's, whatever it holds.
+    assert_eq!(check(b"ssh-ed25519", &[0; 64]), Err(SignatureError::Wrong));
+}
+
 struct Home {
     root: tempfile::TempDir,
     keys: AuthorizedKeys,
@@ -185,6 +230,24 @@ fn a_paired_phone_registers_privately_and_registering_again_replaces_it() {
     assert!(Enrolments::load(&home.path()).unwrap().phones.is_empty());
     // Unregistering twice is fine.
     home.unregister().unwrap();
+}
+
+#[test]
+fn registrations_a_newer_cagents_saved_are_read() {
+    let home = Home::new();
+    home.register(ENDPOINT).unwrap();
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(home.path()).unwrap()).unwrap();
+    saved["later"] = true.into();
+    saved["phones"][0]["later"] = true.into();
+    write_private(&home.path(), &serde_json::to_vec(&saved).unwrap()).unwrap();
+    let phones = Enrolments::load(&home.path()).unwrap().phones;
+    assert_eq!(phones.len(), 1);
+    assert_eq!(phones[0].endpoint.as_str(), ENDPOINT);
+
+    // What isn't a list of registrations still isn't taken for one.
+    write_private(&home.path(), br#"{"phones":"none"}"#).unwrap();
+    assert!(Enrolments::load(&home.path()).is_err());
 }
 
 #[test]
@@ -316,6 +379,39 @@ fn revoking_or_pairing_the_phone_again_ends_its_registration() {
     assert!(Enrolments::load(&home.path()).unwrap().phones.is_empty());
     // Forgetting with no registrations at all is fine.
     forget(&home.root.path().join("absent.json"), "SHA256:x").unwrap();
+}
+
+#[test]
+fn a_phone_past_the_limit_replaces_one_no_longer_paired_before_the_oldest() {
+    let home = Home::new();
+    let register = |seed: u8| {
+        let (phone, sign) = ed25519([seed; 32]);
+        home.keys
+            .add_phone(&phone, "Phone", "/x/cagents daemon bridge --mobile")
+            .unwrap();
+        let name = phone.fingerprint();
+        let signature = sign(&register_proof(&CHALLENGE, &name, ENDPOINT, P256DH, AUTH));
+        home.register_signed(&name, ENDPOINT, &signature).unwrap();
+        phone
+    };
+    let registered = || -> Vec<String> {
+        let saved = Enrolments::load(&home.path()).unwrap();
+        saved.phones.into_iter().map(|phone| phone.phone).collect()
+    };
+    let phones: Vec<_> = (1..=MAX_PHONES as u8).map(register).collect();
+    let mut expected: Vec<_> = phones.iter().map(PublicKey::fingerprint).collect();
+    assert_eq!(registered(), expected);
+
+    // Its registration couldn't be deleted when it was removed.
+    home.keys.remove_phone(&phones[3]).unwrap();
+    expected.remove(3);
+    expected.push(register(100).fingerprint());
+    assert_eq!(registered(), expected);
+
+    // All of these are paired.
+    expected.remove(0);
+    expected.push(register(101).fingerprint());
+    assert_eq!(registered(), expected);
 }
 
 #[test]

@@ -14,6 +14,7 @@ import dev.cagents.mobile.android.ui.PairingRoute
 import dev.cagents.mobile.android.ui.ReturnFocus
 import dev.cagents.mobile.android.ui.SettingsRoute
 import dev.cagents.mobile.android.ui.WorkItemRoute
+import dev.cagents.mobile.android.ui.WorkPlace
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -205,12 +206,6 @@ class NavigatorTest {
         // Esc returns to the card that opened it, which Attention still lists.
         assertTrue(nav.escape(returning))
         assertEquals("s1", returning.row)
-        // Work lists every session, so Esc returns to the tab showing.
-        nav.select(Destination.Work)
-        nav.openSession(DESK, "s1", place = "channel/fix")
-        nav.showTab(Destination.Work, DESK, "channel/fix", "s2")
-        assertTrue(nav.escape(returning))
-        assertEquals("s2", returning.row)
     }
 
     @Test
@@ -224,6 +219,37 @@ class NavigatorTest {
         nav.openChannel(DESK, "channel/c", "s1")
         nav.back()
         assertEquals(WorkItemRoute(DESK, "b"), nav.top)
+    }
+
+    @Test
+    fun swipingThroughAListMovesItsPageAndNoOther() {
+        val nav = navigator()
+        nav.select(Destination.Work)
+        nav.openWork(DESK, "a", listed = true)
+        nav.showWork(Destination.Work, WorkPlace(LAPTOP, "b"))
+        assertEquals(WorkItemRoute(LAPTOP, "b", listed = true), nav.top)
+        // An agent on it, and back from there to what it was opened from.
+        nav.openChannel(LAPTOP, "channel/c", "s1")
+        nav.openWork(LAPTOP, "b")
+        assertEquals(WorkItemRoute(LAPTOP, "b", listed = true), nav.top)
+        assertEquals(2, nav.stacks.getValue(Destination.Work).size)
+
+        nav.select(Destination.Projects)
+        nav.openWork(DESK, "a")
+        nav.showWork(Destination.Projects, WorkPlace(DESK, "b"))
+        assertEquals("a", (nav.top as WorkItemRoute).item, "it was opened by itself")
+    }
+
+    @Test
+    fun anotherOfTheListTakesItsPageAlsoFromAnAgentsChat() {
+        val nav = navigator()
+        nav.select(Destination.Work)
+        nav.openWork(DESK, "a", listed = true)
+        nav.openChannel(DESK, "channel/c", "s1")
+        // Beside them on a tablet, the list opens another.
+        nav.openWork(LAPTOP, "b", listed = true)
+        assertEquals(WorkItemRoute(LAPTOP, "b", listed = true), nav.top)
+        assertEquals(2, nav.stacks.getValue(Destination.Work).size, "one page for the list, not one beneath another")
     }
 
     @Test
@@ -267,22 +293,18 @@ class NavigatorTest {
     }
 
     @Test
-    fun showingAnotherComputerClosesWhatProjectsAndWorkHadOpenOfTheFirst() {
+    fun removingAComputerClosesWhatWasOpenOfIt() {
         val nav = navigator()
-        nav.push(HistoryRoute(DESK))
+        nav.push(HistoryRoute)
         nav.openConversation(DESK, "s1")
         nav.select(Destination.Work)
-        nav.openWork(DESK, "a")
-        nav.select(Destination.Attention)
-        nav.openConversation(DESK, "s1")
-        nav.keepTo(LAPTOP, setOf(DESK, LAPTOP))
-        assertEquals(listOf<NavKey>(ProjectsRoute, HistoryRoute(LAPTOP)), nav.stacks.getValue(Destination.Projects).toList())
-        assertEquals(1, nav.stacks.getValue(Destination.Work).size)
-        // Attention is every computer's.
-        assertEquals(ConversationRoute(DESK, "s1", Destination.Attention), nav.top)
-        // Removed, nothing of it stays.
-        nav.keepTo(LAPTOP, setOf(LAPTOP))
-        assertEquals(AttentionRoute, nav.top)
+        nav.openWork(LAPTOP, "a")
+        nav.keepTo(setOf(DESK, LAPTOP))
+        assertEquals(3, nav.stacks.getValue(Destination.Projects).size)
+        nav.keepTo(setOf(LAPTOP))
+        assertEquals("a", (nav.top as WorkItemRoute).item)
+        // The saved chats are every computer's.
+        assertEquals(listOf<NavKey>(ProjectsRoute, HistoryRoute), nav.stacks.getValue(Destination.Projects).toList())
     }
 
     private companion object {

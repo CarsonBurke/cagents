@@ -4,14 +4,14 @@ use cagents::{
     account::info::Report,
     agent::Provider,
     agent_execution::{self, Agent, Operation, Origin, Placement, Spec, State, Surface, Target},
-    automations, device_service,
+    automations, commands, device_service,
     model::{BootId, ChannelId, HostIncarnation, HostSessionId, HostSessionProof},
     process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
     terminal::ipc::{
         ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
         ServerResponse, read_frame, write_frame,
     },
-    workspace_model::{ModelChannel, WorkspaceModel},
+    workspace_model::{ModelChannel, ModelProject, WorkspaceModel},
 };
 use std::{
     fs, io,
@@ -43,6 +43,75 @@ enum Listing {
     LargeSessions,
     Compact,
     Work,
+    Projects,
+    Commands,
+    CommandHistory,
+    CommandProposals,
+}
+
+/// One of what a saved command listing asks for, or none.
+fn saved_commands(operation: commands::Request, populated: bool) -> commands::Response {
+    use commands::{Request, Response};
+    let lineage = agent_execution::Lineage("00000000-0000-4000-8000-000000000001".parse().unwrap());
+    match operation {
+        Request::List { .. } => Response::Listed(
+            populated
+                .then(|| commands::Summary {
+                    id: Uuid::from_u128(1),
+                    revision: 1,
+                    name: "Fixture command".into(),
+                    description: String::new(),
+                    accepts: commands::Accepts::PullRequest,
+                    input_label: None,
+                    providers: vec![Provider::Claude],
+                    created_by: commands::CreatedBy::Agent {
+                        lineage,
+                        name: "Fixture agent".into(),
+                    },
+                    updated_at: 1,
+                    last_run_at: None,
+                })
+                .into_iter()
+                .collect(),
+        ),
+        Request::History { command, .. } => Response::History(
+            populated
+                .then(|| commands::RunSummary {
+                    id: Uuid::from_u128(2).into(),
+                    agent: Uuid::from_u128(3).into(),
+                    provenance: commands::CommandRun {
+                        command,
+                        revision: 1,
+                        hook: None,
+                        cause_chain: Default::default(),
+                    },
+                    origin: Origin::User,
+                    subject: None,
+                    input: Some("Fixture input".into()),
+                    project: "/fixture/.git".into(),
+                    session: commands::Session::Foreground,
+                    routing: None,
+                    accepted_ms: 1,
+                    state: State::Succeeded,
+                })
+                .into_iter()
+                .collect(),
+        ),
+        Request::Proposals { .. } => Response::Proposals(
+            populated
+                .then(|| commands::ProposalSummary {
+                    id: Uuid::from_u128(4),
+                    revision: 1,
+                    owner: lineage,
+                    change: commands::Change::Create,
+                    name: "Fixture proposal".into(),
+                    state: commands::ProposalState::Pending,
+                })
+                .into_iter()
+                .collect(),
+        ),
+        operation => panic!("Unexpected command operation {operation:?}"),
+    }
 }
 
 impl Listing {
@@ -62,6 +131,10 @@ impl Listing {
             Self::Compact => &["compact", "fixture", "--wait"],
             // The noun alone lists, as `work ls` does.
             Self::Work => &["work"],
+            Self::Projects => &["project", "list"],
+            Self::Commands => &["command", "list"],
+            Self::CommandHistory => &["command", "history", "00000000-0000-0000-0000-000000000001"],
+            Self::CommandProposals => &["command", "proposals"],
         }
     }
 
@@ -146,6 +219,7 @@ impl Listing {
                         }),
                         request: None,
                         background: None,
+                        standing: None,
                     }]
                 } else {
                     vec![]
@@ -289,6 +363,25 @@ impl Listing {
                 };
                 ServerResponse::Agent(agent_execution::Reply::Listed(entries))
             }
+            (Self::Projects, ClientRequest::ReadWorkspaceModel) => ServerResponse::WorkspaceModel {
+                model: WorkspaceModel {
+                    identity: Uuid::new_v4(),
+                    projects: populated
+                        .then(|| ModelProject {
+                            repository: "/fixture/.git".into(),
+                            name: "Fixture project".into(),
+                            kind: Default::default(),
+                            ordinal: 1,
+                        })
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+            },
+            (
+                Self::Commands | Self::CommandHistory | Self::CommandProposals,
+                ClientRequest::Command { operation, .. },
+            ) => ServerResponse::Command(saved_commands(operation, populated)),
             (Self::Channels, ClientRequest::ReadWorkspaceModel) => {
                 let channels = if populated {
                     vec![ModelChannel {
@@ -330,7 +423,9 @@ impl Listing {
                         next: None,
                         active_firing: None,
                         last_state: None,
+                        waiting: None,
                         blocked: None,
+                        paused_because: None,
                         visibility: automations::Visibility::Headless,
                         event: None,
                         builtin: None,
@@ -367,6 +462,9 @@ impl Listing {
                         skip: Some(automations::SkipReason::Capacity),
                         diagnostic: None,
                         skipped_occurrences: None,
+                        account: None,
+                        said: None,
+                        stopped_by: None,
                     }]
                 } else {
                     vec![]
@@ -989,24 +1087,34 @@ fn accepted_wait_errors_retain_original_receipts_without_resubmission() {
             None,
             Some("same key 'quoted' \"double\" $(literal); `data`"),
         ] {
-            for behavior in [AcceptedWait::CodedError, AcceptedWait::Disconnect] {
-                let (output, acceptance) =
-                    accepted_wait_output(spawn, supplied_key, true, behavior);
-                assert_eq!(output.exit_code, Some(1));
-                assert!(output.stdout.is_empty());
-                let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
-                assert_eq!(error["ok"], false);
-                assert_eq!(error["error"]["details"]["acceptance"], acceptance);
-                let expected_kind = if matches!(behavior, AcceptedWait::CodedError) {
-                    assert_eq!(error["error"]["details"]["code"], "invalid_request");
-                    assert_eq!(error["error"]["details"]["retryable"], true);
-                    "protocol"
-                } else {
-                    "connection"
-                };
-                assert_eq!(error["error"]["kind"], expected_kind);
-            }
+            let (output, acceptance) =
+                accepted_wait_output(spawn, supplied_key, true, AcceptedWait::CodedError);
+            assert_eq!(output.exit_code, Some(1));
+            assert!(output.stdout.is_empty());
+            let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(error["ok"], false);
+            assert_eq!(error["error"]["details"]["acceptance"], acceptance);
+            assert_eq!(error["error"]["details"]["code"], "invalid_request");
+            assert_eq!(error["error"]["details"]["retryable"], true);
+            assert_eq!(error["error"]["kind"], "protocol");
         }
+    }
+}
+
+/// The daemon may only be on its way back, and the work goes on without it.
+#[test]
+fn an_accepted_wait_that_loses_its_daemon_ends_at_its_own_timeout() {
+    for spawn in [false, true] {
+        let (output, acceptance) =
+            accepted_wait_output(spawn, None, true, AcceptedWait::Disconnect);
+        assert_eq!(output.exit_code, Some(3));
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["data"]["timed_out"], true);
+        assert_eq!(response["data"]["run"]["id"], acceptance["run"]["id"]);
+        assert_eq!(
+            response["data"]["idempotency_key"],
+            acceptance["idempotency_key"]
+        );
     }
 }
 
@@ -1109,7 +1217,7 @@ fn standalone_lists_show_headers_or_explicit_empty_states_without_debug_values()
             Listing::History,
             "FIRING",
             "No automation history",
-            "At capacity",
+            "Too many automations were running their first command at once",
         ),
         (
             Listing::Terminals,
@@ -1120,7 +1228,7 @@ fn standalone_lists_show_headers_or_explicit_empty_states_without_debug_values()
         (
             Listing::Sessions,
             "SESSION",
-            "No live sessions",
+            "No live chats or terminals",
             "Fixture session",
         ),
         (
@@ -1128,6 +1236,30 @@ fn standalone_lists_show_headers_or_explicit_empty_states_without_debug_values()
             "STARTED (1)\nCARD ",
             "No cards in project Fixture",
             "fixture/branch",
+        ),
+        (
+            Listing::Projects,
+            "PROJECT   NAME",
+            "No projects",
+            "/fixture  Fixture project",
+        ),
+        (
+            Listing::Commands,
+            "COMMAND",
+            "No saved commands",
+            "Pull request",
+        ),
+        (
+            Listing::CommandHistory,
+            "RUN",
+            "No command runs",
+            "Fixture input",
+        ),
+        (
+            Listing::CommandProposals,
+            "PROPOSAL",
+            "No pending proposals",
+            "Awaiting user approval",
         ),
     ] {
         assert_eq!(output(listing, false, false).trim(), empty);
@@ -1438,6 +1570,7 @@ fn account_sessions() -> Vec<agent_execution::directory::Member> {
             context: None,
             request: None,
             background: None,
+            standing: None,
         }
     })
     .collect()
@@ -1548,6 +1681,7 @@ fn large_sessions() -> Vec<agent_execution::directory::Member> {
                 context: None,
                 request: None,
                 background: None,
+                standing: None,
             }
         })
         .collect()
@@ -1579,7 +1713,7 @@ fn a_busy_machines_sessions_list_in_a_bounded_page() {
         "{human}"
     );
     assert!(
-        human.contains("\n+130 more sessions (idle 130; "),
+        human.contains("\n+130 more chats and terminals (idle 130; "),
         "{human}"
     );
     assert!(!human.contains("(stale)"), "{human}");
@@ -1598,7 +1732,7 @@ fn a_busy_machines_sessions_list_in_a_bounded_page() {
         })
         .count();
     assert_eq!(rows, 150, "{all}");
-    assert!(!all.contains(" more session"), "{all}");
+    assert!(!all.contains(" more chat"), "{all}");
 
     let ids: serde_json::Value = serde_json::from_str(&output_with(
         Listing::LargeSessions,

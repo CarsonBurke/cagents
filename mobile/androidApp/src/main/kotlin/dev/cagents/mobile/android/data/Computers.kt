@@ -10,7 +10,12 @@ import kotlinx.serialization.json.Json
  * [ConnectionSettings.key], which follows its host key rather than its name
  * or addresses, so what the phone keeps for it stays with it, and only it.
  */
-data class Computers(val all: List<ConnectionSettings> = emptyList(), private val chosen: String? = null) {
+data class Computers(
+    val all: List<ConnectionSettings> = emptyList(),
+    private val chosen: String? = null,
+    /** The host keys of computers the person removed or replaced, which no other computer brings back. */
+    val removed: Set<String> = emptySet(),
+) {
     /** The computer Projects and Work show; null before any is set up. */
     val current: ConnectionSettings? get() = all.firstOrNull { it.key == chosen } ?: all.firstOrNull()
 
@@ -57,6 +62,7 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
             key = if (same) before.key else unusedKey(clean.copy(hostKeys = hostKeys)),
             hostKeys = hostKeys,
             ownPins = if (same) before.ownPins else true,
+            byCode = clean.byCode || (same && before.byCode),
         )
         return putting(saved, before?.key, show)
     }
@@ -80,8 +86,8 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
             val hosts = if (twin.port == before.port) (before.hosts + twin.hosts).distinct() else before.hosts
             return removing(key).putting(twin.copy(hosts = hosts, port = before.port), twin.key, show = chosen == key)
         }
-        if (before.hostKeys.isEmpty()) return putting(before.copy(hostKeys = mapOf(type to fingerprint)), key, show = false)
-        val other = before.copy(hostKeys = mapOf(type to fingerprint), ownPins = true)
+        if (before.hostKeys.isEmpty()) return putting(before.copy(hostKeys = mapOf(type to fingerprint), byCode = false), key, show = false)
+        val other = before.copy(hostKeys = mapOf(type to fingerprint), ownPins = true, byCode = false)
         return putting(other.copy(key = unusedKey(other)), key, show = false)
     }
 
@@ -91,10 +97,16 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
     }
 
     /** [saved] in place of the one at [key], or after the rest. */
-    private fun putting(saved: ConnectionSettings, key: String?, show: Boolean = true) = Computers(
+    private fun putting(saved: ConnectionSettings, key: String?, show: Boolean = true) = becoming(
         if (key == null) all + saved else all.map { if (it.key == key) saved else it },
-        if (show || chosen == key) saved.key else chosen,
+        if (show || (key != null && chosen == key)) saved.key else chosen,
     )
+
+    /** [next] in place of [all], keeping in [removed] the host keys no longer among them. */
+    private fun becoming(next: List<ConnectionSettings>, chosen: String?): Computers {
+        fun keys(of: List<ConnectionSettings>) = of.flatMap { it.hostKeys.values }.toSet()
+        return Computers(next, chosen, removed + keys(all) - keys(next))
+    }
 
     /** Named by the host key and account, or, before a key is known, by how it is reached. */
     private fun unusedKey(settings: ConnectionSettings): String {
@@ -112,13 +124,17 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
         return copy(all = all.map { if (it.key == key) it.copy(name = clean) else it })
     }
 
-    /** Without the computer [key]; the first of the rest shows in its place. */
-    fun removing(key: String): Computers = Computers(all.filter { it.key != key }, chosen.takeIf { it != key })
+    /** The computer [key] answered at [host], one of its addresses. */
+    fun reaching(key: String, host: String): Computers =
+        copy(all = all.map { if (it.key == key && host in it.hosts) it.copy(reachedAt = host) else it })
 
-    fun stored(): String = json.encodeToString(Stored(all.map(::StoredComputer), current?.key))
+    /** Without the computer [key]; the first of the rest shows in its place. */
+    fun removing(key: String): Computers = becoming(all.filter { it.key != key }, chosen.takeIf { it != key })
+
+    fun stored(): String = json.encodeToString(Stored(all.map(::StoredComputer), current?.key, removed))
 
     @Serializable
-    private class Stored(val computers: List<StoredComputer>, val current: String? = null)
+    private class Stored(val computers: List<StoredComputer>, val current: String? = null, val removed: Set<String> = emptySet())
 
     @Serializable
     private class StoredComputer(
@@ -131,11 +147,20 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
         val hostKeys: Map<String, String> = emptyMap(),
         val ownPins: Boolean = true,
         val paired: Boolean? = null,
+        val byCode: Boolean? = null,
+        val reachedAt: String = "",
     ) {
         constructor(saved: ConnectionSettings) :
-            this(saved.key, saved.hosts, saved.port, saved.user, saved.command, saved.name, saved.hostKeys, saved.ownPins, saved.paired)
+            this(
+                saved.key, saved.hosts, saved.port, saved.user, saved.command, saved.name, saved.hostKeys, saved.ownPins, saved.paired,
+                saved.byCode, saved.reachedAt,
+            )
 
-        fun settings() = ConnectionSettings(hosts, port, user, command, name, key, hostKeys, ownPins, paired ?: name.isNotEmpty())
+        fun settings(): ConnectionSettings {
+            val paired = paired ?: name.isNotEmpty()
+            // Before computers introduced others, a code was the only way to be paired.
+            return ConnectionSettings(hosts, port, user, command, name, key, hostKeys, ownPins, paired, byCode ?: paired, reachedAt)
+        }
     }
 
     companion object {
@@ -144,7 +169,7 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
 
         /** What [stored] wrote; null when it can't be read. */
         fun of(stored: String): Computers? = runCatching { json.decodeFromString<Stored>(stored) }.getOrNull()?.let { read ->
-            Computers(read.computers.map { it.settings() }.filter { it.key.isNotEmpty() }.distinctBy { it.key }, read.current)
+            Computers(read.computers.map { it.settings() }.filter { it.key.isNotEmpty() }.distinctBy { it.key }, read.current, read.removed)
         }
 
         /**
@@ -156,7 +181,7 @@ data class Computers(val all: List<ConnectionSettings> = emptyList(), private va
             if (!one.isComplete) return Computers()
             // Its first address's key of a type counts, should an address have been another computer's.
             val keys = one.hostKeyIds.mapNotNull(trusted).asReversed().toMap()
-            return Computers(listOf(one.copy(key = one.reach, hostKeys = keys, ownPins = false)))
+            return Computers(listOf(one.copy(key = one.reach, hostKeys = keys, ownPins = false, byCode = one.paired)))
         }
     }
 }

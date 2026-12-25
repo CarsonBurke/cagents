@@ -30,7 +30,7 @@ enum class Stake {
 }
 
 private val REFUSALS = listOf("deny", "decline", "reject", "cancel", "abort")
-private val BREADTH = listOf("session", "always", "every", "remember")
+private val BREADTH = listOf("session", "always", "every", "remember", "in this chat")
 
 // How a label starts for an answer that keeps a rule past its request
 // (`action_label` in the bridge's translate.rs, which writes them for the phone). What follows names the rule, and a
@@ -394,6 +394,18 @@ fun type(answers: Answers, field: RequestField, text: String): Answers {
     val current = answers[field.id] ?: FieldValue()
     val next = if (field.multiple || text.isEmpty()) current.copy(typed = text) else FieldValue(typed = text)
     return answers + (field.id to next)
+}
+
+/**
+ * What the person typed towards [request] and hasn't sent: their own words
+ * among [answers] and the [note] being written, in order. Never a secret, a
+ * choice, or words the field came with. Null when there are none.
+ */
+fun typedFor(request: PendingRequest, answers: Answers, note: String): String? {
+    val own = request.fields.filterNot { it.secret }.mapNotNull { field ->
+        answers[field.id]?.typed?.trim()?.takeIf { it != field.initial.trim() }
+    }
+    return (own + note.trim()).filter { it.isNotEmpty() }.joinToString("\n\n").ifEmpty { null }
 }
 
 /**

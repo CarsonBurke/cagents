@@ -621,19 +621,7 @@ impl Cagents {
 
     /// The known worktree that owns `directory`.
     pub(super) fn worktree_scope_for(&self, directory: &Path) -> Option<PathBuf> {
-        worktree_ui::worktree_root(
-            directory,
-            self.known_worktree_roots
-                .iter()
-                .map(PathBuf::as_path)
-                .chain(self.sidebar_model.projects.iter().flat_map(|project| {
-                    project
-                        .worktrees
-                        .iter()
-                        .map(|worktree| worktree.path.as_path())
-                })),
-        )
-        .map(Path::to_path_buf)
+        self.nearest_worktree_root(directory).map(Path::to_path_buf)
     }
 }
 

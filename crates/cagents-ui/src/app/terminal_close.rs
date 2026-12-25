@@ -472,6 +472,7 @@ impl Cagents {
 
     /// Lists `card` among the panes Reopen closed pane brings back.
     fn log_closed_pane(&mut self, card: CardState, destination: Option<WorkspaceDestination>) {
+        self.put_away.note_closed(card.id);
         self.recently_closed.push((card, destination));
         if self.recently_closed.len() > 32 {
             self.recently_closed.remove(0);
@@ -593,9 +594,22 @@ impl Cagents {
                 .is_some_and(|close| close.card == blocker || close.remaining.contains(&blocker))
     }
 
+    /// The close `card`'s, just asked for, has to wait for. Asked again while it
+    /// waits on a reservation nothing will commit, as its notice says it may
+    /// be, it waits no longer: the stranded pane stays open.
+    pub(super) fn close_to_wait_for(&mut self, card: CardId) -> Option<CardId> {
+        let blocker = self.close_blocking(card)?;
+        if !self.terminal_close_state.queued.contains(card) || !self.removal_stranded(blocker) {
+            return Some(blocker);
+        }
+        tracing::warn!(%blocker, "gave up a pane removal that was never committed");
+        self.abandon_removal(blocker);
+        self.close_blocking(card)
+    }
+
     /// Queues `card`'s close behind `blocker`'s and tells the reader what it
     /// waits for, so a Close that can't start yet is never silent.
-    fn queue_card_close_behind(&mut self, card: CardId, blocker: CardId, unasked: bool) {
+    pub(super) fn queue_card_close_behind(&mut self, card: CardId, blocker: CardId, unasked: bool) {
         self.queue_card_close(card, unasked);
         let name = self.pane_name(blocker);
         let me = self.pane_name(card);
@@ -632,6 +646,25 @@ impl Cagents {
         } else {
             format!("{me} closes once {name} has finished closing.")
         };
+        self.report_close_waiting(card, message);
+    }
+
+    /// Queues `card`'s close behind the question a closing chat is asking,
+    /// and says so.
+    pub(super) fn queue_card_close_behind_question(&mut self, card: CardId, unasked: bool) {
+        self.queue_card_close(card, unasked);
+        let me = self.pane_name(card);
+        let asked = self
+            .chat_close_asking()
+            .and_then(|chat| self.notice_pane_name(chat))
+            .unwrap_or_else(|| "the chat that is closing".to_owned());
+        self.report_close_waiting(
+            card,
+            format!("{me} closes once you answer the question about {asked}."),
+        );
+    }
+
+    fn report_close_waiting(&mut self, card: CardId, message: String) {
         self.status = Some(
             TransientNotice::warning(Raised::Asked, message)
                 .with_key(NoticeKey::CloseWaiting(card)),
@@ -655,27 +688,29 @@ impl Cagents {
         self.report_close_kept(card, notice.while_close_kept(condition));
     }
 
-    /// A pane's title in quotes for a notice, which is read away from the
-    /// pane, or "another pane" when it has none.
+    /// [`Self::notice_pane_name`], or "another pane" for one without a name.
     pub(super) fn pane_name(&self, card: CardId) -> String {
-        self.card_state(card)
-            .map(|state| self.card_display_title(state).to_owned())
-            .filter(|name| !name.is_empty())
-            .map_or_else(|| "another pane".to_owned(), |name| format!("“{name}”"))
+        self.notice_pane_name(card)
+            .unwrap_or_else(|| "another pane".to_owned())
     }
 
     /// Whether `card`'s close only waits its turn behind another pane's, with
     /// nothing of its own started. Its Close stays available: pressed again,
-    /// it says what it waits for, or stops waiting on a stranded removal. A
-    /// chat's close has its own question and queue, so it is left out.
+    /// it says what it waits for, or stops waiting on a stranded removal.
     pub(super) fn close_waiting_its_turn(&self, card: CardId) -> bool {
         self.terminal_close_state.queued.contains(card)
             && !self.closes_under_way().any(|running| running == card)
             && !self.chat_close_owned(card)
             && !self.chat_has_parked_runtime(card)
-            && !self
-                .card_state(card)
-                .is_some_and(|state| matches!(state.kind, CardKind::Chat(_)))
+    }
+
+    /// `card`'s close starts now, so it no longer waits its turn: the queue
+    /// must not start it a second time.
+    pub(super) fn stop_waiting_to_close(&mut self, card: CardId) {
+        self.terminal_close_state
+            .queued
+            .update(Transition::Withdraw(card));
+        self.resolve_notice(NoticeKey::CloseWaiting(card));
     }
 
     /// Whether the next queued pane has to wait: for a close under way, or for
@@ -848,6 +883,21 @@ impl Cagents {
             || self.chat_close_asked(card)
     }
 
+    /// Whether the person closed `card` here and it only has yet to go. One a
+    /// question is still open about may be kept, and nobody asked for a tidied
+    /// one to go.
+    pub(super) fn closing_as_asked(&self, card: CardId) -> bool {
+        let questioned = self
+            .terminal_close_state
+            .intent
+            .as_ref()
+            .is_some_and(|intent| intent.card == card && intent.shows_dialog() && !intent.pending)
+            || self.chat_close_asked(card);
+        self.pane_close_owned(card)
+            && !questioned
+            && self.terminal_close_state.tidying != Some(card)
+    }
+
     /// The title of the terminal close dialog on screen, if one is.
     #[cfg(test)]
     pub(super) fn terminal_close_dialog_title(&self) -> Option<String> {
@@ -873,10 +923,14 @@ impl Cagents {
     /// from recently closed - but asks nothing of its agent. Its saved
     /// session is unconfirmed or held only as saved draft data.
     pub(super) fn close_fenced_card(&mut self, card: CardId) -> Option<Task<Message>> {
-        if !self.shared_views.quarantined.contains(&card) && !self.is_retained_chat_copy(card) {
-            return None;
-        }
-        Some(self.request_card_removal(card))
+        self.close_only_removes_pane(card)
+            .then(|| self.request_card_removal(card))
+    }
+
+    /// Whether closing `card` leaves its agent as it is, as a fenced pane or
+    /// a kept copy of a draft does.
+    pub(super) fn close_only_removes_pane(&self, card: CardId) -> bool {
+        self.shared_views.quarantined.contains(&card) || self.is_retained_chat_copy(card)
     }
 
     pub(super) fn begin_card_close(&mut self, card: CardId) -> Task<Message> {
@@ -917,24 +971,107 @@ impl Cagents {
 
     /// Closes `card` once it has served its purpose, as a sign-in that worked
     /// has, for a reader who pressed no Close. What its terminal started may
-    /// be theirs by now, as the browser a sign-in opened is, so while any of
-    /// it runs the pane stays as it is.
+    /// be theirs by now, as the browser a sign-in opened is, so the daemon is
+    /// asked first, whether or not the strip on screen has the pane, and only
+    /// its word that nothing runs closes it. Anything else leaves the pane as
+    /// it is, with nothing said.
     pub(super) fn tidy_ended_terminal(&mut self, card: CardId) -> Task<Message> {
-        if self.ended_terminal(card).is_none()
-            || self.chat_close_dialog_visible()
-            || self.pane_close_owned(card)
-            || self.another_close_under_way(card)
+        if self.tidying_waits(card) || self.pane_close_owned(card) {
+            return Task::none();
+        }
+        // What the pane holds, or where else it shows, isn't known.
+        if self.shared_views.quarantined.contains(&card)
+            || self.shared_views.held_ended.contains(&card)
+            || self.shared_views_unanswered()
+            || self.pane_transfer_pending(card)
         {
             return Task::none();
         }
-        if !self.workspace.order().any(|id| id == card) {
-            return self.retire_offstrip_card(card);
-        }
+        let Some(session) = self.ended_terminal(card).cloned() else {
+            return Task::none();
+        };
         self.reset_shared_removal_for_new_close(card);
-        let close = self.close_card_as(card, false, true);
-        self.terminal_close_state.tidying =
-            (self.terminal_close_state.completed_release == Some(card)).then_some(card);
-        close
+        // Close would say why it kept the pane; nobody pressed it here.
+        let earlier = self.status.take();
+        let captured = self.prepare_shared_removal(card);
+        self.status = earlier;
+        if !captured {
+            self.reset_shared_removal_for_new_close(card);
+            return Task::none();
+        }
+        self.terminal_close_state.tidying = Some(card);
+        self.release_ended_pane(card, session, false)
+    }
+
+    /// Whether [`Self::tidy_ended_terminal`] would leave `card` for now, as
+    /// another pane is closing.
+    pub(super) fn tidying_waits(&self, card: CardId) -> bool {
+        self.chat_close_dialog_visible() || self.another_close_under_way(card)
+    }
+
+    /// Settles [`Self::tidy_ended_terminal`] with the daemon's answer.
+    fn tidied_terminal(
+        &mut self,
+        card: CardId,
+        result: Result<CompletedCloseOutcome, String>,
+    ) -> Task<Message> {
+        let (basis, absent) = match result {
+            Ok(CompletedCloseOutcome::Closed) => (None, false),
+            Ok(CompletedCloseOutcome::ClosedWithBasis(basis)) => (Some(basis), false),
+            Ok(CompletedCloseOutcome::NotHostedWithBasis(basis)) => (Some(basis), true),
+            kept => {
+                tracing::debug!(%card, ?kept, "kept a finished terminal's pane");
+                self.reset_shared_removal_for_new_close(card);
+                return self.next_queued_card_close();
+            }
+        };
+        // Another window changed the pane meanwhile, so it is theirs.
+        if let Some(basis) = basis
+            && !self.accept_shared_removal_receipt(card, basis)
+        {
+            self.reset_shared_removal_for_new_close(card);
+            return self.next_queued_card_close();
+        }
+        // The strip can have changed while the daemon answered.
+        if !self.workspace.order().any(|id| id == card) {
+            return Task::batch([
+                self.retire_offstrip_card(card),
+                self.next_queued_card_close(),
+            ]);
+        }
+        if absent {
+            self.terminal_close_state.proven_gone_cards.insert(card);
+        }
+        self.terminal_close_state.closed_cards.insert(card);
+        self.request_card_removal(card)
+    }
+
+    /// Asks the daemon to release the terminal that ended as `session` in
+    /// `card`, ending what still runs for it only if `allow_active`.
+    fn release_ended_pane(
+        &mut self,
+        card: CardId,
+        session: TerminalSession,
+        allow_active: bool,
+    ) -> Task<Message> {
+        let authority = self.terminal_cleanup_authority(card);
+        let endpoint = self.card_endpoint(card);
+        self.terminal_close_state.completed_release = Some(card);
+        cosmic::task::future(async move {
+            let source = session.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                release_ended_terminal(endpoint, source, &authority, allow_active, &[])
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+            Message::CompletedTerminalClosed {
+                card,
+                session: Box::new(session),
+                allow_active,
+                result: result.map(Box::new),
+            }
+        })
     }
 
     /// Closes `card` from outside the strip on screen, which has no widget
@@ -970,9 +1107,7 @@ impl Cagents {
             };
         }
         self.persist();
-        if kept {
-            self.report_kept_chat_work();
-        }
+        self.report_kept_chat_work(kept);
         Task::batch([emptied, self.sync_chrome()])
     }
 
@@ -983,17 +1118,7 @@ impl Cagents {
             return Task::none();
         }
         if self.chat_close_dialog_visible() {
-            self.queue_card_close(card, unasked);
-            let me = self.pane_name(card);
-            self.status = Some(
-                TransientNotice::warning(
-                    Raised::Asked,
-                    format!(
-                        "{me} closes once you answer the question about the chat that is closing."
-                    ),
-                )
-                .with_key(NoticeKey::CloseWaiting(card)),
-            );
+            self.queue_card_close_behind_question(card, unasked);
             return Task::none();
         }
         if let Some(closed) = self.close_fenced_card(card) {
@@ -1020,26 +1145,11 @@ impl Cagents {
         }
         // Wait for the close under way, rather than have it refuse this pane at
         // the end of its own close.
-        if let Some(blocker) = self.close_blocking(card) {
-            // Asked again while it waits on a reservation nothing will
-            // commit, the reader is told they may stop waiting: the stranded
-            // pane stays open and this close goes ahead.
-            let asked_again = self.terminal_close_state.queued.contains(card);
-            if asked_again && self.removal_stranded(blocker) {
-                tracing::warn!(%blocker, "gave up a pane removal that was never committed");
-                self.abandon_removal(blocker);
-            }
-            if let Some(blocker) = self.close_blocking(card) {
-                self.queue_card_close_behind(card, blocker, unasked);
-                return Task::none();
-            }
+        if let Some(blocker) = self.close_to_wait_for(card) {
+            self.queue_card_close_behind(card, blocker, unasked);
+            return Task::none();
         }
-        // Starting now, it no longer waits its turn: the queue must not start
-        // it a second time.
-        self.terminal_close_state
-            .queued
-            .update(Transition::Withdraw(card));
-        self.resolve_notice(NoticeKey::CloseWaiting(card));
+        self.stop_waiting_to_close(card);
         // This pane's own close is already running or asking, or the daemon has
         // answered and only its removal is left.
         if self
@@ -1065,29 +1175,12 @@ impl Cagents {
             return self.request_card_removal(card);
         }
         if let Some(session) = self.ended_terminal(card).cloned() {
-            let authority = self.terminal_cleanup_authority(card);
-            let endpoint = self.card_endpoint(card);
-            self.terminal_close_state.completed_release = Some(card);
+            let release = self.release_ended_pane(card, session, allow_active);
             let out_of_sight = if allow_active {
                 self.hide_closing_pane(card)
             } else {
                 Task::none()
             };
-            let release = cosmic::task::future(async move {
-                let source = session.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    release_ended_terminal(endpoint, source, &authority, allow_active, &[])
-                })
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result);
-                Message::CompletedTerminalClosed {
-                    card,
-                    session: Box::new(session),
-                    allow_active,
-                    result: result.map(Box::new),
-                }
-            });
             return Task::batch([out_of_sight, release]);
         }
         if self.pending_terminal_spawn(card) {
@@ -1195,17 +1288,8 @@ impl Cagents {
             }
             return self.next_queued_card_close();
         }
-        if tidying
-            && !matches!(
-                &result,
-                Ok(CompletedCloseOutcome::Closed
-                    | CompletedCloseOutcome::ClosedWithBasis(_)
-                    | CompletedCloseOutcome::NotHostedWithBasis(_))
-            )
-        {
-            tracing::debug!(%card, ?result, "kept a finished terminal's pane");
-            self.reset_shared_removal_for_new_close(card);
-            return self.next_queued_card_close();
+        if tidying {
+            return self.tidied_terminal(card, result);
         }
         let absent = matches!(&result, Ok(CompletedCloseOutcome::NotHostedWithBasis(_)));
         match result {
@@ -1490,13 +1574,21 @@ impl Cagents {
         }
         let reservation = match self.workspace.pending_close() {
             Some(handoff) if handoff.unmounting == card => Ok(handoff),
-            // An application page such as Settings is a visit: closing it
-            // takes the user back to the pane they came to it from. A window
-            // a page opened gives way to that page.
+            // An application page such as Settings is a visit, and so is a
+            // file, a comparison or a pull request: closing it takes the user
+            // back to the pane they came to it from, not on to a chat they
+            // haven't asked for. A window a page opened gives way to that
+            // page.
             _ => {
                 let back = self
                     .card_state(card)
-                    .is_some_and(|state| state.kind.is_utility())
+                    .is_some_and(|state| {
+                        state.kind.is_utility()
+                            || matches!(
+                                state.kind,
+                                CardKind::Repository(_) | CardKind::PullRequests(_)
+                            )
+                    })
                     .then(|| self.workspace.arrived_from(card))
                     .flatten()
                     .or_else(|| self.page_opener(card));
@@ -1601,6 +1693,14 @@ impl Cagents {
                 return None;
             }
         };
+        let handed_to = handoff
+            .map(|handoff| handoff.target)
+            .filter(|target| !replacing && *target != crate::workspace::FocusTarget::Unchanged);
+        if handed_to.is_some() {
+            // Answered below, where a control chosen since the close began
+            // keeps the keyboard; the strip's own request would take it.
+            self.workspace.take_widget_focus_request();
+        }
         // Read before anything persists the scope, which prunes the
         // closed card from its channel's membership.
         let emptied = if replacing {
@@ -1615,9 +1715,15 @@ impl Cagents {
         // does once its conversation has reopened.
         let kept = self.keep_unsent_on_close(id);
         if let Some(card) = closed_descriptor.filter(|card| {
-            (!replacing || kept)
+            (!replacing || kept != super::chat_ui::KeptWork::Nothing)
                 && !self.terminal_close_state.proven_gone_cards.remove(&id)
                 && !self.reopen_superseded(id)
+                // Reopened, an install would download and run its script again.
+                && !matches!(
+                    &card.kind,
+                    CardKind::Terminal(session)
+                        if crate::account::install::installs(&session.launch).is_some()
+                )
                 && self.conversation_open_elsewhere(card).is_none()
         }) {
             // A pane closed again holding the same conversation, as one a
@@ -1639,9 +1745,7 @@ impl Cagents {
         // keeps after all comes back as one that hasn't been closed, so
         // Close works on it again and it shows its ended shell (#3266).
         self.chat_discard(id);
-        if kept {
-            self.report_kept_chat_work();
-        }
+        self.report_kept_chat_work(kept);
         // A draft still waiting out its debounce is the last thing
         // typed into the pane; closing it is not discarding it.
         let settings = if matches!(self.cards.get(&id), Some(CardRuntime::Settings)) {
@@ -1698,18 +1802,9 @@ impl Cagents {
         } else {
             self.complete_closed_projects()
         };
-        let focus = if !replacing
-            && handoff
-                .is_some_and(|handoff| handoff.target != crate::workspace::FocusTarget::Unchanged)
-        {
-            match self.workspace.focused() {
-                Some(card) => self.focus_pane_keyboard(card),
-                None => iced::widget::operation::focus(widget::Id::new(TOOLBAR_FOCUS_ID))
-                    .map(cosmic::Action::App),
-            }
-        } else {
-            Task::none()
-        };
+        let focus = handed_to.map_or_else(Task::none, |target| {
+            self.focus_pane_keyboard_after_close(target)
+        });
         Some(
             Task::batch([
                 closed,
@@ -2351,7 +2446,7 @@ fn format_unconfirmed_exited_detail(
 /// Closing a terminal ends its processes, but the pane can be opened again:
 /// a routine question, unlike a report or Close anyway, which keep focus on
 /// keeping the pane.
-const QUESTION: settings::Confirmation = settings::Confirmation::CloseActiveTerminal;
+pub(super) const QUESTION: settings::Confirmation = settings::Confirmation::CloseActiveTerminal;
 
 fn cancel_id() -> widget::Id {
     widget::Id::new("dialog.terminal-close.cancel")

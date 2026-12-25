@@ -19,7 +19,7 @@ pub enum ChatCommand {
     /// Inspect or release one eligible resident.
     #[command(after_help = "Being idle or finished alone does not make a resident eligible.")]
     Release {
-        /// Full resident native chat ID, as shown by chat capacity.
+        /// Full resident chat ID, as shown by chat capacity.
         id: TerminalId,
         /// Inspect current eligibility without releasing anything.
         #[arg(long, conflicts_with = "yes", required_unless_present = "yes")]

@@ -320,13 +320,14 @@ pub fn validate_attachment(bytes: &[u8]) -> Result<image::ImageFormat, String> {
     }
 }
 
-pub fn thumbnail(path: &Path) -> Loaded {
-    thumbnail_with_budget(path, budget())
+/// The image at `path`, no larger than `bound`.
+pub fn thumbnail(path: &Path, bound: (u32, u32)) -> Loaded {
+    thumbnail_with_budget(path, budget(), bound)
 }
 
-fn thumbnail_with_budget(path: &Path, budget: &Budget) -> Loaded {
+fn thumbnail_with_budget(path: &Path, budget: &Budget, bound: (u32, u32)) -> Loaded {
     read_file(path).map_or(Loaded::Unavailable, |bytes| {
-        bounded_handle_size(bytes, budget, Some(128))
+        bounded_handle_within(bytes, budget, Some(bound))
     })
 }
 
@@ -465,7 +466,7 @@ mod tests {
         let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         let (sender, receiver) = std::sync::mpsc::channel();
-        let task = std::thread::spawn(move || sender.send(thumbnail(&fifo)).unwrap());
+        let task = std::thread::spawn(move || sender.send(thumbnail(&fifo, (128, 128))).unwrap());
         assert!(matches!(
             receiver
                 .recv_timeout(Duration::from_secs(2))
@@ -481,7 +482,7 @@ mod tests {
         std::fs::write(&path, png()).unwrap();
         let budget = Budget::new(ENCODED_BUDGET, PIXEL_BUDGET);
         assert!(matches!(
-            thumbnail_with_budget(&path, &budget),
+            thumbnail_with_budget(&path, &budget, (128, 128)),
             Loaded::Ready(iced::widget::image::Handle::Rgba {
                 width: 1,
                 height: 1,

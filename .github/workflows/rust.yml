@@ -1,19 +1,22 @@
 name: Rust
+# GitHub lists a run that another one started at main's newest commit, so what
+# reads the runs takes the commit from here; see `tested` in scripts/github_runs.py.
+run-name: ${{ github.event_name == 'workflow_run' && format('Rust at {0}', github.event.workflow_run.head_sha) || 'Rust' }}
 
 # Builds, lints and tests the Rust lanes scripts/rust-ci covers, on main and for
 # a branch when asked. The other lanes, and every measurement, run on the build
 # host.
 on:
-  # Everything that lands is tested here, several landings in one run when they
-  # come faster than the lanes finish. tests/lane_reads.py holds the paths left
-  # out to what no lane builds or reads.
-  push:
+  # Main is tested at each commit rust-compile.yml found to compile, so that no
+  # run is spent on one that doesn't. Several landings share a run when they come
+  # faster than the lanes finish.
+  workflow_run:
+    workflows:
+      - Rust compile
+    types:
+      - completed
     branches:
       - main
-    paths-ignore:
-      - "docs/**.md"
-      - "website/**"
-      - "mobile/**"
   # `scripts/rust-ci request` asks for lanes at a branch's exact head. Only
   # someone who can write to the repository can.
   workflow_dispatch:
@@ -29,24 +32,43 @@ on:
 
 permissions:
   contents: read
+  # To start from what an earlier run of main built.
+  actions: read
 
 concurrency:
   # A started main run finishes, and GitHub replaces one that is only queued
-  # with the newest. A dispatched run waits for, and replaces, no other.
-  group: rust-${{ github.event_name == 'push' && 'main' || github.run_id }}
+  # with the newest. Runs of main go by number in two groups, so that while one
+  # tests, what landed since can already compile. Any other run, dispatched or
+  # with nothing to test, waits for no other and replaces none; the job's `if`
+  # below has the same condition.
+  group: >-
+    rust-${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    && (github.event.workflow_run.run_attempt == 1 || github.event.workflow_run.head_sha == github.sha)
+    && ((endsWith(github.run_number, '0') || endsWith(github.run_number, '2') || endsWith(github.run_number, '4')
+    || endsWith(github.run_number, '6') || endsWith(github.run_number, '8')) && 'main-even' || 'main-odd')
+    || github.run_id }}
 
 env:
   RUSTUP_TOOLCHAIN: 1.93.0
   RUSTUP_AUTO_INSTALL: "0"
   PYTHONDONTWRITEBYTECODE: "1"
 
-# Every job checks out the event's own commit. Nothing here has a secret, or
-# writes a cache. Each lane is one job.
+# Every job checks out the commit that compiled, or the dispatched branch's own.
+# Nothing here has a secret. Each lane is one job, and starts from what main's
+# last run of it built, which only a run of main leaves: no branch can put
+# anything into another's build.
 jobs:
   lane:
     name: Rust ${{ matrix.lane }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # `Rust compile` run again for a commit main has left behind would put that
+    # commit after newer ones, so it is tested again only while it is the newest.
+    if: >-
+      github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+      && (github.event.workflow_run.run_attempt == 1 || github.event.workflow_run.head_sha == github.sha)
+    timeout-minutes: 60
+    env:
+      TESTED: ${{ github.event.workflow_run.head_sha || github.sha }}
     strategy:
       fail-fast: false
       matrix:
@@ -61,6 +83,7 @@ jobs:
       - name: Check out the tested revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ env.TESTED }}
           fetch-depth: 2
           persist-credentials: false
 
@@ -103,9 +126,22 @@ jobs:
           runtime=/run/user/$(id -u)
           for _ in $(seq 40); do [ -S "$runtime/bus" ] && break; sleep 0.5; done
           test -S "$runtime/bus"
-          sudo install -d -m 755 -o "$USER" /var/tmp/ct
-          install -d -m 700 /var/tmp/ct/t
           printf '%s\n' "XDG_RUNTIME_DIR=$runtime" "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus" >> "$GITHUB_ENV"
+
+      # Thousands of tests each open databases that sync every write, and on the
+      # runner's disk they wait for that together. In memory a sync still does all
+      # it does on ext4, at once. The image takes only what is in it, about half a
+      # gigabyte.
+      - name: Keep the tests' files in memory
+        if: steps.plan.outputs.needed == 'true'
+        run: |
+          image=/dev/shm/rust-ci-scratch
+          truncate -s 6G "$image"
+          mkfs.ext4 -q -m 0 -O ^has_journal "$image"
+          sudo install -d /var/tmp/ct
+          sudo mount -o loop,discard "$image" /var/tmp/ct
+          sudo chown "$USER" /var/tmp/ct
+          install -d -m 700 /var/tmp/ct/t
 
       # Tests of the app's shells pass without checking anything where fish is
       # missing or is not the login shell. This is the version the build host has:
@@ -117,14 +153,6 @@ jobs:
           echo "497c9c4e3fb3c006fe9d2c9a5a5447c1c90490b6b4ce6bfaf75e53b495c82f36  $RUNNER_TEMP/fish.tar.xz" | sha256sum --check --strict
           sudo tar -xJf "$RUNNER_TEMP/fish.tar.xz" --no-same-owner -C /usr/bin fish
           sudo usermod --shell /usr/bin/fish "$USER"
-
-      - name: Install the pinned Zig
-        if: steps.plan.outputs.needed == 'true' && matrix.lane == 'host'
-        run: |
-          curl --proto '=https' -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
-          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
-          printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
 
       # The UI's tests lay out text in the fonts its machines have, and measure it.
       - name: Install the fonts the UI's tests lay text out in
@@ -178,9 +206,35 @@ jobs:
         if: steps.plan.outputs.needed == 'true'
         run: python3 -I -B scripts/rust-ci hide-scripts ${{ matrix.lane }}
 
+      # Cargo then compiles only what changed since. Without any output, or with
+      # some that is over a day old on main, it builds everything.
+      - name: Start from main's build output
+        if: steps.plan.outputs.needed == 'true'
+        timeout-minutes: 7
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B scripts/rust-ci warm ${{ matrix.lane }}
+
+      # ziglang.org can take two minutes to send it, so it stays with the build
+      # output, and the checksum decides whether that is the one to use.
+      - name: Install the pinned Zig
+        if: steps.plan.outputs.needed == 'true' && matrix.lane == 'host'
+        run: |
+          archive=target/zig.tar.xz
+          verified() { echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $archive" | sha256sum --check --strict; }
+          if ! [ -f "$archive" ] || ! verified; then
+            mkdir -p target
+            curl --proto '=https' -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$archive"
+            verified
+          fi
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+
       # A job that reaches its own limit ends cancelled, which reads as a run
       # nobody needed. A step that does fails the job, and main's issue says so.
       - name: Build and lint
+        id: build
         if: steps.plan.outputs.needed == 'true'
         timeout-minutes: 24
         run: python3 -I -B scripts/rust-ci build ${{ matrix.lane }}
@@ -197,6 +251,7 @@ jobs:
       # Losing the logs is not a reason to fail a lane that passed.
       - name: Keep the verdict and logs
         if: always() && steps.plan.outputs.needed == 'true'
+        timeout-minutes: 3
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -204,9 +259,33 @@ jobs:
           path: ${{ runner.temp }}/rust-ci/
           retention-days: 3
 
+      # Also after a failed test, whose lane's output is kept if this passes.
       - name: Verify the source remains unchanged
-        if: steps.plan.outputs.needed == 'true'
+        id: source
+        if: steps.plan.outputs.needed == 'true' && !cancelled()
         run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$TESTED"
           git diff --exit-code
           git diff --cached --exit-code
+
+      # The verdict is in by now, and losing this costs the next run only time. Output
+      # built from anything but this commit would pass for its own in the next run,
+      # and where no build started there may be none, which would replace a good one.
+      - name: Pack the build output for later runs
+        id: keep
+        if: steps.build.outcome != 'skipped' && steps.source.outcome == 'success' && github.event_name == 'workflow_run' && !cancelled()
+        timeout-minutes: 2
+        continue-on-error: true
+        run: python3 -I -B scripts/rust-ci keep ${{ matrix.lane }} "$RUNNER_TEMP/warm"
+
+      - name: Keep the build output
+        if: steps.keep.outcome == 'success' && !cancelled()
+        timeout-minutes: 4
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-warm-${{ matrix.lane }}
+          path: ${{ runner.temp }}/warm/
+          compression-level: 0
+          overwrite: true
+          retention-days: 1

@@ -20,6 +20,7 @@ import dev.cagents.mobile.android.data.SendsUnderWay
 import dev.cagents.mobile.android.data.SettingsStore
 import dev.cagents.mobile.android.data.StartsUnderWay
 import dev.cagents.mobile.android.lock.AppLock
+import dev.cagents.mobile.android.lock.Gate
 import dev.cagents.mobile.android.lock.StoredLockPreferences
 import dev.cagents.mobile.android.lock.hasScreenLock
 import dev.cagents.mobile.android.push.AgentNotifications
@@ -34,6 +35,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -41,6 +43,7 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import java.io.File
@@ -98,6 +101,7 @@ class AppGraph(private val app: Application) {
         storeOf = { computers.byId(it)?.pushStore },
         nameOf = { id -> settings.computers.value.names[id] ?: computers.byId(id)?.name },
         several = { settings.computers.value.all.size > 1 },
+        inApp = { reading },
     ) { LockScreenContent.of(lock.enabled.value) }
 
     /** The app's connection to each saved computer. */
@@ -111,9 +115,12 @@ class AppGraph(private val app: Application) {
 
     private fun follow(settings: ConnectionSettings): ComputerLink {
         val store = PushStore(app.getSharedPreferences(settings.pushFile, Context.MODE_PRIVATE))
-        return ComputerLink(app, scope, settings, hostKeys, store, agentNotifications) { name ->
-            computers.update { it.naming(settings.key, name) }
-        }
+        return ComputerLink(
+            app, scope, settings, hostKeys, store, agentNotifications,
+            onNamed = { name -> computers.update { it.naming(settings.key, name) } },
+            onReached = { host -> computers.update { it.reaching(settings.key, host) } },
+            onIntroduced = { told -> pairing.introduced(settings.key, told) },
+        )
     }
 
     /** Starts what a computer added while the app runs needs. */
@@ -137,7 +144,7 @@ class AppGraph(private val app: Application) {
             if (computers.byId(gone.computerId) != null) return@launch
             // By now nothing that ran for it can write any of it again.
             starts.forgetAll(gone.computerId)
-            for (file in listOf("attention", "agents", "settled", "started-in", "moves")) {
+            for (file in listOf("attention", "agents", "settled", "started-in", "started-with", "moves")) {
                 val prefs = app.getSharedPreferences(file, Context.MODE_PRIVATE)
                 val edit = prefs.edit()
                 prefs.all.keys.filter { it.substringAfterLast('/') == gone.computerId }.forEach(edit::remove)
@@ -153,6 +160,21 @@ class AppGraph(private val app: Application) {
     @Volatile
     var inForeground = false
         private set
+
+    /** How many of the app's own windows show, leaving out what a notification's answer asks in one of its own. */
+    private val windows = MutableStateFlow(0)
+
+    /** [inForeground], once the lock has decided whether to ask for the person. */
+    private val returned = MutableStateFlow(false)
+
+    /** Whether the app shows what it is about: a window of its own, past the lock. */
+    private val reading: Boolean get() = reads(windows.value, returned.value, lock.gate.value)
+
+    private fun reads(windows: Int, returned: Boolean, gate: Gate) = windows > 0 && returned && gate == Gate.Open
+
+    /** One of the app's own windows shows, or no longer does. */
+    fun windowShows(shows: Boolean) = windows.update { if (shows) it + 1 else it - 1 }
+
     /** Asks for the person before the app shows anything; see [AppLock]. */
     val lock = AppLock(
         preferences = StoredLockPreferences(app),
@@ -192,11 +214,13 @@ class AppGraph(private val app: Application) {
                     }
                 }
                 lock.onForeground()
+                returned.value = true
                 computers.all.value.forEach { it.controller.setForeground(true) }
             }
 
             override fun onStop(owner: LifecycleOwner) {
                 inForeground = false
+                returned.value = false
                 lock.onBackground()
                 computers.all.value.forEach { it.controller.setForeground(false) }
             }
@@ -204,19 +228,28 @@ class AppGraph(private val app: Application) {
 
         // A network coming back is worth more than the rest of a backoff. A
         // network lost or replaced, as on leaving Wi-Fi, leaves a connection
-        // made over it hanging, so check it at once rather than at the next keepalive.
-        app.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(
+        // made over it hanging, so check it at once rather than at the next
+        // keepalive, and start one still being made over it again.
+        val connectivity = app.getSystemService(ConnectivityManager::class.java)
+        connectivity?.registerDefaultNetworkCallback(
             object : ConnectivityManager.NetworkCallback() {
+                private var current: Network? = connectivity.activeNetwork
+
                 override fun onAvailable(network: Network) {
-                    if (visible()) {
-                        computers.all.value.forEach {
-                            it.controller.checkConnection()
-                            it.controller.retryNow()
-                        }
+                    // Registering reports the one there is, which attempts already use.
+                    if (network == current) return
+                    current = network
+                    val visible = visible()
+                    computers.all.value.forEach {
+                        // Left behind in the background, too, an attempt would still be stuck on return.
+                        if (it.controller.restartAttempt() || !visible) return@forEach
+                        it.controller.checkConnection()
+                        it.controller.retryNow()
                     }
                 }
 
                 override fun onLost(network: Network) {
+                    current = null
                     if (visible()) computers.all.value.forEach { it.controller.checkConnection() }
                 }
 
@@ -252,6 +285,16 @@ class AppGraph(private val app: Application) {
         // A long upload outlives a while in the background.
         scope.launch {
             uploads.map { it > 0 }.distinctUntilChanged().filter { it }.collect { UploadWorker.enqueue(app) }
+        }
+        // What the lock screen says of the agents waiting has been seen once the app shows them.
+        scope.launch {
+            combine(windows, returned, lock.gate, ::reads).distinctUntilChanged().filter { it }.collect {
+                try {
+                    agentNotifications.appOpened()
+                } catch (e: RuntimeException) {
+                    Log.w("cagents-push", "Couldn't take down the lock screen's notices", e)
+                }
+            }
         }
         // What shows on the lock screen follows the app lock, for what is already posted too.
         scope.launch {

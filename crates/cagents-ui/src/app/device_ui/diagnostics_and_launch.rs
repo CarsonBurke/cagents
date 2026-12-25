@@ -168,13 +168,11 @@ impl Cagents {
         );
         dialog_ui::scrolling_surface_with_actions(
             widget::column::with_children(rows).spacing(space::M),
-            widget::row::with_children(vec![
+            dialog_ui::confirmation_actions(
                 crate::ui_controls::button::secondary("Cancel")
-                    .on_press_maybe(state.can_close().then_some(Message::Device(Action::Close)))
-                    .into(),
-                open.into(),
-            ])
-            .spacing(space::S),
+                    .on_press_maybe(state.can_close().then_some(Message::Device(Action::Close))),
+                open,
+            ),
             640.0,
             dialog_ui::MAX_HEIGHT,
         )
@@ -484,14 +482,17 @@ pub(super) fn diagnose_with(
         && let Some(checked) = device_update_ui::checked(checked)
     {
         return match (checked.need, checked.note) {
-            (Some(need), _) => OpenFailure::Needs {
-                need,
-                blocked: None,
-            },
+            // One that is only behind works as it is, so that isn't why.
+            (Some(need), _) if !matches!(need, device_update_ui::Need::Behind(_)) => {
+                OpenFailure::Needs {
+                    need,
+                    blocked: None,
+                }
+            }
             // Compatible, so something else failed, such as an executable
             // SSH commands cannot find.
-            (None, Some(note)) => OpenFailure::Other(format!("{} {note}", failed())),
-            (None, None) => OpenFailure::Other(failed()),
+            (_, Some(note)) => OpenFailure::Other(format!("{} {note}", failed())),
+            (_, None) => OpenFailure::Other(failed()),
         };
     }
     // It would not inspect, so it would not update either: say why, and,

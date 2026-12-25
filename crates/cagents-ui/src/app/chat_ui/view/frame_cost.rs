@@ -773,21 +773,34 @@ fn cold_runtime_of(provider: Provider, items: &[chat::Item]) -> (Runtime, Arc<Cl
         false,
     )
     .expect("a session");
-    let base = Snapshot {
-        ready: true,
-        items: items.iter().cloned().map(Arc::new).collect(),
-        ..Snapshot::default()
-    };
-    let handle = Arc::new(ClientHandle::fixture(session.clone(), base));
     let target = Target {
         card: CardId::new(),
         generation: 1,
     };
+    runtime_on(target, session, items, false, true)
+}
+
+/// A live runtime for `session` that has just opened `items`, nothing prepared
+/// yet.
+pub(super) fn runtime_on(
+    target: Target,
+    session: chat::Session,
+    items: &[chat::Item],
+    busy: bool,
+    visible: bool,
+) -> (Runtime, Arc<ClientHandle>) {
+    let base = Snapshot {
+        ready: true,
+        busy,
+        items: items.iter().cloned().map(Arc::new).collect(),
+        ..Snapshot::default()
+    };
+    let handle = Arc::new(ClientHandle::fixture(session.clone(), base));
     let runtime = Runtime::new(
         target,
         session,
         Connection::Live(handle.clone()),
-        true,
+        visible,
         crate::settings::SyntaxTheme::default(),
     );
     (runtime, handle)
@@ -1149,14 +1162,14 @@ impl Pane {
                 }),
             );
         }
+        let mut moved = Vec::new();
         if !events.is_empty() {
-            let mut ignored = Vec::new();
             ui.update(
                 &events,
                 mouse::Cursor::Available(point),
                 &mut self.renderer,
                 &mut cosmic::iced::advanced::clipboard::Null,
-                press_messages.unwrap_or(&mut ignored),
+                press_messages.unwrap_or(&mut moved),
             );
         }
         let pointer = clock.elapsed();
@@ -1173,6 +1186,12 @@ impl Pane {
         let event_phases = [pointer, painted, disposal_clock.elapsed()];
         // The rebuilt view and retired payload owners are part of the event.
         let drawn = clock.elapsed();
+        if moved
+            .iter()
+            .any(|message| matches!(message, Message::ChatUi(Action::ReadingMoved(_))))
+        {
+            self.runtime.hold_results_in_view();
+        }
         ([refreshed, viewed, laid_out, drawn], event_phases)
     }
 

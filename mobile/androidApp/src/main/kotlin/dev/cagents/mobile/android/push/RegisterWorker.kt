@@ -17,8 +17,6 @@ import androidx.work.workDataOf
 import dev.cagents.mobile.android.BuildConfig
 import dev.cagents.mobile.android.ComputerLink
 import dev.cagents.mobile.android.graph
-import dev.cagents.mobile.android.ssh.PhoneKey
-import dev.cagents.mobile.android.ssh.SshBridgeTransport
 import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.client.ControllerConfig
 import dev.cagents.mobile.client.RequestFailed
@@ -69,11 +67,7 @@ class RegisterWorker(context: Context, params: WorkerParameters) : CoroutineWork
         if (!link.push.untold()) return PushRegistrar.Told.Nothing
         // The computer the endpoint was made for, whatever is saved meanwhile.
         val settings = link.settings.value
-        val transport = SshBridgeTransport(
-            phoneKey = { PhoneKey.get(applicationContext) },
-            settings = { settings },
-            hostKeys = applicationContext.graph.hostKeys,
-        )
+        val transport = link.transport { settings }
         return onOwnConnection(transport, ControllerConfig().clientName, BuildConfig.VERSION_NAME) { welcome, call ->
             link.push.tellOn(welcome) { call(it) }
         }

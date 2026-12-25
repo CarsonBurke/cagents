@@ -66,7 +66,7 @@ impl Publication {
                 if aliases.iter().any(|item| item.source.id != id)
                     || self.aliases.insert(id, aliases).is_some()
                 {
-                    return Err("Inconsistent cold recovery conversation aliases".into());
+                    return Err("Inconsistent cold recovery chat aliases".into());
                 }
             }
         }
@@ -296,7 +296,9 @@ impl ColdView {
     ) -> Result<Self, String> {
         let bytes =
             read_checkpoint(&checkpoint.with_file_name(name(&settled.witness.checkpoint_hash)))?
-                .ok_or("The current daemon has no exact settled-recovery observation")?;
+                .ok_or(
+                    "The current background service has no exact settled-recovery observation",
+                )?;
         let mut publication: Publication =
             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         publication.expand_history(checkpoint)?;
@@ -308,7 +310,7 @@ impl ColdView {
             || publication.completeness != Completeness::Verified
         {
             return Err(
-                "The current daemon has not verified the exact original recovery inventory".into(),
+                "The current background service has not verified the exact original recovery inventory".into(),
             );
         }
         complete(

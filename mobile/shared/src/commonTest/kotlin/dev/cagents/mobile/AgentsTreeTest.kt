@@ -61,6 +61,18 @@ class AgentsTreeTest {
     }
 
     @Test
+    fun aChannelNotNamedYetIsCalledAfterItsFirstChat() {
+        val chats = listOf(
+            session("a", project = "/app", channel = "c-empty").copy(title = ""),
+            session("b", project = "/app", channel = "c-empty").copy(title = "Round the totals"),
+            session("c", project = "/app", channel = "c-fix").copy(title = "Something else"),
+        )
+        val named = AgentsTree.of(chats, projects).projects[1].channels
+        assertEquals(listOf("Newest", "Fix", "Round the totals"), named.map { it.title })
+        assertEquals("", AgentsTree.of(emptyList(), projects).projects[1].channels.last().title)
+    }
+
+    @Test
     fun keepsTheComputersOrderOfAChannelsSessionsWhateverTheirState() {
         val tree = AgentsTree.of(
             listOf(

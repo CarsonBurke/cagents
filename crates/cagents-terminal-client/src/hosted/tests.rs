@@ -73,7 +73,7 @@ mod reconnect_publication {
     }
 }
 
-use std::{os::unix::net::UnixListener, sync::atomic::AtomicUsize};
+use std::os::unix::net::UnixListener;
 
 use cagents::{
     model::LaunchRecipe,

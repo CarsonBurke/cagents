@@ -737,7 +737,7 @@ fn snapshot(windows: Vec<UsageWindow>, observed_at: Millis) -> UsageSnapshot {
 }
 
 #[test]
-fn usage_preview_defaults_follow_the_headline_and_explicit_rows_keep_identity() {
+fn usage_preview_rows_are_ticked_only_where_chosen_and_keep_identity() {
     let mut weekly = window(0.7, None);
     weekly.key = "seven_day".into();
     weekly.label = "Weekly".into();
@@ -747,22 +747,7 @@ fn usage_preview_defaults_follow_the_headline_and_explicit_rows_keep_identity() 
     fable.label = "Fable".into();
     fable.kind = WindowKind::Scoped;
     let state = state_with(Some(snapshot(vec![window(0.1, None), weekly, fable], NOW)));
-    let usage = state.usage().snapshot.as_ref().unwrap();
-    let claude = Provider::Claude;
-    assert!(preview_row_included(
-        claude,
-        usage,
-        NOW,
-        None,
-        "window:seven_day"
-    ));
-    assert!(!preview_row_included(
-        claude,
-        usage,
-        NOW,
-        None,
-        "window:seven_day_fable"
-    ));
+    assert!(!preview_row_included(None, "window:seven_day"));
     assert_eq!(
         preview_chips(&state, "Claude", NOW, None, AccountUsageDisplay::Left),
         vec![chip(&state, "Claude", NOW, AccountUsageDisplay::Left)]
@@ -772,6 +757,7 @@ fn usage_preview_defaults_follow_the_headline_and_explicit_rows_keep_identity() 
         "window:seven_day".into(),
         "window:seven_day_fable".into(),
     ];
+    assert!(preview_row_included(Some(&selected), "window:seven_day"));
     let chips = preview_chips(
         &state,
         "Claude",
@@ -794,13 +780,7 @@ fn usage_preview_defaults_follow_the_headline_and_explicit_rows_keep_identity() 
         )
         .is_empty()
     );
-    assert!(!preview_row_included(
-        claude,
-        usage,
-        NOW,
-        Some(&empty),
-        "window:seven_day"
-    ));
+    assert!(!preview_row_included(Some(&empty), "window:seven_day"));
 }
 
 /// A selection the account no longer reports - a Fable window saved
@@ -908,6 +888,21 @@ fn usage_preview_selection_does_not_hide_sign_in_or_unavailable_states() {
         )[0]
         .text,
         "Unavailable"
+    );
+}
+
+/// Codex on an API key works, and has no usage to report.
+#[test]
+fn an_account_that_works_without_usage_is_not_called_unavailable() {
+    let mut state = state_with(Some(UsageSnapshot::state(
+        UsageStatus::Unavailable,
+        "",
+        NOW,
+    )));
+    state.usage_for_test().identity = Some(Identity::default());
+    assert_eq!(
+        preview_chips(&state, "Codex", NOW, None, AccountUsageDisplay::Left)[0].text,
+        "No usage reported"
     );
 }
 
@@ -1797,10 +1792,13 @@ fn a_signed_out_account_asks_for_a_sign_in_and_an_unanswered_one_says_so() {
     );
     let mut failed = state_with(None);
     failed.usage_for_test().failure = Some("Claude Code did not answer".into());
-    assert_eq!(
-        chip(&failed, "Claude", NOW, AccountUsageDisplay::Left).text,
-        "Unavailable"
-    );
+    let failed = chip(&failed, "Claude", NOW, AccountUsageDisplay::Left);
+    assert_eq!(failed.text, "Check failed");
+    assert_eq!(failed.tone, ChipTone::Stale);
+    assert!(!failed.known);
+    let tooltip = failed.tooltip.plain();
+    assert!(tooltip.contains("Claude Code did not answer"), "{tooltip}");
+    assert!(tooltip.contains("try again"), "{tooltip}");
 }
 
 #[test]

@@ -174,13 +174,15 @@ fn summary(work: &InFlight) -> String {
         Some((last, [])) => Some(format!("Stopped {last}")),
         Some((last, rest)) => Some(format!("Stopped {} and {last}", rest.join(", "))),
     };
-    let undelivered = match work.queued.len() {
+    // They were counted while the provider ran, which may have received any
+    // of them before it stopped.
+    let queued = match work.queued.len() {
         0 => None,
-        1 => Some("1 queued message wasn't delivered".to_owned()),
-        count => Some(format!("{count} queued messages weren't delivered")),
+        1 => Some("1 message was still queued".to_owned()),
+        count => Some(format!("{count} messages were still queued")),
     };
-    match (stopped, undelivered) {
-        (Some(stopped), Some(undelivered)) => format!("{stopped}; {undelivered}"),
+    match (stopped, queued) {
+        (Some(stopped), Some(queued)) => format!("{stopped}; {queued}"),
         (Some(said), None) | (None, Some(said)) => said,
         (None, None) => "Its work in progress stopped".to_owned(),
     }
@@ -229,12 +231,12 @@ fn continue_prompt(work: &InFlight) -> String {
             work.unlisted
         ));
     }
-    if !work.queued.is_empty() {
-        lines.push(format!(
-            "- {} queued message{} not yet delivered to you",
-            work.queued.len(),
-            if work.queued.len() == 1 { "" } else { "s" }
-        ));
+    match work.queued.len() {
+        0 => {}
+        1 => lines.push("- 1 queued message, which you may not have received".to_owned()),
+        count => lines.push(format!(
+            "- {count} queued messages, some of which you may not have received"
+        )),
     }
     lines.push(
         "Check what finished and what didn't, then carry on from where you left off.".to_owned(),
@@ -381,10 +383,7 @@ impl Cagents {
                     self.resume_offered(ids),
                 ])
             }
-            Action::LimitWaitsChanged(answer) => {
-                self.limit_waits_changed(answer);
-                Task::none()
-            }
+            Action::LimitWaitsChanged(answer) => self.limit_waits_changed(answer),
             Action::DismissUnsure => {
                 let unsure = self.unsure_here().map(|wait| wait.chat).collect();
                 self.change_limit_waits(unsure, LimitWaitChange::Stop)
@@ -941,15 +940,11 @@ fn dismiss<'a>(
     name: &'static str,
     action: Option<Action>,
 ) -> Element<'a, Message> {
-    crate::interaction::tooltip(
-        widget::button::icon(Icon::Close)
-            .id(widget::Id::new(id))
-            .name(name)
-            .width(ICON_CONTROL_SIZE)
-            .height(ICON_CONTROL_SIZE)
-            .on_press_maybe(action.map(Message::UpdateResume)),
-        "Dismiss",
-    )
+    crate::ui_controls::icon_button(Icon::Close, "Dismiss")
+        .id(widget::Id::new(id))
+        .name(name)
+        .on_press_maybe(action.map(Message::UpdateResume))
+        .into()
 }
 
 /// A conversation by its title, which shows it, with `detail` and `button`.

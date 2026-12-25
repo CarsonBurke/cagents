@@ -367,7 +367,25 @@ pub fn search(control: &mut ControlClient, query: Query) -> Result<Done, api::Er
     }))
 }
 
+/// Where agents and cagents keep a project's worktrees within a checkout.
+const WORKTREES: [&str; 2] = [".worktrees", ".claude/worktrees"];
+
+/// The worktree of the checkout at `root` that `directory` was in, by its
+/// folder. Once removed it is no place of its own, and what ran in it is
+/// found in the checkout that held it.
+fn removed_worktree(root: &Path, directory: &Path) -> Option<String> {
+    WORKTREES.iter().find_map(|kept| {
+        let within = directory.strip_prefix(root.join(kept)).ok()?;
+        let name = within.components().next()?;
+        Some(name.as_os_str().to_string_lossy().into_owned())
+    })
+}
+
 fn conversation(hit: Hit, checkout: &Checkout, open: Option<&Open>) -> api::SavedConversation {
+    let removed = hit
+        .directory_gone
+        .then(|| removed_worktree(&checkout.root, &hit.directory))
+        .flatten();
     api::SavedConversation {
         id: format!("{}:{}", hit.account, hit.conversation),
         provider: translate::provider_id(hit.provider).into(),
@@ -379,7 +397,7 @@ fn conversation(hit: Hit, checkout: &Checkout, open: Option<&Open>) -> api::Save
         title: hit.title,
         project: checkout.project.clone(),
         project_id: translate::path_text(&checkout.repository),
-        worktree: checkout.worktree.clone(),
+        worktree: removed.or_else(|| checkout.worktree.clone()),
         branch: hit.branch,
         updated_at: u64::try_from(hit.updated_at_unix_ms).unwrap_or_default(),
         messages: hit.messages,
@@ -438,20 +456,7 @@ pub fn reopen(control: &mut ControlClient, session: TerminalId) -> Result<Done, 
 /// before the conversation is looked for: by now its catalog may call it
 /// something else, or not list it at all, and neither says whether it started.
 fn earlier(control: &mut ControlClient, resume: &Resume) -> Result<Option<Accepted>, api::Error> {
-    let key = resume.idempotency_key.clone();
-    let earlier = match control
-        .agent(Authority::default(), Operation::Submitted(key))
-        .map_err(not_done)?
-    {
-        Reply::Submitted(earlier) => earlier,
-        _ => {
-            return Err(error(
-                api::ErrorCode::Unavailable,
-                "Couldn't find out whether the chat was gone on with already.",
-            ));
-        }
-    };
-    let Some(earlier) = earlier else {
+    let Some(earlier) = work::earlier(control, &resume.idempotency_key)? else {
         return Ok(None);
     };
     let same = earlier.request.prompt == resume.prompt

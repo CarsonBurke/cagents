@@ -312,7 +312,7 @@ fn idle_control_and_orphan_listener_reap_tools_without_reaping_or_killing_provid
                 assert!(reaped, "orphan was not reaped on SIGCHLD");
                 stream
             });
-            wait_for_control(listener.as_raw_fd(), &server, &child_events).unwrap();
+            wait_for_control(listener.as_raw_fd(), &server, &child_events, || ()).unwrap();
             let _peer = connector.join().unwrap();
             let _accepted = crate::descriptor::accept(&listener).unwrap();
         } else {
@@ -325,7 +325,7 @@ fn idle_control_and_orphan_listener_reap_tools_without_reaping_or_killing_provid
                 );
                 writer.write_all(b"x").unwrap();
             });
-            wait_for_control(reader.as_raw_fd(), &server, &child_events).unwrap();
+            wait_for_control(reader.as_raw_fd(), &server, &child_events, || ()).unwrap();
             sender.join().unwrap();
         }
 
@@ -508,7 +508,7 @@ exec /bin/sleep 60
                 let stream = UnixStream::connect(path).unwrap();
                 (stream, reaped)
             });
-            wait_for_control(listener.as_raw_fd(), &server, &child_events).unwrap();
+            wait_for_control(listener.as_raw_fd(), &server, &child_events, || ()).unwrap();
             let (_peer, reaped) = connector.join().unwrap();
             let _accepted = crate::descriptor::accept(&listener).unwrap();
             reaped
@@ -519,7 +519,7 @@ exec /bin/sleep 60
                 writer.write_all(b"x").unwrap();
                 reaped
             });
-            wait_for_control(reader.as_raw_fd(), &server, &child_events).unwrap();
+            wait_for_control(reader.as_raw_fd(), &server, &child_events, || ()).unwrap();
             sender.join().unwrap()
         };
         assert!(
@@ -778,7 +778,7 @@ fn post_child_census_failure_preserves_live_ownership_and_services_control() {
             TIMEOUT,
         )
         .unwrap();
-        wait_for_control(control.as_raw_fd(), &server, &child_events).unwrap();
+        wait_for_control(control.as_raw_fd(), &server, &child_events, || ()).unwrap();
         assert!(matches!(
             receive(&control, TIMEOUT).unwrap(),
             Some(Request::Inspect { .. })
@@ -1631,6 +1631,181 @@ fn a_holder_lost_with_its_provider_settles_its_close() {
         );
     }
     drop(holder);
+}
+
+/// Runs `script` as a held provider, in a process with a runtime directory
+/// of its own, and has `check` look at the holder while it lives.
+#[cfg(target_os = "linux")]
+fn held_provider(script: &str, check: impl FnOnce(&Holder)) {
+    const STAGE: &str = "CAGENTS_NATIVE_PROVIDER_EXIT_TEST";
+    if std::env::var_os(STAGE).is_none() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let name = std::thread::current().name().unwrap().to_owned();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(STAGE, "1")
+            .env("XDG_RUNTIME_DIR", directory.path())
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let mut source = super::super::tests::recovery().source;
+    let boot = crate::daemon::read_boot_id().unwrap();
+    let listener = source.owned_codex_listener.as_mut().unwrap();
+    listener.allocator.boot_id = boot.clone();
+    let socket = listener.socket.clone();
+    source.proof.as_mut().unwrap().boot_id = boot;
+    let working = tempfile::tempdir_in("/var/tmp").unwrap();
+    let context = std::sync::Arc::new(crate::chat::protocol::ExecutionContext::new(Some(
+        std::sync::Arc::new(std::fs::File::open(working.path()).unwrap()),
+    )));
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: Some(context.clone()),
+        messages: None,
+        transport: TransportSpec::OwnedUnixWebSocket { socket },
+        program: "/bin/sh".into(),
+        arguments: vec!["-c".into(), script.into()],
+        working_directory: working.path().to_owned(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let proof = source.proof.clone().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let mut holder = spawn(spec, source).unwrap();
+    context.installed();
+    check(&holder);
+    let note = exit_note(&holder);
+    holder.close_inner(false, DetachedWork::Stop).unwrap();
+    assert!(!note.exists(), "the note outlived its holder's record");
+}
+
+#[cfg(target_os = "linux")]
+fn exit_note(holder: &Holder) -> PathBuf {
+    registry::exit_note(
+        &registry::directory(Kind::Native).unwrap(),
+        holder.identity.record.terminal,
+    )
+}
+
+/// How the held provider ended, once it has.
+#[cfg(target_os = "linux")]
+fn provider_exit(holder: &Holder) -> super::super::ProviderExit {
+    let record = &holder.identity.record;
+    super::super::exit::of(record, &record.root, Duration::from_secs(20))
+        .expect("the provider did not end")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_holder_notes_how_its_provider_ended_and_what_it_printed_last() {
+    use std::os::unix::fs::PermissionsExt;
+    held_provider(
+        r"printf 'starting\n\033[31mError:\033[0m it failed\n' >&2; exit 3",
+        |holder| {
+            let exit = provider_exit(holder);
+            assert_eq!(exit.status.unwrap().code(), Some(3));
+            assert_eq!(exit.stderr, b"starting\n\x1b[31mError:\x1b[0m it failed\n");
+            let mode = std::fs::metadata(exit_note(holder)).unwrap().permissions();
+            assert_eq!(mode.mode() & 0o777, 0o600);
+            // A daemon started since finds it beside the record as well.
+            assert_eq!(
+                super::super::exit_report(&holder.identity.record, None),
+                "Provider exited with exit status: 3\nProvider stderr (last 16 KiB): starting\nError: it failed"
+            );
+            // What it logs or saves leaves out what the provider printed.
+            assert_eq!(
+                super::super::exit_status_report(&holder.identity.record, None),
+                "Provider exited with exit status: 3"
+            );
+        },
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_provider_that_printed_nothing_ends_with_its_status_alone() {
+    held_provider("exit 4", |holder| {
+        let exit = provider_exit(holder);
+        assert_eq!(exit.status.unwrap().code(), Some(4));
+        assert_eq!(exit.stderr, b"");
+        assert_eq!(
+            super::super::exit_report(&holder.identity.record, None),
+            "Provider exited with exit status: 4"
+        );
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_running_provider_has_no_end_and_a_killed_one_names_its_signal() {
+    use std::os::unix::process::ExitStatusExt;
+    held_provider("exec sleep 60", |holder| {
+        assert_eq!(holder.provider_exit(), None);
+        assert!(!exit_note(holder).exists());
+        unsafe { libc::kill(holder.identity.record.root.pid, libc::SIGKILL) };
+        let exit = provider_exit(holder);
+        assert_eq!(exit.status.unwrap().signal(), Some(libc::SIGKILL));
+    });
+}
+
+/// A provider that prints far more than a pipe holds is never kept waiting,
+/// and only the end of it is kept.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_provider_that_floods_its_errors_neither_waits_nor_is_kept_whole() {
+    held_provider(
+        "head -c 2000000 /dev/zero | tr '\\0' x >&2; echo >&2; echo last >&2; exit 5",
+        |holder| {
+            let exit = provider_exit(holder);
+            assert_eq!(exit.status.unwrap().code(), Some(5));
+            assert_eq!(exit.stderr.len(), crate::chat::runtime::STDERR_KEPT);
+            assert!(exit.stderr.ends_with(b"x\nlast\n"));
+        },
+    );
+}
+
+/// A holder started by a version without the note, or one that ended before
+/// it could leave one, is answered for without a status and without a wait.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_end_no_holder_noted_is_only_an_end() {
+    held_provider("echo unheard >&2; exit 6", |holder| {
+        let noted = provider_exit(holder);
+        assert_eq!(noted.status.unwrap().code(), Some(6));
+        let record = &holder.identity.record;
+
+        let mut older = record.clone();
+        older.build.as_mut().unwrap().capabilities.clear();
+        let mut gone = record.clone();
+        gone.holder.start += 1;
+        for record in [older, gone] {
+            let asked = Instant::now();
+            assert_eq!(
+                super::super::exit::of(&record, &record.root, Duration::ZERO),
+                Some(super::super::ProviderExit::default())
+            );
+            assert!(asked.elapsed() < Duration::from_secs(1));
+        }
+        assert_eq!(
+            super::super::exit_report(
+                &Record {
+                    build: None,
+                    ..record.clone()
+                },
+                None
+            ),
+            "Provider exited with no recorded status"
+        );
+    });
 }
 
 /// A holder whose daemon is lost without a Release still exits once its

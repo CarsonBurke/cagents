@@ -23,39 +23,22 @@ use cosmic::{Element, Renderer, Theme};
 const LINE_STEP: f32 = 40.0;
 
 /// `scrollable`, which must be the content's outermost scrollable, made
-/// focusable as `id`. Each keyboard scroll reports the new vertical offset
-/// through `on_scroll`, as the scrollable's own `on_scroll` does for the
-/// pointer, so a caller that retains the offset keeps it current.
+/// focusable as `id`. It publishes nothing as it scrolls: pair it with
+/// [`crate::interaction::track_scroll_y`] when the caller needs the live
+/// offset.
 pub fn keyboard_scroll<'a, Message: 'a>(
     scrollable: impl Into<Element<'a, Message>>,
     id: Id,
-    on_scroll: impl Fn(f32) -> Message + 'a,
 ) -> Element<'a, Message> {
     Element::new(KeyboardScroll {
         content: scrollable.into(),
         id,
-        on_scroll: Some(Box::new(on_scroll)),
-    })
-}
-
-/// Like [`keyboard_scroll`], without publishing a message on each scroll
-/// step. Pair with [`crate::interaction::track_scroll_y`] when the caller
-/// still needs the live offset without rebuilding the view on every step.
-pub fn keyboard_scroll_unreported<'a, Message: 'a>(
-    scrollable: impl Into<Element<'a, Message>>,
-    id: Id,
-) -> Element<'a, Message> {
-    Element::new(KeyboardScroll {
-        content: scrollable.into(),
-        id,
-        on_scroll: None,
     })
 }
 
 struct KeyboardScroll<'a, Message> {
     content: Element<'a, Message>,
     id: Id,
-    on_scroll: Option<Box<dyn Fn(f32) -> Message + 'a>>,
 }
 
 #[derive(Default)]
@@ -86,6 +69,8 @@ impl operation::Focusable for State {
 enum Motion {
     /// Down by this many lines, or up when negative.
     Lines(f32),
+    /// Right by this many lines, or left when negative.
+    Across(f32),
     /// Down by this many viewports, or up when negative.
     Pages(f32),
     Start,
@@ -112,6 +97,8 @@ impl Motion {
         Some(match named {
             Named::ArrowDown => Self::Lines(1.0),
             Named::ArrowUp => Self::Lines(-1.0),
+            Named::ArrowRight => Self::Across(1.0),
+            Named::ArrowLeft => Self::Across(-1.0),
             Named::PageDown => Self::Pages(1.0),
             Named::PageUp => Self::Pages(-1.0),
             Named::Home => Self::Start,
@@ -125,13 +112,15 @@ impl Motion {
 /// a code block's own horizontal scrollbar sits inside it.
 struct Scroll {
     motion: Motion,
-    /// The vertical offset the scrollable reports once it has moved.
-    moved: Option<f32>,
+    /// The scrollable was met, whether or not it could move that way.
+    met: bool,
+    /// The key was the document's, whether or not it was already there.
+    taken: bool,
 }
 
 impl Operation for Scroll {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-        if self.moved.is_none() {
+        if !self.met {
             operate(self);
         }
     }
@@ -144,14 +133,18 @@ impl Operation for Scroll {
         _translation: Vector,
         state: &mut dyn operation::Scrollable,
     ) {
-        if self.moved.is_some() {
+        if std::mem::replace(&mut self.met, true) {
             return;
         }
-        let y = match self.motion {
-            Motion::Lines(lines) => Some(lines * LINE_STEP),
+        let by = |x, y| Some(operation::scrollable::AbsoluteOffset { x, y });
+        let step = match self.motion {
+            Motion::Lines(lines) => by(0.0, lines * LINE_STEP),
+            // Nothing to see across: the key stays the application's.
+            Motion::Across(_) if content.width <= bounds.width => return,
+            Motion::Across(lines) => by(lines * LINE_STEP, 0.0),
             // A page keeps a line of what was on screen, so the reader
             // does not lose their place across the turn.
-            Motion::Pages(pages) => Some(pages * (bounds.height - LINE_STEP).max(LINE_STEP)),
+            Motion::Pages(pages) => by(0.0, pages * (bounds.height - LINE_STEP).max(LINE_STEP)),
             Motion::Start => {
                 state.scroll_to(operation::scrollable::AbsoluteOffset {
                     x: None,
@@ -167,18 +160,10 @@ impl Operation for Scroll {
                 None
             }
         };
-        if let Some(y) = y {
-            state.scroll_by(
-                operation::scrollable::AbsoluteOffset { x: 0.0, y },
-                bounds,
-                content,
-            );
+        if let Some(step) = step {
+            state.scroll_by(step, bounds, content);
         }
-        self.moved = Some(
-            state
-                .absolute_offset(bounds, content)
-                .map_or(0.0, |offset| offset.y),
-        );
+        self.taken = true;
     }
 }
 
@@ -275,15 +260,13 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
         };
         let mut scroll = Scroll {
             motion,
-            moved: None,
+            met: false,
+            taken: false,
         };
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut scroll);
-        if let Some(offset) = scroll.moved {
-            if let Some(on_scroll) = &self.on_scroll {
-                shell.publish(on_scroll(offset));
-            }
+        if scroll.taken {
             shell.capture_event();
             shell.request_redraw();
         }
@@ -404,6 +387,14 @@ mod tests {
             Motion::of(&Key::Character(" ".into()), Modifiers::SHIFT),
             Some(Motion::Pages(-1.0))
         );
+        assert_eq!(
+            Motion::of(&key(Named::ArrowRight), none),
+            Some(Motion::Across(1.0))
+        );
+        assert_eq!(
+            Motion::of(&key(Named::ArrowLeft), none),
+            Some(Motion::Across(-1.0))
+        );
         assert_eq!(Motion::of(&key(Named::Home), none), Some(Motion::Start));
         assert_eq!(Motion::of(&key(Named::End), none), Some(Motion::End));
         for chord in [Modifiers::CTRL, Modifiers::ALT, Modifiers::LOGO] {
@@ -420,13 +411,17 @@ mod tests {
     fn a_focused_document_pages_and_an_unfocused_one_does_not() {
         use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
         use cosmic::iced::{Point, Rectangle, Size, widget};
+        use std::cell::Cell;
 
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let viewport = Rectangle::with_size(Size::new(200.0, 100.0));
-        let mut element: Element<'_, f32> = keyboard_scroll(
-            widget::scrollable(widget::Space::new().width(200).height(1000)).height(100),
-            Id::new("document"),
-            |offset| offset,
+        let seen = Cell::new(None);
+        let mut element: Element<'_, ()> = crate::interaction::track_scroll_y(
+            keyboard_scroll(
+                widget::scrollable(widget::Space::new().width(200).height(1000)).height(100),
+                Id::new("document"),
+            ),
+            &seen,
         );
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
@@ -434,19 +429,23 @@ mod tests {
             &renderer,
             &layout::Limits::new(Size::ZERO, viewport.size()),
         );
-        let mut send = |tree: &mut Tree, event: Event, at: Point| {
+        // Whether the document took the event, and where it is scrolled to.
+        let mut send = |event: Event, at: Point| {
             let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
             element.as_widget_mut().update(
-                tree,
+                &mut tree,
                 &event,
                 Layout::new(&node),
                 mouse::Cursor::Available(at),
                 &renderer,
                 &mut clipboard::Null,
-                &mut Shell::new(&mut messages),
+                &mut shell,
                 &viewport,
             );
-            messages
+            let taken = shell.is_event_captured();
+            assert!(messages.is_empty(), "scrolling publishes nothing");
+            (taken, seen.get().unwrap_or(0.0))
         };
         let press = |key| {
             Event::Keyboard(keyboard::Event::KeyPressed {
@@ -465,88 +464,18 @@ mod tests {
         let click = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
 
         // Not focused yet: the keys are the application's.
-        assert!(send(&mut tree, press(Named::PageDown), inside).is_empty());
-        send(&mut tree, click.clone(), inside);
-        assert_eq!(
-            send(&mut tree, press(Named::PageDown), inside),
-            [100.0 - LINE_STEP]
-        );
-        assert_eq!(send(&mut tree, press(Named::ArrowDown), inside), [100.0]);
-        assert_eq!(send(&mut tree, press(Named::End), inside), [900.0]);
-        assert_eq!(
-            send(&mut tree, press(Named::PageUp), inside),
-            [900.0 - 100.0 + LINE_STEP]
-        );
-        assert_eq!(send(&mut tree, press(Named::Home), inside), [0.0]);
+        assert_eq!(send(press(Named::PageDown), inside), (false, 0.0));
+        send(click.clone(), inside);
+        let page = 100.0 - LINE_STEP;
+        assert_eq!(send(press(Named::PageDown), inside), (true, page));
+        assert_eq!(send(press(Named::ArrowDown), inside), (true, 100.0));
+        // It fits across, so these stay the application's.
+        assert_eq!(send(press(Named::ArrowRight), inside), (false, 100.0));
+        assert_eq!(send(press(Named::End), inside), (true, 900.0));
+        assert_eq!(send(press(Named::PageUp), inside), (true, 900.0 - page));
+        assert_eq!(send(press(Named::Home), inside), (true, 0.0));
 
-        send(&mut tree, click, Point::new(50.0, 150.0));
-        assert!(send(&mut tree, press(Named::PageDown), inside).is_empty());
-    }
-
-    #[test]
-    fn unreported_keyboard_scroll_updates_tracked_offset_without_messages() {
-        use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
-        use cosmic::iced::{Point, Rectangle, Size, widget};
-        use std::cell::Cell;
-
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let viewport = Rectangle::with_size(Size::new(200.0, 100.0));
-        let seen = Cell::new(None);
-        let mut element: Element<'_, ()> = crate::interaction::track_scroll_y(
-            keyboard_scroll_unreported(
-                widget::scrollable(widget::Space::new().width(200).height(1000)).height(100),
-                Id::new("document"),
-            ),
-            &seen,
-        );
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, viewport.size()),
-        );
-        let mut send = |event: Event, at: Point| {
-            let mut messages = Vec::new();
-            element.as_widget_mut().update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
-                mouse::Cursor::Available(at),
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut messages),
-                &viewport,
-            );
-            assert!(messages.is_empty(), "expected zero scroll messages");
-        };
-        let press = |key| {
-            Event::Keyboard(keyboard::Event::KeyPressed {
-                key: Key::Named(key),
-                modified_key: Key::Named(key),
-                physical_key: keyboard::key::Physical::Unidentified(
-                    keyboard::key::NativeCode::Unidentified,
-                ),
-                location: keyboard::Location::Standard,
-                modifiers: Modifiers::empty(),
-                text: None,
-                repeat: false,
-            })
-        };
-        let inside = Point::new(50.0, 50.0);
-        send(
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-            inside,
-        );
-        assert_eq!(seen.get(), Some(0.0));
-        send(press(Named::PageDown), inside);
-        assert_eq!(seen.get(), Some(100.0 - LINE_STEP));
-        send(press(Named::ArrowDown), inside);
-        assert_eq!(seen.get(), Some(100.0));
-        send(press(Named::End), inside);
-        assert_eq!(seen.get(), Some(900.0));
-        send(press(Named::PageUp), inside);
-        assert_eq!(seen.get(), Some(900.0 - 100.0 + LINE_STEP));
-        send(press(Named::Home), inside);
-        assert_eq!(seen.get(), Some(0.0));
+        send(click, Point::new(50.0, 150.0));
+        assert_eq!(send(press(Named::PageDown), inside), (false, 0.0));
     }
 }

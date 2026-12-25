@@ -79,6 +79,7 @@ pub(super) enum RowBuild {
     EmptyTurn,
     UnknownOutcome,
     Unanswered,
+    CutOff,
     UnexplainedFailure,
     ClosingCaption {
         caption: String,
@@ -146,6 +147,9 @@ struct SuffixKey {
     /// A reply that failed without saying why, whether the composer leaves
     /// room to try it again, and when it stopped.
     unexplained_failure: Option<(failed_reply::FailedReply, bool, Option<String>)>,
+    /// How the chat was cut off, and whether the composer leaves room to have
+    /// the agent go on, and when the chat runs again by itself.
+    cut_off: Option<(cut_off::CutOff, bool, bool, Option<String>)>,
     closing_caption: Option<(TurnOutcome, String, String, Option<String>, Option<u64>)>,
     unloaded_after_bits: u32,
     queued_hash: Option<u64>,
@@ -189,6 +193,7 @@ struct TranscriptKey {
     suffix: SuffixKey,
     turns_stamp: revised::Stamp,
     cache_stamp: revised::Stamp,
+    held_results_stamp: revised::Stamp,
     presentation_revision: u64,
     expanded_stamp: revised::Stamp,
     opened_stamp: revised::Stamp,
@@ -447,6 +452,7 @@ impl Runtime {
             self.start_blocked.as_ref().map(std::mem::discriminant),
             std::mem::discriminant(&self.update_wait),
             self.is_draft(),
+            self.limit_words_key(std::iter::once(incident)),
             reset_controls.map(crate::app::account_ui::resets::Controls::fingerprint),
         )
             .hash(&mut revision);
@@ -869,7 +875,7 @@ impl Runtime {
         let unanswered = self.unanswered().map(|unanswered| {
             (
                 unanswered,
-                self.composer_is_untouched(),
+                self.can_repeat_unanswered(),
                 self.signed_in_turn == Some(self.snapshot.turn_generation),
             )
         });
@@ -878,6 +884,14 @@ impl Runtime {
                 failed,
                 self.composer_is_untouched(),
                 self.finished_stamp.as_ref().map(|stamp| stamp.when.clone()),
+            )
+        });
+        let cut_off = self.cut_off().map(|cut_off| {
+            (
+                cut_off,
+                self.composer_is_untouched(),
+                self.cut_off_request_beside_draft().is_some(),
+                self.runs_again(),
             )
         });
         let unknown_outcome = (self.finished_outcome() == TurnOutcome::Unknown
@@ -891,7 +905,7 @@ impl Runtime {
                 closing_caption_raw
                     .clone()
                     .map(|(caption, full, _)| (caption, full)),
-                schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default()),
+                self.runs_again(),
             )
         });
         // Every settled turn (whose outcome is known) closes with a unified
@@ -907,7 +921,7 @@ impl Runtime {
                     }
                     hasher.finish()
                 });
-                (self.finished_outcome(), caption, full, again, copy_hash)
+                (self.closing_outcome(), caption, full, again, copy_hash)
             })
         } else {
             None
@@ -941,6 +955,16 @@ impl Runtime {
                 rhythm: Some(Rhythm::Opening),
                 footer: 0.0,
                 build: RowBuild::UnexplainedFailure,
+            });
+        } else if cut_off.is_some() {
+            specs.push(LogicalRowSpec {
+                key: 0,
+                revision: 0,
+                estimate: 100.0,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::CutOff,
             });
         } else if let Some((_, caption, full, again, _)) = &closing_caption {
             specs.push(LogicalRowSpec {
@@ -1103,6 +1127,7 @@ impl Runtime {
             unknown_outcome,
             unanswered,
             unexplained_failure,
+            cut_off,
             closing_caption,
             unloaded_after_bits: unloaded.after.to_bits(),
             queued_hash,
@@ -1148,6 +1173,7 @@ impl Runtime {
                 std::mem::discriminant(&self.update_wait),
                 self.is_draft(),
                 self.failed_reply_key(),
+                self.limit_words_key(self.failure_ui.incidents.iter()),
             ))
         } else {
             0
@@ -1225,6 +1251,7 @@ impl Runtime {
             suffix: suffix_key,
             turns_stamp: self.turns.stamp(),
             cache_stamp: self.cache.stamp(),
+            held_results_stamp: self.held_results.stamp(),
             presentation_revision: self.presentation_revision,
             expanded_stamp: self.expanded.stamp(),
             opened_stamp: self.opened.stamp(),
@@ -1934,6 +1961,9 @@ impl Runtime {
                 .unwrap_or_else(|| widget::Space::new().into()),
             RowBuild::UnexplainedFailure => self
                 .unexplained_failure_card()
+                .unwrap_or_else(|| widget::Space::new().into()),
+            RowBuild::CutOff => self
+                .cut_off_card()
                 .unwrap_or_else(|| widget::Space::new().into()),
             RowBuild::ClosingCaption {
                 caption,

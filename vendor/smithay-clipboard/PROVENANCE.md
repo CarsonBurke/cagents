@@ -44,7 +44,9 @@ thread, so every later Copy was silently dropped.
 ## Clipboard transfers
 
 Clipboard reads use one reply per request. The worker closes the transfer
-pipe after three seconds or when a payload exceeds 32 MiB. It accepts up to
+pipe when nothing has arrived for three seconds, after 30 seconds in all, or
+when a payload exceeds 32 MiB. A window without the keyboard gets
+`ErrorKind::NotConnected`, which Iced reads as an empty clipboard. It accepts up to
 four outstanding reads to bound the number of pipes and buffers during a
 burst of pastes. Iced uses `load_mime_async` for text and MIME data, including
 the primary selection. The synchronous methods wait for the same reply with
@@ -79,7 +81,7 @@ wayland-client and wayland-backend:
 
 ```sh
 cp Cargo.lock vendor/smithay-clipboard/Cargo.lock
-scripts/cargo-gate test --manifest-path vendor/smithay-clipboard/Cargo.toml
+CAGENTS_LINT_TESTS=0 scripts/cargo-gate test --manifest-path vendor/smithay-clipboard/Cargo.toml
 ```
 
 Cargo cannot run them with `-p smithay-clipboard` from the parent workspace,

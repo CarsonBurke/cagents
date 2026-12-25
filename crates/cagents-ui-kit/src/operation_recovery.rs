@@ -1,7 +1,7 @@
 //! Window custody of the producer's existing recovery authority. No new
 //! reservation, reconstructed filesystem operation, or Drop I/O occurs here.
 use crate::recovery_authority::RecoveryAuthority;
-use cosmic::{Element, iced::Task, widget};
+use cosmic::iced::Task;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -15,13 +15,40 @@ pub type Shared = Arc<Mutex<State>>;
 
 #[derive(Default)]
 pub struct State {
-    operations: BTreeMap<uuid::Uuid, PendingOperation>,
+    /// In the order they were asked for, which is the order they run in.
+    operations: BTreeMap<u64, PendingOperation>,
+    next_operation: u64,
+    /// Told whenever an operation ends, for those waiting on it.
+    ended: Arc<tokio::sync::Notify>,
     authority: Option<RecoveryAuthority>,
     scopes: BTreeSet<PathBuf>,
     unknown_scope: bool,
     pending: Option<RetryReceipt>,
-    message: String,
+    message: &'static str,
+    /// The failing step's own words, beneath the message.
+    detail: String,
     close_blocked: bool,
+}
+
+/// How many operations may run at once, each holding its own directories open.
+const MAX_RUNNING: usize = 32;
+
+const UNFINISHED: &str = "A file change didn't finish.";
+
+/// What the window has to say about its file changes; see [`State::notice`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    /// A change left files behind that only another try puts right.
+    Recovery {
+        message: &'static str,
+        detail: String,
+        authority: RecoveryAuthority,
+        retrying: bool,
+    },
+    /// A change under `checkout` ended without saying how.
+    Unknown { checkout: PathBuf },
+    /// A change still being made holds up a close.
+    Finishing,
 }
 
 struct PendingOperation {
@@ -38,16 +65,11 @@ struct PendingOperation {
 /// only records interruption; it cannot discard an unknown filesystem result.
 pub struct OperationTicket {
     state: Shared,
-    id: Option<uuid::Uuid>,
+    id: Option<u64>,
 }
-/// Upper bound on distinct checkout roots recorded for save recovery.
-pub const MAX_CHECKOUT_ROOTS: usize = 256;
 
-const TOO_MANY_CHECKOUT_ROOTS_MESSAGE: &str =
-    "Too many known checkout roots to safely place file recovery; no save was started.";
-
-/// Collects the deduplicated set of checkout roots known to an editor host so
-/// save recovery can verify placement without exceeding [`MAX_CHECKOUT_ROOTS`].
+/// Collects the deduplicated set of checkout roots known to an editor host, so
+/// that a save never places its recovery inside one of them.
 #[derive(Default)]
 pub struct CheckoutCensus {
     paths: BTreeSet<PathBuf>,
@@ -74,11 +96,8 @@ impl CheckoutCensus {
         }
     }
 
-    pub fn finish(self) -> Result<Vec<PathBuf>, String> {
-        if self.paths.len() > MAX_CHECKOUT_ROOTS {
-            return Err(TOO_MANY_CHECKOUT_ROOTS_MESSAGE.into());
-        }
-        Ok(self.paths.into_iter().collect())
+    pub fn into_paths(self) -> Vec<PathBuf> {
+        self.paths.into_iter().collect()
     }
 }
 
@@ -121,19 +140,18 @@ pub fn retain_repository_action(
 
 /// Readies a repository pane's save recovery. A device pane's save is held to
 /// the file by the device and leaves no recovery copy on this computer, so its
-/// device paths are neither counted nor taken into custody here.
+/// device paths are not taken into custody here.
 pub fn prepare_repository_save(
     shared: &Shared,
     runtime: &mut crate::repository_widget::RepositoryRuntime,
-    census: impl FnOnce() -> Result<Vec<PathBuf>, String>,
-) -> Result<bool, String> {
-    if runtime.files_on_device() {
-        return Ok(true);
-    }
-    let paths = census()?;
-    Ok(runtime.configure_save_recovery(shared.clone(), paths))
+    known_checkouts: Vec<PathBuf>,
+) -> bool {
+    runtime.files_on_device() || runtime.configure_save_recovery(shared.clone(), known_checkouts)
 }
 
+/// Takes a place among the file changes in `scope`, which run one at a time:
+/// [`OperationTicket::turn`] waits for the earlier ones. Refused while an
+/// earlier change there needs the person.
 pub fn begin_operation(
     state: &Shared,
     scope: PathBuf,
@@ -142,13 +160,9 @@ pub fn begin_operation(
     let mut store = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if store.operations.len() >= 32 || store.blocks(&scope) {
-        return Err(
-            "Resolve or finish earlier file operations before changing files in this worktree."
-                .into(),
-        );
-    }
-    let id = uuid::Uuid::new_v4();
+    store.admit(&scope)?;
+    let id = store.next_operation;
+    store.next_operation += 1;
     store.operations.insert(
         id,
         PendingOperation {
@@ -164,6 +178,40 @@ pub fn begin_operation(
     })
 }
 impl OperationTicket {
+    /// Waits until no earlier operation runs in this scope. Fails when one of
+    /// them left something for the person to resolve first.
+    pub(crate) async fn turn(&self) -> Result<(), String> {
+        let ended = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ended
+            .clone();
+        loop {
+            // Listening before looking, so an end in between isn't missed.
+            let next = ended.notified();
+            if self.is_next()? {
+                return Ok(());
+            }
+            next.await;
+        }
+    }
+    fn is_next(&self) -> Result<bool, String> {
+        let Some(id) = self.id else {
+            return Ok(true);
+        };
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(operation) = state.operations.get(&id) else {
+            return Ok(true);
+        };
+        state.admit(&operation.scope)?;
+        let earlier = || state.operations.range(..id).map(|(_, earlier)| earlier);
+        Ok(earlier().count() < MAX_RUNNING
+            && earlier().all(|earlier| earlier.scope != operation.scope))
+    }
     pub(crate) fn start(&self) {
         if let Some(id) = self.id {
             let mut state = self
@@ -188,6 +236,7 @@ impl OperationTicket {
         {
             state.retain(Some(operation.scope), authority);
         }
+        state.ended.notify_waiters();
         if !state.is_pending() {
             state.close_blocked = false;
         }
@@ -209,6 +258,7 @@ impl Drop for OperationTicket {
                 state.operations.remove(&id);
             }
         }
+        state.ended.notify_waiters();
         if !state.is_pending() {
             state.close_blocked = false;
         }
@@ -262,10 +312,8 @@ impl State {
             }
             _ => self.unknown_scope = true,
         }
-        self.message = format!(
-            "A file operation needs recovery. {}",
-            self.authority.as_ref().unwrap().description()
-        );
+        self.message = UNFINISHED;
+        self.detail = self.authority.as_ref().unwrap().description().to_owned();
     }
     fn authority_pending(&self) -> bool {
         self.authority
@@ -286,12 +334,30 @@ impl State {
             false
         }
     }
+    /// Whether an earlier change in `scope` needs the person before another
+    /// can be made. One still running doesn't: the next waits for it.
     pub fn blocks(&self, scope: &Path) -> bool {
         (self.authority_pending() && (self.unknown_scope || self.scopes.contains(scope)))
             || self
                 .operations
                 .values()
-                .any(|operation| operation.scope == scope)
+                .any(|operation| operation.interrupted && operation.scope == scope)
+    }
+    fn admit(&self, scope: &Path) -> Result<(), String> {
+        // Interrupted operations never end, so behind a full set of them
+        // nothing would get its turn.
+        let interrupted = self
+            .operations
+            .values()
+            .filter(|operation| operation.interrupted)
+            .count();
+        if interrupted >= MAX_RUNNING || self.blocks(scope) {
+            return Err(
+                "Resolve or finish earlier file operations before changing files in this worktree."
+                    .into(),
+            );
+        }
+        Ok(())
     }
     pub fn update(&mut self, action: Action) -> Task<Action> {
         match action {
@@ -333,74 +399,52 @@ impl State {
                     self.authority = None;
                     self.scopes.clear();
                     self.unknown_scope = false;
-                    self.message.clear();
+                    self.detail.clear();
                     if self.operations.is_empty() {
                         self.close_blocked = false;
                     }
                 } else {
-                    self.message = match result {
-                        Ok(()) => "Another retained operation still needs recovery.".into(),
-                        Err(error) => {
-                            format!("Recovery is still pending; original files were kept. {error}")
-                                .chars()
-                                .take(4096)
-                                .collect()
-                        }
+                    (self.message, self.detail) = match result {
+                        Ok(()) => (
+                            "Another file change didn't finish.",
+                            self.authority
+                                .as_ref()
+                                .map(|authority| authority.description().to_owned())
+                                .unwrap_or_default(),
+                        ),
+                        Err(error) => (
+                            "That file change still can't be finished. The original files were kept.",
+                            error.chars().take(4096).collect(),
+                        ),
                     };
                 }
                 Task::none()
             }
         }
     }
-    /// Whether the recovery strip has anything actionable to show the user:
-    /// pending recovery authority, an interrupted operation whose disk state is
-    /// unknown, or an in-flight operation after a close was attempted. Routine
-    /// saves that finish normally stay invisible so they never reflow the body.
-    pub fn strip_visible(&self) -> bool {
-        self.authority_pending()
-            || self
-                .operations
-                .values()
-                .any(|operation| operation.interrupted)
-            || (!self.operations.is_empty() && self.close_blocked)
-    }
-
-    pub fn view(&self) -> Element<'static, Action> {
-        let authority = self.authority.as_ref().filter(|_| self.authority_pending());
-        if !self.strip_visible() {
-            return widget::Space::new()
-                .height(cosmic::iced::Length::Shrink)
-                .into();
+    /// What the window says while file changes keep it open: recovery that
+    /// waits on the person, an interrupted change whose result is unknown, or
+    /// one still being made after a close was attempted. Routine saves that
+    /// finish normally say nothing, so they never reflow the window.
+    pub fn notice(&self) -> Option<Notice> {
+        if self.authority_pending() {
+            return Some(Notice::Recovery {
+                message: self.message,
+                detail: self.detail.clone(),
+                authority: self.authority.clone()?,
+                retrying: self.retry_running(),
+            });
         }
-        let message = if authority.is_some() {
-            self.message.clone()
-        } else if self
+        if let Some(operation) = self
             .operations
             .values()
-            .any(|operation| operation.interrupted)
+            .find(|operation| operation.interrupted)
         {
-            "A file operation did not report a result. Closing is blocked because its disk state is unknown.".into()
-        } else {
-            "Finishing file operations…".into()
-        };
-        let mut controls = vec![
-            crate::design::body(message)
-                .width(cosmic::iced::Length::Fill)
-                .into(),
-        ];
-        if let Some(authority) = authority {
-            controls.push(
-                crate::ui_controls::button::secondary("Retry file recovery")
-                    .on_press_maybe(
-                        (!self.retry_running()).then(|| Action::Retry(authority.clone())),
-                    )
-                    .into(),
-            );
+            return Some(Notice::Unknown {
+                checkout: operation.scope.clone(),
+            });
         }
-        widget::container(widget::row::with_children(controls).spacing(crate::design::space::S))
-            .padding(crate::design::space::M)
-            .width(cosmic::iced::Length::Fill)
-            .into()
+        (!self.operations.is_empty() && self.close_blocked).then_some(Notice::Finishing)
     }
 }
 
@@ -498,32 +542,30 @@ mod tests {
         finish(&mut state, task).await;
         assert!(state.blocks(Path::new("/unrelated")));
         assert!(!authority.is_resolved());
+        let Some(Notice::Recovery {
+            message,
+            detail,
+            retrying: false,
+            ..
+        }) = state.notice()
+        else {
+            panic!("a failed try still offers another: {:?}", state.notice());
+        };
+        assert!(message.contains("original files were kept"), "{message}");
+        assert_eq!(detail, "original artifact remains");
         ready.store(true, Ordering::Release);
         let task = state.update(Action::Retry(authority.clone()));
         finish(&mut state, task).await;
         assert!(!state.is_pending());
     }
     #[test]
-    fn checkout_census_deduplicates_and_enforces_root_limit() {
+    fn checkout_census_names_every_checkout_once() {
         let mut census = CheckoutCensus::default();
-        census.add_path(PathBuf::from("/repo/a"));
-        census.add_path(PathBuf::from("/repo/a"));
-        assert_eq!(census.finish().unwrap(), vec![PathBuf::from("/repo/a")]);
-
-        let mut capped = CheckoutCensus::default();
-        for index in 0..MAX_CHECKOUT_ROOTS {
-            capped.add_path(PathBuf::from(format!("/repo/{index}")));
+        for index in 0..300 {
+            census.add_path(PathBuf::from(format!("/repo/{index}")));
+            census.add_path(PathBuf::from(format!("/repo/{index}")));
         }
-        assert_eq!(capped.finish().unwrap().len(), MAX_CHECKOUT_ROOTS);
-
-        let mut overflow = CheckoutCensus::default();
-        for index in 0..=MAX_CHECKOUT_ROOTS {
-            overflow.add_path(PathBuf::from(format!("/repo/{index}")));
-        }
-        assert_eq!(
-            overflow.finish().unwrap_err(),
-            TOO_MANY_CHECKOUT_ROOTS_MESSAGE
-        );
+        assert_eq!(census.into_paths().len(), 300);
     }
     #[test]
     fn shared_custody_helpers_retain_and_report_pending() {
@@ -545,25 +587,30 @@ mod tests {
         ticket.start();
         assert!(is_pending_shared(&shared));
         assert!(
-            !shared.lock().unwrap().strip_visible(),
+            shared.lock().unwrap().notice().is_none(),
             "routine in-flight save must not flash the recovery strip"
         );
 
         // Attempting to close while a save is running reveals the strip.
         assert!(note_close_blocked_shared(&shared));
-        assert!(shared.lock().unwrap().strip_visible());
+        assert_eq!(shared.lock().unwrap().notice(), Some(Notice::Finishing));
 
         // Finishing cleanly hides the strip and clears close_blocked so a later
         // routine save stays quiet again.
         ticket.finish(None);
-        assert!(!shared.lock().unwrap().strip_visible());
+        assert!(shared.lock().unwrap().notice().is_none());
         let next = begin_operation(&shared, "/repo/a".into(), root.clone()).unwrap();
         next.start();
-        assert!(!shared.lock().unwrap().strip_visible());
+        assert!(shared.lock().unwrap().notice().is_none());
 
         // Dropping a started operation without finishing shows the interrupted strip
         // immediately, without requiring a close attempt.
         drop(next);
-        assert!(shared.lock().unwrap().strip_visible());
+        assert_eq!(
+            shared.lock().unwrap().notice(),
+            Some(Notice::Unknown {
+                checkout: "/repo/a".into()
+            })
+        );
     }
 }

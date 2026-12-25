@@ -12,7 +12,7 @@ use crate::repository::RepositoryId;
 const API: &str = "/workspace/acme-api";
 const SHOP: &str = "/workspace/web-shop";
 
-fn add_project(app: &mut Cagents, name: &str, root: &str) -> ProjectId {
+pub(super) fn add_project(app: &mut Cagents, name: &str, root: &str) -> ProjectId {
     let id = ProjectId::new();
     let root = PathBuf::from(root);
     app.sidebar_model.projects.push(SidebarProject::new(
@@ -41,6 +41,8 @@ struct Fixture {
 /// A new chat in the first of two projects.
 fn new_chat() -> Fixture {
     let mut app = crate::app::tests::context_inspector_test_app(false);
+    // Not the devices saved on the machine running the test.
+    app.device_ui.devices = vec!["local".into()];
     let api = add_project(&mut app, "acme-api", API);
     let shop = add_project(&mut app, "web-shop", SHOP);
     let card = draft_chat_in(&mut app, Provider::Claude, Path::new(API));
@@ -113,9 +115,21 @@ fn note(app: &Cagents, card: CardId) -> &str {
 #[test]
 fn a_new_chat_names_its_project_and_device_until_it_starts() {
     let Fixture { mut app, card, .. } = new_chat();
+    app.settings.show_status_bar = true;
     let scope = app.new_chat_scope(chat_runtime(&app, card)).unwrap();
     assert_eq!(scope.project.as_deref(), Some("acme-api"));
     assert!(scope.local);
+    // This computer is the only one, so there is nothing to choose, and the
+    // status bar connects another.
+    assert_eq!(scope.device, None);
+    assert!(scope.adds);
+    app.settings.show_status_bar = false;
+    let scope = app.new_chat_scope(chat_runtime(&app, card)).unwrap();
+    assert_eq!(scope.device.as_deref(), Some("This computer"));
+    app.settings.show_status_bar = true;
+    app.device_ui.devices.push("build".into());
+    let scope = app.new_chat_scope(chat_runtime(&app, card)).unwrap();
+    assert_eq!(scope.device.as_deref(), Some("This computer"));
 
     // Its first message, which waits here for the daemon to take the
     // channel, settles both.
@@ -170,6 +184,180 @@ fn choosing_a_project_moves_the_chat_with_what_was_written_and_chosen() {
     );
     let scope = app.new_chat_scope(moved).unwrap();
     assert_eq!(scope.project.as_deref(), Some("web-shop"));
+}
+
+/// The chat that opens in the project has the keyboard, with what was written:
+/// the key that chose it, pressed twice, doesn't start it there.
+#[test]
+fn a_key_that_chooses_a_project_twice_starts_no_chat() {
+    use crate::app::tests::{KeyPress, Keyboard};
+    use keyboard::key::Named;
+    for clicked in [false, true] {
+        let Fixture {
+            mut app,
+            shop,
+            card,
+            target,
+            ..
+        } = new_chat();
+        drop(app.workspace.resize_viewport(1600.0));
+        write(&mut app, card, "Fix the checkout");
+        let mut window = Keyboard::new(&mut app);
+        if clicked {
+            window.click(&card_control_id(card, "chat-composer"));
+        } else {
+            window.press(Named::Shift);
+        }
+        window.update(Message::ChatUi(Action::ScopePicker(
+            target,
+            ScopeKind::Project,
+            true,
+        )));
+        window.update(Message::ChatUi(Action::ChooseProject(target, shop)));
+        let moved = drafts(window.app)[0];
+        let card = moved.target.card;
+        assert_ne!(card, target.card, "it moved");
+        assert_eq!(moved.composer_keys_rest(), !clicked);
+        if clicked {
+            continue;
+        }
+
+        window.focus(&card_control_id(card, "chat-composer"));
+        window.press(Named::Enter);
+        let moved = chat_runtime(window.app, card);
+        assert!(moved.is_draft() && moved.queued.is_none());
+        assert_eq!(moved.composer.text().trim_end(), "Fix the checkout");
+
+        // What is typed there still arrives.
+        let mut typed = KeyPress::character("x").event();
+        if let keyboard::Event::KeyPressed { text, .. } = &mut typed {
+            *text = Some("x".into());
+        }
+        let (messages, _) = window.deliver_event(typed);
+        for message in messages {
+            window.update(message);
+        }
+        let written = chat_runtime(window.app, card).composer.text();
+        assert_eq!(written.trim_end().len(), "Fix the checkout".len() + 1);
+    }
+}
+
+/// The project list opened with a click leaves the keyboard in the message,
+/// where the next Enter used to send it from under the list.
+#[test]
+fn keys_after_a_click_on_the_project_are_the_lists() {
+    use crate::app::tests::Keyboard;
+    use keyboard::key::Named;
+    let Fixture { mut app, card, .. } = new_chat();
+    app.settings.chat_enter_sends = true;
+    drop(app.workspace.resize_viewport(1600.0));
+    write(&mut app, card, "Fix the checkout");
+    let composer = card_control_id(card, "chat-composer");
+    let project = card_control_id(card, PROJECT_CONTROL);
+    let mut window = Keyboard::new(&mut app);
+    window.focus(&composer);
+    window.click(&project);
+    let runtime = chat_runtime(window.app, card);
+    assert!(runtime.scope_picker.is_some());
+    let ring = window.app.scope_ring(runtime);
+    let [first, second, .., last] = ring.as_slice() else {
+        panic!("two projects and the row that adds one: {ring:?}");
+    };
+    let unsent = |window: &Keyboard| {
+        let runtime = chat_runtime(window.app, card);
+        assert!(runtime.is_draft() && runtime.queued.is_none());
+        assert!(!window.app.chat_start_pending(card));
+    };
+
+    // Nothing is ringed for the pointer, and a letter is still the draft's.
+    assert_eq!(window.focused(), Some(composer.clone()));
+    let (messages, heard) = window.deliver_letter("x");
+    for message in messages.into_iter().chain([heard]) {
+        window.update(message);
+    }
+    let written = chat_runtime(window.app, card).composer.text();
+    assert_eq!(written.trim_end().len(), "Fix the checkout".len() + 1);
+    assert!(chat_runtime(window.app, card).scope_picker.is_some());
+
+    // Enter goes to the project in use, and Down on from it.
+    window.press(Named::Enter);
+    unsent(&window);
+    assert!(chat_runtime(window.app, card).scope_picker.is_some());
+    assert_eq!(window.focused().as_ref(), Some(first));
+    window.press(Named::End);
+    assert_eq!(window.focused().as_ref(), Some(last));
+    window.press(Named::Home);
+    assert_eq!(window.focused().as_ref(), Some(first));
+
+    // Escape closes the list and goes back to the message.
+    window.press(Named::Escape);
+    assert!(chat_runtime(window.app, card).scope_picker.is_none());
+    assert_eq!(window.focused(), Some(composer));
+    unsent(&window);
+
+    // Down first, then Enter, chooses the next project.
+    chat_runtime(window.app, card).composer_rests.set(None);
+    window.click(&project);
+    window.press(Named::ArrowDown);
+    assert_eq!(window.focused().as_ref(), Some(second));
+    unsent(&window);
+    window.press(Named::Enter);
+    let moved = drafts(window.app)[0];
+    assert_ne!(moved.target.card, card, "it moved to the project chosen");
+    assert!(moved.queued.is_none());
+}
+
+/// A device's window can fail to open, or the chat be kept here after all.
+#[test]
+fn a_key_that_chooses_a_device_or_keeps_the_chat_here_starts_no_chat() {
+    for keeps in [false, true] {
+        let Fixture {
+            mut app,
+            card,
+            target,
+            ..
+        } = new_chat();
+        write(&mut app, card, "Fix the checkout");
+        if keeps {
+            chat_runtime_mut(&mut app, card).placing = Some(placing("build"));
+        }
+        crate::app::tests::Keyboard::new(&mut app).press(keyboard::key::Named::Shift);
+        let chosen = app.handle_chat_ui(if keeps {
+            Action::KeepChatHere(target)
+        } else {
+            Action::ChooseDevice(target, "local".into())
+        });
+        assert!(chat_runtime(&app, card).composer_keys_rest());
+        let composer = card_control_id(card, "chat-composer");
+        assert!(crate::app::tests::task_focuses(chosen, &composer).0);
+    }
+}
+
+/// A mode picked for the chat is still its own after a move, and leaving plan
+/// mode still returns to the one it replaced.
+#[test]
+fn choosing_a_project_keeps_the_permission_mode_picked_before() {
+    let Fixture {
+        mut app,
+        shop,
+        card,
+        target,
+        ..
+    } = new_chat();
+    for mode in ["acceptEdits", PLAN_MODE] {
+        drop(app.handle_chat_ui(Action::PermissionMode(target, mode.into())));
+    }
+    assert_eq!(chat_runtime(&app, card).plan_toggle(), Some("acceptEdits"));
+
+    drop(app.handle_chat_ui(Action::ChooseProject(target, shop)));
+
+    let drafts = drafts(&app);
+    assert_eq!(drafts.len(), 1);
+    let moved = drafts[0];
+    assert_ne!(moved.target.card, card);
+    assert_eq!(moved.chosen_permission_mode(), Some(PLAN_MODE));
+    assert_eq!(moved.plan_toggle(), Some("acceptEdits"));
+    assert!(moved.draft_mode_chosen);
 }
 
 /// Moves the only new chat to `project` and returns the account it is then on
@@ -392,6 +580,69 @@ fn a_folder_opened_for_a_new_chat_takes_it_along() {
         PathBuf::from(SHOP)
     );
     assert!(app.chat_ui.awaiting_folder.is_none());
+}
+
+/// Leaves the draft in `card` an image and a file its device didn't receive.
+fn leave_unsent(app: &mut Cagents, card: CardId) {
+    let image =
+        clipboard_image::Image::try_from((b"image".to_vec(), "image/png".to_owned())).unwrap();
+    chat_runtime_mut(app, card)
+        .attachment_inserts
+        .leave_unsent_for_test(image, PathBuf::from("/fixture/notes.txt"));
+}
+
+/// Attachments a device never received exist only in this window, so a chat
+/// holding them doesn't leave it, whenever it got them.
+#[test]
+fn a_chat_with_attachments_not_received_stays_on_this_device() {
+    let Fixture {
+        mut app,
+        card,
+        target,
+        ..
+    } = new_chat();
+    write(&mut app, card, "Look at these");
+    let sent = offer(&mut app, target);
+    leave_unsent(&mut app, card);
+    drop(app.handle_chat_ui(Action::ChatHandedOver(
+        target,
+        "build".into(),
+        sent,
+        Ok(Answer::Taken),
+    )));
+    assert!(note(&app, card).contains("stayed here"));
+    assert!(app.workspace.pending_close().is_none());
+
+    chat_runtime_mut(&mut app, card).drop_attempt_note();
+    drop(app.place_new_chat_on_device(target, "build".into()));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.placing.is_none());
+    assert!(runtime.attachment_inserts.unsent.is_some());
+    assert!(note(&app, card).contains(FILES_STAY_HERE));
+}
+
+/// Another project is on the same device, so they go along.
+#[test]
+fn attachments_not_received_go_with_a_chat_to_another_project() {
+    let Fixture {
+        mut app,
+        shop,
+        card,
+        target,
+        ..
+    } = new_chat();
+    leave_unsent(&mut app, card);
+    drop(app.handle_chat_ui(Action::ChooseProject(target, shop)));
+    let drafts = drafts(&app);
+    assert_eq!(drafts.len(), 1);
+    assert_ne!(drafts[0].target.card, card);
+    assert!(drafts[0].attachment_inserts.unsent.is_some());
+    assert!(app.durable.kept_chat_drafts.is_empty(), "only in one place");
+    assert!(
+        !app.notices
+            .recent()
+            .any(|entry| entry.notice.message.contains("Unsent chat work kept"))
+    );
 }
 
 #[test]
@@ -805,7 +1056,7 @@ fn a_devices_window_takes_no_chat_until_it_has_read_the_checkouts() {
     project.worktrees = rows;
 
     let read = place(&app, api);
-    app.sidebar_model.projects[read].device_primary = Some(API.into());
+    app.sidebar_model.projects[read].primary = Some(API.into());
     assert_eq!(on_device(&app, 0), Reception::Wait);
     // One the device can't read has nothing more to wait for.
     let gone = place(&app, shop);

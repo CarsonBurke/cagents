@@ -22,21 +22,26 @@ person.
 | The website's screenshots, in both themes from one state | [The website scene](#the-website-scene) |
 | A project of 256 worktrees whose main checkout holds over 80 open chats, some under placeholder titles, for the Worktrees view (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) | `scripts/native-evidence seed --profile busy-checkout`; see [Fixture workspaces](fixture-workspace.md#profiles) |
 | Candidates to triage in three projects: filed, filed by nobody, as pull requests in every state, weeks old, and with agents at work on some | [`tests/fixtures/candidates-triage-scene.sh`](../tests/fixtures/candidates-triage-scene.sh), run from a steps file; its header lists its commands |
+| The steward queue: an automation that takes it, with items finished, asking, worked on and waiting | [`tests/fixtures/steward-queue-scene.sh`](../tests/fixtures/steward-queue-scene.sh), run from a steps file after `candidates-triage-scene.sh live`; its header lists its commands |
 | A Work board of fourteen GitHub projects, optionally with the account's GraphQL quota spent | [`tests/fixtures/work-board-projects.py`](#many-projects-on-the-work-board), run through `scripts/native-evidence env python3 ...` |
 | A pull request review read from cache while GitHub is unavailable, with a restored draft line comment | [`tests/fixtures/offline-review-cache.py`](#an-offline-cached-review), run through `scripts/native-evidence env python3 ...` once the app has started |
 | A fresh pull request review, with different casing in the Git remote and the forge | [The live review fixture](#a-fresh-review-from-the-offline-forge) |
 | A manual automation run whose acknowledgement never reaches the UI | [The one-shot daemon reply marker](#an-accepted-automation-run-whose-reply-was-lost) |
+| A background automation run that waits for you with a question, for its row in the sidebar | [`tests/fixtures/waiting-automation-scene.sh`](../tests/fixtures/waiting-automation-scene.sh), run from a steps file; its header lists its commands |
 | An automation pane opening while focus moves to sidebar search | [The delayed pane-open reply marker](#a-delayed-automation-pane-open) |
 | The inert draft copy older windows kept beside a pane whose conversation came back with a new proof (#4115) | [`tests/fixtures/stale-chat-copy.py`](../tests/fixtures/stale-chat-copy.py)` TITLE [DRAFT]`, run through `scripts/native-evidence env python3 ...` with the app window closed; it copies the first chat of the channel titled TITLE |
+| A draft storage refuses to start because it holds another identity for the pane, on every Send there (#4014) | [`tests/fixtures/foreign-draft-identity.py`](../tests/fixtures/foreign-draft-identity.py)` TEXT`, run through `scripts/native-evidence env python3 ...` with the window open, a few seconds after typing a draft containing TEXT; then press Send |
 | A saved Claude conversation the reader steered, to resume | [`tests/fixtures/claude-steered-history.py`](../tests/fixtures/claude-steered-history.py)` PROJECT`, run in a session's fixture with `scripts/native-evidence env python3 ...`; the steer is saved as Claude Code saves one, as an attachment rather than a message |
 | A long saved chat for paging backward and forward | [`tests/fixtures/claude-long-history.py`](../tests/fixtures/claude-long-history.py)` PROJECT`, run through `scripts/native-evidence env python3 ...`; 260 numbered exchanges exceed the retained history window |
 | Many agents at once: eight Claude chats streaming for ten minutes, three side by side | [`tests/fixtures/streaming-chats-scene.sh`](performance.md#many-streaming-chats); its header lists its commands |
 | A busy workspace: thirty chats in five projects beside a long lived installation's, five streaming, five long, and a 6,000-line file with a large change | [`tests/fixtures/busy-workspace-scene.sh`](performance.md#launching-and-opening-in-a-busy-workspace); its header lists its commands |
-| The Agents view with an agent in every group, one with helpers still at work, then with many finished chats | [`tests/fixtures/agents-view-scene.sh`](../tests/fixtures/agents-view-scene.sh); its header lists its commands |
 | Answered Claude exchanges folding under their Worked for line, with a background helper that is still working, Find inside a fold, or a long conversation going on below a reader who has scrolled back: the helper finishing, and messages arriving after a turn they steered, with what moved on screen printed | [`tests/fixtures/worked-fold-scene.sh`](../tests/fixtures/worked-fold-scene.sh)` [reading]`; in a remote `pair`, a steps file containing `CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/worked-fold-scene.sh" reading`. Its header lists its shots |
 | A Codex chat that answers offline, with tool rows, subagent errors or terminal escapes | A [Codex peer](#an-offline-codex), installed by `native-evidence start SIDE --codex PEER` |
 | A chat whose account runs out in the middle of a turn, then every account, so that it waits | [`tests/fixtures/account-continue-scene.sh`](../tests/fixtures/account-continue-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
 | New Codex chats choosing between two accounts, or leaving a default whose allowance is spent (`SPENT_DEFAULT=1`) | [`tests/fixtures/account-route-scene.sh`](../tests/fixtures/account-route-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
+| Automations whose account is out of usage: one that names it and waits, one that starts on another account | [`tests/fixtures/automation-account-scene.sh`](../tests/fixtures/automation-account-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
+| An automation's channel deleted while its run waits for usage or for a sign-in | [`tests/fixtures/automation-channel-scene.sh`](../tests/fixtures/automation-channel-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up, checks and shoots |
+| A scheduled run that was missed | [`tests/fixtures/automation-missed-scene.sh`](../tests/fixtures/automation-missed-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows --portal gtk`; its header says what it sets up and shoots |
 | Real Codex app-server ownership, saved-history loading or socket behaviour | [An isolated real executable](#a-real-codex-in-the-fixture), selected by `native-evidence start SIDE --codex-executable /absolute/path/to/codex` |
 | The status bar's phone popover: paired phones, a connected phone, Tailscale up or down, no SSH server | [The phone host marker](#phone-connection-states), `home/.cagents-fixture-mobile-host`, and the fixture HOME's own `.ssh/authorized_keys` |
 | A daemon still restoring after an update, or holding its restore for recovery | [The startup recovery marker](#an-update-restore-in-progress-or-held), `home/.cagents-fixture-startup-recovery` |
@@ -46,9 +51,10 @@ person.
 | What chats are called in their tabs, the sidebar and Resume: one asked something longer than a title, an empty one beside it, and Muse conversations, which Muse names with random words | [`tests/fixtures/chat-names-scene.sh`](../tests/fixtures/chat-names-scene.sh), on a side started with `--acp`; its header lists its shots |
 | The offer, after an update, to resume conversations whose work it stopped | [`tests/fixtures/update-resume-scene.sh`](#an-update-that-stopped-work-in-progress), which records an ended update over four offline agents and reopens the window |
 | An agent's browser pane: a terminal agent in a channel runs `cagents browser open` with its own authority, against pages that show which profile's cookies they were sent, and drives one over CDP with its own endpoint | [`tests/fixtures/agent-browser-scene.sh`](../tests/fixtures/agent-browser-scene.sh), with the app built `--integrated` (CEF by default); its header lists its commands |
+| Importing browser logins: two browsers' profiles with several pages of sites, cookies that are skipped, or only a profile that can't be read | [`tests/fixtures/browser-import-profiles.py`](../tests/fixtures/browser-import-profiles.py), run with the fixture's HOME before **Find browsers**, with the app built `--integrated` |
 | A device window, connected to a second daemon on the same computer | [The fixture device](#a-device), `fixture-device`, reached through the fixture's offline `ssh` |
 | A device with projects and agent histories of its own, for Resume chat in a device window | `native-evidence seed-device fixture-device --profile website --seed 5`; see [A device](#a-device) |
-| A day of ten things handed to agents: a usage limit, a restart, a conflict, failed checks and two reviewers' "no", until all ten are merged | [`tests/fixtures/factory-day.py`](#a-day-of-ten-things-handed-over), run over plain SSH with a matched `cagents` and `cagentsd`; it needs no compositor |
+| A day of ten things handed to agents: a usage limit, a restart, a conflict, failed checks and two reviewers' "no", until all ten are merged; or ten things spread over three accounts; or ten items in the steward queue | [`tests/fixtures/factory-day.py`](#a-day-of-ten-things-handed-over), run over plain SSH with a matched `cagents` and `cagentsd`; it needs no compositor |
 | Test a script's contract without a compositor or Cargo | The stubbed Python suites in `tests/*.py`, such as `tests/native_evidence.py` |
 
 From a terminal or chat that cagents hosts, your shell carries
@@ -140,6 +146,10 @@ Claude Code writes around a tool call, and a one-line answer. A saved page of
 100 records then holds about two exchanges, as in an agent's long working
 session, so opening the conversation shows whether the transcript fills its
 window from further pages without the reader asking.
+`--find-matches` puts "linker" and "memory" in 7 of the person's messages, 9
+answers and the output of 37 commands, over the last few days. Open Find in
+the chat and type `linker memory`: the list has the 16 messages, newest first,
+and its last line offers the 37 in commands and their output.
 The generator writes under `HOME/.claude`; always run it through
 `native-evidence env`, which supplies the private fixture HOME. Stop and
 `save-seed` after setup to reuse exactly the same conversation on both sides.
@@ -385,6 +395,10 @@ WebP dimensions and update the origin if the pane moves.
 | Devices and sidebar | Open the status bar's device menu for build-server. For the sidebar, enable the attention filter. |
 | Pull request | Run [the fresh review](#a-fresh-review-from-the-offline-forge) with `--live --website` and type an inline comment on PR #57 in `src/cache.rs`. |
 
+At output scale 2, click by pixel (`drive click 2300,1000`), because coordinates taken from
+accessibility names are doubled. A chat pane keeps an outline until someone has seen it, so click
+each pane once first.
+
 Move the pointer off every control before capturing. Park it with `evidence drive hover 1,1`. A pointer left
 over a pane body focuses that pane, because focus follows the mouse, and the
 tab highlight then marks it rather than the pane you clicked. To change theme, close the window, set `app_theme` in
@@ -485,6 +499,8 @@ starts and reaches a second daemon, with its own state and image store, over
 the same `cagents daemon bridge` a real device uses. OpenSSH multiplexing
 options are accepted and every SSH stream runs on its own; a window carries
 its daemon connections over one such stream, as it does with a real device.
+`ssh -W localhost:PORT` reaches that port on the build host, so a link to
+`localhost` in a device window opens a server you run beside the fixture.
 
 Save a profile whose host is `fixture-device` and whose command is the default
 `cagents`, through **Connect to a device…** or in the fixture's
@@ -639,8 +655,7 @@ tests/fixtures/factory-day.py run --binaries DIR --restart killed
 
 `--restart` is `update` (the default), `crash` (the daemon dies), `killed` (its
 agents die too) or `reboot`, which gives the daemon a new boot ID and an empty
-runtime directory. `--limits 32,32` sets how many agents may run, for each
-caller and in all. `--night 780` lets up to that many seconds pass after the
+runtime directory. `--night 780` lets up to that many seconds pass after the
 restart for cagents to tell agents about a conflict, a failed check or a "no" by
 itself before the person looks, and `--patience 780` as long again for each that
 turns up later. With no window open cagents reads GitHub every ten minutes, so
@@ -654,6 +669,42 @@ how many decisions were lost and how often the person stepped in. `turns` and
 
 The person in it is a script: it merges what cagents shows nothing against, so
 a "no" that cagents doesn't show is merged and counts as a lost decision.
+
+`--accounts one-by-one` or `--accounts at-once` runs another day: ten plain things
+over three Claude accounts on Automatic, each handed over once the one before is
+at work, or all together.
+
+```sh
+tests/fixtures/factory-day.py run --binaries DIR --accounts one-by-one
+```
+
+One account's week resets within a day, agents on another start eight helpers
+each, and the third was last read nine hours ago and can't be read again. Then an
+account runs out, so that its work has to move. It takes about half a minute,
+needs nothing set up in cagents and prints how many things were lost or started
+twice, how many accounts were emptied before their reset while another had room,
+how much of the first account's week expired unused and whether a reset was spent.
+`accounts` has the agents and helpers each carried. What an hour's work costs is
+the script's own rule, which its header states with every number's meaning, so
+compare two builds with it rather than reading the percentages as a provider's.
+
+`--steward` runs a third day: an automation works through ten branches marked for
+the steward queue, three at once.
+
+```sh
+tests/fixtures/factory-day.py run --binaries DIR --steward --restart crash --out every
+```
+
+One asks a question, one fails, one has no worktree, one's pull request merges before
+its turn and one's branch goes before it. With three at work an account runs out
+(`--out one`, the default) or every account does (`--out every`), the daemon restarts
+as `--restart` says, and the channel of a run it cut into is deleted. It exits 1 unless
+all ten end as they should with nothing run twice, and lists what didn't in `wrong`;
+it also fails if one of those disturbances didn't happen. The one whose
+channel is deleted may end failed, saying so, if it was only waiting for its account.
+`items` has each one's story. Four can be at work for a while, as the one that asks
+gives its place to the next and goes on once answered; `over_at_start` lists those
+the queue started beside three others that still held a place.
 
 ## An offline GitHub
 
@@ -677,8 +728,9 @@ no pull requests and no review requests except those seeded below:
 | `gh pr view N` | a seeded pull request, or gh's error for an unknown number |
 | `gh pr checks N` | gh's `no checks reported` for a seeded pull request; a seed's checks reach the app through `statusCheckRollup` in `gh pr view` and the queries below instead |
 | `gh pr create -R OWNER/NAME --base B --head H --title T --body-file -` | adds an open pull request of `H` by `fixture`, numbered after the repository's highest seed, to the seeds and prints its URL; gh's `already exists` error when `H` has an open one into `B` |
-| `gh api graphql` | seeded pull requests, then seeded issues, by number for `CagentsNumbered`, with GitHub's `NOT_FOUND` for a number neither has, seeded open pull requests, browser search results and review-request history, and review and checkout data for pull requests with `fixtureReviewFiles`, whose files `markFileAsViewed` and `unmarkFileAsViewed` mark in the seed |
+| `gh api graphql` | seeded pull requests, then seeded issues, by number for `CagentsNumbered`, with GitHub's `NOT_FOUND` for a number neither has, and what finished each of them for `CagentsIssueStatus`, seeded open pull requests, browser search results and review-request history, and review and checkout data for pull requests with `fixtureReviewFiles`, whose files `markFileAsViewed` and `unmarkFileAsViewed` mark in the seed |
 | `gh api graphql` with `mergePullRequest`, and what its commit would say | merges a seeded pull request that is open, at the expected head and ready as its `mergeStateStatus` says, which rewrites the seed, or refuses in GitHub's words; the seed's `fixtureViewerPermission`, `fixtureMergeMethods` and `fixtureMergeMessage` set who may, how, and the message |
+| `gh api graphql` with a review write, and `gh api --method POST repos/OWNER/NAME/pulls/N/comments` | starts, submits or discards the viewer's pending review, adds, answers, edits or deletes its comments and published ones, resolves a thread, or posts a comment alone, in the seed's `fixtureReviews` and `fixtureReviewThreads`; GitHub's `NOT_FOUND` for what is gone, `FORBIDDEN` for someone else's comment and `UNPROCESSABLE` for a second pending review or one already submitted |
 | `gh api repos/OWNER/NAME/issues?creator=LOGIN&...` | the creator's most recently updated seeded pull request, with an `Etag` that changes when that row does, and gh's `HTTP 304` failure when `If-None-Match` still matches it |
 | `gh api repos/OWNER/NAME/releases` | `[]`; any other REST endpoint is `404 Not Found` |
 
@@ -692,7 +744,11 @@ history pages, and the Work board's `CagentsAuthoredPullRequests`, use seeded
 rows too; the board's
 lists `fixture`'s seeds, newest `updatedAt` first, and moves each check run's
 `workflowName` to `checkSuite.workflowRun.workflow.name`, where GraphQL keeps
-it. The open query computes the aggregate check state from the seed's
+it, and its `event`, when the seed gives one, to `checkSuite.workflowRun.event`.
+A cancelled check with a later run of the same `name`, `workflowName` and
+`event` shows a replaced one, which passes unless the seed's
+`mergeStateStatus` says a required check may be missing, as `BLOCKED` does. The
+open query computes the aggregate check state from the seed's
 `statusCheckRollup`; history omits checks. As GitHub does, the board's open
 search lists a hundred checks per pull request with their total and a cursor,
 and its `CagentsPullRequestChecks` reads the next hundred from there. This exercises the native sidebar's
@@ -705,6 +761,13 @@ the reset in its headers and a `RATE_LIMITED` error in its body, and
 `gh repo view` and `gh pr`, which read GraphQL, with gh's rate-limit message
 and those headers on stderr. REST, a quota of its own, still answers, as does
 `gh auth status`. Remove the file, or let the time pass, to give it back.
+
+Each review write is a line of `home/.config/fixture-review-writes.tsv`:
+epoch time, the mutation (`comment` for one posted alone) and what it said,
+with `refused` or `limited` before one GitHub didn't make. To spend the quota
+partway through a review, write a number of seconds to
+`home/.config/fixture-review-limit-after`: the next comment added to a pending
+review is taken, and GraphQL's quota is then spent for that long.
 
 To fail only the Work board's authored listing, write what gh should say to
 `home/.config/fixture-forge-listing-error`. Every other read still answers;
@@ -747,9 +810,11 @@ copy what it needs from the host's disk instead.
 
 Web links the app hands to the desktop, such as a Work card's pull request,
 reach the fixture's `xdg-open` through the desktop portal or the app's
-fallback. A local file or folder skips the portal, which refuses `file:`
-links, and reaches it directly; a program or another item that could run is
-only selected in the file manager instead. The recorder appends the link to
+fallback. A local item skips the portal, which refuses `file:` links: a folder
+reaches the recorder directly, and a document as the default application for
+its type, which the fixture's `config/mimeapps.list` sets for common types. A
+program, or a file that isn't a document the app recognizes, is only selected
+in the file manager instead. The recorder appends the link to
 `$CAGENTS_EVIDENCE_FIXTURE/state/opened-urls`, where a step can check it.
 
 Avatars never come from the network. Put an
@@ -769,6 +834,12 @@ an array of issues each with `number`, `url` (under
 `CLOSED`) and `updatedAt`, and optionally `stateReason` (`COMPLETED`,
 `NOT_PLANNED` or `DUPLICATE`) and `author.login`. A number seeded as a pull
 request is answered as that pull request.
+
+For `cagents gh issue-status`, a closed issue's `fixtureClosedBy` says what
+closed it: the number of a seeded pull request, or a commit's SHA. Without it, a
+person did. A seeded pull request into `main` that isn't closed is linked to the
+issues its body names after a closing keyword, as in `Closes #12`, and merging
+an open one in the fixture closes them.
 
 For a worktree's pull request, `home/.config/fixture-forge-prs.json` holds an
 array in the shape `gh pr list --json` prints; `PR_VIEW_FIELDS` in
@@ -803,9 +874,10 @@ The pull request browser lists the open seeds in file order, fifty a page, so
 beyond the browser's loaded pages appears under those filters as its own
 request row.
 
-Seeds still cannot support evidence of the review itself. Opening a seeded
-pull request's review asks for its conversation, which the forge answers as
-not found. Like any failed GitHub read, that pauses the app's GitHub refreshes
+A seed supports evidence of the review itself only with `fixtureReviewFiles`,
+as [a fresh review](#a-fresh-review-from-the-offline-forge) has. Without it,
+opening the review asks for its conversation, which the forge answers as not
+found. Like any failed GitHub read, that pauses the app's GitHub refreshes
 for a while. That failure is exactly what
 [an offline cached review](#an-offline-cached-review) needs.
 
@@ -858,6 +930,10 @@ review reads per pull request through its `fixtureReviewFiles` array. To supply
 canonical casing for another repository, put its `OWNER/NAME` in
 `home/.config/fixture-forge-canonical-repository` inside the fixture.
 
+To check out a pull request whose branch was deleted, set
+`"fixtureHeadBranchDeleted": true` on its seed and delete the branch from the
+fixture's local repository.
+
 To review it in a window on a [fixture device](#a-device) instead, add
 `--device fixture-device` once the session has made the device's home. The
 project is then `devices/fixture-device/home/project`, made if missing, and
@@ -869,9 +945,8 @@ scripts/native-evidence cli --device fixture-device project open '{fixture}/devi
 ```
 
 Choose the device from the window's device menu, then open the pull request
-from the project as above. A device window can't check one out yet, so
-**Check out pull request** is disabled and the pane says to run
-`gh pr checkout` on the device instead.
+from the project as above. **Check out pull request** makes its worktree in
+the device's home.
 
 ## A delayed automation pane open
 
@@ -1163,6 +1238,11 @@ collaboration calls and thread listing report its child without a nickname,
 and only the child's own thread read names it Quinn: a child discovered before
 Codex named it.
 
+With `home/.codex/fixture-goals` present, the `tool-rows` peer takes `/goal` as
+Codex does: an active goal starts the thread's next turn by itself, after an
+interrupt too, and is complete after two finished turns. Without it, the peer
+refuses the calls as an older Codex would.
+
 With `home/.codex/fixture-nested-child` present, its thread listing also
 reports a subagent the child spawned earlier, Ada, which never runs live. Like
 Codex, the peer lists a child it hasn't loaded since it started as
@@ -1186,7 +1266,11 @@ before the prompt, as with `evidence env touch
 With `home/.codex/fixture-elicitation.json` present, each prompt to the
 `tool-rows` peer instead asks the app an MCP form, as Codex relays an MCP
 server's elicitation: the file's `"message"` and `"requestedSchema"`. The turn
-stays working until the form is answered, then says what came back.
+stays working until the form is answered, then says what came back. To ask
+whether an MCP tool may run, as Codex does, give an empty object schema, a
+`"serverName"`, and `"_meta"` such as
+`{"codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"],
+"tool_name": "deploy", "tool_params": {"berth": "north quay"}}`.
 
 The `tool-rows` peer also reads an optional `model/list` result from
 `home/.codex/fixture-models.json`. Its nonempty `data` array needs a `model`
@@ -1197,7 +1281,8 @@ entry when none is marked), and reports an effort only when the launch chose
 one. Model and effort overrides sent with later turns are retained when the
 fixture thread resumes. Without the file, it keeps the usual `fixture-mini`
 catalog. This exercises catalog and selection handling, without checking
-which models or efforts a live account can use.
+which models or efforts a live account can use. Permissions chosen in the
+chat are retained too, and count over `home/.codex/fixture-permissions.json`.
 With `home/.codex/fixture-unconfirmed-model` present, thread start/resume omits
 the model field while turns keep their ordinary activity and completion frames.
 Remove the marker to report the selected model on the next start/resume.
@@ -1213,7 +1298,14 @@ a `turn/steer` naming its active turn. With `home/.codex/fixture-user-items`
 present, the peer reports each prompt and steer as a `userMessage` item of its
 turn, as Codex does, so the reader's own messages appear in the transcript.
 Without it, a sent prompt and its attachments never show, so create it before
-capturing anything sent from the composer.
+capturing anything sent from the composer. With `home/.codex/fixture-unread-steers`
+also present, a steer is accepted but not reported, as Codex takes one in only
+after the step under way, so pressing Stop shows what becomes of a message Codex
+never read.
+While `home/.codex/fixture-hold-thread-resume` is present, and for at most 30
+seconds, the peer leaves each `thread/resume` unanswered and appends its thread
+to that file, as when Codex reads a long conversation it reopens. Remove the
+file to let it answer.
 `home/.codex/fixture-turn.json` replaces the peer's tool and subagent rows with
 one ordinary turn: `{"name", "items", "answer"}` name the thread, list completed
 app-server items such as `commandExecution` and `fileChange`, and give the
@@ -1271,6 +1363,8 @@ credentials or account changes.
 The `tool-rows` peer can play a second Codex account. A home's
 `fixture-account-email` names the login its account check reports, so a
 second linked home is a different account rather than a login conflict. With
+`fixture-account-key` in a home, its account is an API key, which has no name and
+no plan limits. With
 `fixture-rollouts` in a home, a new thread writes a minimal rollout under
 `sessions/`, as Codex keeps one; a peer asked to resume a thread it doesn't
 know takes it over when its own home has that rollout, as it does once an
@@ -1300,6 +1394,9 @@ to `false` after an initial turn. Its next turn fails with Codex's
 reply by up to 30 seconds, so the send can wait, be cancelled, or time out.
 If `fixture-rate-limits-audit` exists, the peer appends one line at the start
 of each stdio usage read.
+`fixture-signed-out` in an account home revokes its login: reads of the account
+say that it is signed out, and a turn fails with Codex's own words for it.
+`codex logout` writes it. Remove the file to sign the account in again.
 
 To make that switch meet a busy daemon, create `.cagents-fixture-hold-switch`
 in the fixture `HOME`. In a debug daemon whose `HOME` is inside a
@@ -1535,6 +1632,7 @@ does not sandbox the real executable's network access.
 | A pane Close the registry refuses and keeps the pane through | [`.cagents-fixture-refuse-close`](#a-refused-pane-close) |
 | A terminal that keeps its selection and Find results after a refused Clear scrollback | [`refuse-clear-scrollback`](#a-refused-scrollback-clear) |
 | Saved Claude terminals after a reboot, one of them cleared with `/clear` | [`tests/fixtures/cleared-terminal-recovery.py`](#saved-claude-terminals-after-a-reboot) |
+| Five agents and a terminal cut off by a power cut or a crash of the background service: at work, with a message queued, with a background command, finished, and waiting for an answer | [`tests/fixtures/reboot-scene.sh`](#a-computer-that-lost-power) |
 | A saved terminal whose conversation another terminal holds, after the daemon restarted | [A saved terminal another pane resumed](#a-saved-terminal-another-pane-resumed) |
 
 ### A refused pane close
@@ -1692,6 +1790,24 @@ scripts/native-evidence --task "$TASK" cli terminal write THIRD_TERMINAL_ID $'/c
 version 3, which confirms the conversation the command names, and **Retry**
 runs the command again from the beginning, as it does for the same option
 without `--resume`.
+
+### A computer that lost power
+
+[`tests/fixtures/reboot-scene.sh`](../tests/fixtures/reboot-scene.sh) starts
+five offline Claude agents and a terminal, types a draft, kills everything the
+fixture's daemon runs at once, makes each record name an earlier boot as
+[above](#saved-claude-terminals-after-a-reboot), and opens the window again. It
+shoots the workspace before and after and each chat after, and writes what
+`cagents agent list`, `agent status` and `resume --list` say to
+`logs/power-SIDE.txt` in the task. Its header lists the agents. Run it from a
+steps file:
+
+```sh
+CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/reboot-scene.sh"
+```
+
+`reboot-scene.sh crash` leaves the boot as it is, so only the background
+service and what it ran died.
 
 ### A saved terminal another pane resumed
 
@@ -2273,7 +2389,8 @@ wrapper might. Each keeps its sessions in the fixture's `acp/agy` or
 can read which settings and prompts cagents sent. Muse starts signed in, with
 the fixture's `config/muse/auth.json`. While `acp/agy/signed-out` exists,
 `agy` answers every new or loaded session that sign-in is required, and the
-app's sign-in, `agy acp --login`, removes it:
+app's sign-in, `agy acp --login`, removes it and writes the sign-in file that
+**Resume chat** checks:
 
 ```sh
 evidence env touch '{fixture}/acp/agy/signed-out'
@@ -2527,7 +2644,8 @@ starts with in a seed: in a running session, copy
 `tests/fixtures/update-review.json` there with mode 0600 (`evidence env` gives
 the path), then `stop`, `save-seed`, and start each side. A window that already
 shows a fixture review picks up a replaced file at its next status poll. The example includes
-running work, a blocked conversation, a daemon notice and a paused terminal.
+running work, a blocked conversation, a daemon notice, a paused terminal and
+two chats with the same title that only their names tell apart.
 The file must contain a job named `fixture-update-review`: either awaiting
 confirmation with a daemon preview, waiting for idle after confirmation
 (`tests/fixtures/update-waiting.json`, which the header shows as a waiting
@@ -2557,8 +2675,7 @@ available and offers "Copy installer command" instead of "Review update".
 This loads data into the actual native dialog and supports scrolling and Copy
 details. It does not run providers, inspect a live update inventory, perform an
 update, or exercise cancellation/recovery. The grouped Paused heading belongs
-to the CLI review. The native dialog currently omits saved stopped panes, so
-the fixture's paused terminal does not appear in that dialog.
+to the CLI review; the native dialog marks each such pane "Comes back paused".
 
 ## An update that stopped work in progress
 
@@ -2585,6 +2702,22 @@ Use `rewritten-shots` to check how the offer handles Claude rewriting saved
 prompts. The CI conversation continues before Claude rewrites its stopped
 prompt. The Settings conversation only rewrites an older prompt. The offer
 should include Settings and omit CI.
+
+## A disk that is full or doesn't answer
+
+`tests/fixtures/storage-scene.sh [full|stalled|opening]` replaces a native-evidence
+session's daemon with one whose disk is full, or whose writes wait, for the
+fixture's own directory only. It sends, spawns and renames from the CLI and the
+window, makes a channel, then gives the disk back and looks again. Without a
+word it does both of these. `opening` instead ends the window and its daemon,
+opens cagents while the disk is full, and presses Retry once there is room.
+What each command answered, and how long it took, is in the
+task's `logs/storage-*.txt`.
+
+The disk is `tests/fixtures/storage-fault.c`, preloaded into the daemon, and
+with `opening` into the window too:
+write `full` or `stalled` to `$HOME/.cagents-fixture-storage` to change it while
+the session runs, and remove the file to give it back.
 
 ## A refused shared-view seed
 

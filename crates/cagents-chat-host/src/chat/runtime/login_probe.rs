@@ -6,6 +6,10 @@ use crate::account::{
 };
 use std::{io::Write as _, os::unix::net::UnixStream, path::Path, sync::Arc};
 
+/// What the chat says when the check settles nothing. The check is stricter
+/// than the agent, which may well take the next message.
+pub(super) const UNCONFIRMED: &str = "This sign-in couldn't be confirmed. Send a message to try it";
+
 pub(super) struct Probe {
     launch: Arc<AntigravitySignInLaunch>,
     wake: UnixStream,
@@ -74,7 +78,7 @@ impl Probe {
                 tracing::debug!(%detail, "Antigravity sign-in could not be confirmed");
                 Event::LoginVerificationFailed {
                     failure,
-                    detail: String::new(),
+                    detail: UNCONFIRMED.into(),
                 }
             }
         })

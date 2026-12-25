@@ -999,16 +999,16 @@ impl Controls {
             );
             question.push(
                 widget::row::with_children(vec![
+                    crate::ui_controls::button::secondary("Cancel")
+                        .id(reset_control_id(&self.id, &self.surface, "cancel"))
+                        .on_press(Message::AccountUi(Action::ResetCancel(self.id.clone())))
+                        .into(),
                     crate::ui_controls::button::primary("Use reset")
                         .id(reset_control_id(&self.id, &self.surface, "confirm"))
                         .on_press_maybe(
                             self.enabled
                                 .then(|| Message::AccountUi(Action::ResetConfirm(self.id.clone()))),
                         )
-                        .into(),
-                    crate::ui_controls::button::secondary("Cancel")
-                        .id(reset_control_id(&self.id, &self.surface, "cancel"))
-                        .on_press(Message::AccountUi(Action::ResetCancel(self.id.clone())))
                         .into(),
                 ])
                 .spacing(space::S)

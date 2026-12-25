@@ -6,7 +6,7 @@ use super::super::tests::{chat_runtime, draft_chat, live_chat, task_focuses};
 use super::*;
 use crate::app::chat_ui::test_support::{laid_out, texts};
 use crate::app::dialog_ui::tests::{key_control, key_press};
-use images::{External, Gallery, ViewerHost, viewer_focus};
+use images::{External, Gallery, ViewerFocus, ViewerHost, viewer_focus};
 use keyboard::key::Named;
 
 /// Shows `count` more decoded images in `runtime`'s transcript, after any it
@@ -787,7 +787,7 @@ fn the_image_menu_claims_the_escape_that_closes_it() {
     let renderer = crate::app::tests::headless_renderer();
     let window = iced::Size::new(900.0, 700.0);
     let viewport = iced::Rectangle::with_size(window);
-    let mut element = gallery.pane_view(runtime.target, 0.0);
+    let mut element = gallery.pane_view(runtime.target, 0.0, true);
     let (mut tree, node) = laid_out(&mut element, &renderer, window);
     let pointer = mouse::Cursor::Available(viewport.center());
     let mut send = |element: &mut Element<'_, Message>, event: iced::Event| {
@@ -915,7 +915,7 @@ fn the_toolbar_clears_the_inspector_toggle() {
     let clearance = crate::app::pane_inspector::TOGGLE_CLEARANCE;
     // A pane as narrow as the transcript allows keeps every command too.
     for width in [360.0_f32, 640.0] {
-        let mut element = gallery.pane_view(target, clearance);
+        let mut element = gallery.pane_view(target, clearance, true);
         let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 600.0));
         let accessible = element.as_widget().a11y_nodes(
             iced::advanced::Layout::new(&node),
@@ -985,7 +985,7 @@ fn a_lone_picture_draws_no_gallery_counter() {
         let images = show_images(&mut runtime, count);
         let gallery = Gallery::new(&runtime, &images[0].0).unwrap();
         texts(
-            &mut gallery.pane_view(runtime.target, 0.0),
+            &mut gallery.pane_view(runtime.target, 0.0, true),
             iced::Size::new(640.0, 600.0),
         )
     };
@@ -1006,7 +1006,7 @@ fn the_toolbar_names_its_icons_and_explains_what_it_cannot_do() {
     /// its description.
     fn buttons(gallery: &Gallery, target: Target) -> Vec<(String, bool, Option<String>)> {
         let renderer = crate::app::tests::headless_renderer();
-        let mut element = gallery.pane_view(target, 0.0);
+        let mut element = gallery.pane_view(target, 0.0, true);
         let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(640.0, 600.0));
         let accessible = element.as_widget().a11y_nodes(
             Layout::new(&node),
@@ -1233,13 +1233,12 @@ impl<'a> Window<'a> {
     }
 
     /// What `event` published, and whether a widget claimed it.
-    fn key(&mut self, event: keyboard::Event) -> (Vec<Message>, bool) {
-        use iced::advanced::widget::operation::focusable;
+    fn send(&mut self, event: &iced::Event) -> (Vec<Message>, bool) {
         let mut messages = Vec::new();
         let mut shell = iced::advanced::Shell::new(&mut messages);
         self.element.as_widget_mut().update(
             &mut self.tree,
-            &iced::Event::Keyboard(event.clone()),
+            event,
             iced::advanced::Layout::new(&self.node),
             iced::mouse::Cursor::Unavailable,
             &self.renderer,
@@ -1248,6 +1247,30 @@ impl<'a> Window<'a> {
             &self.viewport,
         );
         let captured = shell.is_event_captured();
+        (messages, captured)
+    }
+
+    /// What the viewer says has the keyboard, where the app believes
+    /// otherwise, as it says before each frame.
+    fn keyboard_heard(&mut self) -> Vec<Option<ViewerFocus>> {
+        let frame = iced::window::Event::RedrawRequested(std::time::Instant::now());
+        self.send(&iced::Event::Window(frame))
+            .0
+            .into_iter()
+            .filter_map(|message| match message {
+                Message::ChatUi(Action::ImageKeyboard(_, keyboard)) => Some(keyboard),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What the key `event` published, and whether a widget claimed it. Where
+    /// the viewer says the keyboard is comes beside any key, so it is left
+    /// out: see [`Self::keyboard_heard`].
+    fn key(&mut self, event: keyboard::Event) -> (Vec<Message>, bool) {
+        use iced::advanced::widget::operation::focusable;
+        let (mut messages, captured) = self.send(&iced::Event::Keyboard(event.clone()));
+        messages.retain(|message| !matches!(message, Message::ChatUi(Action::ImageKeyboard(..))));
         if let keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(Named::Tab),
             modifiers,
@@ -1482,6 +1505,234 @@ fn tab_walks_the_pane_viewer_toolbar_and_its_keys_still_route() {
     );
 }
 
+/// The viewer shows which keys act where the keyboard is (#3434): the ones on
+/// the image while it or a command has the keyboard, and only Escape from the
+/// composer, which keeps the others for the draft.
+#[test]
+fn the_viewers_hint_follows_the_keyboard() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, _) = viewing(&mut app);
+    let hints = |app: &Cagents| {
+        let drawn = texts(&mut app.chat_view(card), iced::Size::new(900.0, 700.0));
+        ["browse", "copy", "close"].map(|hint| drawn.iter().any(|text| text == hint))
+    };
+    assert_eq!(hints(&app), [false, false, true], "nothing in it has it");
+
+    let mut window = Window::new(app.chat_view(card));
+    assert!(window.keyboard_heard().is_empty(), "as the app believes");
+    window.focus(viewer_focus(card));
+    assert_eq!(
+        window.keyboard_heard(),
+        [Some(ViewerFocus::Image { ringed: true })]
+    );
+    let tree = window.into_tree();
+    let heard = Action::ImageKeyboard(target, Some(ViewerFocus::Image { ringed: true }));
+    drop(app.update(Message::ChatUi(heard)));
+    assert_eq!(hints(&app), [true, true, true]);
+
+    let mut window = Window::with_tree(app.chat_view(card), tree);
+    assert!(window.keyboard_heard().is_empty(), "it is said once");
+    window.tab_to("Zoom in");
+    assert_eq!(window.keyboard_heard(), [Some(ViewerFocus::Command)]);
+    window.focus(card_control_id(card, "chat-composer"));
+    assert_eq!(window.keyboard_heard(), [None]);
+    drop(window);
+    let heard = Action::ImageKeyboard(target, Some(ViewerFocus::Command));
+    drop(app.update(Message::ChatUi(heard)));
+    assert_eq!(
+        hints(&app),
+        [true, true, true],
+        "a command leaves it its keys"
+    );
+    drop(app.update(Message::ChatUi(Action::ImageKeyboard(target, None))));
+    assert_eq!(hints(&app), [false, false, true]);
+}
+
+/// The image is ringed where a key brought the keyboard to it, and not where
+/// the pointer did, as with any control. What brought it decides once.
+#[test]
+fn the_image_is_ringed_only_where_no_pointer_put_the_keyboard() {
+    use iced::mouse;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, _) = viewing(&mut app);
+    let image = |ringed| Some(ViewerFocus::Image { ringed });
+    let composer = || card_control_id(card, "chat-composer");
+    let key = iced::Event::Keyboard(key_press(Named::Shift));
+    let press = iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    let motion = iced::Event::Mouse(mouse::Event::CursorMoved {
+        position: iced::Point::new(9.0, 9.0),
+    });
+    // What the viewer says of the keyboard once it comes to the image from
+    // the composer after `before`, and then again after `then`.
+    let mut heard = |before: &iced::Event, then: &iced::Event| {
+        drop(app.update(Message::ChatUi(Action::ImageKeyboard(target, None))));
+        let view = crate::interaction::window_input(app.chat_view(card), true);
+        let mut window = Window::new(view);
+        window.focus(composer());
+        window.send(before);
+        window.focus(viewer_focus(card));
+        let arrived = window.keyboard_heard();
+        let tree = window.into_tree();
+        for keyboard in &arrived {
+            drop(app.update(Message::ChatUi(Action::ImageKeyboard(target, *keyboard))));
+        }
+        let view = crate::interaction::window_input(app.chat_view(card), true);
+        let mut window = Window::with_tree(view, tree);
+        window.send(then);
+        window.focus(viewer_focus(card));
+        (arrived, window.keyboard_heard())
+    };
+    assert_eq!(heard(&key, &motion), (vec![image(true)], vec![]));
+    assert_eq!(heard(&press, &key), (vec![image(false)], vec![]));
+    assert_eq!(heard(&motion, &key), (vec![image(false)], vec![]));
+    assert_eq!(
+        heard(&key, &press),
+        (vec![image(true)], vec![image(false)]),
+        "a press puts the ring away"
+    );
+}
+
+/// The image stays the same node to an assistive technology from one view to
+/// the next, or it would announce the focused image anew at every one.
+#[test]
+fn the_image_keeps_its_node_from_view_to_view() {
+    use iced_accessibility::accesskit::{NodeId, Role};
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, _, _) = viewing(&mut app);
+    let node = |window: &Window<'_>| {
+        let accessible = window.element.as_widget().a11y_nodes(
+            iced::advanced::Layout::new(&window.node),
+            &window.tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        crate::app::chat_ui::test_support::a11y_nodes(&accessible)
+            .find(|node| {
+                node.node().role() == Role::Group
+                    && node
+                        .node()
+                        .label()
+                        .is_some_and(|name| name.starts_with("Image ") && name.contains(" of 2"))
+            })
+            .map(|node| NodeId::from(node.id().clone()))
+            .expect("the image's node")
+    };
+    let window = Window::new(app.chat_view(card));
+    let first = node(&window);
+    let tree = window.into_tree();
+    let window = Window::with_tree(app.chat_view(card), tree);
+    assert_eq!(node(&window), first);
+    let tree = window.into_tree();
+    named(&mut app, Named::ArrowRight, false);
+    let window = Window::with_tree(app.chat_view(card), tree);
+    assert_eq!(node(&window), first, "showing the next image");
+}
+
+/// A dialog is all there is to use while it is open, so its hint says that
+/// Escape closes it.
+#[test]
+fn the_dialogs_hint_says_that_escape_closes_it() {
+    let gallery = Gallery::file(
+        "/fixture/photo.png".into(),
+        None,
+        iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
+    );
+    let drawn = texts(&mut gallery.dialog_view(), iced::Size::new(900.0, 700.0));
+    for hint in ["copy", "close"] {
+        assert!(drawn.iter().any(|text| text == hint), "{hint}: {drawn:?}");
+    }
+}
+
+/// Nothing in the viewer moves as the keyboard comes and goes, at any width.
+#[test]
+fn the_viewer_keeps_its_place_as_the_keyboard_moves() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, _) = viewing(&mut app);
+    for width in [360.0_f32, 900.0] {
+        let mut placed = |keyboard| {
+            drop(app.update(Message::ChatUi(Action::ImageKeyboard(target, keyboard))));
+            let laid = super::tests::lay_out(chat_runtime(&app, card), width, None, &[]);
+            ["1 / 2", "Scroll to zoom"].map(|needle| {
+                laid.placed_text
+                    .iter()
+                    .find(|(_, text)| text.contains(needle))
+                    .unwrap_or_else(|| panic!("{needle:?} drawn at {width}"))
+                    .0
+            })
+        };
+        let elsewhere = placed(None);
+        for focus in [ViewerFocus::Image { ringed: true }, ViewerFocus::Command] {
+            assert_eq!(placed(Some(focus)), elsewhere, "{focus:?} at {width}");
+        }
+    }
+}
+
+/// A screen reader hears which image the keyboard is on, and hears the next
+/// one as the reader browses to it.
+#[test]
+fn the_viewer_is_named_by_the_image_it_shows() {
+    use iced_accessibility::accesskit::Role;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, _, _) = viewing(&mut app);
+    let named_so = |app: &Cagents, name: &str| {
+        let window = Window::new(app.chat_view(card));
+        let accessible = window.element.as_widget().a11y_nodes(
+            iced::advanced::Layout::new(&window.node),
+            &window.tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        crate::app::chat_ui::test_support::a11y_nodes(&accessible)
+            .map(|node| node.node())
+            .any(|node| node.role() == Role::Group && node.label() == Some(name))
+    };
+    assert!(named_so(&app, "Image 1 of 2, Chart 0"));
+    named(&mut app, Named::ArrowRight, false);
+    assert!(named_so(&app, "Image 2 of 2, Chart 1"));
+}
+
+/// Closing an image with a key returns the keyboard to what a key opened it
+/// from, such as its thumbnail (#3434): from the image or one of its
+/// commands. From the composer the keyboard stays there, and after the pointer
+/// it goes there, as it does once what opened the image is gone.
+#[test]
+fn a_key_closes_the_image_back_to_what_a_key_opened_it_from() {
+    let opener = iced::widget::Id::new("the thumbnail");
+    // Opens an image from `opener` with a key and closes it with the keyboard
+    // where the viewer last said, after `then`.
+    let closed = |keyboard, then: Option<iced::Event>| {
+        let mut window = Window::new(crate::interaction::window_input(
+            widget::button::custom(iced::widget::Space::new())
+                .id(opener.clone())
+                .on_press(Message::ChatUi(Action::Tick)),
+            true,
+        ));
+        window.focus(opener.clone());
+        assert!(window.key(key_press(Named::Enter)).1, "the button takes it");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (card, target, _) = viewing(&mut app);
+        drop(app.update(Message::ChatUi(Action::ImageKeyboard(target, keyboard))));
+        if let Some(event) = then {
+            window.send(&event);
+        }
+        let task = app.update(Message::ChatUi(Action::CloseImage(ViewerHost::Pane(
+            target,
+        ))));
+        assert!(shown(&app, target).is_none());
+        (task, card_control_id(card, "chat-composer"))
+    };
+    let escape = || Some(iced::Event::Keyboard(key_press(Named::Escape)));
+    for focus in [ViewerFocus::Image { ringed: true }, ViewerFocus::Command] {
+        let (task, _) = closed(Some(focus), escape());
+        assert!(task_focuses(task, &opener).0, "{focus:?}");
+    }
+    let (task, composer) = closed(Some(ViewerFocus::Image { ringed: true }), escape());
+    assert!(task_focuses(task, &composer).0, "the opener is gone");
+    let (task, composer) = closed(None, escape());
+    assert!(task_focuses(task, &composer).0, "closed from the composer");
+    let click = iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
+    let (task, composer) = closed(Some(ViewerFocus::Image { ringed: true }), Some(click));
+    assert!(task_focuses(task, &composer).0, "closed with the pointer");
+}
+
 /// Space typed while the viewer holds the pane's keyboard presses nothing:
 /// it goes on to the composer, as any typing there does.
 #[test]
@@ -1660,6 +1911,51 @@ fn enter_held_on_close_leaves_the_draft_unsent() {
     );
 }
 
+/// A key that closes an image, pressed twice, sends no draft from the message
+/// box the keyboard goes to. After a click the next key is one of its own.
+#[test]
+fn a_key_that_closes_an_image_twice_sends_no_draft() {
+    use crate::app::tests::Keyboard;
+    for clicked in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.chat_enter_sends = true;
+        let (card, target) = viewing_one(&mut app);
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("Half a message"));
+        let composer = card_control_id(card, "chat-composer");
+        let mut window = Keyboard::new(&mut app);
+        if clicked {
+            window.click(&composer);
+        }
+        window.focus(&viewer_focus(card));
+        // As the viewer says before the next frame.
+        window.update(Message::ChatUi(Action::ImageKeyboard(
+            target,
+            Some(ViewerFocus::Command),
+        )));
+        if clicked {
+            window.update(Message::ChatUi(Action::CloseImage(ViewerHost::Pane(
+                target,
+            ))));
+        } else {
+            window.press(Named::Escape);
+        }
+        assert!(window.app.image_viewer(ViewerHost::Pane(target)).is_none());
+        assert_eq!(window.focused(), Some(composer));
+        let rests = chat_runtime(window.app, card).composer_keys_rest();
+        assert_eq!(rests, !clicked);
+        if clicked {
+            continue;
+        }
+
+        window.press(Named::Enter);
+        let runtime = chat_runtime(window.app, card);
+        assert_eq!(runtime.composer.text().trim_end(), "Half a message");
+        assert!(runtime.queued.is_none());
+    }
+}
+
 /// A held Tab that reaches the composer moves on past it, as through any
 /// other control: only the keys the composer would act on are held back.
 #[test]
@@ -1692,9 +1988,11 @@ fn closing_a_linked_device_image_returns_to_the_pane() {
     ));
     let task = app.update(Message::ChatUi(Action::CloseImage(ViewerHost::Dialog)));
     assert!(app.chat_ui.image_dialog.is_none());
+    let pane = app.card_keyboard_focus(card);
+    let control = widget::text_input("", "").id(pane.clone());
     assert_eq!(
-        task_focuses(task, &app.card_keyboard_focus(card)),
-        (true, false)
+        crate::app::tests::focused_element(control.into(), task),
+        Some(pane)
     );
 }
 

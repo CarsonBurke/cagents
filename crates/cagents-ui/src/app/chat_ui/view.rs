@@ -6,6 +6,8 @@ use iced_accessibility::accesskit::Live;
 mod composer_view;
 mod default_footer;
 mod find_bar;
+mod find_list;
+pub(super) use find_list::height as find_list_height;
 mod model_picker;
 mod new_chat_row;
 mod request_plan;
@@ -19,7 +21,6 @@ use model_picker::*;
 pub(super) use model_picker::{
     MODEL_LIST, advertised_default, default_display_parts, effort_label, model_choice_label,
 };
-pub(super) use request_plan::pinned_plan;
 use request_plan::*;
 pub(super) use request_view::{RequestCard, RequestSurface, highlighted_answer};
 pub(super) use schedule::{ScheduleStop, stop_prompt};
@@ -232,6 +233,16 @@ const COMPOSER_INSET_Y: f32 =
 const COMPOSER_TEXT_REACH: f32 = COMPOSER_INSET_Y - design::BORDER_WIDTH;
 /// The height of an attachment's chip, an image's or a file's.
 const ATTACHMENT_CHIP: f32 = 40.0;
+/// How tall a picture above the message is, and the widest and narrowest it
+/// is drawn. One of other proportions is whole within that.
+pub(super) const PICTURE_HEIGHT: f32 = 96.0;
+pub(super) const PICTURE_WIDTH: f32 = 240.0;
+const PICTURE_LEAST_WIDTH: f32 = 48.0;
+/// What the new-chat box holds besides its message: its project, its
+/// controls and the room around them.
+const BOX_CONTROLS: f32 = 140.0;
+/// How tall the box can be when it shows a second row of pictures.
+const BOX_WITH_TWO_PICTURE_ROWS: f32 = 480.0;
 /// The side of an image chip's thumbnail, inset in the chip.
 const ATTACHMENT_THUMBNAIL: f32 = ATTACHMENT_CHIP - 2.0 * ATTACHMENT_THUMBNAIL_INSET;
 const ATTACHMENT_THUMBNAIL_INSET: f32 = 4.0;
@@ -243,6 +254,11 @@ const ATTACHMENT_CLOSE: f32 = 18.0;
 /// The keyboard's stop on the tray's `index`th attachment.
 pub(super) fn attachment_tile_id(card: CardId, index: usize) -> iced::widget::Id {
     card_control_id(card, &format!("chat-attachment-{index}"))
+}
+
+/// What scrolls the pictures above the new-chat box's message.
+pub(super) fn pictures_id(card: CardId) -> iced::widget::Id {
+    card_control_id(card, "chat-pictures")
 }
 
 /// The keyboard's stop on the draft's `index`th quote.
@@ -378,33 +394,36 @@ fn quote_chip_face<'a>(
 const QUOTE_LINES_SHOWN: f32 = 10.0;
 
 /// The lines of an opened quote, as its comparison colours them. `id` names
-/// their scroll position.
+/// their scroll position. Those of a sent message are the transcript's block
+/// `sent`, where Find looks in them too; a draft's stand on their own.
 fn quoted_lines(
     id: iced::advanced::widget::Id,
+    target: Target,
     quote: &quotes::Quote,
+    sent: Option<(u64, Option<&str>)>,
 ) -> Element<'static, Message> {
-    let line_height = design::TEXT_BODY * 1.4;
     let theme = cosmic::theme::active();
-    let spans: Vec<iced::widget::text::Span<'static, ()>> = quote
-        .code()
-        .split_inclusive('\n')
-        .map(|line| {
-            let span = iced::widget::text::Span::new(line.to_owned());
-            let tone = match line.as_bytes().first().filter(|_| quote.signs()) {
-                Some(b'+') => design::added_text(&theme).color,
-                Some(b'-') => design::removed_text(&theme).color,
-                _ => None,
-            };
-            span.color_maybe(tone)
-        })
-        .collect();
-    let code = iced::widget::rich_text(spans)
-        .font(iced::Font::MONOSPACE)
-        .size(design::TEXT_BODY)
-        .line_height(iced::Pixels(line_height))
-        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-        .width(Length::Fill);
-    let mut lines: Vec<Element<'static, Message>> = vec![code.into()];
+    let highlight = quote.highlight(
+        design::added_text(&theme).color,
+        design::removed_text(&theme).color,
+    );
+    let size = iced::Pixels(design::TEXT_BODY);
+    let font = syntax_fences::CodeBlock::FONT;
+    let code = match sent {
+        Some((identity, find)) => prose::code_text(
+            quote.code().clone(),
+            Some(highlight),
+            size,
+            font,
+            target,
+            find,
+            Some(selectable_prose::Logical::new(identity, 0)),
+            None,
+            None,
+        ),
+        None => selectable_prose::text(highlight.all(quote.code()), size, font, target, None),
+    };
+    let mut lines = vec![code];
     if let Some(note) = quote.note() {
         lines.push(
             design::caption(note.to_owned())
@@ -412,34 +431,44 @@ fn quoted_lines(
                 .into(),
         );
     }
-    widget::container(
-        widget::scrollable(
-            widget::column::with_children(lines)
-                .spacing(step::GAP_S)
-                .padding(design::with_vertical_rail(iced::Padding::from([
-                    step::GAP_S,
-                    step::GAP_M,
-                ]))),
-        )
-        .id(id),
-    )
-    .max_height(QUOTE_LINES_SHOWN * line_height + 2.0 * step::GAP_S)
-    .width(Length::Fill)
-    .class(design::surface(
-        Some(design::sunken),
-        [design::RADIUS_S; 4],
-        true,
-    ))
-    .into()
+    let lines = widget::column::with_children(lines)
+        .spacing(step::GAP_S)
+        .padding(design::with_vertical_rail(iced::Padding::from([
+            step::GAP_S,
+            step::GAP_M,
+        ])));
+    // Like a tool's output, lines Find marks something in are all in view.
+    let found = sent.is_some_and(|(identity, find)| {
+        find.is_some() && find_navigation::tool_uncapped(target, identity, quote.code())
+    });
+    let lines = if found {
+        widget::container(lines)
+    } else {
+        let line = iced::widget::text::LineHeight::default()
+            .to_absolute(size)
+            .0;
+        widget::container(scroll::viewport(widget::scrollable(lines).id(id)))
+            .max_height(QUOTE_LINES_SHOWN * line + 2.0 * step::GAP_S)
+    };
+    lines
+        .width(Length::Fill)
+        .class(design::surface(
+            Some(design::sunken),
+            [design::RADIUS_S; 4],
+            true,
+        ))
+        .into()
 }
 
 /// The quotes of a message that was written, each a chip that shows its
 /// lines beneath, or folds them again. `message` tells this message's lines
-/// from another's.
+/// from another's; to selection and Find they are blocks of `item`.
 fn sent_quotes(
-    card: CardId,
+    target: Target,
     message: &str,
+    item: &str,
     quotes: &[quotes::Quote],
+    find: Option<&str>,
     open: Option<usize>,
     toggle: impl Fn(usize) -> Action,
 ) -> Element<'static, Message> {
@@ -467,8 +496,9 @@ fn sent_quotes(
         .into();
     let lines = open.and_then(|index| Some((index, quotes.get(index)?)));
     let lines = lines.map(|(index, quote)| {
-        let id = card_control_id(card, &format!("chat-sent-lines-{message}-{index}"));
-        quoted_lines(id, quote)
+        let id = card_control_id(target.card, &format!("chat-sent-lines-{message}-{index}"));
+        let identity = selection::logical_identity(item, &prompt::quote_path(index));
+        quoted_lines(id, target, quote, Some((identity, find)))
     });
     widget::container(
         widget::column::with_children(std::iter::once(chips).chain(lines).collect::<Vec<_>>())
@@ -544,6 +574,42 @@ fn image_chip(
         true,
     ))
     .into()
+}
+
+/// An image as a picture above the message, in its own proportions, or the
+/// room for one with an image glyph until it is loaded.
+fn picture_face(thumbnail: Option<&iced::widget::image::Handle>) -> Element<'static, Message> {
+    let width = match thumbnail {
+        Some(iced::widget::image::Handle::Rgba { width, height, .. }) if *height > 0 => {
+            (PICTURE_HEIGHT * *width as f32 / *height as f32)
+                .clamp(PICTURE_LEAST_WIDTH, PICTURE_WIDTH)
+        }
+        _ => PICTURE_HEIGHT,
+    };
+    let picture: Element<'static, Message> = match thumbnail {
+        Some(handle) => iced::widget::image(handle.clone())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .content_fit(iced::ContentFit::Contain)
+            .border_radius([design::RADIUS_S - design::BORDER_WIDTH; 4])
+            .into(),
+        None => widget::container(crate::ui_controls::passive_icon(
+            Icon::Image,
+            design::COMPACT_ICON_SIZE,
+        ))
+        .center(Length::Fill)
+        .into(),
+    };
+    widget::container(picture)
+        .width(Length::Fixed(width))
+        .height(Length::Fixed(PICTURE_HEIGHT))
+        .padding(design::BORDER_WIDTH)
+        .class(design::surface(
+            Some(design::sunken),
+            [design::RADIUS_S; 4],
+            true,
+        ))
+        .into()
 }
 
 /// An image chip in the draft's text: as tall as fits a line of the
@@ -678,8 +744,6 @@ fn attachment_close<'a>(remove: Option<Message>) -> Element<'a, Message> {
                         a: if hovered { 0.9 } else { 0.7 },
                         ..iced::Color::BLACK
                     })),
-                    icon_color: Some(iced::Color::WHITE),
-                    text_color: Some(iced::Color::WHITE),
                     border_radius: (ATTACHMENT_CLOSE / 2.0).into(),
                     ..design::button_style()
                 },
@@ -689,8 +753,18 @@ fn attachment_close<'a>(remove: Option<Message>) -> Element<'a, Message> {
         }
     };
     let control = widget::button::custom(
-        widget::container(widget::icon(Icon::Close.handle()).size(10))
-            .center(Length::Fixed(ATTACHMENT_CLOSE)),
+        widget::container(
+            widget::icon(Icon::Close.handle())
+                .size(10)
+                // White on its dark disc in every theme. The container would
+                // give the × the theme's own color over the button's.
+                .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|_| {
+                    iced::widget::svg::Style {
+                        color: Some(iced::Color::WHITE),
+                    }
+                }))),
+        )
+        .center(Length::Fixed(ATTACHMENT_CLOSE)),
     )
     .name("Remove attachment")
     .padding(0)
@@ -1024,9 +1098,11 @@ struct MainTranscriptKey {
     history_pivot: Option<scroll::Pivot>,
     history_unloaded: (u32, u32),
     history_landing: Option<String>,
+    history_answer: Option<String>,
     history_earlier_failure: Option<crate::chat::HistoryExtent>,
     history_window_layout: Option<HistoryLayout>,
     history_awaiting_navigation: bool,
+    history_covered_bits: u32,
     scroll_memory_revision: u64,
     selection_catalog: Option<ArcIdentity<selection::Catalog>>,
     selection_document: find_navigation::DocumentEpoch,
@@ -1065,25 +1141,29 @@ impl MainTranscriptShell {
         .center_x(Length::Fill);
         crate::ui_memory::gate(crate::context_tree::keep(
             (self.target, None::<String>),
-            selection::transcript_virtualized(
-                scroll::transcript_observed_with_aliases(
-                    transcript,
+            selection::with_menu(
+                selection::transcript_virtualized(
+                    scroll::transcript_observed_with_aliases(
+                        transcript,
+                        self.target,
+                        None,
+                        Vec::new(),
+                        self.follow_end,
+                        self.aliases.clone(),
+                        self.observed_scroll.clone(),
+                        self.scroll_memory.clone(),
+                        self.restoration_pending,
+                        self.preparing.clone(),
+                        self.find_intent.clone(),
+                        self.history.clone(),
+                    ),
                     self.target,
                     None,
-                    Vec::new(),
-                    self.follow_end,
-                    self.aliases.clone(),
-                    self.observed_scroll.clone(),
-                    self.scroll_memory.clone(),
-                    self.restoration_pending,
-                    self.preparing.clone(),
-                    self.find_intent.clone(),
-                    self.history.clone(),
+                    self.catalog.clone(),
+                    self.request_context,
+                    self.bookmark.clone(),
                 ),
                 self.target,
-                None,
-                self.catalog.clone(),
-                self.request_context,
                 self.bookmark.clone(),
             ),
         ))
@@ -1225,13 +1305,13 @@ fn user_bubble<'a>(
         .into()
 }
 
-/// Floating copy & timestamp pill revealed directly beneath a message on
+/// Floating copy & timestamp pill revealed at `place` by a message on
 /// hover, keyboard focus, or while `pinned` (e.g. showing copy feedback) —
 /// without reserving dead vertical space that would inflate inter-row gaps.
 pub(super) fn message_actions<'a>(
     message: Element<'a, Message>,
     actions: Element<'a, Message>,
-    alignment: Alignment,
+    place: impl Into<super::hover::Place>,
     pinned: bool,
 ) -> Element<'a, Message> {
     let floating =
@@ -1253,7 +1333,7 @@ pub(super) fn message_actions<'a>(
                     ..Default::default()
                 }
             }));
-    super::hover::over_under(message, floating, pinned, alignment, 2.0)
+    super::hover::over_under(message, floating, pinned, place.into(), 2.0)
 }
 
 /// How tall the pinned plan is allowed to grow.
@@ -1474,14 +1554,24 @@ fn composer_trailing(
         .collect()
 }
 
+/// What sending in [`PromptMode::Queue`] is called: the message goes once the
+/// turn is done, or, where that is what the turn is doing, has stopped.
+fn queue_verb(stopping: bool) -> &'static str {
+    if stopping {
+        "Send once it has stopped"
+    } else {
+        "Send when it's done"
+    }
+}
+
 /// What an empty composer says it is for, when Enter would send in `mode`
-/// and the conversation is `busy` or not.
-fn composer_placeholder(mode: Option<PromptMode>, busy: bool) -> &'static str {
+/// and the conversation is `busy` or not, or `stopping`.
+fn composer_placeholder(mode: Option<PromptMode>, busy: bool, stopping: bool) -> &'static str {
     match mode {
         // Until the turn a message just sent starts shows, there is no turn
         // in view to steer: what is written next joins it.
         Some(PromptMode::Steer) if busy => "Send while it works",
-        Some(PromptMode::Queue) => "Send when it's done",
+        Some(PromptMode::Queue) => queue_verb(stopping),
         Some(PromptMode::Send | PromptMode::Steer) | None => "Message",
     }
 }
@@ -1497,6 +1587,7 @@ fn composer_hint(
     main_agent: bool,
     mode: Option<PromptMode>,
     busy: bool,
+    stopping: bool,
 ) -> &'static str {
     if transitioning {
         ""
@@ -1505,7 +1596,7 @@ fn composer_hint(
     } else if main_agent {
         "Message main agent"
     } else {
-        composer_placeholder(mode, busy)
+        composer_placeholder(mode, busy, stopping)
     }
 }
 
@@ -1513,12 +1604,14 @@ fn composer_hint(
 ///
 /// The tooltip shows the chord that presses it, as `enter_sends` binds it,
 /// and the Shift chord for `alternate`, the other way to send that has no
-/// button of its own. Where pressing it would send nothing, it says why
+/// button of its own. A turn that is `stopping` changes what queueing is
+/// called; see [`queue_verb`]. Where pressing it would send nothing, it says why
 /// instead (`refusal`), as pressing it does at the composer.
 fn submit_control(
     mode: PromptMode,
     alternate: Option<PromptMode>,
     enter_sends: bool,
+    stopping: bool,
     refusal: Option<String>,
 ) -> (Icon, crate::interaction::RichTip<'static>) {
     let command = crate::settings::ModifierNames::CURRENT.primary;
@@ -1531,14 +1624,14 @@ fn submit_control(
     let verb = match mode {
         PromptMode::Send => "Send message",
         PromptMode::Steer => "Send while it works",
-        PromptMode::Queue => "Send when it's done",
+        PromptMode::Queue => queue_verb(stopping),
     };
     let tip = crate::interaction::RichTip::new(verb);
     let tip = match refusal {
         Some(refusal) => tip.note(refusal),
         None => {
             let instead = match alternate {
-                Some(PromptMode::Queue) => Some("Send when it's done"),
+                Some(PromptMode::Queue) => Some(queue_verb(stopping)),
                 Some(PromptMode::Steer) => Some("Send while it works"),
                 Some(PromptMode::Send) | None => None,
             };
@@ -1625,8 +1718,18 @@ enum QueueTiming {
     AfterUpdate,
     /// Held here until the conversation is on an account with usage.
     WithUsage,
+    /// Held here until the conversation's provider, which stopped, runs
+    /// again.
+    OnceRunning,
     /// Held by a stop or a refusal until the reader sends it.
     Held,
+    /// Goes by itself once the turn being stopped has.
+    AfterStop,
+    /// Held for the reader once the turn being stopped has.
+    HeldByStop,
+    /// Held until the reader sends or removes it, as the conversation may
+    /// already have it.
+    Check,
     /// On its way to the agent.
     Leaving,
     /// On its way back to the composer.
@@ -1641,25 +1744,28 @@ impl QueueTiming {
     /// says otherwise. That one says it as the queue's heading does: the
     /// message goes at the turn's next step, or is on its way while the
     /// provider has yet to answer or cut the turn short for it. A confirmed
-    /// compaction explains why it is still waiting.
+    /// compaction explains why it is still waiting. A stop under way comes
+    /// before all of that: `after_stop` says what it leaves the message to.
     fn of_provider_message(
         delivery: chat::QueueDelivery,
         recalling: bool,
         held: bool,
         send_now: Option<chat::SendNow>,
         compacting: bool,
+        after_stop: Option<Self>,
     ) -> Self {
-        match (delivery, send_now) {
+        match (delivery, send_now, after_stop) {
             // Already sent, it goes nowhere else, whatever else is asked.
-            (chat::QueueDelivery::WithAgent, _) => Self::WithAgent,
+            (chat::QueueDelivery::WithAgent, _, _) => Self::WithAgent,
             _ if recalling => Self::Returning,
-            (_, Some(send_now)) if send_now.in_flight() && compacting => Self::AfterCompaction,
-            (_, Some(chat::SendNow::Delivering)) => Self::NextStep,
-            (_, Some(chat::SendNow::Requested | chat::SendNow::Stopped)) => Self::Leaving,
+            (_, _, Some(after_stop)) => after_stop,
+            (_, Some(send_now), _) if send_now.in_flight() && compacting => Self::AfterCompaction,
+            (_, Some(chat::SendNow::Delivering), _) => Self::NextStep,
+            (_, Some(chat::SendNow::Requested | chat::SendNow::Stopped), _) => Self::Leaving,
             _ if held => Self::Held,
-            (chat::QueueDelivery::NextStep, _) if compacting => Self::AfterCompaction,
-            (chat::QueueDelivery::NextStep, _) => Self::NextStep,
-            (chat::QueueDelivery::NextTurn, _) => Self::NextTurn,
+            (chat::QueueDelivery::NextStep, ..) if compacting => Self::AfterCompaction,
+            (chat::QueueDelivery::NextStep, ..) => Self::NextStep,
+            (chat::QueueDelivery::NextTurn, ..) => Self::NextTurn,
         }
     }
 
@@ -1687,9 +1793,23 @@ impl QueueTiming {
                 Some(Icon::Pending),
                 "Sent once this chat's account has usage, or it moves to one that has",
             ),
+            Self::OnceRunning => (
+                Some(Icon::Pending),
+                "Sent once this chat's agent is running again",
+            ),
             Self::Held => (
                 Some(Icon::AgentWaiting),
                 "Waiting for you: send a message, or Send now",
+            ),
+            Self::AfterStop => (Some(Icon::Pending), "Sent once this turn has stopped"),
+            Self::HeldByStop => (
+                Some(Icon::AgentWaiting),
+                "Goes with your next message, even one you write now, or with Send now once \
+                 this turn has stopped",
+            ),
+            Self::Check => (
+                Some(Icon::AgentWaiting),
+                "It may already be in this chat. Check, then send it or remove it",
             ),
             Self::Leaving => (None, "On its way to the agent"),
             Self::Returning => (None, "On its way back to the composer"),
@@ -1709,7 +1829,10 @@ impl QueueTiming {
             Self::NextTurn => "Next turn",
             Self::AfterUpdate => "After the update",
             Self::WithUsage => "Waiting for usage",
-            Self::Held => "Waiting for you",
+            Self::OnceRunning => "Once the agent runs again",
+            Self::Held | Self::Check => "Waiting for you",
+            Self::AfterStop => "Goes after the stop",
+            Self::HeldByStop => "Waits for you after the stop",
             Self::Leaving => "Sending…",
             Self::Returning => "Taking back…",
             Self::Unconfirmed(standing) => unconfirmed_words(standing),
@@ -1727,7 +1850,14 @@ impl QueueTiming {
     fn turn(self) -> Option<u8> {
         match self {
             Self::NextStep | Self::AfterCompaction => Some(0),
-            Self::NextTurn | Self::AfterUpdate | Self::WithUsage | Self::Held => Some(1),
+            Self::NextTurn
+            | Self::AfterUpdate
+            | Self::WithUsage
+            | Self::OnceRunning
+            | Self::Held
+            | Self::AfterStop
+            | Self::HeldByStop
+            | Self::Check => Some(1),
             Self::WithAgent | Self::Leaving | Self::Returning | Self::Unconfirmed(_) => None,
         }
     }
@@ -2182,17 +2312,20 @@ fn queue_hairline<'a>() -> Element<'a, Message> {
 }
 
 /// Whether a key press takes every waiting message back into the composer:
-/// Ctrl+Up, which leaves the draft where it is, after them.
+/// Ctrl+Up, or Cmd+Up on macOS, where Mission Control has Ctrl+Up. It leaves
+/// the draft where it is, after them.
 fn queue_all_key(press: &text_editor::KeyPress) -> bool {
     matches!(press.status, text_editor::Status::Focused { .. })
         && matches!(
             press.key,
             keyboard::Key::Named(keyboard::key::Named::ArrowUp)
         )
-        && press.modifiers.control()
         && !press.modifiers.shift()
-        && !press.modifiers.alt()
-        && !press.modifiers.logo()
+        && crate::settings::primary_alone(
+            press.modifiers.control(),
+            press.modifiers.alt(),
+            press.modifiers.logo(),
+        )
 }
 
 /// A failure, as an entry of the transcript: what went wrong, set apart the
@@ -2372,26 +2505,21 @@ fn submit_chord(
     }
 }
 
-/// The editing binding for a word-wise delete chord, or `None` for any other
-/// press.
-///
-/// The default bindings map Ctrl+Backspace (Option+Backspace on macOS) to
-/// deleting one character, so the chord every other text field on the
-/// desktop uses to remove a word silently did the same thing as Backspace
-/// alone. Selecting the word first and then deleting the selection is how the
-/// editor already removes a range, so this needs no new editing primitive.
-/// Delete is included because the two directions are one habit, and on macOS
-/// Command deletes to the line's edge, as it does in every Mac text field.
-fn word_delete(press: &text_editor::KeyPress) -> Option<text_editor::Binding<Message>> {
-    if !matches!(press.status, text_editor::Status::Focused { .. }) {
-        return None;
+/// `binding`, noting first what it copies or cuts from the composer, with the
+/// images its references name, so a paste into another draft brings them along.
+fn noting_copy(
+    target: Target,
+    binding: text_editor::Binding<Message>,
+) -> text_editor::Binding<Message> {
+    match binding {
+        copy @ (text_editor::Binding::Copy | text_editor::Binding::Cut) => {
+            text_editor::Binding::Sequence(vec![
+                text_editor::Binding::Custom(action(Action::ComposerCopied(target))),
+                copy,
+            ])
+        }
+        binding => binding,
     }
-    let motion =
-        crate::repository_widget::text_editor::deletion_motion(press.modifiers, &press.key)?;
-    Some(text_editor::Binding::Sequence(vec![
-        text_editor::Binding::Select(motion),
-        text_editor::Binding::Backspace,
-    ]))
 }
 
 /// One row of the composer's completion list.
@@ -2813,6 +2941,34 @@ pub(super) enum Unseen {
 /// loads it, is there whenever any is.
 pub(super) fn later_history(snapshot: &chat::Snapshot) -> u64 {
     snapshot.history.after.max(u64::from(snapshot.has_later))
+}
+
+/// Whether the conversation went on after the agent's `message`: with more
+/// work, or a message to the agent. What it says next is still that message
+/// until it works on. `None` where the window doesn't hold it.
+pub(super) fn went_on_since(snapshot: &chat::Snapshot, message: &str) -> Option<bool> {
+    let at = snapshot.items.iter().rposition(|item| item.id == message)?;
+    Some(snapshot.items[at + 1..].iter().any(|item| match item.role {
+        chat::Role::System => false,
+        chat::Role::Assistant => !matches!(
+            item.content,
+            ItemContent::Text {
+                thinking: false,
+                ..
+            }
+        ),
+        chat::Role::User => true,
+    }))
+}
+
+/// Whether anything was said or done in the conversation since `seen`.
+pub(super) fn arrived_since(snapshot: &chat::Snapshot, seen: &scroll::Seen) -> bool {
+    let Some(at) = snapshot.items.iter().rposition(|item| item.id == seen.last) else {
+        return true;
+    };
+    later_history(snapshot) > seen.later
+        || ChangeToken::of(&snapshot.items[at].content) != seen.token
+        || (snapshot.items[at + 1..].iter()).any(|item| item.role != chat::Role::System)
 }
 
 impl Scroll {
@@ -3318,7 +3474,6 @@ impl Cagents {
     }
 
     /// Whether `card`'s composer is drawn read-only now.
-    #[cfg(test)]
     pub(in crate::app) fn chat_composer_read_only(&self, card: CardId) -> bool {
         let transitioning = !matches!(self.chat_pane_transition(card), ViewTransition::Idle);
         matches!(
@@ -3360,7 +3515,7 @@ impl Cagents {
                     .into()
             }
             ViewTransition::WaitingForWorkspace => {
-                "This chat is waiting for the shared workspace. Try sending in a moment; your message is kept."
+                "This chat is waiting for your projects to load. Try sending in a moment; your message is kept."
                     .into()
             }
             // The composer still holds the message being sent.
@@ -3426,6 +3581,7 @@ impl Cagents {
         let directory = &runtime.session.launch.recipe.working_directory;
         Place {
             scope: self.new_chat_scope(runtime),
+            fitted: self.quick_chat.card(card).is_some(),
             works_in: self
                 .card_chrome
                 .get(&card)
@@ -3464,8 +3620,56 @@ impl Cagents {
             .map(|listed| &listed.catalog)
     }
 
+    /// The accounts the composer of `runtime`'s chat shows. Its ring makes
+    /// way while the line above the composer says the account is out.
+    pub(super) fn composer_accounts(&self, runtime: &Runtime) -> Option<ChatAccounts<'_>> {
+        let launch = &runtime.session.launch;
+        let mut accounts = self.chat_accounts(launch.provider, &launch.recipe)?;
+        if runtime.said_out_of_usage().is_some() {
+            accounts.gauge = accounts.gauge.filter(|gauge| !gauge.out);
+        }
+        Some(accounts)
+    }
+
+    /// Whether the line that tells of a usage limit is in sight above the
+    /// composer of the chat in `card`.
+    pub(in crate::app) fn limit_line_shown(&self, card: CardId) -> bool {
+        self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+            && matches!(
+                self.cards.get(&card),
+                Some(CardRuntime::Chat(runtime)) if runtime.limit_line_in_view()
+            )
+    }
+
+    /// Whether the composer of the chat in `card` is sure to name its
+    /// account. A split pane's draws the name only in the room its other
+    /// controls leave (see [`ACCOUNT_NAME_LEAST`]), so it doesn't count.
+    pub(in crate::app) fn composer_names_account(&self, card: CardId) -> bool {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return false;
+        };
+        self.settings.composer_status_bar.account
+            && !runtime.awaiting_admission()
+            && !runtime.closed_elsewhere
+            && FooterFit::for_width(self.chat_width(card)) == FooterFit::Wide
+            && self.composer_accounts(runtime).is_some()
+    }
+
+    /// The width the chat in `card` is drawn at.
+    fn chat_width(&self, card: CardId) -> f32 {
+        if self.quick_chat.card(card).is_some() {
+            return self.quick_chat_width();
+        }
+        self.workspace
+            .presentation_geometry()
+            .card(card)
+            .map_or(self.workspace.viewport_width(), |card| card.width())
+            .min(super::layout::READING_COLUMN)
+    }
+
     pub(in crate::app) fn chat_view(&self, card: CardId) -> Element<'_, Message> {
-        let trailing_clearance = if self.pane_shows_inspector_toggle(card) {
+        let in_box = self.quick_chat.card(card).is_some();
+        let trailing_clearance = if !in_box && self.pane_shows_inspector_toggle(card) {
             crate::app::pane_inspector::TOGGLE_CLEARANCE
         } else {
             0.0
@@ -3479,10 +3683,7 @@ impl Cagents {
             }
             Some(CardRuntime::Chat(runtime)) => {
                 let place = self.chat_place(runtime);
-                let accounts = self.chat_accounts(
-                    runtime.session.launch.provider,
-                    &runtime.session.launch.recipe,
-                );
+                let accounts = self.composer_accounts(runtime);
                 // A draft chooses among every provider it could start on,
                 // its own first; a started conversation only among its own
                 // provider's models.
@@ -3512,6 +3713,23 @@ impl Cagents {
                     }]
                 };
                 runtime.show_agents_beside(self.inspector_lists_agents(card));
+                runtime.limit_ways.replace(self.limit_ways(runtime));
+                runtime
+                    .continuing
+                    .set(self.chat_ui.continuing_on.contains_key(&card));
+                runtime.has_keyboard.set(self.card_holds_keyboard(card));
+                runtime.left_unfinished(self.left_unfinished(&runtime.session));
+                let reset_controls = self.chat_reset_controls(
+                    runtime.session.launch.provider,
+                    &runtime.session.launch.recipe,
+                );
+                let limit_wait = runtime.limit_wait_view(reset_controls.as_ref());
+                if runtime.may_show_patches() {
+                    runtime.show_patches_of(
+                        self.worktree_scope_for(runtime.working_directory()),
+                        self.takes_messages(card),
+                    );
+                }
                 let view = runtime.view_with_resets(
                     self.chat_auth_recovery(runtime),
                     self.chat_pane_transition(card),
@@ -3519,22 +3737,19 @@ impl Cagents {
                     self.settings.context_usage_display,
                     self.settings.composer_status_bar,
                     &self.settings.keyboard_shortcuts,
-                    self.workspace
-                        .presentation_geometry()
-                        .card(card)
-                        .map_or(self.workspace.viewport_width(), |card| card.width())
-                        .min(super::layout::READING_COLUMN),
-                    self.body_height(),
+                    self.chat_width(card),
+                    if in_box {
+                        self.quick_chat_height()
+                    } else {
+                        self.body_height()
+                    },
                     trailing_clearance,
                     place,
-                    !self.workspace_inputs_blocked(),
+                    !self.composer_covered(card),
                     accounts,
                     offers,
                     self.default_footer(runtime),
-                    self.chat_reset_controls(
-                        runtime.session.launch.provider,
-                        &runtime.session.launch.recipe,
-                    ),
+                    reset_controls,
                     self.chat_offers_fresh_conversation(card),
                     self.draft_provider_note(card),
                     self.antigravity_account_recovery_required(card),
@@ -3542,29 +3757,22 @@ impl Cagents {
                     self.composer_send_refusal(runtime.target),
                     self.chat_provider_available(current),
                     self.prompt_answering_for(runtime.session.id),
-                    self.automation_request_cards(card),
-                    runtime.limit_wait_view(),
+                    self.project_trust_card(runtime)
+                        .into_iter()
+                        .chain(self.automation_request_cards(card))
+                        .collect(),
+                    limit_wait,
                     effective_surface_scale(
                         self.window_geometry.scale_factor,
                         self.settings.ui_scale,
                     ),
                 );
-                let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(3);
-                if let Some(triage_bar) =
-                    self.decision_triage_bar(card, runtime, trailing_clearance)
+                match self
+                    .account_recovery_controls(card)
+                    .filter(|_| !runtime.closed_elsewhere)
                 {
-                    layers.push(triage_bar);
-                }
-                if !runtime.closed_elsewhere
-                    && let Some(recovery) = self.account_recovery_controls(card)
-                {
-                    layers.push(recovery);
-                }
-                if layers.is_empty() {
-                    view
-                } else {
-                    layers.push(view);
-                    widget::column::with_children(layers).into()
+                    Some(recovery) => widget::column::with_children(vec![recovery, view]).into(),
+                    None => view,
                 }
             }
             _ => widget::row::with_children(vec![
@@ -3675,12 +3883,15 @@ pub(super) fn family_label(provider: Provider) -> &'static str {
 /// Where a conversation runs, as its footer names it.
 #[derive(Clone, Default)]
 struct Place {
-    /// "Works in api · main", for a pane shown in another project's channel.
+    /// "Works in api · main", for a pane shown in another project.
     works_in: Option<String>,
     /// Current worktree branch, shown when enabled in composer status bar settings.
     branch: Option<String>,
     /// The project and device a new chat can still change.
     scope: Option<super::new_chat_scope::NewChatScope>,
+    /// Whether a new chat takes only the room its composer needs, shown over
+    /// something else rather than in a pane.
+    fitted: bool,
 }
 
 /// How much of a command an agent waits on its caption names. The caption
@@ -4006,6 +4217,11 @@ pub(super) struct SelectionKey {
     tool_groups_expanded: bool,
     failures: (u64, revised::Stamp, revised::Stamp),
     queued: Option<(u64, u64)>,
+    /// The parts unfolded within items, such as a message's quotes.
+    unfolded: Option<revised::Stamp>,
+    /// The same disclosures, of rows whose items share an ID.
+    rows: [revised::Stamp; 4],
+    open_local_quote: Option<(u64, usize)>,
 }
 
 pub(super) struct ScrollAliases {
@@ -4179,14 +4395,18 @@ pub(super) type Answers = HashMap<(String, String), Vec<String>>;
 /// unless it is [`choices_only`](chat::Field::choices_only), because a
 /// provider that offers options may still accept an answer that is not
 /// one of them, and dropping the box would discard an answer it supports.
+///
+/// The field is the one at `index` in the request.
 fn field_view<'a>(
     target: Target,
     context: &AnswerContext,
     request: &'a chat::Request,
-    field: &'a chat::Field,
+    index: usize,
     answers: &'a Answers,
     available: bool,
+    with_keys: bool,
 ) -> Element<'a, Message> {
+    let field = &request.fields[index];
     let values = answers.get(&(request.id.clone(), field.id.clone()));
     let mut rows: Vec<Element<'a, Message>> = Vec::new();
     if !field.label.is_empty() {
@@ -4213,7 +4433,7 @@ fn field_view<'a>(
                 .into(),
         );
     }
-    for choice in &field.choices {
+    for (offered, choice) in field.choices.iter().enumerate() {
         let selected = values.is_some_and(|values| values.contains(&choice.id));
         let mut label: Vec<Element<'a, Message>> = vec![
             design::body(choice.label.as_str())
@@ -4230,42 +4450,52 @@ fn field_view<'a>(
                     .into(),
             );
         }
-        rows.push(
-            widget::button::custom(
-                widget::row::with_children(vec![
-                    // The mark keeps its column whether or not this row
-                    // carries it, so a list of answers reads as a list
-                    // rather than stepping in and out at its left edge.
-                    if selected {
-                        widget::icon(Icon::Check.handle())
-                            .size(design::COMPACT_ICON_SIZE)
-                            .into()
-                    } else {
-                        iced::widget::Space::new()
-                            .width(f32::from(design::COMPACT_ICON_SIZE))
-                            .into()
-                    },
-                    widget::column::with_children(label)
-                        .spacing(step::GAP_XS)
-                        .width(Length::Fill)
-                        .into(),
-                ])
-                .spacing(step::GAP_S)
-                .align_y(Alignment::Center),
-            )
-            .name(choice.label.as_str())
-            .class(crate::ui_controls::control_style(selected, None))
-            .selected(selected)
-            .padding(iced::Padding::from([step::GAP_XS, step::GAP_S]))
-            .width(Length::Fill)
-            .on_press_maybe(available.then_some(action(Action::Choice(
-                target,
-                request.id.clone(),
-                field.id.clone(),
-                choice.id.clone(),
-            ))))
-            .into(),
-        );
+        let mut control = widget::button::custom(
+            widget::row::with_children(vec![
+                // The mark keeps its column whether or not this row
+                // carries it, so a list of answers reads as a list
+                // rather than stepping in and out at its left edge.
+                if selected {
+                    widget::icon(Icon::Check.handle())
+                        .size(design::COMPACT_ICON_SIZE)
+                        .into()
+                } else {
+                    iced::widget::Space::new()
+                        .width(f32::from(design::COMPACT_ICON_SIZE))
+                        .into()
+                },
+                widget::column::with_children(label)
+                    .spacing(step::GAP_XS)
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .spacing(step::GAP_S)
+            .align_y(Alignment::Center),
+        )
+        .name(choice.label.as_str())
+        .class(crate::ui_controls::control_style(selected, None))
+        .selected(selected)
+        .padding(iced::Padding::from([step::GAP_XS, step::GAP_S]))
+        .width(Length::Fill)
+        .on_press_maybe(available.then_some(action(Action::Choice(
+            target,
+            request.id.clone(),
+            field.id.clone(),
+            choice.id.clone(),
+        ))));
+        if !choice.description.is_empty() {
+            control = control.description(choice.description.as_str());
+        }
+        // The permissions popover may draw the field at the same time, and an
+        // ID names one control in the window.
+        if with_keys {
+            control = control.id(question_choice_id(target, request, index, offered));
+        }
+        rows.push(if field.multiple {
+            crate::interaction::pressed(control, selected)
+        } else {
+            crate::interaction::radio(control, selected)
+        });
     }
     // A field that takes one of its answers and nothing else gets no box to
     // type in: it would only collect an answer the agent refuses.
@@ -4300,10 +4530,7 @@ fn field_view<'a>(
                 },
                 typed,
             )
-            .id(widget::Id::new(format!(
-                "chat.{}.{}.{}",
-                target.card, request.id, field.id
-            )))
+            .id(question_text_id(target, request, index))
             .name(name)
             .secure(field.secret)
             .size(design::TEXT_BODY)
@@ -4562,6 +4789,48 @@ pub(super) fn card_answer_id(target: Target, card: u64, choice: &str) -> widget:
     card_control_id(target.card, &format!("chat-card-answer-{card}-{choice}"))
 }
 
+/// The offered answer `choice` of a question's `field`.
+fn question_choice_id(
+    target: Target,
+    request: &chat::Request,
+    field: usize,
+    choice: usize,
+) -> widget::Id {
+    card_control_id(
+        target.card,
+        &format!("chat-question-{}-{field}-{choice}", request.id),
+    )
+}
+
+/// The box for an answer of the reader's own to a question's `field`.
+fn question_text_id(target: Target, request: &chat::Request, field: usize) -> widget::Id {
+    widget::Id::new(format!("chat.{}.{}.{field}", target.card, request.id))
+}
+
+/// Where the keyboard starts on a question: in its first field, on the answer
+/// chosen there or else the first one offered, or in the box where none is.
+pub(super) fn question_start_id(
+    target: Target,
+    request: &chat::Request,
+    answers: &Answers,
+) -> Option<widget::Id> {
+    let (index, field) = request
+        .fields
+        .iter()
+        .enumerate()
+        .find(|(_, field)| field.id != chat::DENIAL_NOTE)?;
+    let chosen = answers.get(&(request.id.clone(), field.id.clone()));
+    let choice = field
+        .choices
+        .iter()
+        .position(|choice| chosen.is_some_and(|chosen| chosen.contains(&choice.id)))
+        .or_else(|| (!field.choices.is_empty()).then_some(0));
+    Some(match choice {
+        Some(choice) => question_choice_id(target, request, index, choice),
+        None => question_text_id(target, request, index),
+    })
+}
+
 /// What opens the note a refusal can carry, on the conversation's card `card`.
 pub(super) fn note_opener_id(target: Target, card: u64) -> widget::Id {
     card_control_id(target.card, &format!("chat-card-note-{card}"))
@@ -4613,6 +4882,19 @@ pub(super) fn prepared_runtime_for_test(items: &[chat::Item]) -> (Runtime, Arc<C
 #[cfg(all(test, feature = "measurements"))]
 pub(super) fn linked_runtime_for_test(turns: usize) -> Runtime {
     frame_cost::live_runtime(&frame_cost::measurements::linked_transcript(turns)).0
+}
+
+/// A live chat for `session`, hidden and with nothing parsed, on a transcript
+/// of `turns` exchanges, the last still being answered if `busy`, and the
+/// connection that publishes to it.
+#[cfg(all(test, feature = "measurements"))]
+pub(super) fn long_runtime_for_test(
+    target: Target,
+    session: chat::Session,
+    turns: usize,
+    busy: bool,
+) -> (Runtime, Arc<ClientHandle>) {
+    frame_cost::runtime_on(target, session, &frame_cost::transcript(turns), busy, false)
 }
 
 #[cfg(test)]

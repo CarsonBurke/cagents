@@ -1,6 +1,6 @@
 //! Command launch selection uses ordinary account defaults and local evidence.
 use super::super::agent_execution::account_selection::{
-    AccountSelection, ReservationGuard, Routing, RoutingRefresh,
+    AccountSelection, ReservationGuard, Routing, RoutingRefresh, Work,
 };
 use crate::{
     account::{
@@ -81,6 +81,8 @@ pub(super) fn select(
         forecast,
     } = select_from(definition, target, ceiling, override_account, &accounts)?;
     let account = accounts.select(&spec).map_err(RunError::Unavailable)?;
+    crate::host::account_lifecycle::admit_agent(host, &account)
+        .map_err(|error| RunError::Unavailable(error.message))?;
     let reservation = routing.reserve(
         &account,
         accounts.proposal().autonomous,
@@ -162,7 +164,7 @@ fn select_from(
                 account,
                 score,
                 decision: forecast,
-            }) = accounts.select_scored(&spec)
+            }) = accounts.decide(&Work::Start(&spec))
             else {
                 refusals.push(
                     provider,

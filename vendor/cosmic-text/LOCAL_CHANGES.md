@@ -227,3 +227,48 @@ still measure from its first line. `LayoutProjection::top` is unchanged.
 Covered by `tests/projection_line_origin.rs` (run through
 `cagents-cosmic-text-contracts`, `mise run test:contracts`) and,
 in cagents-ui, `projected_lines_land_on_the_same_device_pixels_at_any_first_row`.
+
+Rich text records the separator that ended each paragraph
+
+`Buffer::set_rich_text` splits at every Unicode paragraph separator but
+recorded each as `LineEnding::Lf`. U+0085 and U+2029 are two and three bytes,
+so an offset summed from the lines and their endings, as `LayoutSnapshot` and
+the application's text selection sum it, fell short of the text after one and
+could land inside a character, where slicing panics. `LineEnding` now has
+`NextLine` and `ParagraphSeparator`. Remove this patch when upstream records
+the separator.
+
+A line's paragraphs may run opposite ways
+
+`Buffer::set_text` splits only at CR and LF, so a line of plain text can hold
+several bidi paragraphs, and shaping asserted that all run the same way. A
+line whose paragraphs differ is now shaped in the direction of its first.
+Remove this patch when upstream drops the assertion.
+
+An edit marks the buffer for layout
+
+`Editor` changed lines without setting a dirty flag, and a line that was never
+laid out counts as clean. An edit that brought such a line into view while the
+line it changed had been laid out again, as Backspace at the start of a line
+and then Up does, left the viewport short of layouts, which iced's highlighter
+relies on. Edits now set the flag that scrolling sets. Remove this patch when
+upstream lays out the viewport after an edit.
+
+The first two are covered by the `richtext_layout` contract, the last by
+`an_edit_followed_by_a_move_lays_out_what_it_brought_into_view` in
+cagents-ui-kit.
+
+A word selection made at a word's edge takes that word alone
+
+`Selection::Word` looked for a word start before its first index and a word end
+after its last, never at them. A double click on the outer half of a word's
+first or last letter puts the caret on that edge, so it took the neighbouring
+word too. An index where one word starts, or one ends, now stays as that side's
+bound. Where two words meet with nothing between, as Chinese characters do, the
+selection still takes both. Covered by `a_double_click_takes_only_the_word_under_it`
+in cagents-ui-kit, for each of its two editors. Remove this patch when upstream
+keeps to the word.
+
+A caret that reaches the word's edge therefore no longer takes the next word, so
+extending the selection has to start from that edge: `Action::Select` in
+vendor/iced-graphics does (see its README.cagents.md). Keep the two together.

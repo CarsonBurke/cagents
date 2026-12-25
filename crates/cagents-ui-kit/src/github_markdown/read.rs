@@ -1,11 +1,12 @@
 //! Reads a description with the Markdown parser its review's comments use, then
-//! adds what GitHub adds to it: links nobody marked up.
+//! adds what GitHub adds to it: links nobody marked up, and the pictures
+//! written as HTML, which is the only way to give one a width.
 
-use super::{Table, links};
+use super::{Pictures, Table, links};
 use crate::{code_fence, github::GitHubRepoKey, table_layout::Measure};
 use cosmic::widget::markdown::{self, Bullet, Column, Item, Row, Run, Text};
-use pulldown_cmark::{Event, Parser};
-use std::collections::HashMap;
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use std::{borrow::Cow, collections::HashMap};
 
 /// A text's items, before its sections are told apart.
 #[derive(Default)]
@@ -13,18 +14,29 @@ pub(super) struct Read {
     pub items: Vec<Item>,
     /// What the tables among them hold, by the address of their columns.
     pub tables: HashMap<usize, Table>,
+    /// The addresses of its pictures, in the order they are written.
+    pub pictures: Vec<String>,
     /// Whether the text says something in HTML, which the parser leaves out.
     pub leaves_out: bool,
 }
 
-/// Reads `source`, written about `repository`.
-pub(super) fn read(source: &str, repository: Option<&GitHubRepoKey>) -> Read {
+/// Reads `source`, written about `repository`. A picture among `shown` stays
+/// one, and any other is a link to it.
+pub(super) fn read(source: &str, repository: Option<&GitHubRepoKey>, shown: &Pictures) -> Read {
+    let source = with_pictures(source);
     let mut read = Read {
-        items: code_fence::parse(source).to_vec(),
+        items: code_fence::parse(&source).to_vec(),
         tables: HashMap::new(),
-        leaves_out: says_html(source),
+        pictures: Vec::new(),
+        leaves_out: says_html(&source),
     };
-    finish(&mut read.items, repository, &mut read.tables);
+    let mut finish = Finish {
+        repository,
+        shown,
+        tables: &mut read.tables,
+        pictures: &mut read.pictures,
+    };
+    finish.items(&mut read.items);
     read
 }
 
@@ -36,41 +48,219 @@ pub(super) fn unread(source: &str) -> Read {
     }
 }
 
-/// Links what is in `items` and measures the tables among them.
-fn finish(
-    items: &mut [Item],
-    repository: Option<&GitHubRepoKey>,
-    tables: &mut HashMap<usize, Table>,
-) {
-    for item in items {
-        match item {
-            Item::Heading(_, text) | Item::Paragraph(text) => *text = linked(text, repository),
-            Item::Image { url, title, alt } => *item = Item::Paragraph(picture(url, title, alt)),
-            Item::List { bullets, .. } => {
-                for bullet in bullets {
-                    let (Bullet::Point { items } | Bullet::Task { items, .. }) = bullet;
-                    finish(items, repository, tables);
+struct Finish<'a> {
+    repository: Option<&'a GitHubRepoKey>,
+    shown: &'a Pictures,
+    tables: &'a mut HashMap<usize, Table>,
+    pictures: &'a mut Vec<String>,
+}
+
+impl Finish<'_> {
+    /// Links what is in `items`, measures the tables among them and tells
+    /// which pictures they name. Returns whether they hold one that is shown.
+    fn items(&mut self, items: &mut [Item]) -> bool {
+        let mut pictured = false;
+        for item in items {
+            match item {
+                Item::Heading(_, text) | Item::Paragraph(text) => {
+                    *text = linked(text, self.repository);
                 }
+                Item::Image { url, title, alt } => {
+                    if !self.pictures.contains(url) {
+                        self.pictures.push(url.clone());
+                    }
+                    let name = named(title, alt);
+                    if self.shown.contains_key(url.as_str()) {
+                        pictured = true;
+                        // What a reader is told of it, beneath it.
+                        *alt = Text::from_runs([Run {
+                            text: name.unwrap_or_default(),
+                            ..Run::default()
+                        }]);
+                    } else {
+                        *item = Item::Paragraph(picture(url, name));
+                    }
+                }
+                Item::List { bullets, .. } => {
+                    for bullet in bullets {
+                        let (Bullet::Point { items } | Bullet::Task { items, .. }) = bullet;
+                        pictured |= self.items(items);
+                    }
+                }
+                Item::Quote(items) => pictured |= self.items(items),
+                Item::Table { columns, rows } => pictured |= self.table(columns, rows),
+                Item::CodeBlock { .. } | Item::Rule => {}
             }
-            Item::Quote(items) => finish(items, repository, tables),
-            Item::Table { columns, rows } => {
-                for column in &mut *columns {
-                    finish(&mut column.header, repository, tables);
-                }
-                for cell in rows.iter_mut().flat_map(|row| &mut row.cells) {
-                    finish(cell, repository, tables);
-                }
-                tables.insert(
-                    columns.as_ptr() as usize,
-                    Table {
-                        measures: measures(columns, rows),
-                        headed: columns.iter().any(|column| !column.header.is_empty()),
-                    },
-                );
+        }
+        pictured
+    }
+
+    fn table(&mut self, columns: &mut [Column], rows: &mut [Row]) -> bool {
+        let mut pictured = false;
+        for column in &mut *columns {
+            pictured |= self.items(&mut column.header);
+        }
+        for cell in rows.iter_mut().flat_map(|row| &mut row.cells) {
+            pictured |= self.items(cell);
+        }
+        self.tables.insert(
+            columns.as_ptr() as usize,
+            Table {
+                measures: measures(columns, rows),
+                headed: columns.iter().any(|column| !column.header.is_empty()),
+                pictured,
+            },
+        );
+        pictured
+    }
+}
+
+/// `source` with the pictures it writes as HTML written as Markdown, which
+/// the parser reads. What is said in a comment stays there.
+fn with_pictures(source: &str) -> Cow<'_, str> {
+    if !source
+        .as_bytes()
+        .windows(4)
+        .any(|start| start.eq_ignore_ascii_case(b"<img"))
+    {
+        return Cow::Borrowed(source);
+    }
+    let mut written = String::with_capacity(source.len());
+    let mut end = 0;
+    // How many lists and quotes a line is within, and whether it is in the
+    // middle of a comment.
+    let (mut within, mut comment) = (0_usize, false);
+    for (event, range) in Parser::new_ext(source, markdown::OPTIONS).into_offset_iter() {
+        let pictures = match event {
+            Event::Start(Tag::BlockQuote(_) | Tag::Item) => {
+                within += 1;
+                continue;
             }
-            Item::CodeBlock { .. } | Item::Rule => {}
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::Item) => {
+                within -= 1;
+                continue;
+            }
+            Event::Start(Tag::HtmlBlock) => {
+                comment = false;
+                continue;
+            }
+            Event::InlineHtml(tag) => markdown_picture(&tag),
+            Event::Html(line) => {
+                if comment {
+                    comment = !line.contains("-->");
+                    continue;
+                }
+                comment = match (line.rfind("<!--"), line.rfind("-->")) {
+                    (Some(opened), Some(closed)) => opened > closed,
+                    (opened, _) => opened.is_some(),
+                };
+                // Among other tags the parser reads no Markdown until a
+                // blank line, which in a list would end the list instead.
+                markdown_pictures(line.trim()).map(|pictures| {
+                    if within == 0 {
+                        format!("\n\n{pictures}\n\n")
+                    } else {
+                        pictures
+                    }
+                })
+            }
+            _ => continue,
+        };
+        let Some(pictures) = pictures else {
+            continue;
+        };
+        let html = &source[range.clone()];
+        let start = range.start + (html.len() - html.trim_start().len());
+        written.push_str(&source[end..start]);
+        written.push_str(&pictures);
+        end = start + html.trim().len();
+    }
+    written.push_str(&source[end..]);
+    Cow::Owned(written)
+}
+
+/// The pictures of a `line` that has nothing else on it, as Markdown.
+fn markdown_pictures(line: &str) -> Option<String> {
+    let mut pictures = Vec::new();
+    let mut rest = line;
+    while !rest.is_empty() {
+        let mut quote = None;
+        let end = rest.char_indices().find_map(|(at, character)| {
+            match (quote, character) {
+                (None, '>') => return Some(at + 1),
+                (None, '"' | '\'') => quote = Some(character),
+                (Some(open), _) if open == character => quote = None,
+                _ => {}
+            }
+            None
+        })?;
+        pictures.push(markdown_picture(&rest[..end])?);
+        rest = rest[end..].trim_start();
+    }
+    (!pictures.is_empty()).then(|| pictures.join(" "))
+}
+
+/// The picture an `<img>` tag names, as Markdown that reads the same in a
+/// table's cell.
+fn markdown_picture(tag: &str) -> Option<String> {
+    let start = tag.get(..4)?;
+    let mut rest = tag[4..].strip_suffix('>')?;
+    if !start.eq_ignore_ascii_case("<img")
+        || !rest.starts_with(|next: char| next.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let (mut source, mut alt) = (None, None);
+    loop {
+        rest = rest.trim_start_matches(|next: char| next.is_ascii_whitespace() || next == '/');
+        if rest.is_empty() {
+            break;
+        }
+        let end = rest
+            .find(|next: char| next.is_ascii_whitespace() || next == '=')
+            .unwrap_or(rest.len());
+        let (name, after) = rest.split_at(end);
+        let Some(value) = after.trim_start().strip_prefix('=') else {
+            rest = after;
+            continue;
+        };
+        let value = value.trim_start();
+        let (value, after) = match value.chars().next() {
+            Some(quote @ ('"' | '\'')) => value[1..].split_once(quote)?,
+            _ => value.split_at(
+                value
+                    .find(|next: char| next.is_ascii_whitespace())
+                    .unwrap_or(value.len()),
+            ),
+        };
+        // The first of two is the one a browser goes by.
+        if name.eq_ignore_ascii_case("src") {
+            source.get_or_insert(value.trim());
+        } else if name.eq_ignore_ascii_case("alt") {
+            alt.get_or_insert(value);
+        }
+        rest = after;
+    }
+    let source = source.filter(|source| {
+        !source.is_empty()
+            && !source.contains(|next: char| {
+                next.is_whitespace() || next.is_control() || matches!(next, '<' | '>' | '\\' | '|')
+            })
+    })?;
+    let mut said = String::new();
+    for word in alt.unwrap_or_default().split_whitespace() {
+        if !said.is_empty() {
+            said.push(' ');
+        }
+        for character in word.chars() {
+            // HTML and Markdown write `&quot;` and `&#39;` alike.
+            if character.is_ascii_punctuation() && !matches!(character, '&' | '#' | ';') {
+                said.push('\\');
+            }
+            said.push(character);
         }
     }
+    Some(format!("![{said}](<{source}>)"))
 }
 
 /// How much room each of a table's columns wants. A cell holds text alone.
@@ -164,15 +354,19 @@ fn joined(text: &Text) -> Vec<Run> {
     joined
 }
 
-/// A picture is a link to it, named as its author did.
-fn picture(url: &str, title: &str, alt: &Text) -> Text {
+/// What a picture's author called it.
+fn named(title: &str, alt: &Text) -> Option<String> {
     let alt = plain(alt);
-    let name = [alt.trim(), title.trim()]
+    [alt.trim(), title.trim()]
         .into_iter()
         .find(|name| !name.is_empty())
-        .unwrap_or("Picture");
+        .map(str::to_owned)
+}
+
+/// A picture that isn't shown is a link to it, named as its author did.
+fn picture(url: &str, name: Option<String>) -> Text {
     Text::from_runs([Run {
-        text: name.to_owned(),
+        text: name.unwrap_or_else(|| "Picture".to_owned()),
         link: links::is_followed(url).then(|| url.to_owned()),
         ..Run::default()
     }])
@@ -217,6 +411,12 @@ fn says_html(source: &str) -> bool {
 mod tests {
     use super::*;
     use crate::github_markdown::tests::repository;
+    use cosmic::iced::widget::image::Handle;
+
+    /// `source` as it is read before any of its pictures is.
+    fn read(source: &str, repository: Option<&GitHubRepoKey>) -> Read {
+        super::read(source, repository, &Pictures::new())
+    }
 
     /// The text of `source`, its links as `[text](address)`, a line for each
     /// paragraph or cell.
@@ -318,6 +518,61 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_written_as_html_reads_as_one_written_as_markdown() {
+        for (written, lines) in [
+            (
+                "| Before | After |\n| --- | --- |\n| <img width=\"300\" alt=\"The *old* list\" src=\"https://example.com/a.png?raw=true&amp;x=1\"> | <IMG src='https://example.com/b.png' /> |",
+                &[
+                    "Before",
+                    "After",
+                    "[The *old* list](https://example.com/a.png?raw=true&x=1)",
+                    "[Picture](https://example.com/b.png)",
+                ][..],
+            ),
+            (
+                "Above.\n\n<img src=https://example.com/a.png alt=\"It&#39;s\nnew\">\n\nBelow.",
+                &["Above.", "[It's new](https://example.com/a.png)", "Below."],
+            ),
+            (
+                "<p align=\"center\">\n    <img src=\"https://example.com/a.png\">\n</p>\n\nBelow.",
+                &["[Picture](https://example.com/a.png)", "Below."],
+            ),
+            (
+                "- One\n- <img src=\"https://example.com/a.png\">\n- Three",
+                &["One", "[Picture](https://example.com/a.png)", "Three"],
+            ),
+            (
+                "<!--\n<img src=\"https://example.com/a.png\">\n-->\n\n`<img src=\"b.png\">` <img src=\"javascript:alert(1)\">",
+                &["<img src=\"b.png\">"],
+            ),
+        ] {
+            assert_eq!(drawn(written), lines, "{written}");
+        }
+    }
+
+    #[test]
+    fn only_a_picture_that_is_shown_stays_one() {
+        let source = "| Before | After |\n| --- | --- |\n| <img alt=\"Old\" src=\"https://example.com/a.png\"> | ![New](https://example.com/b.png) |\n\n![Old](https://example.com/a.png)";
+        let shown = Pictures::from([(
+            "https://example.com/a.png".to_owned(),
+            Handle::from_rgba(1, 1, vec![0; 4]),
+        )]);
+        let read = super::read(source, None, &shown);
+        assert_eq!(
+            read.pictures,
+            ["https://example.com/a.png", "https://example.com/b.png"],
+            "each is named once"
+        );
+        assert!(read.tables.values().all(|table| table.pictured));
+        let [Item::Table { rows, .. }, Item::Image { alt, .. }] = &read.items[..] else {
+            panic!("a table and a picture: {:?}", read.items);
+        };
+        assert_eq!(plain(alt), "Old");
+        assert!(matches!(rows[0].cells[0][..], [Item::Image { .. }]));
+        assert!(matches!(rows[0].cells[1][..], [Item::Paragraph(_)]));
+    }
+
+    #[test]
     fn what_is_said_in_html_is_known_to_be_left_out() {
         for (source, leaves_out) in [
             (
@@ -333,8 +588,10 @@ mod tests {
             ("<!-- a -->\n<p>b</p>", true),
             (
                 "| a |\n| --- |\n| <IMG src=\"https://example.com/a.png\"> |",
-                true,
+                false,
             ),
+            ("One <img alt=\"without an address\"> here", true),
+            ("One <video src=\"https://example.com/a.mp4\"> here", true),
         ] {
             assert_eq!(read(source, None).leaves_out, leaves_out, "{source}");
         }

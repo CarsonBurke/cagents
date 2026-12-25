@@ -51,7 +51,8 @@ const follow = async () => {
   const moved = await fetch("/docs/anchors.json").then((response) => (response.ok ? response.json() : {})).catch(() => ({}));
   const places = moved[guide] ?? {};
   const to = Object.hasOwn(places, id) && new URL(places[id], location.href);
-  if (to && to.pathname !== location.pathname) location.replace(to);
+  // On this page only under a new name.
+  if (to && (to.pathname !== location.pathname || to.hash)) location.replace(to);
 };
 if (guide) {
   follow();

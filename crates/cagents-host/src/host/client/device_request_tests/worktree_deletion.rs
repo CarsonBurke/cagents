@@ -287,6 +287,7 @@ fn an_automation_check_keeps_the_worktree_and_its_sessions() {
             visibility: None,
             session_mode: SessionMode::Fresh,
             reuse_minutes: None,
+            account_chosen: false,
             precheck: Some(Precheck {
                 command: "true".into(),
                 timeout_seconds: 5,
@@ -347,9 +348,9 @@ fn a_failed_snapshot_deletes_nothing() {
     });
 }
 
-/// Git empties a worktree before it finds it cannot finish.
+/// A folder that can't be moved stays, and so does all that is in it.
 #[test]
-fn a_deletion_git_cannot_finish_says_where_the_work_is() {
+fn a_deletion_that_cannot_take_the_folder_away_deletes_nothing() {
     use std::os::unix::fs::PermissionsExt;
     isolated(|fixture| {
         std::fs::write(fixture.worktree.join("draft"), "unsaved\n").unwrap();
@@ -367,10 +368,8 @@ fn a_deletion_git_cannot_finish_says_where_the_work_is() {
         let result = fixture.delete(&confirmed);
         mode(0o700);
         let error = result.unwrap_err();
-        assert!(
-            error.contains("couldn't delete all of its folder"),
-            "{error}"
-        );
+        assert!(error.contains("can't be taken away"), "{error}");
+        assert!(fixture.worktree.join("draft").exists() && fixture.registered());
         let refname = error.split_whitespace().last().unwrap();
         assert!(refname.starts_with("refs/cagents/snapshots/"), "{error}");
         assert_eq!(

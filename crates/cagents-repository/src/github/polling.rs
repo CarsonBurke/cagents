@@ -79,6 +79,8 @@ fn budget_key(host: &str) -> String {
     })
 }
 
+#[cfg(any(feature = "ui", test))]
+pub use crate::github_rate_limit::wait_for;
 pub use crate::github_rate_limit::{RateLimit, now};
 
 /// Where this process shares its GitHub cooldowns, once it has chosen to.
@@ -90,13 +92,13 @@ static ADOPTED: LazyLock<Mutex<HashMap<(String, String), u64>>> = LazyLock::new(
 const ADOPT_EVERY: u64 = 5;
 
 /// Shares this process's GitHub cooldowns and cross-process disk caches
-/// (`repo-resolutions`, `sidebar-listings`, `branch-heads`, `pr-checks`,
-/// `numbered-items`), through the host budget the agents' `cagents gh` keeps,
-/// with every other window, daemon, and editor on the account: a rate limit
-/// one of them meets pauses all of them until it resets, and cached GitHub
-/// answers are reused without redundant `gh` calls. `cagents-ui`, `cagentsd`,
-/// and `ceditor` call this as they start; tests and fixtures that don't keep
-/// their budgets and caches apart.
+/// (`repo-resolutions`, `sidebar-listings`, `branch-heads`, `numbered-items`),
+/// through the host budget the agents' `cagents gh` keeps, with every other
+/// window, daemon, and editor on the account: a rate limit one of them meets
+/// pauses all of them until it resets, and cached GitHub answers are reused
+/// without redundant `gh` calls. `cagents-ui`, `cagentsd`, and `ceditor` call
+/// this as they start; tests and fixtures that don't keep their budgets and
+/// caches apart.
 pub fn share_cooldowns() {
     if let Ok(root) = crate::github_status::state_root() {
         let _ = SHARED.set(root);
@@ -323,9 +325,51 @@ pub fn succeeded(host: &str) {
     }
 }
 
+/// What GitHub last said is left of an hour's quota.
+struct Quota {
+    limit: u64,
+    remaining: u64,
+    reset: u64,
+}
+/// By [`budget_key`] and resource.
+static QUOTAS: LazyLock<Mutex<HashMap<(String, String), Quota>>> = LazyLock::new(Default::default);
+
+/// Keeps the quota an answer's headers name.
+pub(super) fn observed(host: &str, head: &[u8]) {
+    let header = |name: &str| {
+        super::conditional::response_header(head, name).and_then(|value| value.parse::<u64>().ok())
+    };
+    if let (Some(limit), Some(remaining), Some(reset)) = (
+        header("x-ratelimit-limit"),
+        header("x-ratelimit-remaining"),
+        header("x-ratelimit-reset"),
+    ) {
+        let quota = Quota {
+            limit,
+            remaining,
+            reset,
+        };
+        QUOTAS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((budget_key(host), resource()), quota);
+    }
+}
+
+/// Whether less than a fifth of the quota was left when GitHub last said, so
+/// a read nobody would miss should leave it. Unknown, it isn't low.
+pub(super) fn runs_low(host: &str) -> bool {
+    QUOTAS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(budget_key(host), resource()))
+        .is_some_and(|quota| quota.reset > now() && quota.remaining < quota.limit / 5)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
 
     /// The agents' `cagents gh` and this process keep one host budget: a
     /// limit either meets pauses the other's reads of that resource, and

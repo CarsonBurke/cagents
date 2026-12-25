@@ -195,6 +195,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}
             mailbox_batches: 0,
             provider_directory_observed: false,
             recovery_environment: BTreeMap::new(),
+            opening: None,
         }
     };
     let reject = || {
@@ -429,6 +430,7 @@ while IFS= read -r frame; do :; done
         mailbox_batches: 0,
         provider_directory_observed: false,
         recovery_environment: BTreeMap::new(),
+        opening: None,
     };
     let server = Server::start(startup, &control, || Ok(()), || {}).unwrap();
     let provider = server.identity.record.root.clone();
@@ -907,6 +909,7 @@ fn removed_or_replaced_home_can_only_adopt_the_exact_helper_for_close() {
                 source.clone(),
                 Some(prepared),
                 BTreeMap::new(),
+                None,
                 |_| {},
             )
             .unwrap(),
@@ -1145,6 +1148,7 @@ exec /bin/sleep 60
             source.clone(),
             Some(prepared),
             BTreeMap::new(),
+            None,
             |_| {},
         )
         .unwrap(),
@@ -1317,7 +1321,8 @@ fn helper_restores_descriptor_seal_before_any_provider_exec() {
     let limit = crate::descriptor_limit::test_support::raise_with_fixture_limit();
     // This execs the real retained-helper entry and its real provider
     // spawning path. Omitting the entry seal leaks both inherited FDs.
-    let actor = RemoteActor::spawn(spec, source, Some(prepared), BTreeMap::new(), |_| {}).unwrap();
+    let actor =
+        RemoteActor::spawn(spec, source, Some(prepared), BTreeMap::new(), None, |_| {}).unwrap();
     struct Owner(RemoteActor);
     impl Drop for Owner {
         fn drop(&mut self) {
@@ -2928,6 +2933,7 @@ fn a_failed_fresh_installation_retains_the_exact_reaper_and_allows_cancellation(
         *remote.state.get_mut().unwrap() = Arc::new(fixture.server.resident().unwrap());
         let (control, startup_peer) = UnixStream::pair().unwrap();
         let owner = Arc::new(StartupOwner {
+            terminal: crate::model::TerminalId::new(),
             control: Mutex::new(None),
             cancelled: AtomicBool::new(false),
             progress: Mutex::new(StartupProgress {
@@ -3012,6 +3018,7 @@ fn ordinary_exit_releases_an_already_waiting_startup_cleanup_caller() {
     use chat::protocol::{LaunchCleanup, LaunchOutcome};
     let (control, peer) = UnixStream::pair().unwrap();
     let owner = StartupOwner {
+        terminal: crate::model::TerminalId::new(),
         control: Mutex::new(Some(control)),
         cancelled: AtomicBool::new(false),
         progress: Mutex::new(StartupProgress {
@@ -4314,6 +4321,7 @@ done"#;
         source.clone(),
         Some(prepared),
         BTreeMap::new(),
+        None,
         |_| {},
     )
     .unwrap();
@@ -4865,11 +4873,33 @@ fn retained_actor_adapter_factory_supports_all_json_lines_providers_and_rejects_
         mailbox_batches: 0,
         provider_directory_observed: false,
         recovery_environment: BTreeMap::new(),
+        opening: None,
     };
     let encoded_some = serde_json::to_value(&claude_startup).unwrap();
     assert!(encoded_some["prepared_identity"].is_object());
+    assert!(encoded_some.get("opening").is_none());
     let decoded_some: Startup = serde_json::from_value(encoded_some).unwrap();
     assert!(decoded_some.prepared_identity.is_some());
+
+    // An older daemon names no row to open with, and a named one arrives whole.
+    assert!(decoded_some.opening.is_none());
+    let opening = chat::Item {
+        id: "opening".into(),
+        role: chat::Role::System,
+        content: chat::ItemContent::Delivery {
+            kind: chat::DeliveryKind::Notice,
+            from: String::new(),
+            sender: String::new(),
+            summary: "Summary".into(),
+            body: "Body".into(),
+        },
+        started_at: None,
+        at: None,
+    };
+    claude_startup.opening = Some(opening.clone());
+    let encoded = serde_json::to_vec(&claude_startup).unwrap();
+    let decoded: Startup = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded.opening, Some(opening));
 
     claude_startup.source.launch.provider = Provider::Omp;
     claude_startup.prepared_identity = None;
@@ -5013,6 +5043,43 @@ fn resident_parent_turn_defaults_to_none_for_older_helpers_and_round_trips() {
     encoded.as_object_mut().unwrap().remove("parent_turn");
     let older: Resident = serde_json::from_value(encoded).unwrap();
     assert_eq!(older.parent_turn, None);
+}
+
+/// A helper that can't stop only one turn says nothing of it, so it is never
+/// sent the stop it doesn't know.
+#[test]
+fn an_older_helper_is_not_taken_to_stop_only_one_turn() {
+    let actor = RemoteActor::fixture();
+    let mut encoded = serde_json::to_value(actor.state().as_ref()).unwrap();
+    assert_eq!(encoded["stops_one_turn"], json!(true));
+    encoded.as_object_mut().unwrap().remove("stops_one_turn");
+    assert!(
+        !serde_json::from_value::<Resident>(encoded)
+            .unwrap()
+            .stops_one_turn
+    );
+    assert_eq!(
+        serde_json::to_value(InputPayload::InterruptTurn { generation: 3 }).unwrap(),
+        json!({"InterruptTurn": {"generation": 3}})
+    );
+}
+
+#[test]
+fn resident_ended_turn_defaults_to_none_for_older_helpers_and_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let actor = RemoteActor::fixture_at(dir.path().join("actor.sock"));
+    let mut state = (*actor.state()).clone();
+    let ended = chat::EndedTurn {
+        turn: 2,
+        generation: 9,
+    };
+    state.ended_turn = Some(ended);
+    let mut encoded = serde_json::to_value(&state).unwrap();
+    let decoded: Resident = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(decoded.ended_turn, Some(ended));
+    encoded.as_object_mut().unwrap().remove("ended_turn");
+    let older: Resident = serde_json::from_value(encoded).unwrap();
+    assert_eq!(older.ended_turn, None);
 }
 
 #[test]

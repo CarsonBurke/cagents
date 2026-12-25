@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// The name a person gave a pane of this window's own, for the shared pane
+/// that takes its place.
+#[derive(Clone)]
+pub(super) struct CarriedName {
+    card: CardId,
+    name: String,
+}
+
 impl Cagents {
     pub(in crate::app) fn reconcile_shared_views(&mut self) -> Task<Message> {
         let _timing = Pass::start(
@@ -286,6 +294,7 @@ impl Cagents {
         self.validate_reopening_chat_panes();
         // Capture before alias or canonical removal can detach a pane. All
         // views in this snapshot share one final camera/visibility projection.
+        let front = self.workspace.focused();
         let viewport = self.workspace.capture_viewport_anchor();
         let presentation = matches!(projection, ViewProjection::Selected(_));
         debug_assert_eq!(
@@ -488,7 +497,8 @@ impl Cagents {
         // both that older descriptor and a pending local insertion overlay.
         // So does this window's own close: a card it closed stays closed
         // under its identity, whatever a view still lists. Storage holds its
-        // tombstone and would refuse it reopened (#2093, #2444).
+        // tombstone and would refuse it reopened (#2093, #2444). A chat a save
+        // only left out isn't closed here.
         self.index_cards();
         for view in &mut views {
             let closed: Vec<_> = view
@@ -521,9 +531,17 @@ impl Cagents {
                 .flat_map(|view| view.panes.iter().map(|pane| pane.id))
                 .collect::<HashSet<_>>()
         };
+        // A view read on its own can show where a pane went before the edit
+        // that took it out of the view it left. Shown in both, the pane would
+        // be published as moving back.
+        if !presentation && views.iter().map(|view| view.panes.len()).sum::<usize>() > owned.len() {
+            self.keep_newest_placements(&mut views);
+        }
         if let Some(topology) = topology {
             let adoptions = self.prepare_shared_aliases_in(&views, &owned, selected, topology);
             self.publish_adopted_seed_layouts(&mut views, &mut owned, selected, &adoptions);
+            // A seed's layout already carries its panes' names.
+            self.publish_carried_names(&mut views);
         }
         if !presentation {
             phase.mark("shared_aliases");
@@ -640,7 +658,7 @@ impl Cagents {
         if !presentation {
             phase.mark("shared_project");
         }
-        tasks.push(self.finish_shared_viewport_projection(viewport));
+        tasks.push(self.finish_shared_viewport_projection(front, viewport));
         phase.mark(stage("selected_project", "shared_viewport"));
         self.shared_views.applying = false;
         // Capture after the active strip snapshot, then share this immutable
@@ -703,6 +721,31 @@ impl Cagents {
         tasks.push(self.attach_next_restored_agent());
         phase.mark(stage("selected_postlude", "shared_postlude"));
         Task::batch(tasks)
+    }
+
+    /// Leaves a pane that several `views` list only in the newest, when that
+    /// one was read after the last complete model. Every view's revision comes
+    /// from the registry's one clock.
+    fn keep_newest_placements(&self, views: &mut [View]) {
+        let mut newest = HashMap::new();
+        for view in views
+            .iter()
+            .filter(|view| self.shared_views.view_sequences.contains_key(&view.scope))
+        {
+            for pane in &view.panes {
+                newest
+                    .entry(pane.id)
+                    .and_modify(|held| *held = u64::max(*held, view.revision))
+                    .or_insert(view.revision);
+            }
+        }
+        for view in views {
+            view.panes.retain(|pane| {
+                newest
+                    .get(&pane.id)
+                    .is_none_or(|held| *held <= view.revision)
+            });
+        }
     }
 
     #[cfg(test)]
@@ -862,6 +905,14 @@ impl Cagents {
                 if !self.rekey_shared_terminal_draft(alias, shared.id) {
                     continue;
                 }
+                if shared.user_title.is_none()
+                    && let Some(name) = self.chrome_ui.user_titles.get(&alias)
+                {
+                    self.shared_views.carried_names.push(CarriedName {
+                        card: shared.id,
+                        name: name.clone(),
+                    });
+                }
                 self.shared_views
                     .adoptions
                     .push(crate::persistence::TerminalPaneAdoption {
@@ -887,6 +938,7 @@ impl Cagents {
                 self.carry_draft_model(alias, shared.id);
                 self.forget_adopted_chat_alias(alias);
             }
+            self.replace_slot_pane(alias, shared.id);
             self.detach_shared_pane(alias);
             self.remove_shared_channel_member(alias);
             if self.shared_views.seeded_alias_layouts.contains_key(&scope) {
@@ -897,6 +949,45 @@ impl Cagents {
             }
         }
         adopted_for_layout
+    }
+
+    /// Gives shared panes the names a person gave this window's own panes for
+    /// the same terminals, which they took the place of.
+    fn publish_carried_names(&mut self, views: &mut [View]) {
+        if self.shared_views.carried_names.is_empty() {
+            return;
+        }
+        let Some(admission) = self.workspace_write_admission() else {
+            return;
+        };
+        for carried in std::mem::take(&mut self.shared_views.carried_names) {
+            // By its pane, which may have moved on while writes were held.
+            let shows = |view: &View| view.panes.iter().any(|pane| pane.id == carried.card);
+            let Some(view) = views.iter_mut().find(|view| shows(view)) else {
+                // This pass may leave its view out.
+                if self.workspace_model.views.iter().any(shows) {
+                    self.shared_views.carried_names.push(carried);
+                }
+                continue;
+            };
+            let CarriedName { card, name } = carried;
+            let scope = view.scope.clone();
+            let revision = view.revision;
+            let Some(pane) = view
+                .panes
+                .iter_mut()
+                .find(|pane| pane.id == card && pane.user_title.is_none())
+            else {
+                continue;
+            };
+            let before = pane.clone();
+            pane.user_title = Some(name);
+            let change = Change::Update {
+                before,
+                pane: pane.clone(),
+            };
+            let _ = self.enqueue_view_change(&admission, &scope, revision, change);
+        }
     }
 
     pub(super) fn publish_adopted_seed_layouts(
@@ -1024,9 +1115,7 @@ impl Cagents {
         if self.shared_views.seeding.contains(&scope) {
             Some("This pane opens once cagents finishes restoring its channel.")
         } else if self.shared_views.seed_failures.contains_key(&scope) {
-            Some(
-                "cagents couldn't restore this channel into the shared workspace, so this pane can't open yet.",
-            )
+            Some("cagents couldn't restore this channel, so this pane can't open yet.")
         } else if self.shared_views.blocked.contains(&scope) {
             Some(
                 "This pane opens once cagents finishes restoring another view that shares a chat with this channel.",

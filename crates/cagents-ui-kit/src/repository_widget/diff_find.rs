@@ -46,9 +46,10 @@ impl Corpus {
             corpus.text.push_str(source(model, &row.text));
             let place =
                 |side: usize, line: Option<u32>| *rows[side].get(usize::try_from(line?).ok()?)?;
-            corpus
-                .places
-                .push([place(0, row.old_line), place(1, row.new_line)]);
+            // Only the new text was searched where the two differ.
+            let old = place(0, row.old_line)
+                .filter(|row| !model.hides_whitespace_in(&model.split_rows[*row]));
+            corpus.places.push([old, place(1, row.new_line)]);
         }
         corpus
     }
@@ -134,6 +135,16 @@ impl DiffMatches {
         self.rows.get(index)
     }
 
+    /// The match that begins at `at`, a place in the unified rows.
+    fn at(&self, at: At) -> Option<usize> {
+        let row = self.on(UNIFIED, at.row)?;
+        let index = row
+            .ranges
+            .binary_search_by_key(&at.byte, |range| range.start)
+            .ok()?;
+        Some(row.first + index)
+    }
+
     /// The number of matches before unified row `row`.
     fn before_row(&self, row: usize) -> usize {
         let index = self.rows.partition_point(|matched| matched.row < row);
@@ -185,6 +196,15 @@ pub(super) struct DiffFind {
     origin: Option<At>,
     /// The match to bring into view is one that a step just moved to.
     stepped: bool,
+    /// The search came along from another file, whose current match the
+    /// reader hasn't been taken to: the next step goes there, not past it.
+    arrived: bool,
+}
+
+/// A search going along to the next file.
+pub(super) struct CarriedFind {
+    query: String,
+    input_focused: bool,
 }
 
 impl DiffFind {
@@ -209,7 +229,10 @@ impl DiffFind {
         if total == 0 {
             return;
         }
-        self.current = if forward {
+        let arrived = std::mem::take(&mut self.arrived);
+        self.current = if forward && arrived {
+            self.current
+        } else if forward {
             (self.current + 1) % total
         } else {
             self.current.checked_sub(1).unwrap_or(total - 1)
@@ -225,7 +248,78 @@ impl RepositoryRuntime {
             && self.basis_resolution.is_none()
             && self.current_disk_comparison().is_none()
             && self.working_diff_failure().is_none()
-            && self.diff_model().is_some_and(|model| !model.is_empty())
+            && self.diff_model().is_some_and(|model| {
+                !model.is_empty()
+                    || (model.hidden_whitespace() > 0 && self.shows_unchanged_lines(model))
+            })
+    }
+
+    /// Whether the lines of `model`, the comparison on screen, which shows no
+    /// change, are there rather than a page saying so. A review has discussions
+    /// on them, and keeps them where it has shown them for one. An empty file
+    /// has none to show.
+    pub(super) fn shows_unchanged_lines(&self, model: &DiffModel) -> bool {
+        model.line_counts != [0; 2]
+            && self.reviewed_file().is_some_and(|(number, path)| {
+                model.hidden_whitespace() == 0
+                    || self.discussed_files.contains(path)
+                    || self
+                        .kept_lines
+                        .as_ref()
+                        .is_some_and(|(kept, file)| *kept == number && file == path)
+            })
+    }
+
+    /// The pull request and file on screen, in a review.
+    fn reviewed_file(&self) -> Option<(u64, &Path)> {
+        let (DiffBasis::PullRequest { number, .. } | DiffBasis::PullRequestSince { number, .. }) =
+            &self.diff_basis
+        else {
+            return None;
+        };
+        Some((*number, self.selected_path()?))
+    }
+
+    /// Takes the files the review now has discussions in. Lines on screen for
+    /// one that has just ended stay until the reader leaves them.
+    pub(crate) fn set_discussed_files(&mut self, files: DiscussedFiles) {
+        let shown = self.diff_model().is_some_and(|model| {
+            model.is_empty() && model.hidden_whitespace() > 0 && self.shows_unchanged_lines(model)
+        });
+        self.kept_lines = self
+            .reviewed_file()
+            .filter(|_| shown)
+            .map(|(number, path)| (number, path.to_owned()));
+        self.discussed_files = files;
+    }
+
+    /// Whether a committed comparison is still being read. An open Find bar
+    /// stays over it, so that the keyboard stays in its field.
+    pub(super) fn committed_diff_loading(&self) -> bool {
+        self.source_surface == SourceSurface::Diff
+            && self.committed_selection.is_some()
+            && matches!(self.displayed_diff_state(), Some(DiffState::Loading { .. }))
+    }
+
+    pub(super) fn find_carried_to_next_diff(&self) -> Option<CarriedFind> {
+        (self.find_open && self.source_surface == SourceSurface::Diff).then(|| CarriedFind {
+            query: self.find_query.clone(),
+            input_focused: self.find_input_focused,
+        })
+    }
+
+    /// Goes on with a search in the comparison about to open, which opens
+    /// where it would have without one.
+    pub(super) fn carry_diff_find(&mut self, find: CarriedFind) {
+        self.find_open = true;
+        self.find_input_focused = find.input_focused;
+        self.last_editor_input = EditorInput::Find;
+        self.diff_find.query = Some(Query {
+            text: find.query.clone(),
+            options: self.find_options,
+        });
+        self.diff_find.arrived = true;
+        self.find_query = find.query;
     }
 
     /// Starts Find in the comparison at the selection, or at the top of the
@@ -244,29 +338,47 @@ impl RepositoryRuntime {
         crate::text_selection::document::Document::selected_text(self)
     }
 
-    fn diff_find_origin(&self) -> Option<At> {
+    /// The unified row that shows what `row` of `side` does.
+    fn unified_row(&self, side: Side, row: usize) -> Option<usize> {
+        if side == UNIFIED {
+            return Some(row);
+        }
         let model = self.diff_model()?;
+        let row = model.split_rows.get(row)?;
+        let line = |old: Option<u32>, new: Option<u32>| if side == OLD { old } else { new };
+        let wanted = line(row.old_line, row.new_line)?;
+        model
+            .inline_rows
+            .iter()
+            .position(|row| line(row.old_line, row.new_line) == Some(wanted))
+    }
+
+    /// The place in the unified rows of `at`, a place on `side`. The old text
+    /// of a line whose whitespace change is hidden isn't the one shown there,
+    /// so only its row is known.
+    fn unified_place(&self, side: Side, at: At) -> Option<At> {
+        let row = self.unified_row(side, at.row)?;
+        let model = self.diff_model()?;
+        let differs = side == OLD
+            && model
+                .split_rows
+                .get(at.row)
+                .is_some_and(|row| model.hides_whitespace_in(row));
+        Some(At {
+            row,
+            byte: if differs { 0 } else { at.byte },
+        })
+    }
+
+    /// Where a search starts: at the selection when it is on screen, or else
+    /// at the top of the screen.
+    fn diff_find_origin(&self) -> Option<At> {
         let shown = self.live_diff_viewport();
-        let unified = |side: Side, row: usize| {
-            if side == UNIFIED {
-                return Some(row);
-            }
-            let row = model.split_rows.get(row)?;
-            let line = |old: Option<u32>, new: Option<u32>| if side == OLD { old } else { new };
-            let wanted = line(row.old_line, row.new_line)?;
-            model
-                .inline_rows
-                .iter()
-                .position(|row| line(row.old_line, row.new_line) == Some(wanted))
-        };
         if let Some(selection) = self.selection() {
             let (start, _) = selection.ends();
             let (top, height) = self.extent(start.row);
             if top + height > shown.offset && top < shown.offset + shown.height {
-                return Some(At {
-                    row: unified(selection.side, start.row)?,
-                    byte: start.byte,
-                });
+                return self.unified_place(selection.side, start);
             }
         }
         let diff_layout::Anchor::Row { row, .. } = self.current_diff_viewport().row? else {
@@ -274,9 +386,25 @@ impl RepositoryRuntime {
         };
         let row = match self.diff_mode {
             DiffMode::Inline => row,
-            DiffMode::Split => unified(NEW, row).or_else(|| unified(OLD, row))?,
+            DiffMode::Split => self
+                .unified_row(NEW, row)
+                .or_else(|| self.unified_row(OLD, row))?,
         };
         Some(At { row, byte: 0 })
+    }
+
+    /// The match to be on once a comparison that replaced another was searched
+    /// for the same text: the one that is still selected, or else the first
+    /// from what is on screen. The old number can be any line of the new one.
+    fn match_kept(&self) -> usize {
+        let matches = &self.diff_find.matches;
+        self.selection()
+            .and_then(|selection| {
+                let (start, _) = selection.ends();
+                matches.at(self.unified_place(selection.side, start)?)
+            })
+            .or_else(|| Some(matches.from(self.diff_find_origin()?)))
+            .unwrap_or(0)
     }
 
     pub(super) fn step_diff_find(&mut self, forward: bool) {
@@ -407,6 +535,7 @@ impl RepositoryRuntime {
             self.diff_find.origin = self.diff_find_origin();
         }
         let find = &mut self.diff_find;
+        find.arrived &= same_query;
         find.query = Some(query);
         find.stale = false;
         (find.matches, find.error) = match result {
@@ -414,7 +543,7 @@ impl RepositoryRuntime {
             Err(error) => (Arc::default(), Some(error)),
         };
         if same_query {
-            find.current = find.current.min(find.total().saturating_sub(1));
+            self.diff_find.current = self.match_kept();
             return Task::none();
         }
         find.current = find.origin.map_or(0, |origin| find.matches.from(origin));
@@ -465,7 +594,11 @@ impl RepositoryRuntime {
         let shown = self.live_diff_viewport();
         let (top, height) = self.extent(row);
         let bottom = shown.offset + shown.height - crate::design::SCROLLBAR_GUTTER;
-        if (top < shown.offset || top + height > bottom)
+        // One taller than the screen is there once some of it is: the caret
+        // then brings the line it is on.
+        let fills = height > bottom - shown.offset && top < bottom && top + height > shown.offset;
+        if !fills
+            && (top < shown.offset || top + height > bottom)
             && let Some(layout) = self.diff_layout()
         {
             self.diff_viewport.offset = self.reachable_diff_offset(

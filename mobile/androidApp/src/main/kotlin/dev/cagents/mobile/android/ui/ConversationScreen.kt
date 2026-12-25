@@ -8,17 +8,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -43,11 +43,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -77,14 +76,16 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.Decision
+import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.SettledRequest
 import dev.cagents.mobile.client.TimelineMemo
 import dev.cagents.mobile.client.TimelineRow
+import dev.cagents.mobile.client.allowPicturesHint
 import dev.cagents.mobile.client.conversationTimeline
-import dev.cagents.mobile.client.transcriptRows
-import dev.cagents.mobile.client.RemoteState
+import dev.cagents.mobile.client.pictureHint
 import dev.cagents.mobile.client.sendNowCaption
 import dev.cagents.mobile.client.sendQueueNowLabel
+import dev.cagents.mobile.client.transcriptRows
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
@@ -123,8 +124,8 @@ fun ConversationScreen(
         combine(vm.remote, vm.name) { remote, computer -> ConversationView.of(remote, computer, session) }
             .distinctUntilChanged()
     }.collectAsStateWithLifecycle(remember(vm, session) { ConversationView.of(vm.remote.value, vm.name.value, session) })
-    val among by vm.among.collectAsStateWithLifecycle()
     val conversation = view.conversation
+    val among = whereItRuns(vm, view)
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
     // A tab beside the one showing, as while swiping between them, isn't read.
     val visible = lifecycleState == Lifecycle.State.RESUMED && inChannel?.shown != false
@@ -169,12 +170,11 @@ fun ConversationScreen(
                 // In a channel, the channel's bar names the tab showing.
                 if (inChannel == null) {
                     SessionBar(
-                        heading = if (conversation?.loaded == true) SessionHeading.of(view, state, worktree = null) else null,
+                        heading = if (conversation?.loaded == true) SessionHeading.of(view, state, worktree = null, catalog = conversation.catalog) else null,
                         fallbackTitle = title,
                         onBack = onBack,
                         live = live,
                         plan = if (conversation?.loaded == true) state.plan else emptyList(),
-                        onSettings = { watch.sheet = SheetFrom.Settings }.takeIf { view.settingsOpen },
                         place = among?.let { "on $it" },
                     )
                 }
@@ -200,7 +200,7 @@ fun ConversationScreen(
                     // Measured from the screen's top: in a channel, its bar and tabs are above this one.
                     val above = { topBar + (inChannel?.above?.invoke() ?: 0.dp) }
                     BottomPanel(
-                        vm, session, conversation, view.directory, view.leadingRequest, live, visible, caps, watch, snackbar, above,
+                        vm, session, conversation, view.directory, view.provider, view.leadingRequest, live, visible, caps, watch, snackbar, above,
                         limited = { LimitNoticeBar(vm, watch.limitWaits, view, title, live, onUsage) },
                     ) {
                         follow = true
@@ -209,32 +209,13 @@ fun ConversationScreen(
             }
         },
     ) { padding ->
-        // The sheet closes when the conversation can no longer be changed. It
-        // outlives a rotation or theme change, and goes with the screen's watch.
-        val changeable = conversation?.loaded == true && conversation.ended == null && !state.exited && state.readOnly == null
-        LaunchedEffect(changeable) { if (!changeable) watch.sheet = null }
-        val photoLimit = photoLimit(view.capabilities)
+        ComposerSheets(vm, session, view, live, watch)
         // Put here by the person from another app's share sheet. Until the
         // computer has said it takes only one photo, it isn't held to that.
         val given by vm.sharedGiven.collectAsStateWithLifecycle()
         val context = LocalContext.current
-        val room = if (view.capabilities.updateFor(Feature.MultipleImages) == null) MAX_UPLOAD_IMAGES else photoLimit
+        val room = if (view.capabilities.updateFor(Feature.MultipleImages) == null) MAX_UPLOAD_IMAGES else photoLimit(view.capabilities)
         LaunchedEffect(watch, given) { watch.addShared(context, room) }
-        val photos = rememberPhotoSources(watch, photoLimit, vm::tell)
-        val chooseFiles = rememberFilePicker(watch, photoLimit, vm::tell)
-        // The channel's bar asks for this tab's settings.
-        inChannel?.chrome?.let { chrome ->
-            LaunchedEffect(chrome.settingsFor) {
-                if (chrome.settingsFor == session) {
-                    chrome.settingsFor = null
-                    if (changeable) watch.sheet = SheetFrom.Settings
-                }
-            }
-        }
-        val from = watch.sheet
-        if (from != null && changeable) {
-            ComposerSheet(vm, session, conversation, view.capabilities, live, watch, from, photos, photoLimit, chooseFiles)
-        }
         Box(Modifier.fillMaxSize().padding(padding)) {
             when {
                 conversation == null || (!conversation.loaded && conversation.ended == null) ->
@@ -249,20 +230,32 @@ fun ConversationScreen(
     }
 }
 
+/** What the message box of a conversation opens: photos, files and settings, and its models. */
+@Composable
+internal fun ComposerSheets(vm: MainViewModel, session: String, view: ConversationView, live: Boolean, watch: ConversationWatch) {
+    val conversation = view.conversation
+    // The sheet closes when the conversation can no longer be changed. It
+    // outlives a rotation or theme change, and goes with the screen's watch.
+    val changeable = conversation?.loaded == true && conversation.ended == null && conversation.state.run { !exited && readOnly == null }
+    LaunchedEffect(changeable) { if (!changeable) watch.sheet = null }
+    val photoLimit = photoLimit(view.capabilities)
+    val photos = rememberPhotoSources(watch.attached, photoLimit, vm::tell, onAdded = watch::focusField)
+    val chooseFiles = rememberFilePicker(watch.attached, photoLimit, vm::tell, onAdded = watch::focusField)
+    if (conversation == null || !changeable) return
+    when (watch.sheet) {
+        ChatSheet.Add -> ComposerSheet(vm, session, conversation, view.capabilities, live, watch, photos, photoLimit, chooseFiles)
+        ChatSheet.Model -> ChatModelSheet(vm, session, conversation, live) { watch.sheet = null }
+        null -> Unit
+    }
+}
+
 /**
  * How a conversation shows as a tab of its channel: [above] is how much of
- * the screen the channel's bar takes, [shown] whether it is the tab showing
- * rather than one beside it, as while swiping between them, and [chrome]
- * what the channel's bar asks of it.
+ * the screen the channel's bar takes, and [shown] whether it is the tab
+ * showing rather than one beside it, as while swiping between them.
  */
 @Immutable
-class InChannel(val above: () -> Dp, val shown: Boolean, val chrome: ChannelChrome)
-
-/** What the channel's bar asks of its tabs: [settingsFor] is the session whose settings to open. */
-@Stable
-class ChannelChrome {
-    var settingsFor by mutableStateOf<String?>(null)
-}
+class InChannel(val above: () -> Dp, val shown: Boolean)
 
 /**
  * What a conversation's screen shows of the remote state. Its conversation
@@ -277,6 +270,7 @@ internal data class ConversationView(
     val connection: ConnectionState,
     val capabilities: Capabilities,
     val live: Boolean,
+    /** When what is shown of the conversation dates from, once it isn't [live]. */
     val lastHeard: TimeMark?,
     /** The request the lists name for the session, which the decision sheet opens on. */
     val leadingRequest: String? = null,
@@ -286,13 +280,10 @@ internal data class ConversationView(
     val limit: SessionLimit? = null,
     /** Whether this phone can't have it go on until it is paired again. */
     val startWorkWithheld: Boolean = false,
+    /** The name of the project it is in, if any. */
+    val project: String? = null,
 ) {
     val computer: String get() = capabilities.computer
-
-    /** Whether the conversation's settings can change now: it is open, and the computer can change them from here. */
-    val settingsOpen: Boolean
-        get() = conversation?.loaded == true && conversation.ended == null && !conversation.state.exited &&
-            conversation.state.readOnly == null && capabilities.can(Feature.ChatSettings)
 
     /**
      * The provider for the header's status line, beneath a title that is the
@@ -307,11 +298,13 @@ internal data class ConversationView(
             val listed = remote.sessions?.firstOrNull { it.id == session }
             return ConversationView(
                 remote.conversations[session], listed?.let(::sessionName), listed?.providerLabel, listed?.directory,
-                remote.connection, Capabilities.of(remote, computer), remote.live, remote.lastHeard,
+                remote.connection, Capabilities.of(remote, computer), remote.live,
+                remote.conversations[session]?.staleSince ?: remote.lastHeard,
                 leadingRequest = listed?.request?.id,
                 provider = listed?.provider,
                 limit = listed?.limit,
                 startWorkWithheld = remote.withholds(Feature.StartWork),
+                project = listed?.project,
             )
         }
     }
@@ -331,6 +324,7 @@ internal data class Capabilities(
     private val served: Set<Feature> = emptySet(),
     private val missing: Set<Feature> = emptySet(),
     val computer: String = "",
+    private val withheld: Set<Feature> = emptySet(),
 ) {
     /** Whether the computer serves [feature]. */
     fun can(feature: Feature): Boolean = feature in served
@@ -338,18 +332,39 @@ internal data class Capabilities(
     /** The computer to update for [feature], when it answered without it; else null. */
     fun updateFor(feature: Feature): String? = computer.takeIf { feature in missing }
 
+    /** The computer to allow this phone [feature] on, when it serves it to others; else null. */
+    fun allowOn(feature: Feature): String? = computer.takeIf { feature in withheld }
+
     /** Serves nothing and says nothing, as for a conversation that has ended. */
     fun none(): Capabilities = Capabilities(computer = computer)
 
     /** Serves what it does, without saying what an update would add. */
-    fun withoutHints(): Capabilities = copy(missing = emptySet())
+    fun withoutHints(): Capabilities = copy(missing = emptySet(), withheld = emptySet())
 
     companion object {
         fun of(remote: RemoteState, computer: String): Capabilities = Capabilities(
             served = Feature.entries.filterTo(mutableSetOf(), remote::supports),
-            missing = Feature.entries.filterTo(mutableSetOf(), remote::lacks),
+            // An update wouldn't add what this phone isn't allowed.
+            missing = Feature.entries.filterTo(mutableSetOf()) { remote.lacks(it) && !remote.withholds(it) },
             computer = computer,
+            withheld = Feature.entries.filterTo(mutableSetOf(), remote::withholds),
         )
+    }
+}
+
+/**
+ * The computer's name, for the title of a chat: where its project leaves
+ * open whose it is, and while it asks for something, since where that would
+ * be done is part of what is asked.
+ */
+@Composable
+internal fun whereItRuns(vm: MainViewModel, view: ConversationView): String? {
+    val among by vm.among.collectAsStateWithLifecycle()
+    return when {
+        view.conversation?.state?.requests?.isNotEmpty() == true -> among
+        // Its project is known once the computer has listed it.
+        view.listedName != null -> vm.tellingApart(view.project)
+        else -> null
     }
 }
 
@@ -373,6 +388,10 @@ private fun Transcript(
         key(selected) { TranscriptDetailDialog(vm, session, selected) { detail = null } }
     }
     LaunchedEffect(details) { if (!details) detail = null }
+    var opened by remember(session) { mutableStateOf<OpenFigures?>(null) }
+    val pictures = remember(vm, session) { ChatPictures(vm, session) { opened = it } }
+    opened?.let { figures -> key(figures) { PictureViewer(figures, pictures) { opened = null } } }
+    val noPictures = caps.updateFor(Feature.Pictures)?.let(::pictureHint) ?: caps.allowOn(Feature.Pictures)?.let(::allowPicturesHint)
     // What this phone answered stays beneath the item it was answered after,
     // once its request is gone: the computer keeps no record of the answer.
     val allSettled by vm.settled.collectAsStateWithLifecycle()
@@ -388,8 +407,13 @@ private fun Transcript(
             ),
         ).asReversed()
     }
-    val rowContext = remember(details, updateOn, conversation.streamingTextId) {
-        TimelineContext(if (details) ({ detail = it }) else null, updateOn, conversation.streamingTextId)
+    // In the same frame as the computer's own copy of each, which takes its place.
+    val sending = vm.outgoing.unshown(session, conversation).filterNot { it.draft.isEmpty }
+    val rowContext = remember(details, updateOn, conversation.streamingTextId, pictures, noPictures) {
+        TimelineContext(
+            if (details) ({ detail = it }) else null, updateOn, conversation.streamingTextId,
+            pictures.takeIf { noPictures == null }, noPictures,
+        )
     }
     val atEnd by remember {
         derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset <= END_SLOP_PX }
@@ -398,7 +422,7 @@ private fun Transcript(
     // A lazy list keeps the item it shows in place when another is inserted
     // before it, so a new newest item would otherwise slide in out of view.
     // Asked for in the same frame, before layout, so it never shows the gap.
-    val newest = reversed.firstOrNull()?.key
+    val newest = sending.lastOrNull()?.key ?: reversed.firstOrNull()?.key
     val seenNewest = remember { arrayOf(newest) }
     SideEffect {
         if (newest != seenNewest[0]) {
@@ -428,6 +452,9 @@ private fun Transcript(
             contentPadding = PaddingValues(vertical = 8.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
+            sending.asReversed().forEach { message ->
+                item(key = message.key) { SendingMessage(message, onCancel = { vm.stopSending(session) }) }
+            }
             items(reversed, key = { it.key }, contentType = { row ->
                 when (row) {
                     is TimelineRow.Prose -> row.item.body::class
@@ -446,7 +473,7 @@ private fun Transcript(
                     }
                 }
             }
-            if (conversation.items.isEmpty() && !state.hasEarlier) {
+            if (conversation.items.isEmpty() && !state.hasEarlier && sending.isEmpty()) {
                 item(key = "empty") {
                     Text(
                         "Nothing here yet.",
@@ -486,6 +513,7 @@ private fun BottomPanel(
     session: String,
     conversation: Conversation,
     directory: String?,
+    provider: String?,
     /** The request the Projects and Attention lists name for it. */
     leadingRequest: String?,
     connected: Boolean,
@@ -505,28 +533,25 @@ private fun BottomPanel(
     // later and leads doesn't take its place under the person's finger.
     val decisions = rememberDecisionSheetState(session, request = leadingRequest)
     val requests = state.requests
+    val blocked = whyClosed(conversation, watch)
+    val deciding = requests.isNotEmpty() && blocked == null && !decisions.replying
+    decisions.onLeft = { vm.leftAnswers.leave(session, it, boxShows = visible && blocked == null && !deciding) }
+    // Not of what is stale: what it lacks may only not have come back yet.
+    if (conversation.loaded && !conversation.stale) LaunchedEffect(requests) { decisions.keepOnly(requests) }
     LaunchedEffect(requests.map { it.id }, leadingRequest) {
         decisions.keepInFront(requests, leadingRequest)
     }
     // Answered or withdrawn: the next decision opens as a sheet again.
     LaunchedEffect(requests.isEmpty()) { if (requests.isEmpty()) decisions.replying = false }
-    val waiting by watch.limitWaits.state.collectAsStateWithLifecycle()
     LaunchedEffect(watch.showDraft) {
         if (watch.showDraft) {
             decisions.replying = requests.isNotEmpty()
             watch.showDraft = false
         }
     }
-    val blocked = state.readOnly ?: when {
-        conversation.ended != null -> "This chat can't be followed right now."
-        // A chat waits for usage without its agent, which the computer starts again.
-        state.exited && waiting.wait != null -> "Its agent has stopped."
-        state.exited -> "This chat has ended."
-        else -> null
-    }
-    val deciding = requests.isNotEmpty() && blocked == null && !decisions.replying
 
-    Surface(tonalElevation = if (deciding) 0.dp else 2.dp) {
+    // On the chat's own ground: the message box is what stands out.
+    Surface {
         Column {
             conversation.ended?.let { message ->
                 Notice(message, action = "Try again") { vm.rewatch(session) }
@@ -550,27 +575,62 @@ private fun BottomPanel(
             }
             Column(Modifier.clearOfSides()) {
                 if (requests.isNotEmpty() && blocked == null) DecisionReminder(requests, decisions)
-
-                // Also for one that has ended: it may be why, and may go on by itself.
-                if (state.readOnly == null) limited()
-
-                if (blocked == null) UnconfirmedNotice(vm, session, watch, connected, visible)
-                SendAgainDialog(vm, watch, connected && blocked == null, onSent)
-
-                if (state.queued.isNotEmpty()) QueuedMessages(vm, session, state, caps, connected)
-
-                if (blocked != null) {
-                    Text(
-                        blocked,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.fillMaxWidth().padding(16.dp),
-                    )
-                } else {
-                    Composer(vm, session, conversation, connected, caps, watch, waiting = requests.isNotEmpty(), onSent)
-                }
+                WritingPanel(vm, session, conversation, provider, connected, visible, caps, watch, blocked, limited, onSent)
             }
         }
+    }
+}
+
+/** Why [conversation] takes no message now, or null when it does. */
+@Composable
+private fun whyClosed(conversation: Conversation, watch: ConversationWatch): String? {
+    val waiting by watch.limitWaits.state.collectAsStateWithLifecycle()
+    val state = conversation.state
+    return state.readOnly ?: when {
+        conversation.ended != null -> "This chat can't be followed right now."
+        // A chat waits for usage without its agent, which the computer starts again.
+        state.exited && waiting.wait != null -> "Its agent has stopped."
+        state.exited -> "This chat has ended."
+        else -> null
+    }
+}
+
+/** The message box of [conversation], beneath what is known of the messages before; or why it is [blocked]. */
+@Composable
+internal fun WritingPanel(
+    vm: MainViewModel,
+    session: String,
+    conversation: Conversation,
+    provider: String?,
+    connected: Boolean,
+    visible: Boolean,
+    caps: Capabilities,
+    watch: ConversationWatch,
+    blocked: String? = whyClosed(conversation, watch),
+    limited: @Composable () -> Unit,
+    onSent: () -> Unit,
+) {
+    val state = conversation.state
+    // Also for one that has ended: it may be why, and may go on by itself.
+    if (state.readOnly == null) limited()
+
+    if (blocked == null) {
+        UnconfirmedNotice(vm, session, watch, connected, visible)
+        LeftAnswerNotice(vm, session)
+    }
+    SendAgainDialog(vm, watch, connected && blocked == null, onSent)
+
+    if (state.queued.isNotEmpty()) QueuedMessages(vm, session, state, caps, connected)
+
+    if (blocked != null) {
+        Text(
+            blocked,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+        )
+    } else {
+        Composer(vm, session, conversation, connected, caps, provider, watch, waiting = state.requests.isNotEmpty(), onSent)
     }
 }
 
@@ -627,6 +687,7 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
             Text(it, style = MaterialTheme.typography.bodySmall, color = muted, modifier = Modifier.padding(bottom = 4.dp))
         }
         state.queued.forEach { queued ->
+            val said = (listOf(queued.text) + queued.files).filter(String::isNotBlank).joinToString(" · ")
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 40.dp)) {
                 if (queued.withAgent) {
                     Icon(Icons.AutoMirrored.Outlined.Send, "With the agent", Modifier.size(14.dp), tint = muted)
@@ -635,7 +696,7 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
                 }
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    queued.text,
+                    said,
                     style = MaterialTheme.typography.bodySmall,
                     color = muted,
                     maxLines = 2,
@@ -644,7 +705,7 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
                 )
                 if (controls?.removeQueued == true && !queued.withAgent) {
                     IconButton(onClick = { vm.removeQueued(session, queued.id) }, enabled = connected) {
-                        Icon(Icons.Outlined.Close, "Remove “${queued.text.take(40)}” from the queue", Modifier.size(18.dp))
+                        Icon(Icons.Outlined.Close, "Remove “${said.take(40)}” from the queue", Modifier.size(18.dp))
                     }
                 }
             }
@@ -661,7 +722,7 @@ private fun UnconfirmedNotice(vm: MainViewModel, session: String, watch: Convers
     }
     val left by vm.unconfirmed.left.collectAsStateWithLifecycle()
     val unconfirmed = left.firstOrNull { it.message.session == session } ?: return
-    val holds by produceState(false, unconfirmed.message, watch.text, watch.images, watch.files) { value = watch.holds(unconfirmed.message) }
+    val holds by produceState(false, unconfirmed.message, watch.text, watch.attached.images, watch.attached.files) { value = watch.holds(unconfirmed.message) }
     if (!holds) return
     val asking = unconfirmed.askable && connected && vm.remote.value.supports(Feature.MessageKeys)
     // Read out by itself, as it alone says so.
@@ -674,6 +735,16 @@ private fun UnconfirmedNotice(vm: MainViewModel, session: String, watch: Convers
             },
             action = "OK".takeUnless { asking },
         ) { vm.unconfirmed.dismiss(unconfirmed.message.key) }
+    }
+}
+
+/** Offers what was typed towards a question that is gone, which the message box had no room for: it has a message of its own. */
+@Composable
+private fun LeftAnswerNotice(vm: MainViewModel, session: String) {
+    val waiting by vm.leftAnswers.waiting.collectAsStateWithLifecycle()
+    val left = waiting[vm.now(session)] ?: return
+    Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
+        Notice(leftAnswerNote(left.inDoubt, LeftPlace.Beside), action = "Add to message") { vm.leftAnswers.bringBack(session) }
     }
 }
 
@@ -694,14 +765,20 @@ private fun SendAgainDialog(vm: MainViewModel, watch: ConversationWatch, enabled
         title = { Text("Send it again?") },
         text = { Text("This message may have been sent already. Check the chat first: if it is there, your agent would get it twice.") },
         confirmButton = {
-            TextButton(onClick = { watch.sendAgain { delivered -> if (delivered) onSent() } }, enabled = enabled) { Text("Send again") }
+            TextButton(
+                onClick = {
+                    watch.sendAgain()
+                    onSent()
+                },
+                enabled = enabled,
+            ) { Text("Send again") }
         },
         dismissButton = { TextButton(onClick = watch::dontSendAgain) { Text("Don’t send") } },
     )
 }
 
 @Composable
-private fun Notice(text: String, error: Boolean = false, action: String? = null, onAction: () -> Unit = {}) {
+internal fun Notice(text: String, error: Boolean = false, action: String? = null, onAction: () -> Unit = {}) {
     Surface(
         color = if (error) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
         contentColor = if (error) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer,

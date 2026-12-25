@@ -87,13 +87,13 @@ pub(super) fn assert_absent_routes(stderr: &str, expected: &[Route]) {
     for (error, route) in absent.iter().zip(expected) {
         if *route == Route::Readiness {
             let message = error["error"]["message"].as_str().unwrap();
+            // How to retry safely can follow in the same sentence.
+            let updating = cagents::terminal::HostedTerminalStartError::UpdateInProgress(
+                cagents::instance::UpdateInProgress,
+            )
+            .to_string();
             assert!(
-                message.contains(
-                    &cagents::terminal::HostedTerminalStartError::UpdateInProgress(
-                        cagents::instance::UpdateInProgress
-                    )
-                    .to_string()
-                ),
+                message.contains(updating.trim_end_matches('.')),
                 "{message}"
             );
         }

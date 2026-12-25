@@ -1,5 +1,6 @@
 //! Pending async clipboard/chooser anchors follow measured native edits. They
 //! do not mutate the editor's undo history.
+pub use crate::editor_history::Side;
 use crate::editor_history::TextChange;
 pub use crate::editor_history::native::{edit, excerpt};
 use cosmic::widget::text_editor::{self, Content, Cursor, Position};
@@ -104,12 +105,53 @@ pub fn mapped(cursor: Cursor, change: &TextChange) -> Option<Cursor> {
     })
 }
 
+/// [`mapped`] for text put in the draft from elsewhere. A pending insertion
+/// there, or in blank space the text replaces, goes to its `side`.
+pub fn mapped_beside(cursor: Cursor, change: &TextChange, side: Side) -> Option<Cursor> {
+    let inserted = change.inserted_end();
+    let point = |p: Position| {
+        if key(p) < key(change.start) {
+            Some(p)
+        } else if key(p) > key(change.removed_end()) {
+            mapped_point(p, change)
+        } else {
+            Some(match side {
+                Side::Before => change.start,
+                Side::After => inserted,
+            })
+        }
+    };
+    let position = point(cursor.position)?;
+    let Some(anchor) = cursor.selection else {
+        return Some(Cursor {
+            position,
+            selection: None,
+        });
+    };
+    let anchor = point(anchor)?;
+    let (first, last) = (
+        key(anchor).min(key(position)),
+        key(anchor).max(key(position)),
+    );
+    // Replacing the selection would erase the text inside it.
+    if first <= key(change.start) && last >= key(inserted) {
+        return None;
+    }
+    Some(Cursor {
+        position,
+        selection: Some(anchor),
+    })
+}
+
 /// Callbacks keep draft admission until their buffer is covered by a blocking
 /// worker's permit. The lease itself keeps admission while the draft waits.
 #[derive(Clone, Debug)]
 pub struct Ticket {
     pub id: uuid::Uuid,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Hangs up a transfer to a device as soon as the input is cancelled,
+    /// so a part the device is slow to take doesn't hold its worker.
+    transfer: std::sync::Arc<crate::device_service::file_upload::Cancellation>,
     permit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
 }
 pub struct Lease(Ticket);
@@ -131,6 +173,13 @@ impl Ticket {
     pub fn cancel(&self) {
         self.cancelled
             .store(true, std::sync::atomic::Ordering::Release);
+        self.transfer.cancel();
+    }
+
+    /// What a transfer to a device registers its connection with, so that
+    /// cancelling this input hangs it up.
+    pub fn transfer(&self) -> &crate::device_service::file_upload::Cancellation {
+        &self.transfer
     }
 
     /// Hand off buffer accounting to an admitted blocking worker.
@@ -152,6 +201,7 @@ impl Ticket {
         let ticket = Self {
             id: uuid::Uuid::new_v4(),
             cancelled: Default::default(),
+            transfer: Default::default(),
             permit: Some(std::sync::Arc::new(pool.try_acquire_owned().ok()?)),
         };
         Some((ticket.clone(), Lease(ticket)))
@@ -255,6 +305,57 @@ mod tests {
         let change = edit(&mut content, Edit::Insert('x')).unwrap();
         bookmark.changed(&change);
         assert_eq!(bookmark.cursor.position, point(2, 3));
+    }
+    #[test]
+    fn a_pending_insertion_stays_with_the_draft_other_text_is_put_in() {
+        use crate::chat_ui::quotes::Composer;
+        let composer = |text: &str| Composer::from(Content::<cosmic::Renderer>::with_text(text));
+        let at = |cursor: Position, before: &str, after: &str, offset: usize, side: Side| {
+            let change = composer(before)
+                .inserted_change(&composer(after), offset)
+                .unwrap();
+            let cursor = Cursor {
+                position: cursor,
+                selection: None,
+            };
+            mapped_beside(cursor, &change, side).unwrap().position
+        };
+        // The same words twice do not make the draft's look like the message's.
+        assert_eq!(
+            at(point(0, 5), "hello", "hello\nhello", 0, Side::After),
+            point(1, 5)
+        );
+        assert_eq!(
+            at(point(0, 0), "mine", "back\nmine", 0, Side::After),
+            point(1, 0)
+        );
+        assert_eq!(at(point(0, 0), "", "back", 0, Side::After), point(0, 4));
+        // Blank space alone gives way to the message.
+        assert_eq!(at(point(0, 1), "  ", "back", 0, Side::After), point(0, 4));
+        // Text put after the draft leaves what precedes it alone, though it
+        // replaces the blank space the draft ended in.
+        assert_eq!(
+            at(point(0, 4), "mine", "mine\nback", 4, Side::Before),
+            point(0, 4)
+        );
+        assert_eq!(
+            at(point(0, 5), "mine ", "mine\n\nback", 4, Side::Before),
+            point(0, 4)
+        );
+        // A message after one that came back before it keeps the draft last.
+        assert_eq!(
+            at(point(0, 5), "alpha", "alpha\n\nbeta", 5, Side::After),
+            point(2, 4)
+        );
+        // Between two parts, only what follows it moves.
+        assert_eq!(
+            at(point(0, 2), "ab\ncd", "ab\nback\ncd", 2, Side::Before),
+            point(0, 2)
+        );
+        assert_eq!(
+            at(point(1, 1), "ab\ncd", "ab\nback\ncd", 2, Side::Before),
+            point(2, 1)
+        );
     }
     #[test]
     fn overlapping_edit_cancels_pending_selection_instead_of_erasing_new_text() {

@@ -10,14 +10,14 @@ const PRODUCT: &str = "cagents-ui";
 const USAGE: &str = "\
 Usage: cagents-ui [OPTIONS]
 
-Open the cagents workspace window. Prefer `cagents ui`, which starts the
-daemon first and reuses an already-running window.
+Open the cagents window. Prefer `cagents ui`, which starts the background
+service first and reuses an already-running window.
 
 Options:
   --device NAME             Connect to a configured backend device (default local)
   --new-window              Open an additional window instead of reusing one
   --window NAME             Open or focus the window saved under NAME
-  --from-window NAME        Adopt the session state of the window named NAME
+  --from-window NAME        Adopt the saved state of the window named NAME
   -V, --version             Show the compiled version
   -h, --help                Show this help
 ";

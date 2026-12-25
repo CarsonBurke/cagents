@@ -320,7 +320,8 @@ impl ReadyView {
             || publication.target_hash != executable_hash(target)?
         {
             return Err(
-                "Stopped-pane publication does not belong to the exact serving daemon".into(),
+                "Stopped-pane publication does not belong to the exact serving background service"
+                    .into(),
             );
         }
         let mut sources = BTreeSet::new();
@@ -416,7 +417,7 @@ pub fn publish(
     chats: &[Session],
 ) -> Result<(), String> {
     if !serving.is_complete() {
-        return Err("Ready publication has no complete daemon owner".into());
+        return Err("Ready publication has no complete background service owner".into());
     }
     let store = super::super::super::handoff::Store::discover()?;
     let mut partitions = Vec::new();
@@ -445,7 +446,10 @@ pub fn publish(
                 .count()
                 != 1
         }) {
-            return Err("The exact stopped conversation page was not captured; Ready recovery was not claimed".into());
+            return Err(
+                "The exact stopped chat page was not captured; Ready recovery was not claimed"
+                    .into(),
+            );
         }
         let ids: BTreeSet<_> = paused.iter().map(|source| source.id).collect();
         let aliases = capture

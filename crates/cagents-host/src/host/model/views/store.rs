@@ -886,10 +886,26 @@ pub(in crate::host::model) fn chat_pane(
     db: &Connection,
     id: crate::model::TerminalId,
 ) -> Result<Option<CardId>, String> {
-    db.prepare_cached("SELECT id FROM panes WHERE kind = 'chat' AND resource = ?1")
+    pane_of(db, "chat", id)
+}
+
+/// The pane presenting terminal `id`, in any view.
+pub(in crate::host::model) fn terminal_pane(
+    db: &Connection,
+    id: crate::model::TerminalId,
+) -> Result<Option<CardId>, String> {
+    pane_of(db, "terminal", id)
+}
+
+fn pane_of(
+    db: &Connection,
+    kind: &str,
+    id: crate::model::TerminalId,
+) -> Result<Option<CardId>, String> {
+    db.prepare_cached("SELECT id FROM panes WHERE kind = ?1 AND resource = ?2")
         .and_then(|mut statement| {
             statement
-                .query_row([id.to_string()], |row| row.get::<_, String>(0))
+                .query_row([kind, &id.to_string()], |row| row.get::<_, String>(0))
                 .optional()
         })
         .map_err(sql)?

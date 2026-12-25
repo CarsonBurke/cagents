@@ -22,6 +22,12 @@ const ACCOUNT_MODELS_TIMEOUT: Duration = Duration::from_secs(60);
 /// The daemon answers this from what it already knows.
 const SENT_BACK_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Longer than the daemon waits for a paused conversation's provider to start.
+const RESUME_CHAT_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How long a conversation may take to go on under another account.
+const CONTINUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+
 struct RequestBudget {
     max_write_time: Option<Duration>,
     reply: Instant,
@@ -39,6 +45,19 @@ impl ControlClient {
         )
     }
 
+    /// Checks one of the device's accounts; see
+    /// [`crate::terminal_ipc::named::AccountCheck`]. `Ok(None)` from a daemon
+    /// that predates it.
+    pub fn account_check(
+        &mut self,
+        request: crate::terminal_ipc::named::AccountCheck,
+    ) -> Result<Option<crate::terminal_ipc::named::AccountChecked>, ControlError> {
+        let deadline = Instant::now() + super::DEVICE_OPERATION_DEADLINE;
+        Ok(self
+            .request_named_until(request, deadline)?
+            .map(|reply| reply.0))
+    }
+
     /// Reviews or deletes one worktree for the person; see
     /// [`crate::worktree_deletion`]. `Ok(None)` from a daemon that predates it.
     pub fn worktree_deletion(
@@ -46,6 +65,48 @@ impl ControlClient {
         request: crate::worktree_deletion::Request,
     ) -> Result<Option<crate::worktree_deletion::Reply>, ControlError> {
         self.request_named_until(request, Instant::now() + crate::worktree_deletion::DEADLINE)
+    }
+
+    /// One step of [`crate::worktree_creation`], as a window's own requests
+    /// carry it. `Ok(None)` from a daemon that predates it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn worktree_creation(
+        &mut self,
+        request: String,
+        timeout: Duration,
+    ) -> Result<Option<String>, ControlError> {
+        self.request_named_until(
+            crate::terminal_ipc::named::WorktreeCreation(request),
+            Instant::now() + timeout,
+        )
+    }
+
+    /// Waits for files to change, as a window on another computer does; see
+    /// [`crate::file_watch`]. `Ok(None)` from a daemon that predates it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn watch_files(
+        &mut self,
+        request: String,
+        timeout: Duration,
+    ) -> Result<Option<String>, ControlError> {
+        self.request_named_until(
+            crate::terminal_ipc::named::WatchFiles(request),
+            Instant::now() + timeout,
+        )
+    }
+
+    /// Searches files, as a window on another computer does; see
+    /// [`crate::file_search`]. `Ok(None)` from a daemon that predates it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn search_files(
+        &mut self,
+        request: String,
+        timeout: Duration,
+    ) -> Result<Option<String>, ControlError> {
+        self.request_named_until(
+            crate::terminal_ipc::named::SearchFiles(request),
+            Instant::now() + timeout,
+        )
     }
 
     /// Whether a landed worktree may be cleared with others. `Ok(None)` from
@@ -56,6 +117,15 @@ impl ControlClient {
         timeout: Duration,
     ) -> Result<Option<crate::work::ClearingPlan>, ControlError> {
         self.request_named_until(request, Instant::now() + timeout)
+    }
+
+    /// Makes a removed worktree again. `Ok(None)` from a daemon that predates
+    /// it.
+    pub fn restore_worktree(
+        &mut self,
+        request: crate::work::Restore,
+    ) -> Result<Option<crate::work::Restored>, ControlError> {
+        self.request_named_until(request, Instant::now() + crate::worktree_deletion::DEADLINE)
     }
 
     /// Reads the models each of `accounts` can choose from now; see
@@ -78,6 +148,51 @@ impl ControlClient {
         .transpose()
     }
 
+    /// Offers a device's daemon this computer's desktop for its notices; see
+    /// [`crate::terminal_ipc::named::PresentNotices`]. `Ok(None)` from a
+    /// daemon that predates it, which shows them on its own desktop.
+    pub fn present_notices(
+        &mut self,
+        request: crate::terminal_ipc::named::PresentNotices,
+    ) -> Result<Option<crate::terminal_ipc::named::PresentNoticesReply>, ControlError> {
+        self.request_named_until(request, Instant::now() + super::IO_TIMEOUT)
+    }
+
+    /// Asks this computer's daemon to show a device's notices on this desktop;
+    /// see [`crate::terminal_ipc::named::ShowDeviceNotices`]. `Ok(None)` from
+    /// a daemon that predates it.
+    pub fn show_device_notices(
+        &mut self,
+        request: crate::terminal_ipc::named::ShowDeviceNotices,
+    ) -> Result<Option<crate::terminal_ipc::named::ShowDeviceNoticesReply>, ControlError> {
+        // The daemon waits as long as a test notification for its desktop.
+        self.request_named_until(
+            request,
+            Instant::now() + crate::notifications::TEST_TIMEOUT + super::IO_TIMEOUT,
+        )
+    }
+
+    /// Whose windows are in use; see
+    /// [`crate::terminal_ipc::named::AttendedSide`]. `None` also from a daemon
+    /// that predates it, whose notices no other computer shows. `used` names
+    /// the window someone came back to, and when they pressed something there.
+    pub fn attended_side(
+        &mut self,
+        used: Option<(&str, Instant)>,
+    ) -> Result<Option<crate::notifications::Side>, ControlError> {
+        Ok(self
+            .request_named_until(
+                crate::terminal_ipc::named::AttendedSide {
+                    used: used.map(|(window, at)| crate::terminal_ipc::named::WindowUsed {
+                        window: window.into(),
+                        ms_ago: u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    }),
+                },
+                Instant::now() + super::IO_TIMEOUT,
+            )?
+            .and_then(|reply| reply.side))
+    }
+
     /// Removes the name an agent gave a pane or channel, as the person; see
     /// [`crate::terminal_ipc::named::RemoveAgentName`]. `Ok(None)` from a
     /// daemon that predates it.
@@ -86,6 +201,16 @@ impl ControlClient {
         target: crate::terminal_ipc::named::RemoveAgentName,
     ) -> Result<Option<crate::terminal_ipc::named::RemoveAgentNameReply>, ControlError> {
         self.request_named(target)
+    }
+
+    /// The channel every window puts the panes it holds outside any channel
+    /// into; see [`crate::terminal_ipc::named::CheckoutChannel`]. `Ok(None)`
+    /// from a daemon that predates it.
+    pub fn checkout_channel(
+        &mut self,
+        request: crate::terminal_ipc::named::CheckoutChannel,
+    ) -> Result<Option<crate::terminal_ipc::named::CheckoutChannelReply>, ControlError> {
+        self.request_named(request)
     }
 
     /// Reads what stopped agents left unfinished, or settles it as the
@@ -121,20 +246,6 @@ impl ControlClient {
             Some(reply) => Ok(Some(reply.0)),
             None => self.chat_unfinished(crate::chat::unfinished::Request::Settle(sessions)),
         }
-    }
-
-    /// Reads what each chat was last asked and last said, as far as it changed
-    /// since `since`; see [`crate::chat::latest`]. `Ok(None)` from a daemon
-    /// that keeps no such record.
-    pub fn chat_latest(
-        &mut self,
-        since: Option<crate::chat::latest::Mark>,
-    ) -> Result<Option<crate::chat::latest::Reply>, ControlError> {
-        Ok(self
-            .request_named(crate::terminal_ipc::named::ChatLatest(
-                crate::chat::latest::Request { since },
-            ))?
-            .and_then(|reply| reply.0))
     }
 
     /// The commands agents run in the background, which stopping the daemon
@@ -198,6 +309,38 @@ impl ControlClient {
         )
     }
 
+    /// Continues a conversation its account stopped on another account; see
+    /// [`crate::terminal_ipc::named::ChatContinueOn`]. `Ok(None)` from a
+    /// daemon that predates it, which a caller reports as one to restart.
+    pub fn chat_continue_on(
+        &mut self,
+        request: crate::terminal_ipc::named::ChatContinueOn,
+    ) -> Result<Option<crate::terminal_ipc::named::ChatContinueOnReply>, ControlError> {
+        // It may wait for another move, reopen a paused conversation, and
+        // then takes as long as a provider does to start.
+        self.request_named_until(request, Instant::now() + CONTINUE_TIMEOUT)
+    }
+
+    /// Finds a conversation the daemon hosts, also one whose provider it let
+    /// go while idle, and resumes that one first where `resume` says so; see
+    /// [`crate::terminal_ipc::named::HostedChat`]. `Ok(None)` from a daemon
+    /// that predates it.
+    pub fn hosted_chat(
+        &mut self,
+        chat: crate::model::TerminalId,
+        resume: bool,
+    ) -> Result<Option<crate::chat::Session>, ControlError> {
+        let timeout = if resume {
+            RESUME_CHAT_TIMEOUT
+        } else {
+            super::io_timeout()
+        };
+        self.request_named_until(
+            crate::terminal_ipc::named::HostedChat { chat, resume },
+            Instant::now() + timeout,
+        )
+    }
+
     /// Changes the model, reasoning effort or fast mode of an agent the
     /// caller owns; see [`crate::terminal_ipc::named::AgentSettings`].
     /// `Ok(None)` from a daemon that predates the change, which a caller
@@ -222,6 +365,95 @@ impl ControlClient {
             },
             Instant::now() + super::AGENT_RESUME_TIMEOUT,
         )
+    }
+
+    /// Leaves a message once however often it is asked; see
+    /// [`crate::terminal_ipc::named::SendOnce`]. `Ok(None)` from a daemon
+    /// that predates it, which has left nothing.
+    pub fn send_once(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        id: crate::model::MessageId,
+        outgoing: crate::agent_execution::mailbox::Outgoing,
+    ) -> Result<Option<crate::agent_execution::mailbox::Handed>, ControlError> {
+        use crate::terminal_ipc::named::SendOnce;
+        if !self.supports(SendOnce::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        // It may reopen a stopped conversation first, as a prompt does.
+        let handed = self.request_named_until(
+            SendOnce {
+                authority,
+                id,
+                outgoing,
+            },
+            Instant::now() + super::AGENT_RESUME_TIMEOUT,
+        )?;
+        Ok(handed.map(|handed| handed.0))
+    }
+
+    /// Interrupts an agent the caller owns; see
+    /// [`crate::terminal_ipc::named::InterruptAgent`]. `Ok(None)` from a
+    /// daemon that predates it, which a caller asks through `Control` instead.
+    pub fn interrupt_agent(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        agent: crate::model::AgentId,
+        including_subagents: bool,
+    ) -> Result<Option<crate::agent_execution::Interrupted>, ControlError> {
+        use crate::terminal_ipc::named::InterruptAgent;
+        if !self.supports(InterruptAgent::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        self.request_named(InterruptAgent {
+            authority,
+            agent,
+            including_subagents,
+        })
+    }
+
+    /// What each open agent the caller may read lost when it stopped, answered by
+    /// `deadline`; see [`crate::terminal_ipc::named::AgentsLost`]. `Ok(None)`
+    /// from a daemon that predates it.
+    pub fn agents_lost(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        deadline: Instant,
+    ) -> Result<Option<Vec<crate::terminal_ipc::named::AgentLost>>, ControlError> {
+        use crate::terminal_ipc::named::AgentsLost;
+        if !self.supports(AgentsLost::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        self.request_named_until(AgentsLost { authority }, deadline)
+            .map(|reply| reply.map(|lost| lost.0))
+    }
+
+    /// What each hosted agent is doing, by everything the daemon knows; see
+    /// [`crate::terminal_ipc::named::AgentStandings`]. Empty from a daemon
+    /// that predates it, and an agent whose standing this build doesn't know
+    /// is left out.
+    pub fn agent_standings(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+    ) -> Result<
+        std::collections::BTreeMap<crate::model::TerminalId, crate::agent::standing::Standing>,
+        ControlError,
+    > {
+        use crate::{agent::standing::Standing, terminal_ipc::named::AgentStandings};
+        if !self.supports(AgentStandings::CAPABILITY) {
+            return Ok(Default::default());
+        }
+        let authority = self.device_authority(authority)?;
+        let reply = self.request_named(AgentStandings { authority })?;
+        Ok(reply
+            .unwrap_or_default()
+            .0
+            .into_iter()
+            .filter_map(|agent| Some((agent.session, Standing::named(&agent.standing)?)))
+            .collect())
     }
 
     /// Starts a new agent on the defaults the person set for new chats
@@ -255,6 +487,35 @@ impl ControlClient {
             }),
             _ => Err(unexpected),
         }
+    }
+
+    /// Whether [`Self::start_attached`] is served.
+    pub fn starts_attached(&self) -> bool {
+        self.supports(crate::terminal_ipc::named::StartAttached::CAPABILITY)
+    }
+
+    /// Starts a new agent whose first message carries `attachments`; see
+    /// [`crate::terminal_ipc::named::StartAttached`].
+    pub fn start_attached(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        request: crate::agent_execution::Submit,
+        attachments: Vec<crate::chat::Attachment>,
+    ) -> Result<crate::agent_execution::Accepted, ControlError> {
+        let authority = self.device_authority(authority)?;
+        self.request_named_until(
+            crate::terminal_ipc::named::StartAttached {
+                authority,
+                request,
+                attachments,
+            },
+            Instant::now() + super::AGENT_SUBMIT_TIMEOUT,
+        )?
+        .map(|started| started.accepted)
+        .ok_or(ControlError::UnexpectedResponse {
+            expected: "a started agent",
+            actual: "another agent reply",
+        })
     }
 
     /// The agents the conversation of session or lineage `chat` started
@@ -400,6 +661,22 @@ impl ControlClient {
         Ok(reply.map(|reply| reply.0))
     }
 
+    /// Reads or changes the steward queue, and answers with all of it.
+    /// `Ok(None)` from a daemon that predates it, which is sent nothing.
+    pub fn steward_queue(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        request: crate::candidates::steward::Request,
+    ) -> Result<Option<crate::candidates::steward::Queue>, ControlError> {
+        use crate::terminal_ipc::named::StewardQueue;
+        if !self.supports(StewardQueue::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        let reply = self.request_named(StewardQueue { authority, request })?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
     /// Reads what every conversation the computer has records of used.
     /// `Ok(None)` from a daemon that predates it, which is sent nothing.
     pub fn usage_report(
@@ -414,6 +691,33 @@ impl ControlClient {
         let authority = self.device_authority(authority)?;
         let reply = self.request_named(UsageReport { authority, query })?;
         Ok(reply.map(|reply| reply.0))
+    }
+
+    /// Reads account usage with why each usage reset can't be used, archived
+    /// accounts included when `archived`.
+    /// `Ok(None)` from a daemon that predates it, which is sent nothing.
+    pub fn account_report(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        query: crate::account::info::Query,
+        archived: bool,
+        deadline: Option<Instant>,
+    ) -> Result<Option<crate::account::info::Report>, ControlError> {
+        use crate::terminal_ipc::named::AccountReport;
+        if !self.supports(AccountReport::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        let request = AccountReport {
+            authority,
+            query,
+            archived,
+        };
+        let reply = match deadline {
+            Some(deadline) => self.request_named_until(request, deadline)?,
+            None => self.request_named(request)?,
+        };
+        Ok(reply.map(|reply| reply.0.with_resets_explained()))
     }
 
     /// `authority` as the selected device knows it: a hosted session's
@@ -487,6 +791,20 @@ impl ControlClient {
             }),
         );
         self.restore_request_timeouts(result)
+    }
+
+    /// [`Self::request_named_until`] for an answer the caller may stop
+    /// wanting: cancelling closes this connection, which ends the wait here
+    /// and tells the daemon that nobody waits any more.
+    #[cfg(feature = "ui")]
+    pub(crate) fn request_named_unless<R: Operation>(
+        &mut self,
+        request: R,
+        deadline: Instant,
+        cancel: &crate::process::CancellationToken,
+    ) -> Result<Option<R::Reply>, ControlError> {
+        let _hang_up = self.hang_up_on(cancel)?;
+        self.request_named_until(request, deadline)
     }
 
     fn request_named_at<R: Operation>(
@@ -787,6 +1105,17 @@ mod tests {
         assert_eq!(
             client
                 .account_models(vec!["codex/system".parse().unwrap()])
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            client
+                .account_check(crate::terminal_ipc::named::AccountCheck {
+                    id: "claude/system".parse().unwrap(),
+                    home: None,
+                    force: true,
+                    sign_in: crate::terminal_ipc::named::SignIn::Finished,
+                })
                 .unwrap(),
             None
         );

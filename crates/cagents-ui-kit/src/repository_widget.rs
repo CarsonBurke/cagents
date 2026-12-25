@@ -1,8 +1,9 @@
 //! Native repository-card state, asynchronous file review tasks, and focused UI.
 
 use std::{
+    borrow::Cow,
     cell::Cell,
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
@@ -15,41 +16,53 @@ pub mod text_editor;
 mod device_host;
 mod diff_find;
 mod diff_layout;
-mod diff_quote;
+pub mod diff_menu;
+pub mod diff_quote;
 mod diff_selection;
 mod diff_viewport;
+mod diff_wrap;
 mod document;
-mod document_watch;
 mod file_history;
 mod file_host;
+mod match_target;
 mod runtime;
 mod save_and_reload;
+mod trail;
+mod typing;
 mod update;
 mod view;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
+pub use diff_selection::LinesRef;
 pub use file_host::{DeviceFiles, FileHost};
+pub use match_target::{MatchMiss, MatchTarget};
+pub use runtime::ClosingSave;
+pub use trail::Travel;
+pub use typing::LineEdit;
 #[cfg(test)]
 use view::{
     DIFF_MARKER_WIDTH, DIFF_ROW_PADDING, DiffAnnotationMeasure, DiffFold, DiffHorizontalContent,
     DiffReviewContext, DiffScrollGeometry, DiffScrollObserver, DiffScrollPolicy,
-    DiffViewportReport, completion_row, diff_fold_row, diff_model_view, diff_surface,
-    editable_document_view, editor_surface, find_strip, inline_diff_row,
+    DiffViewportReport, DrawnCode, completion_row, diff_fold_row, diff_header, diff_model_view,
+    diff_surface, editable_document_view, editor_surface, find_strip, inline_diff_row,
     inline_diff_row_with_review, pdf_document_view, replace_field_key, split_diff_row,
     split_diff_row_with_review, staging_choices,
 };
-use view::{
-    DiffTypography, corresponding_row, diff_row_lines, local_file_error_detail, read_only_detail,
-    review_begin_anchor,
-};
 pub use view::{
-    diff_focus_id, editor_focus_id, find_focus_id, focus_restore_id, no_text_summary,
-    preview_focus_id, replace_focus_id, selected_file_toolbar, selected_file_toolbar_mapped_with,
+    DiffReview, FileStepper, ReviewAction, diff_focus_id, editor_focus_id, find_focus_id,
+    focus_restore_id, no_text_summary, preview_focus_id, replace_focus_id,
+    selected_file_chrome_mapped_with, selected_file_toolbar, selected_file_toolbar_mapped_with,
     selected_file_toolbar_with, toolbar_overflow_content_id, toolbar_overflow_id, view,
     view_with_review,
 };
+use view::{
+    DiffTypography, corresponding_change, corresponding_row, diff_row_lines,
+    local_file_error_detail, read_only_detail, review_begin_anchor,
+};
 #[cfg(test)]
 mod live_tests;
-use document_watch::DocumentWatch;
+use crate::file_search::names::{self, MAX_FILE_SEARCH_VISITS};
+pub use crate::file_search::names::{SearchCoverage, SearchStop};
+use crate::file_watch::{FileWatch, Target as WatchTarget};
 use file_history::{DiskRevision, FileHistories, FileHistory};
 #[cfg(test)]
 mod indentation_tests;
@@ -80,32 +93,46 @@ use crate::{
     diff_view::{
         DIFF_FONT_SIZE, DIFF_LINE_HEIGHT, DiffMode, DiffModel, DiffPalette, DiffRowKind, HunkRef,
         InlineDiffRow, PatchTarget, RenderedDiff, SplitDiffRow, SyntaxSpan, build_document_diff,
-        diff_added_source_lines, diff_fold_background, diff_gutter_text, styled_line_spans,
+        build_working_diff, diff_added_source_lines, diff_fold_background, diff_gutter_text,
+        styled_line_spans,
     },
     editor::{
         FileContent, FileIoError, LinkRefusal, LoadedFile, OversizeKind, ReadOnlyReason,
         SaveDurability, SaveOutcome,
         language::{self, DocumentLanguage},
     },
-    editor_history::{EditBuffer, EditKind, History, Replay, TextChange},
-    lsp::{
-        LspCompletionEdit, LspCompletionItem, LspDocumentId, LspPosition, LspRange, LspTextEdit,
-    },
+    editor_history::{Basis, EditBuffer, EditKind, History, Replay, TextChange},
+    lsp::{LspCompletionItem, LspDocumentId, LspPosition, LspRange, LspTextEdit},
     model::{CardId, RepositoryView},
     repository::{
-        CancellationToken, ChangeArea, ChangeKind, ChangedPath, ConflictKind, DiffBasis,
-        DiffContent, DiffSide, FileInventoryDigest, FileInventoryRead, HistoryRequest,
-        HistoryRevision, MAX_DIFF_SIDE_BYTES, MAX_FILE_INVENTORY_OUTPUT_BYTES, ProcessFailureKind,
-        RepoPath, RepositoryError, RepositoryService, RepositorySnapshot, StatusSnapshot,
-        ValidatedRefName, WorkingFiles,
+        CancellationToken, ChangeArea, ChangeKind, ChangedPath, CommitSummary, ConflictKind,
+        DiffBasis, DiffContent, DiffSide, FileInventoryDigest, FileInventoryRead,
+        HISTORY_PAGE_SIZE, HistoryRequest, HistoryRevision, MAX_DIFF_SIDE_BYTES,
+        MAX_FILE_INVENTORY_OUTPUT_BYTES, Oid, ProcessFailureKind, RepoPath, RepositoryError,
+        RepositoryService, RepositorySnapshot, StatusSnapshot, ValidatedRefName, WorkingFiles,
     },
     ui_controls::{Icon, icon_button},
 };
 
-/// What [`RepositoryAction::StageHunk`] asks of Git.
+/// Whether what a pane shows leaves room for a review's comments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentRoom {
+    /// They show, or will once the comparison is read.
+    Shown,
+    /// Something else is shown in the comparison's place, such as a preview.
+    Covered,
+    /// The pane isn't on a file that would show them.
+    Elsewhere,
+    /// There is no comparison, or it couldn't be read, so there is nowhere to
+    /// show them.
+    Failed,
+}
+
+/// What [`RepositoryAction::StageHunk`] and
+/// [`RepositoryAction::StageLines`] ask of Git.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HunkStaging {
-    /// The hunk is the whole file: stage or unstage it as a file.
+    /// The change is the whole file: stage or unstage it as a file.
     File(crate::repository::PathSelection),
     /// Apply these hunks to the index.
     Patch(crate::repository::IndexPatchRequest),
@@ -169,11 +196,20 @@ pub struct RepositoryFile {
     /// leave the status code as it was, and this is what then shows that the
     /// staged and unstaged comparisons are out of date.
     pub index_oid: Option<String>,
+    /// Git couldn't merge the file, and the index has no one version of it.
+    /// Both `staged` and `unstaged` are set then.
+    pub conflicted: bool,
 }
 
 impl RepositoryFile {
     fn changed(&self) -> bool {
         self.staged || self.unstaged
+    }
+
+    /// Whether a change that was committed can be back among the file's own.
+    /// One in conflict is still being merged.
+    fn holds_change(&self) -> bool {
+        self.changed() && !self.conflicted
     }
 
     /// Whether this comparison has anything to show for this file.
@@ -183,14 +219,15 @@ impl RepositoryFile {
     /// local change at all, so it is always offered.
     fn has_basis(&self, basis: &DiffBasis) -> bool {
         match basis {
-            DiffBasis::HeadToIndex => self.staged,
+            DiffBasis::HeadToIndex => self.staged && !self.conflicted,
             DiffBasis::IndexToWorktree => self.unstaged,
             // A pull request comparison is installed by a review surface with
             // a synthetic file, and it must survive every status refresh the
             // way the other immutable bases do.
             DiffBasis::MergeBaseToHead { .. }
             | DiffBasis::CommitToParent { .. }
-            | DiffBasis::PullRequest { .. } => true,
+            | DiffBasis::PullRequest { .. }
+            | DiffBasis::PullRequestSince { .. } => true,
         }
     }
 
@@ -201,14 +238,19 @@ impl RepositoryFile {
     /// belongs to the range that produced the file list, and the card's list
     /// comes from the working tree, so nothing is invented here.
     fn previous_path(&self, basis: &DiffBasis) -> Option<PathBuf> {
+        self.old_path(basis).map(|old| old.path().to_owned())
+    }
+
+    /// [`Self::previous_path`], with whether it was renamed or copied.
+    fn old_path(&self, basis: &DiffBasis) -> Option<&OldPath> {
         match basis {
             DiffBasis::HeadToIndex => self.staged_old_path.as_ref(),
             DiffBasis::IndexToWorktree => self.unstaged_old_path.as_ref(),
             DiffBasis::MergeBaseToHead { .. }
             | DiffBasis::CommitToParent { .. }
-            | DiffBasis::PullRequest { .. } => None,
+            | DiffBasis::PullRequest { .. }
+            | DiffBasis::PullRequestSince { .. } => None,
         }
-        .map(|old| old.path().to_owned())
     }
 }
 
@@ -355,6 +397,9 @@ pub fn basis_label(basis: &DiffBasis) -> String {
         DiffBasis::PullRequest {
             number, base_ref, ..
         } => format!("#{number} vs {}", base_ref.short_name()),
+        DiffBasis::PullRequestSince { number, viewed, .. } => {
+            format!("#{number} since you viewed {}", viewed.short())
+        }
     }
 }
 
@@ -380,7 +425,7 @@ fn basis_choice(basis: &DiffBasis) -> Option<BasisChoice> {
         DiffBasis::CommitToParent { .. } => {
             Some(BasisChoice::Committed(CommittedChoice::LastCommit))
         }
-        DiffBasis::PullRequest { .. } => None,
+        DiffBasis::PullRequest { .. } | DiffBasis::PullRequestSince { .. } => None,
     }
 }
 
@@ -551,6 +596,8 @@ pub enum EditorLspAction {
     Hover(Option<LspPosition>),
     Definition(Option<LspPosition>),
     References(Option<LspPosition>),
+    /// Lays the whole file out.
+    Format,
     Diagnostics,
     Diagnostic(bool),
     Choose {
@@ -837,6 +884,11 @@ pub enum RepositoryAction {
         before: Arc<str>,
         result: Result<Option<WorkingDiffOutcome>, String>,
     },
+    /// Edits whole lines, those the caret or the selection is on.
+    EditLines {
+        card: CardId,
+        edit: LineEdit,
+    },
     EditorAction {
         card: CardId,
         action: text_editor::Action,
@@ -932,6 +984,21 @@ pub enum RepositoryAction {
     DiscardEdits {
         card: CardId,
     },
+    /// Reads a file that couldn't be read again, keeping its buffer.
+    ReadAgain {
+        card: CardId,
+    },
+    /// Drops a buffer whose file is no longer its text, for what is there
+    /// now.
+    OpenInstead {
+        card: CardId,
+    },
+    /// Shows what a link took for a file, but is none, in Device files. The
+    /// application does this.
+    OpenInDeviceFiles {
+        card: CardId,
+        path: PathBuf,
+    },
     /// Reverts the newest step of the open buffer's edit history.
     Undo {
         card: CardId,
@@ -964,6 +1031,24 @@ pub enum RepositoryAction {
         hunk: HunkRef,
         stage: bool,
     },
+    /// [`Self::StageHunk`] for the changes among the selected lines alone;
+    /// [`RepositoryRuntime::line_staging`] says what to run.
+    StageLines {
+        card: CardId,
+        lines: LinesRef,
+        stage: bool,
+    },
+    /// A key asked for one of these and `reason` says why it can't be done. The
+    /// host shows it.
+    LinesRefused {
+        card: CardId,
+        reason: &'static str,
+    },
+    /// [`Self::RevertHunk`] for the changes among the selected lines alone.
+    RevertLines {
+        card: CardId,
+        lines: LinesRef,
+    },
     /// Gives one working-tree hunk back the index's lines, as one edit of
     /// the buffer that Undo takes back.
     RevertHunk {
@@ -981,6 +1066,26 @@ pub enum RepositoryAction {
     ApplyDiffMode {
         card: CardId,
         split: bool,
+    },
+    /// Wraps the comparison's long lines in this pane, or stops.
+    ToggleDiffWrap {
+        card: CardId,
+    },
+    /// Hides changes in whitespace alone, or shows them. The embedding view
+    /// saves the choice and gives it to the other panes.
+    SetDiffIgnoreWhitespace {
+        card: CardId,
+        ignore: bool,
+    },
+    /// The comparison is shown with `available` pixels for its code, which
+    /// its lines aren't broken for yet.
+    MeasureDiffWrap {
+        card: CardId,
+        available: f32,
+    },
+    DiffWrapMeasured {
+        card: CardId,
+        measured: Box<diff_wrap::DiffWrapMeasured>,
     },
     SelectCommittedBasis {
         card: CardId,
@@ -1023,6 +1128,12 @@ pub enum RepositoryAction {
     /// Scrolls the diff to its first row, where file-level annotations sit.
     RevealDiffTop {
         card: CardId,
+    },
+    /// Scrolls the diff to a line of one of its sides, once it has loaded.
+    RevealDiffLine {
+        card: CardId,
+        side: crate::github::ReviewDiffSide,
+        line: u32,
     },
     /// Reveals rows of a folded run of unchanged lines. `run` is the rows
     /// that run held in `mode` when the fold was drawn: a fold index names a
@@ -1148,6 +1259,26 @@ pub enum RepositoryAction {
     ToggleTabFocus {
         card: CardId,
     },
+    /// Goes back to the place before the last jump, or forward again.
+    Travel {
+        card: CardId,
+        travel: Travel,
+    },
+    /// Opens `path` at a match a search of the worktree's files found, with
+    /// the match selected. Without `focus` it is only shown, for a reader
+    /// moving through the matches elsewhere.
+    OpenMatch {
+        card: CardId,
+        path: PathBuf,
+        target: Box<MatchTarget>,
+        focus: bool,
+    },
+    /// Why a match that was asked for isn't what is on screen, for the shell
+    /// to say.
+    MatchMissed {
+        card: CardId,
+        miss: MatchMiss,
+    },
 }
 
 /// What the comparison's menu does with the lines selected in it.
@@ -1158,6 +1289,9 @@ pub enum DiffTextCommand {
     CopyWithoutRemoved,
     CopyPatch,
     CopyReference,
+    /// Stages them, or unstages them in the staged comparison.
+    StageLines,
+    RevertLines,
     OpenInEditor,
     AskAgent,
     SelectAll,
@@ -1203,6 +1337,7 @@ impl RepositoryAction {
             | Self::OpenCommittedFile { card, .. }
             | Self::SelectBranchBase { card, .. }
             | Self::EditorAction { card, .. }
+            | Self::EditLines { card, .. }
             | Self::Language { card, .. }
             | Self::ContextMenuAt { card, .. }
             | Self::DiffText { card, .. }
@@ -1215,6 +1350,9 @@ impl RepositoryAction {
             | Self::CompareWithDisk { card }
             | Self::DiskComparisonViewport { card, .. }
             | Self::DiscardEdits { card }
+            | Self::ReadAgain { card }
+            | Self::OpenInstead { card }
+            | Self::OpenInDeviceFiles { card, .. }
             | Self::Undo { card }
             | Self::Redo { card }
             | Self::BackToFiles { card }
@@ -1222,10 +1360,17 @@ impl RepositoryAction {
             | Self::CopyImage { card }
             | Self::StageSelected { card, .. }
             | Self::StageHunk { card, .. }
+            | Self::StageLines { card, .. }
+            | Self::RevertLines { card, .. }
+            | Self::LinesRefused { card, .. }
             | Self::RevertHunk { card, .. }
             | Self::ApplySourceSurface { card, .. }
             | Self::ApplyMarkdownMode { card, .. }
             | Self::ApplyDiffMode { card, .. }
+            | Self::ToggleDiffWrap { card }
+            | Self::SetDiffIgnoreWhitespace { card, .. }
+            | Self::MeasureDiffWrap { card, .. }
+            | Self::DiffWrapMeasured { card, .. }
             | Self::SelectCommittedBasis { card, .. }
             | Self::ApplyDiffBasis { card, .. }
             | Self::RetryDiff { card }
@@ -1233,6 +1378,7 @@ impl RepositoryAction {
             | Self::PreviousChange { card }
             | Self::NextChange { card }
             | Self::RevealDiffTop { card }
+            | Self::RevealDiffLine { card, .. }
             | Self::WorkingDiffDue { card, .. }
             | Self::MarkdownDue { card, .. }
             | Self::ChooseLanguage { card, .. }
@@ -1262,6 +1408,9 @@ impl RepositoryAction {
             | Self::ZoomFont { card, .. }
             | Self::EditorFocus { card, .. }
             | Self::ToggleTabFocus { card }
+            | Self::Travel { card, .. }
+            | Self::OpenMatch { card, .. }
+            | Self::MatchMissed { card, .. }
             | Self::PdfPage { card, .. }
             | Self::PdfTone { card, .. }
             | Self::PdfZoom { card, .. }
@@ -1436,11 +1585,23 @@ struct EditorDocument {
     /// exactly while the reader is asked whether to reload, compare or keep
     /// their edits.
     disk_version: Option<DiskVersion>,
-    /// The history revision a reload from disk replaced, and the disk
-    /// version it took, while that is still the file's version. Undoing back
-    /// to it reverts a change made outside the editor, which autosave must
-    /// not write without the reader choosing to.
-    reload_undo: Option<(u64, blake3::Hash)>,
+    /// Why the file can't be read, while the buffer keeps its text.
+    disk_problem: Option<DiskProblem>,
+    /// The newest version of the file the buffer took, or the reader chose
+    /// their text over. Text made from an earlier one is older than the file
+    /// until the reader chooses it over this one.
+    file_basis: Arc<Basis>,
+    /// The copy kept of the unsaved text, while no file is about to hold it.
+    unsaved_copy: crate::editor::unsaved::UnsavedCopy,
+    /// The reader saved this text to the file it came from although the link
+    /// they opened no longer leads there, so the link being broken is not
+    /// news again.
+    left_link: bool,
+    /// Whether the file may be saved although its permissions say read-only.
+    write_protection: WriteProtection,
+    /// The bits of the file's mode that let it run, which it gets again when
+    /// it is created again.
+    executable: u32,
     error: Option<String>,
     error_from_document_watch: bool,
     /// Why the disk didn't confirm the last save, as it reported it; see
@@ -1460,6 +1621,13 @@ struct EditorDocument {
     /// buffer whose lines showed none is not read whole again; only the
     /// lines around the caret are, for indentation typed or pasted since.
     indentation_read: bool,
+    /// Whether an opening bracket or quote brings its closer with it.
+    auto_close: bool,
+    /// The closers typing put in on the caret's line and has not typed over.
+    closers: typing::Closers,
+    /// The brackets last found beside the caret, for the text and caret they
+    /// were found at.
+    matched_brackets: std::cell::Cell<Option<typing::MatchedBrackets>>,
 }
 
 /// What a save whose disk didn't confirm it means for the text. The write
@@ -1470,15 +1638,181 @@ const UNCONFIRMED_SAVE: &str = "Your last save is in the file, but it might not 
 /// Why a save was refused: the file changed after the buffer read it.
 const SAVE_CONFLICT: &str = "The file changed on disk after it was opened.";
 const DEVICE_SAVE_CONFLICT: &str = "The file changed on the device after it was opened.";
+/// The same, noticed before any save.
+const NEWER_ON_DISK: &str =
+    "The file has changed since this text was written. Overwriting replaces that newer version.";
+
+/// Why the open file can no longer be read as its buffer's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DiskProblem {
+    /// Nothing is at the path, so a save creates the file again.
+    Deleted,
+    /// The file, or the device it is on, can't be read now.
+    Unreadable { cause: String },
+    /// The link the reader opened no longer leads to the buffer's file. That
+    /// file may still be there, and is what a save writes.
+    Relinked {
+        /// The link leads to another file that opens.
+        opens: bool,
+    },
+    /// What is there now isn't text the editor opens.
+    NotText { cause: String },
+}
+
+/// What the reader decided about a file whose permissions make it read-only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum WriteProtection {
+    #[default]
+    Unasked,
+    /// A save was refused, and the notice asks.
+    Refused,
+    /// The reader saves it anyway, for as long as it stays open.
+    Allowed,
+}
+
+impl DiskProblem {
+    /// What a read answered in place of `document`'s file. A read of the same
+    /// file's text is no problem, and is answered as the link leading
+    /// elsewhere: callers take it first.
+    fn of(document: &EditorDocument, result: Result<LoadedFile, FileIoError>) -> Self {
+        let link = document.path.as_path();
+        let linked = document.source != link;
+        match result {
+            // A row that led to the file says nothing of the file itself.
+            Err(FileIoError::Missing(_)) if linked => Self::Relinked { opens: false },
+            Ok(LoadedFile {
+                content: FileContent::ReadOnly(ReadOnlyReason::Symlink { .. }),
+                ..
+            }) if linked => Self::Relinked { opens: false },
+            Err(FileIoError::Missing(_)) => Self::Deleted,
+            Err(error) => Self::Unreadable {
+                cause: error.to_string(),
+            },
+            Ok(LoadedFile {
+                content: FileContent::Editable { .. },
+                ..
+            }) => Self::Relinked { opens: true },
+            Ok(LoadedFile {
+                content: FileContent::ReadOnly(reason @ ReadOnlyReason::Symlink { .. }),
+                ..
+            }) => Self::Unreadable {
+                cause: read_only_detail(link, &reason),
+            },
+            Ok(LoadedFile {
+                source,
+                content: FileContent::ReadOnly(reason),
+            }) => Self::NotText {
+                cause: read_only_detail(&source, &reason),
+            },
+            Ok(_) => Self::NotText {
+                cause: String::new(),
+            },
+        }
+    }
+
+    fn heading(&self) -> &'static str {
+        match self {
+            Self::Deleted => "Deleted on disk",
+            Self::Unreadable { .. } => "Can't read the file",
+            Self::Relinked { opens: true } => "The link leads elsewhere",
+            Self::Relinked { opens: false } => "The link no longer opens",
+            Self::NotText { .. } => "No longer a text file",
+        }
+    }
+
+    /// What happened to the open file, and to `document`'s text.
+    fn detail(&self, document: &EditorDocument) -> String {
+        let name = file_name(&document.path);
+        match self {
+            Self::Deleted => format!(
+                "{name} was deleted or moved. Your text is kept here; saving creates the file again."
+            ),
+            Self::Unreadable { .. } => {
+                format!("{name} can't be read right now. Your text is kept here.")
+            }
+            Self::Relinked { .. } => {
+                format!(
+                    "{name} no longer leads to this file. Your text is kept here; saving writes it to {}.",
+                    document.source.display()
+                )
+            }
+            Self::NotText { .. } => {
+                format!(
+                    "{name} changed on disk and no longer opens as text. Your text is kept here."
+                )
+            }
+        }
+    }
+
+    /// What the read reported, for a line beneath [`Self::detail`].
+    fn cause(&self) -> Option<&str> {
+        match self {
+            Self::Deleted | Self::Relinked { .. } => None,
+            Self::Unreadable { cause } | Self::NotText { cause } => {
+                Some(cause.as_str()).filter(|cause| !cause.is_empty())
+            }
+        }
+    }
+}
+
+/// A file as a notice names it.
+fn file_name(path: &Path) -> Cow<'_, str> {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+}
 
 /// A file's contents on disk, newer than the ones its buffer was loaded from.
 struct DiskVersion {
     text: String,
     disk_hash: blake3::Hash,
     device_revision: Option<crate::fs_safety::FileRevision>,
-    /// The reader undid a reload, rather than the file changing under
-    /// their edits.
-    undone: bool,
+    origin: DiskVersionOrigin,
+}
+
+/// Unsaved text on its way from one opening of a file to another, as when the
+/// file is renamed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsavedText {
+    pub text: String,
+    /// The version of the file the text was made from.
+    base: blake3::Hash,
+    /// Whether a window that is gone left it, and the reader has not chosen
+    /// it.
+    recovered: bool,
+}
+
+impl UnsavedText {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            base: blake3::hash(b""),
+            recovered: false,
+        }
+    }
+}
+
+/// How the buffer and the file on disk came to differ, with the reader asked
+/// which to keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskVersionOrigin {
+    /// The file changed under unsaved edits.
+    Changed,
+    /// The reader came back to text from before the file changed, as by
+    /// undoing a reload.
+    Undone,
+    /// A window that ended before saving them left these edits.
+    Recovered,
+}
+
+impl DiskVersion {
+    /// Whether the file is as the buffer last read it, so that the buffer
+    /// returning to that text settles the question, and a read finding that
+    /// text again does not.
+    fn is_baseline(&self) -> bool {
+        self.origin != DiskVersionOrigin::Changed
+    }
 }
 
 /// What one editor action did to the buffer's text.
@@ -1496,6 +1830,8 @@ struct SaveTicket {
     identity: AsyncIdentity,
     revision: u64,
     history_revision: u64,
+    /// What the saved text was made from.
+    basis: Option<Arc<Basis>>,
     snapshot_source: text_editor::TextSnapshot,
     snapshot: String,
 }
@@ -2281,14 +2617,54 @@ fn protocol_edit(
 /// Byte range one completion edit replaces, or `None` when it cannot be
 /// addressed against `text` at all.
 ///
-/// [`LspCompletionEdit::replace_range`] is deliberately ignored: choosing the
+/// [`crate::lsp::LspCompletionEdit::replace_range`] is deliberately ignored: choosing the
 /// wider replace range over the insert range is a user preference nothing in
 /// this application exposes yet, and guessing it would silently eat the
 /// identifier the caret sits inside.
-fn completion_span(text: &str, edit: &LspCompletionEdit) -> Option<Range<usize>> {
+fn completion_span(text: &str, edit: &crate::lsp::LspCompletionEdit) -> Option<Range<usize>> {
     let start = byte_offset(text, edit.range.start)?;
     let end = byte_offset(text, edit.range.end)?;
     (start <= end).then_some(start..end)
+}
+
+/// `text` with `edits` made, each addressing `text` as it stands, and their
+/// new text put in as `ending` answers for the line it goes to. `None` when an
+/// edit names no place in `text` or two overlap, which has no defined meaning.
+///
+/// Read in one pass, as a server may answer with thousands of edits.
+fn with_edits<'t>(
+    text: &str,
+    edits: &'t [LspTextEdit],
+    ending: impl Fn(usize, &'t str) -> Cow<'t, str>,
+) -> Option<String> {
+    let mut starts = vec![0];
+    starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
+    let offset = |at: LspPosition| {
+        let line = usize::try_from(at.line).ok()?;
+        let start = *starts.get(line)?;
+        let end = starts.get(line + 1).map_or(text.len(), |next| next - 1);
+        let content = &text[start..end];
+        let content = content.strip_suffix('\r').unwrap_or(content);
+        Some(start + byte_column(content, at.character))
+    };
+    let mut spans = edits
+        .iter()
+        .map(|edit| {
+            let (start, end) = (offset(edit.range.start)?, offset(edit.range.end)?);
+            (start <= end).then_some((start..end, edit))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    // Stable, as edits inserting at one place go in the order given.
+    spans.sort_by_key(|(span, _)| (span.start, span.end));
+    let mut updated = String::with_capacity(text.len());
+    let mut taken = 0;
+    for (span, edit) in spans {
+        updated.push_str(text.get(taken..span.start)?);
+        updated.push_str(&ending(edit.range.start.line as usize, &edit.new_text));
+        taken = span.end;
+    }
+    updated.push_str(&text[taken..]);
+    Some(updated)
 }
 
 enum FileListState {
@@ -2435,6 +2811,55 @@ impl Drop for DiffState {
     }
 }
 
+/// A change on screen that Git lists no more: committed or discarded.
+///
+/// Also a commit the pane followed it to, while `HEAD`'s history is searched
+/// for that commit again.
+struct Departed {
+    path: PathBuf,
+    basis: DiffBasis,
+    old_path: Option<PathBuf>,
+    search: Search,
+    /// The commit `HEAD` named when the search began.
+    head: Option<String>,
+}
+
+/// Looking for a [`Departed`] change in what is committed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Search {
+    Running,
+    /// Git couldn't be asked, so it is tried again with the next status.
+    Failed,
+    /// It isn't in the last commit either.
+    Nothing,
+}
+
+/// How often a search for a commit that Git failed is tried again, with the
+/// lists after it, before the next `HEAD`.
+const MAX_SEARCH_RETRIES: u8 = 2;
+
+/// A comparison the pane went over to because an agent staged, unstaged or
+/// committed the change being read.
+#[derive(Debug, Clone, PartialEq)]
+struct Followed {
+    path: PathBuf,
+    basis: DiffBasis,
+    /// The comparison the file was opened as.
+    reviewed: DiffBasis,
+    old_path: Option<PathBuf>,
+    /// The commit the change was last seen in, also once it is out of it: an
+    /// agent may put it back, as a rebase does after a conflict.
+    commit: Option<Oid>,
+    /// The `HEAD` whose history was last searched for the commit `basis`
+    /// names. Another one may not have it, as after an amend.
+    head: Option<String>,
+    /// How many searches of one `HEAD`'s history Git has failed.
+    failures: u8,
+    /// That history has neither the commit nor what it was rewritten to, and
+    /// the change isn't back in the worktree either.
+    gone: bool,
+}
+
 /// A comparison kept on screen after it stopped being current.
 struct RetainedDiff {
     path: PathBuf,
@@ -2537,6 +2962,13 @@ impl Drop for WorkingDiffJob {
 
 #[derive(Default)]
 struct WorkingDiffRefresh {
+    /// What a file Git has no changes for held when its first unsaved edit
+    /// was made, which is what the index holds of it. Edit marks the typed
+    /// lines from this until Git's own comparison arrives.
+    clean_baseline: Option<(PathBuf, Arc<str>)>,
+    /// The document and file list generations under which the open buffer was
+    /// found to have no such baseline, as an ignored file has none.
+    without_clean_baseline: Option<(u64, u64)>,
     timer: Option<u64>,
     next_ticket: u64,
     desired: Option<(u64, u64, Arc<str>)>,
@@ -2591,7 +3023,11 @@ fn same_diff_revision(
 ///
 /// Deleted lines are not in the buffer at all, so they have no source line to
 /// name: the comparison surface is where a reader sees them, with their text.
+/// The tint is the same whether or not the comparison ignores whitespace.
 fn added_source_lines(model: &DiffModel) -> Vec<usize> {
+    if let Some(ignored) = &model.ignored_whitespace {
+        return ignored.added.clone();
+    }
     let mut additions = Vec::new();
     for row in &model.inline_rows {
         if let Some(line) = row.new_line
@@ -2642,9 +3078,20 @@ impl DiffViewportAnchor {
     };
 }
 
-/// A position in the new-side source, shared by the editor and the diff.
+/// Where a comparison opens, whatever place the file was left at before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffStart {
+    FirstChange,
+    LastChange,
+    /// This line of the new side, counted from one.
+    Line(u32),
+}
+
+/// A position in the source, shared by the editor and the diff where it is
+/// on the new side.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SourceLineAnchor {
+    side: crate::github::ReviewDiffSide,
     /// One-based source line, as diff rows number it.
     line: u32,
     /// How far into that line, in line heights.
@@ -2662,6 +3109,21 @@ struct FileViewportAnchors {
     editor_moved: bool,
     preview: f32,
     diff: [Option<DiffViewportAnchor>; 2],
+}
+
+/// The files of a pull request that have a discussion or an open draft.
+#[derive(Debug, Default)]
+pub(crate) struct DiscussedFiles {
+    pub(crate) paths: HashSet<String>,
+    /// A draft whose line is gone stands above every file.
+    pub(crate) everywhere: bool,
+}
+
+impl DiscussedFiles {
+    fn contains(&self, path: &Path) -> bool {
+        path.to_str()
+            .is_some_and(|path| self.everywhere || self.paths.contains(path))
+    }
 }
 
 const MAX_RETAINED_FILE_VIEWPORTS: usize = 128;
@@ -2865,12 +3327,43 @@ enum BufferEdits {
     Inexact,
 }
 
+/// The chat a comparison was opened from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenedFrom {
+    /// The file compared. It says nothing about any other file.
+    pub file: PathBuf,
+    pub chat: CardId,
+    /// The chat reported changing the file, and that is what was opened. A
+    /// row of its Changes panel can be anyone's work.
+    pub reported: bool,
+}
+
+/// Selected lines on their way to a chat, until the host knows which.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedLines {
+    pub quote: String,
+    /// The file on screen when they were asked about.
+    pub file: Option<PathBuf>,
+    /// The chat its comparison was opened from, if it can still be asked.
+    pub opener: Option<CardId>,
+}
+
 pub struct RepositoryRuntime {
     pub descriptor: RepositoryView,
-    /// The file and Changes group the host last opened a working diff of
+    /// The chat the host last opened a comparison here from.
+    pub opened_from: Option<OpenedFrom>,
+    pub asking_about: Vec<AskedLines>,
+    /// The Changes group the host last opened a working diff of each file
     /// here from. Once the file leaves that group, as staging it does, its
-    /// review still steps through the group it was in.
-    pub review_origin: Option<(PathBuf, crate::repository::ChangeArea)>,
+    /// review still steps through the group it was in, also when gone back to.
+    pub review_origins: HashMap<PathBuf, ChangeArea>,
+    /// The file whose comparison stays as chosen once staging has emptied it;
+    /// see [`RepositoryRuntime::keep_comparison`].
+    kept_comparison: Option<(PathBuf, DiffBasis)>,
+    /// The change on screen, once Git no longer lists it.
+    departed: Option<Departed>,
+    /// The comparison the pane went over to by itself.
+    followed: Option<Followed>,
     /// Whose disk and Git answer this pane's reads, listings and
     /// comparisons.
     host: FileHost,
@@ -2948,16 +3441,27 @@ pub struct RepositoryRuntime {
     /// The buffer compared with the newer file on disk, while the reader
     /// decides whether to keep their edits. Shown in the editor's place.
     disk_comparison: Option<DiskComparison>,
-    /// Advances whenever comparisons must be styled or measured again: a
-    /// syntax palette or editor font family change.
+    /// Advances whenever comparisons must be built again from the same texts:
+    /// a syntax palette, editor font family or whitespace choice change.
     diff_presentation: u64,
     diff_hide_unchanged: bool,
+    diff_ignore_whitespace: bool,
     files: FileListState,
     selected: Option<RepositoryFile>,
     document: DocumentState,
-    document_watch: Option<DocumentWatch>,
+    document_watch: Option<FileWatch>,
     document_reading: bool,
+    /// When the read under way began to ask its device.
+    document_read_began: Option<Instant>,
+    /// A save landed since then, so what the read brings may be older than
+    /// what the pane shows.
+    document_read_outrun: bool,
+    /// The device's link is left to others until then, and what ends that.
+    document_rests_until: Option<Instant>,
+    document_rest: Option<iced::task::Handle>,
     document_reload_pending: bool,
+    /// Reads in a row that were dropped because the file changed meanwhile.
+    document_discards: u8,
     search_mode: bool,
     /// Accepted caret/selection intent, independent of text version and response epoch.
     completion_intent: u64,
@@ -3030,7 +3534,13 @@ pub struct RepositoryRuntime {
     /// be, while that is the whole story of the diff surface.
     basis_resolution: Option<BasisResolution>,
     auto_save: bool,
+    auto_close: bool,
     wrap: crate::settings::EditorWrap,
+    /// Whether comparisons wrap in this pane, once the reader chose.
+    wrap_diff: Option<bool>,
+    measuring_wrap: Option<diff_wrap::Measuring>,
+    /// Where a first visit put the comparison: at its first change.
+    opened_diff_offset: Option<f32>,
     line_height: f32,
     syntax_theme: crate::settings::SyntaxTheme,
     listed_directories: BTreeSet<PathBuf>,
@@ -3055,6 +3565,10 @@ pub struct RepositoryRuntime {
     /// the current buffer place it: a stale working comparison's rows cannot
     /// name that line after edits above it.
     pending_diff_source: Option<SourceLineAnchor>,
+    /// Where the comparison of this file about to be opened starts.
+    opens_at: Option<(PathBuf, DiffStart)>,
+    /// Where the comparison on screen starts, until its rows exist.
+    pending_start: Option<DiffStart>,
     diff_layout_revision: u64,
     review_line_anchor: Option<(
         AsyncIdentity,
@@ -3068,6 +3582,11 @@ pub struct RepositoryRuntime {
     /// Latest finite viewport height observed by `Responsive` or `DiffScrollObserver`,
     /// preserved across scroll resets so clamping always uses the real height.
     diff_viewport_height: Cell<f32>,
+    /// The files whose lines a review keeps on screen for their discussions.
+    discussed_files: DiscussedFiles,
+    /// The pull request and file whose lines were on screen for a discussion.
+    /// They stay there once it ends.
+    kept_lines: Option<(u64, PathBuf)>,
     /// The selection and caret in the comparison's text, which the text itself
     /// changes and draws without a message or a rebuilt view.
     diff_text: std::cell::RefCell<diff_selection::DiffTextState>,
@@ -3105,6 +3624,11 @@ pub struct RepositoryRuntime {
     /// A line, and column on it, asked of a file still loading, as
     /// "path:line" in quick open names one. See [`Self::go_to_line_on_open`].
     pending_line: Option<(PathBuf, usize, Option<usize>)>,
+    /// A match to show in the file still loading, and whether the reader goes
+    /// to it.
+    pending_match: Option<(PathBuf, Box<MatchTarget>, bool)>,
+    /// The places jumps have left, for going back and forward.
+    trail: trail::Trail,
     pending_editor_focus: Option<AsyncIdentity>,
     next_save_ticket: u64,
     next_diff_request: u64,
@@ -3296,21 +3820,22 @@ fn file_task(
     tone: crate::editor::PdfTone,
     original: Option<Arc<crate::fs_safety::Root>>,
     retained_source: Option<PathBuf>,
-    watch: Option<DocumentWatch>,
+    watch: Option<FileWatch>,
     background: bool,
 ) -> Task<RepositoryAction> {
     let worktree = identity.worktree.clone();
     let path = identity.path.clone();
     cosmic::task::future(async move {
         let result = tokio::task::spawn_blocking(move || {
-            let mut targets = vec![worktree.join(&path)];
+            let mut targets = vec![WatchTarget::File(worktree.join(&path))];
             // A dangling link read names the refused link, so it cannot
             // rediscover its old target. Keep watching the retained buffer's
             // source for recreation, including across a failed Reload.
             if let Some(source) = retained_source
-                && !targets.contains(&worktree.join(&source))
+                && let source = WatchTarget::File(worktree.join(source))
+                && !targets.contains(&source)
             {
-                targets.push(worktree.join(source));
+                targets.push(source);
             }
             if let Some(watch) = &watch {
                 watch.arm(targets.clone());
@@ -3318,13 +3843,14 @@ fn file_task(
             // A symlink can be retargeted while its source is discovered.
             // Accept only a read whose actual source was already watched.
             for _ in 0..4 {
-                let revision = watch.as_ref().map(DocumentWatch::revision);
+                let revision = watch.as_ref().map(FileWatch::revision);
                 let mut result = host.read(&worktree, &path, tone, original.clone());
                 if let (Some(watch), Ok(read)) = (&watch, &result)
                     && let Some(source) = read.source()
-                    && !targets.contains(&worktree.join(source))
+                    && let source = WatchTarget::File(worktree.join(source))
+                    && !targets.contains(&source)
                 {
-                    targets.push(worktree.join(source));
+                    targets.push(source);
                     watch.arm(targets.clone());
                     continue;
                 }
@@ -3397,6 +3923,7 @@ fn diff_task(
     pathspec: PathBuf,
     syntax_theme: crate::settings::SyntaxTheme,
     font: Font,
+    ignore_whitespace: bool,
     plain_first: bool,
     cancellation: CancellationToken,
 ) -> Task<RepositoryAction> {
@@ -3417,7 +3944,13 @@ fn diff_task(
                     old_path.as_deref(),
                     &cancellation,
                 ) {
-                    Ok(content) => RenderedDiff::plain(content, syntax_theme, font, &cancellation),
+                    Ok(content) => RenderedDiff::plain(
+                        content,
+                        syntax_theme,
+                        font,
+                        ignore_whitespace,
+                        &cancellation,
+                    ),
                     Err(error) => RenderedDiff::Error(error),
                 }
             })
@@ -3520,7 +4053,7 @@ fn resolve_basis(worktree: &Path, choice: CommittedChoice) -> Result<ResolvedBas
                     &cancellation,
                 )
                 .map_err(|error| error.to_string())?;
-            Ok(match snapshot.default_branch_base() {
+            Ok(match snapshot.comparison_base() {
                 Some(base_ref) => return resolved_branch_basis(worktree, base_ref.clone()),
                 None => ResolvedBasis::NeedsBase {
                     candidates: base_candidates(&snapshot),
@@ -3528,28 +4061,200 @@ fn resolve_basis(worktree: &Path, choice: CommittedChoice) -> Result<ResolvedBas
             })
         }
         CommittedChoice::LastCommit => {
-            let page = service
-                .history(
-                    &HistoryRequest {
-                        worktree: worktree.to_path_buf(),
-                        revision: HistoryRevision::Head,
-                        page: 0,
-                        path: None,
-                    },
-                    &cancellation,
-                )
-                .map_err(|error| error.to_string())?;
-            // History is newest first, so `HEAD`'s own commit is the first
-            // entry and its first parent is what it was written against.
-            Ok(match page.first() {
-                Some(head) => ResolvedBasis::Ready(DiffBasis::CommitToParent {
-                    oid: head.oid.clone(),
-                    parent: head.parents.first().cloned(),
-                }),
-                None => ResolvedBasis::NoCommit,
-            })
+            read_history(worktree, HistoryRevision::Head, None).map(|page| last_commit(&page))
         }
     }
+}
+
+/// The latest commits `revision` reaches, or with `path` those of them that
+/// changed it, newest first.
+fn read_history(
+    worktree: &Path,
+    revision: HistoryRevision,
+    path: Option<RepoPath>,
+) -> Result<Vec<CommitSummary>, String> {
+    RepositoryService::system("git")
+        .history(
+            &HistoryRequest {
+                worktree: worktree.to_path_buf(),
+                revision,
+                page: 0,
+                path,
+            },
+            &CancellationToken::new(),
+        )
+        .map_err(|error| error.to_string())
+}
+
+/// Whether the repository still has the commit `oid`: a range names none that
+/// is missing.
+fn has_commit(worktree: &Path, oid: &Oid) -> Result<bool, String> {
+    let commit = HistoryRevision::Object { oid: oid.clone() };
+    RepositoryService::system("git")
+        .work_range(worktree, &commit, &commit, &CancellationToken::new())
+        .map(|range| range.is_some())
+        .map_err(|error| error.to_string())
+}
+
+/// `commit` against its first parent, which is what it was written against.
+fn commit_basis(commit: &CommitSummary) -> DiffBasis {
+    DiffBasis::CommitToParent {
+        oid: commit.oid.clone(),
+        parent: commit.parents.first().cloned(),
+    }
+}
+
+/// The newest commit of a page of history.
+fn last_commit(page: &[CommitSummary]) -> ResolvedBasis {
+    page.first().map_or(ResolvedBasis::NoCommit, |commit| {
+        ResolvedBasis::Ready(commit_basis(commit))
+    })
+}
+
+/// How many commits a followed one may have become are compared with it.
+const MAX_REWRITES: usize = 8;
+
+/// Looks for the change on screen in `HEAD`'s history, and a commit's in the
+/// worktree too.
+struct ChangeSearch {
+    host: FileHost,
+    git: Arc<dyn crate::repository::PullRequestGit>,
+    worktree: PathBuf,
+    path: PathBuf,
+    old_path: Option<PathBuf>,
+    shown: Arc<DiffModel>,
+    /// The commit the change was last seen in.
+    commit: Option<Oid>,
+    /// Whether the rows are of a change that wasn't committed yet.
+    uncommitted: bool,
+}
+
+impl ChangeSearch {
+    /// The commit the change was in, if `HEAD`'s history has it, or what an
+    /// amend or a rebase made of it, which keeps its author and the time it was
+    /// written. Otherwise the last commit that changed the file, if it holds
+    /// the change, or what is staged or unstaged, if that is the file as the
+    /// commit left it: any other edit is not this change. A discarded change is
+    /// in no commit, and neither is one another branch doesn't have.
+    fn run(&self) -> Result<ResolvedBasis, String> {
+        let commits = self
+            .host
+            .commits_of(&self.worktree, HistoryRevision::Head, &self.path)?;
+        let mut rewrites = Vec::<&CommitSummary>::new();
+        if let Some(oid) = &self.commit {
+            if let Some(commit) = commits.iter().find(|commit| commit.oid == *oid) {
+                return Ok(ResolvedBasis::Ready(commit_basis(commit)));
+            }
+            let before = match self.host.commits_of(
+                &self.worktree,
+                HistoryRevision::Object { oid: oid.clone() },
+                &self.path,
+            ) {
+                // Git has pruned the commit, as it may one that no history
+                // has. Only the text can tell where the change is.
+                Err(_) if !self.host.has_commit(&self.worktree, oid)? => Vec::new(),
+                before => before?,
+            };
+            if let Some(commit) = before.iter().find(|commit| commit.oid == *oid) {
+                if may_be_past(&commits, commit) {
+                    return Ok(ResolvedBasis::Ready(commit_basis(commit)));
+                }
+                rewrites.extend(commits.iter().filter(|candidate| {
+                    candidate.author == commit.author && !before.contains(candidate)
+                }));
+                let mut namesakes = rewrites
+                    .iter()
+                    .filter(|candidate| candidate.subject == commit.subject);
+                if let (Some(rewrite), None) = (namesakes.next(), namesakes.next()) {
+                    return Ok(ResolvedBasis::Ready(commit_basis(rewrite)));
+                }
+            }
+        }
+        // The rows, and the open buffer, can be a moment behind the disk.
+        let working = self.compare(&DiffBasis::IndexToWorktree, None)?;
+        let on_disk = match &working {
+            DiffContent::Comparison { new: side, .. }
+            | DiffContent::Unmerged { worktree: side, .. } => side.text(),
+        };
+        // Commits can share an author and a second without sharing a change.
+        for rewrite in rewrites.into_iter().take(MAX_REWRITES) {
+            if self.is_in(rewrite, on_disk)? {
+                return Ok(ResolvedBasis::Ready(commit_basis(rewrite)));
+            }
+        }
+        // What is on disk now says nothing of a change committed before.
+        let current = on_disk.filter(|_| self.uncommitted);
+        if let Some(last) = commits.first()
+            && self.is_in(last, current)?
+        {
+            return Ok(ResolvedBasis::Ready(commit_basis(last)));
+        }
+        if !self.uncommitted
+            && let DiffContent::Comparison { old, new, .. } = &working
+        {
+            let [_, after] = self.shown_texts();
+            if has_text(old, after) {
+                return Ok(ResolvedBasis::Ready(DiffBasis::HeadToIndex));
+            }
+            if has_text(new, after) {
+                return Ok(ResolvedBasis::Ready(DiffBasis::IndexToWorktree));
+            }
+        }
+        Ok(ResolvedBasis::NoCommit)
+    }
+
+    /// Whether `commit` left the file as shown, or took it from what the rows
+    /// start from to its `current` text.
+    fn is_in(&self, commit: &CommitSummary, current: Option<&str>) -> Result<bool, String> {
+        let content = self.compare(&commit_basis(commit), self.old_path.as_deref())?;
+        let [before, after] = self.shown_texts();
+        Ok(matches!(
+            &content,
+            DiffContent::Comparison { old, new, .. }
+                if old != new
+                    && (has_text(new, after)
+                        || current.is_some() && has_text(old, before) && has_text(new, current))
+        ))
+    }
+
+    fn compare(&self, basis: &DiffBasis, old_path: Option<&Path>) -> Result<DiffContent, String> {
+        self.host.diff(
+            self.git.as_ref(),
+            &self.worktree,
+            &self.path,
+            basis,
+            old_path,
+            &CancellationToken::new(),
+        )
+    }
+
+    /// What the rows compare, `None` for a side without the file.
+    fn shown_texts(&self) -> [Option<&str>; 2] {
+        let shown = &self.shown;
+        [
+            (!shown.absent[0]).then_some(&*shown.before),
+            (!shown.absent[1]).then_some(&*shown.after),
+        ]
+    }
+}
+
+/// Whether `side` is `text`, or without the file for `None`. Git may store other
+/// line endings than the worktree has.
+fn has_text(side: &DiffSide, text: Option<&str>) -> bool {
+    match (side, text) {
+        (DiffSide::Text { text: side, .. }, Some(text)) => side.lines().eq(text.lines()),
+        (DiffSide::Absent, None) => true,
+        _ => false,
+    }
+}
+
+/// Whether `commit`, which isn't in `page`, may be in the history after it: the
+/// page is full, and the commit is no newer than its last one.
+fn may_be_past(page: &[CommitSummary], commit: &CommitSummary) -> bool {
+    page.len() >= HISTORY_PAGE_SIZE as usize
+        && page
+            .last()
+            .is_some_and(|oldest| commit.committer.timestamp <= oldest.committer.timestamp)
 }
 
 fn resolved_branch_basis(
@@ -3603,12 +4308,21 @@ pub struct FileMatches {
     pub coverage: SearchCoverage,
 }
 
-/// Limits on what a folder search was able to inspect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct SearchCoverage {
-    pub stopped: Option<SearchStop>,
-    /// At least one folder could not be listed, even if the walk continued.
-    pub skipped_folders: bool,
+impl From<names::Names> for FileMatches {
+    fn from(found: names::Names) -> Self {
+        Self {
+            files: found
+                .paths
+                .into_iter()
+                .map(|path| RepositoryFile {
+                    path,
+                    ..RepositoryFile::default()
+                })
+                .collect(),
+            hidden: found.hidden,
+            coverage: found.coverage,
+        }
+    }
 }
 
 impl FileMatches {
@@ -3619,15 +4333,6 @@ impl FileMatches {
             ..Self::default()
         }
     }
-}
-
-/// The bound that stopped a folder search before it searched every folder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SearchStop {
-    /// It listed this many folders, each a request to a device.
-    Folders(usize),
-    /// It looked at this many files and folders.
-    Entries(usize),
 }
 
 /// Searches a folder tree that `list` reads one folder at a time, as
@@ -3747,236 +4452,6 @@ pub fn load_directory_listing(root: &Path, relative: &Path) -> Result<Vec<Reposi
     Ok(files)
 }
 
-/// The most kept files and folders a search of a folder on this computer
-/// visits before it stops and says so.
-const MAX_FILE_SEARCH_VISITS: usize = 50_000;
-
-struct DirectoryIgnoreChain {
-    parent: Option<std::rc::Rc<Self>>,
-    ordinary: ignore::gitignore::Gitignore,
-    git: ignore::gitignore::Gitignore,
-    git_root: bool,
-}
-
-impl DirectoryIgnoreChain {
-    fn load(
-        handle_root: &crate::fs_safety::Root,
-        canonical_root: &Path,
-        relative_dir: &Path,
-        parent: Option<std::rc::Rc<Self>>,
-        token: &CancellationToken,
-    ) -> Self {
-        let abs_dir = if relative_dir.as_os_str().is_empty() {
-            canonical_root.to_path_buf()
-        } else {
-            canonical_root.join(relative_dir)
-        };
-        let git_root = !relative_dir.as_os_str().is_empty()
-            && crate::fs_safety::metadata_beneath(handle_root, &relative_dir.join(".git"))
-                .is_ok_and(|metadata| metadata.is_dir() || metadata.is_file());
-        Self {
-            parent,
-            ordinary: load_directory_ignore(handle_root, &abs_dir, relative_dir, ".ignore", token),
-            git: load_directory_ignore(handle_root, &abs_dir, relative_dir, ".gitignore", token),
-            git_root,
-        }
-    }
-
-    fn allows(&self, abs_path: &Path, is_dir: bool, global: &ignore::gitignore::Gitignore) -> bool {
-        if let Some(matched) = self.match_ordinary(abs_path, is_dir) {
-            return matched.is_whitelist();
-        }
-        if let Some(matched) = self.match_git(abs_path, is_dir) {
-            return matched.is_whitelist();
-        }
-        let matched = global.matched(abs_path, is_dir);
-        if !matched.is_none() {
-            return matched.is_whitelist();
-        }
-        true
-    }
-
-    fn match_ordinary(
-        &self,
-        abs_path: &Path,
-        is_dir: bool,
-    ) -> Option<ignore::Match<&ignore::gitignore::Glob>> {
-        let mut current = Some(self);
-        while let Some(node) = current {
-            let matched = node.ordinary.matched(abs_path, is_dir);
-            if !matched.is_none() {
-                return Some(matched);
-            }
-            current = node.parent.as_deref();
-        }
-        None
-    }
-
-    fn match_git(
-        &self,
-        abs_path: &Path,
-        is_dir: bool,
-    ) -> Option<ignore::Match<&ignore::gitignore::Glob>> {
-        let mut current = Some(self);
-        while let Some(node) = current {
-            let matched = node.git.matched(abs_path, is_dir);
-            if !matched.is_none() {
-                return Some(matched);
-            }
-            if node.git_root {
-                break;
-            }
-            current = node.parent.as_deref();
-        }
-        None
-    }
-}
-
-fn load_directory_ignore(
-    handle_root: &crate::fs_safety::Root,
-    abs_dir: &Path,
-    relative_dir: &Path,
-    file_name: &str,
-    token: &CancellationToken,
-) -> ignore::gitignore::Gitignore {
-    use std::io::Read as _;
-
-    const MAX_IGNORE_BYTES: usize = 1024 * 1024;
-    const MAX_IGNORE_LINES: usize = 10_000;
-    if token.is_cancelled() {
-        return ignore::gitignore::Gitignore::empty();
-    }
-    let rel = if relative_dir.as_os_str().is_empty() {
-        PathBuf::from(file_name)
-    } else {
-        relative_dir.join(file_name)
-    };
-    let Ok(file) = crate::fs_safety::open_beneath(handle_root, &rel) else {
-        return ignore::gitignore::Gitignore::empty();
-    };
-    let Ok(metadata) = file.metadata() else {
-        return ignore::gitignore::Gitignore::empty();
-    };
-    if !metadata.is_file() || metadata.len() > MAX_IGNORE_BYTES as u64 {
-        return ignore::gitignore::Gitignore::empty();
-    }
-    let mut bytes = Vec::new();
-    if file
-        .take(MAX_IGNORE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-        || bytes.len() > MAX_IGNORE_BYTES
-    {
-        return ignore::gitignore::Gitignore::empty();
-    }
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return ignore::gitignore::Gitignore::empty();
-    };
-    let mut builder = ignore::gitignore::GitignoreBuilder::new(abs_dir);
-    for (index, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
-        if token.is_cancelled() {
-            return ignore::gitignore::Gitignore::empty();
-        }
-        if index == MAX_IGNORE_LINES {
-            break;
-        }
-        // Preserve valid rules when an individual pattern is malformed.
-        let _ = builder.add_line(None, line);
-    }
-    builder
-        .build()
-        .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
-}
-
-/// Walks a local folder breadth first, honoring `.ignore`, `.gitignore` and
-/// `global` Git excludes even when `root` is not a Git checkout, keeping
-/// hidden entries consistent with the folder tree, and counting only kept
-/// entries against `max_visits`.
-fn walk_directory_local(
-    root: &Path,
-    token: &CancellationToken,
-    global: &ignore::gitignore::Gitignore,
-    max_visits: usize,
-    mut file: impl FnMut(RepositoryFile),
-) -> Result<SearchCoverage, String> {
-    const LIMIT: usize = 20_000;
-    let canonical_root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
-    let handle_root =
-        crate::fs_safety::Root::open(&canonical_root).map_err(|error| error.to_string())?;
-    let mut coverage = SearchCoverage::default();
-    let mut queue: VecDeque<(PathBuf, Option<std::rc::Rc<DirectoryIgnoreChain>>)> =
-        VecDeque::from([(PathBuf::new(), None)]);
-    let mut visited = 0usize;
-    'walk: while let Some((directory, parent_chain)) = queue.pop_front() {
-        if token.is_cancelled() {
-            break;
-        }
-        let entries = crate::fs_safety::first_entries_beneath(&handle_root, &directory, LIMIT)
-            .map_err(|error| error.to_string())
-            .and_then(|(mut names, more)| {
-                if more {
-                    Err("This folder has more than 20,000 entries; open a narrower folder.".into())
-                } else {
-                    names.sort();
-                    Ok(names)
-                }
-            });
-        let names = match entries {
-            Ok(names) => names,
-            Err(error) if directory.as_os_str().is_empty() => return Err(error),
-            Err(_) => {
-                coverage.skipped_folders = true;
-                continue;
-            }
-        };
-        let chain = std::rc::Rc::new(DirectoryIgnoreChain::load(
-            &handle_root,
-            &canonical_root,
-            &directory,
-            parent_chain,
-            token,
-        ));
-        for name in names {
-            if token.is_cancelled() {
-                break 'walk;
-            }
-            if name == ".git" {
-                continue;
-            }
-            let path = if directory.as_os_str().is_empty() {
-                PathBuf::from(&name)
-            } else {
-                directory.join(&name)
-            };
-            if crate::repository::RepoPath::parse(&path).is_err() {
-                continue;
-            }
-            let Ok(metadata) = crate::fs_safety::metadata_beneath(&handle_root, &path) else {
-                continue;
-            };
-            let is_dir = metadata.is_dir();
-            if !chain.allows(&canonical_root.join(&path), is_dir, global) {
-                continue;
-            }
-            visited += 1;
-            if visited > max_visits {
-                coverage.stopped = Some(SearchStop::Entries(max_visits));
-                break 'walk;
-            }
-            if is_dir {
-                queue.push_back((path, Some(std::rc::Rc::clone(&chain))));
-            } else {
-                file(RepositoryFile {
-                    path,
-                    directory: false,
-                    ..RepositoryFile::default()
-                });
-            }
-        }
-    }
-    Ok(coverage)
-}
-
 /// Files beneath `root` on this computer whose paths contain `query`, as a
 /// folder project's filter finds them; see [`FileMatches`].
 pub fn search_directory_files(
@@ -3995,26 +4470,15 @@ fn search_directory_files_with_global(
     global: &ignore::gitignore::Gitignore,
     max_visits: usize,
 ) -> Result<FileMatches, String> {
-    let needle = query.trim().to_ascii_lowercase();
-    let mut found = FileMatches::default();
-    if needle.is_empty() {
-        return Ok(found);
-    }
-    found.coverage = walk_directory_local(root, token, global, max_visits, |entry| {
-        let haystack = entry.path.to_string_lossy().to_ascii_lowercase();
-        if !haystack.contains(&needle) {
-            return;
-        }
-        if found.files.len() < crate::sidebar::MAX_VISIBLE_FILE_ROWS {
-            found.files.push(entry);
-        } else {
-            found.hidden += 1;
-        }
-    })?;
-    found
-        .files
-        .sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(found)
+    names::search(
+        root,
+        query,
+        crate::sidebar::MAX_VISIBLE_FILE_ROWS,
+        token,
+        global,
+        max_visits,
+    )
+    .map(FileMatches::from)
 }
 
 fn search_listing(
@@ -4062,8 +4526,11 @@ fn walk_directory_files_with_global(
     max_visits: usize,
 ) -> Result<FileMatches, String> {
     let mut found = FileMatches::default();
-    found.coverage = walk_directory_local(root, token, global, max_visits, |entry| {
-        found.files.push(entry);
+    found.coverage = names::walk(root, token, global, max_visits, |path| {
+        found.files.push(RepositoryFile {
+            path,
+            ..RepositoryFile::default()
+        });
     })?;
     Ok(found)
 }
@@ -4213,6 +4680,7 @@ struct FileStatus {
     staged_old_path: Option<OldPath>,
     unstaged_old_path: Option<OldPath>,
     index_oid: Option<String>,
+    conflicted: bool,
 }
 
 impl FileStatus {
@@ -4251,6 +4719,7 @@ fn repository_files(files: &WorkingFiles, status: &StatusSnapshot) -> Vec<Reposi
                 let [staged, unstaged] = entry.conflict.map_or([b'U', b'U'], ConflictKind::code);
                 status.staged = Some(staged);
                 status.unstaged = Some(unstaged);
+                status.conflicted = true;
             }
         }
     }
@@ -4284,6 +4753,7 @@ fn repository_files(files: &WorkingFiles, status: &StatusSnapshot) -> Vec<Reposi
                 status: status.map(FileStatus::display_code),
                 directory: false,
                 index_oid: status.and_then(|status| status.index_oid.clone()),
+                conflicted: status.is_some_and(|status| status.conflicted),
             }
         })
         .collect()

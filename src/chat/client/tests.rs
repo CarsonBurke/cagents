@@ -454,6 +454,12 @@ fn only_the_stopped_restart_refusal_reads_as_stopped_by_the_update() {
     use ipc::ProtocolErrorCode;
 
     let stopped = update_restart_stopped("Codex server exited before opening its local socket");
+    assert_eq!(
+        update_restart_stopped(
+            "Provider exited with exit status: 1\nCodex server exited before opening its local socket"
+        ),
+        stopped.replace("local socket.", "local socket (exit status: 1).")
+    );
     let failure = start_failure(ipc::ProtocolError::new(
         ProtocolErrorCode::UpdateRestartStopped,
         stopped.clone(),
@@ -1187,6 +1193,140 @@ fn a_switch_cancelled_while_waiting_is_withdrawn_through_its_write_side() {
     daemon.join().unwrap();
 }
 
+fn outdated_switch() -> StartFailure {
+    StartFailure {
+        message: super::super::failure::ACCOUNT_SWITCH_OUTDATED.into(),
+        recovery: super::super::Recovery::NotAdmitted,
+    }
+}
+
+/// A conversation a send just showed, and what it showed.
+fn shown_before_a_switch() -> (ClientHandle, Arc<Snapshot>) {
+    let handle = ClientHandle::fixture(
+        omp_card(Some(CONVERSATION), None),
+        Snapshot {
+            generation: 7,
+            turn_generation: 3,
+            ready: true,
+            selected_model: Some("one".into()),
+            ..Snapshot::default()
+        },
+    );
+    let shown = handle.snapshot();
+    (handle, shown)
+}
+
+/// Publishes `edit` to what `handle` shows, as its connection would.
+fn show_newer(handle: &ClientHandle, edit: impl FnOnce(&mut Snapshot)) {
+    let mut next = (*handle.snapshot()).clone();
+    next.generation += 1;
+    edit(&mut next);
+    handle.publish_snapshot_for_test(next);
+}
+
+/// The last reports of a turn can follow its end, and the send that moves the
+/// conversation can come between them. It asks again by itself, from the state
+/// the conversation shows by then.
+#[test]
+fn a_switch_asked_from_a_state_just_past_asks_again_from_the_newer_one() {
+    let (handle, shown) = shown_before_a_switch();
+    let mut asked = Vec::new();
+    let answer = handle.ask_until_current(&shown, &SwitchCancel::default(), |generation| {
+        asked.push(generation);
+        if asked.len() < 3 {
+            show_newer(&handle, |_| {});
+            return Err(outdated_switch());
+        }
+        Ok("moved")
+    });
+    assert_eq!(answer.expect("the switch went ahead"), "moved");
+    assert_eq!(asked, [7, 8, 9]);
+
+    // One that never settles is refused in the end.
+    let mut asked = 0;
+    let refused = handle
+        .ask_until_current(&handle.snapshot(), &SwitchCancel::default(), |_| {
+            asked += 1;
+            show_newer(&handle, |_| {});
+            Err::<(), _>(outdated_switch())
+        })
+        .expect_err("it never settled");
+    assert_eq!(asked, SWITCH_ASKS);
+    assert_eq!(refused.message, outdated_switch().message);
+}
+
+/// The person decided on what they saw. Another turn, other settings or an
+/// ended conversation is for them to look at, and any other refusal stands.
+#[test]
+fn a_switch_is_not_asked_again_for_a_conversation_the_person_has_not_seen() {
+    let changes: [fn(&mut Snapshot); 5] = [
+        |snapshot| snapshot.turn_generation += 1,
+        |snapshot| snapshot.selected_model = Some("another".into()),
+        |snapshot| snapshot.reasoning = Some("high".into()),
+        |snapshot| snapshot.permission_mode = Some("plan".into()),
+        |snapshot| snapshot.exited = true,
+    ];
+    for (index, change) in changes.into_iter().enumerate() {
+        let (handle, shown) = shown_before_a_switch();
+        let mut asked = 0;
+        let refused = handle
+            .ask_until_current(&shown, &SwitchCancel::default(), |_| {
+                asked += 1;
+                show_newer(&handle, change);
+                Err::<(), _>(outdated_switch())
+            })
+            .expect_err("it asks nobody else");
+        assert_eq!(asked, 1, "change {index}");
+        assert_eq!(refused.message, outdated_switch().message);
+    }
+
+    let (handle, shown) = shown_before_a_switch();
+    let mut asked = 0;
+    let refused = handle
+        .ask_until_current(&shown, &SwitchCancel::default(), |_| {
+            asked += 1;
+            show_newer(&handle, |_| {});
+            Err::<(), _>(StartFailure {
+                message: "This conversation has work under way.".into(),
+                recovery: super::super::Recovery::NotAdmitted,
+            })
+        })
+        .expect_err("the refusal stands");
+    assert_eq!(asked, 1);
+    assert_eq!(refused.message, "This conversation has work under way.");
+}
+
+/// A send taken back between two askings asks nothing more.
+#[test]
+fn a_switch_cancelled_before_it_is_asked_again_ends_there() {
+    let (handle, shown) = shown_before_a_switch();
+    let cancel = SwitchCancel::default();
+    let (stream, _peer) = UnixStream::pair().unwrap();
+    let (answered, refused) = std::sync::mpsc::channel();
+    let asking = cancel.clone();
+    let switch = thread::spawn(move || {
+        let mut asked = 0;
+        let ended = handle
+            .ask_until_current(&shown, &asking, |_| {
+                asked += 1;
+                drop(asking.ask(&stream).unwrap());
+                answered.send(()).unwrap();
+                Err::<(), _>(outdated_switch())
+            })
+            .expect_err("the send was taken back");
+        (asked, ended)
+    });
+    refused.recv().unwrap();
+    // It waits for a newer state by now, or is about to.
+    crate::test_timing::eventually("the switch waiting to be asked again", || {
+        !cancel.0.lock().unwrap().answered
+    });
+    assert_eq!(cancel.cancel(), Cancelled::BeforeAsking);
+    let (asked, withdrawn) = switch.join().unwrap();
+    assert_eq!(asked, 1);
+    assert_eq!(withdrawn.message, switch_withdrawn().message);
+}
+
 /// A cancel that comes after the daemon answered leaves the connection
 /// alone, since a switch that went ahead goes on using it.
 #[test]
@@ -1349,28 +1489,9 @@ fn source_clock_never_rewinds_when_new_publications_arrive() {
     assert_eq!(clock.unwrap().at(received + Duration::from_secs(4)), 15_000);
 }
 
-fn handoff_terminal() -> crate::model::TerminalSession {
-    use crate::model::{LaunchRecipe, TerminalContinuity, TerminalSession};
-    let recipe = LaunchRecipe {
-        unset_environment: Default::default(),
-        program: "unused".into(),
-        arguments: Vec::new(),
-        working_directory: "/".into(),
-        environment: BTreeMap::new(),
-    };
-    TerminalSession {
-        owned_codex_listener: None,
-        recovery_origin: None,
-        predecessor: None,
-        id: TerminalId::new(),
-        launch: recipe.clone(),
-        continuity: TerminalContinuity::RelaunchAvailable {
-            recipe,
-            last_exit: None,
-        },
-        resume_hint: None,
-        transcript_path: None,
-    }
+/// A saved terminal without a live proof, as an ended one is.
+fn handoff_terminal() -> (TerminalId, Option<HostSessionProof>) {
+    (TerminalId::new(), None)
 }
 
 fn handoff_proof() -> HostSessionProof {
@@ -1437,12 +1558,11 @@ fn handoff_batch_continues_after_a_refusal_and_an_incomplete_saved_proof() {
         handoff_terminal(),
         handoff_terminal(),
     ];
-    terminals[1].continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+    terminals[1].1 = Some(HostSessionProof {
         host_session_id: crate::model::HostSessionId::new(""),
-        boot_id: handoff_proof().boot_id,
-        host_incarnation: handoff_proof().host_incarnation,
-    };
-    let expected = [terminals[0].id, terminals[2].id, terminals[3].id];
+        ..handoff_proof()
+    });
+    let expected = [terminals[0].0, terminals[2].0, terminals[3].0];
     let (client, mut server) = UnixStream::pair().unwrap();
     let worker = thread::spawn(move || {
         let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
@@ -1503,11 +1623,10 @@ fn handoff_batch_preserves_success_but_stops_using_a_failed_connection() {
             handoff_terminal(),
             handoff_terminal(),
         ];
-        terminals[3].continuity = crate::model::TerminalContinuity::DetachedSameBoot {
-            host_session_id: handoff_proof().host_session_id,
-            boot_id: handoff_proof().boot_id,
+        terminals[3].1 = Some(HostSessionProof {
             host_incarnation: crate::model::HostIncarnation::new("previous"),
-        };
+            ..handoff_proof()
+        });
         let (client, mut server) = UnixStream::pair().unwrap();
         let worker = thread::spawn(move || {
             let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
@@ -1610,46 +1729,13 @@ const CONVERSATION: &str = "01a0ab66-21d6-7065-9fe5-95f302b669e1";
 
 #[test]
 fn exited_terminal_commit_discovers_host_but_pins_the_acknowledgement() {
-    use crate::model::{
-        BootId, HostIncarnation, HostSessionId, LaunchRecipe, TerminalContinuity, TerminalSession,
-    };
-    let proof = HostSessionProof {
-        host_session_id: HostSessionId::new("session"),
-        boot_id: BootId::new("boot"),
-        host_incarnation: HostIncarnation::new("incarnation"),
-    };
-    let recipe = LaunchRecipe {
-        unset_environment: Default::default(),
-        program: "unused".into(),
-        arguments: Vec::new(),
-        working_directory: "/".into(),
-        environment: BTreeMap::new(),
-    };
-    let terminal = TerminalSession {
-        owned_codex_listener: None,
-        recovery_origin: None,
-        predecessor: None,
-        id: TerminalId::new(),
-        launch: recipe.clone(),
-        continuity: TerminalContinuity::RelaunchAvailable {
-            recipe,
-            last_exit: None,
-        },
-        resume_hint: None,
-        transcript_path: None,
-    };
+    use crate::model::HostIncarnation;
+    let proof = handoff_proof();
     // A persisted descriptor with no live proof still commits on the
     // discovered host, as one naming that host does. An incarnation change
     // after discovery must fail.
     for (live, changed) in [(false, false), (false, true), (true, false), (true, true)] {
-        let mut terminal = terminal.clone();
-        if live {
-            terminal.continuity = TerminalContinuity::DetachedSameBoot {
-                host_session_id: proof.host_session_id.clone(),
-                boot_id: proof.boot_id.clone(),
-                host_incarnation: proof.host_incarnation.clone(),
-            };
-        }
+        let terminal = (TerminalId::new(), live.then(|| proof.clone()));
         let (client, mut server) = UnixStream::pair().unwrap();
         let proof = proof.clone();
         let worker = thread::spawn(move || {
@@ -1715,40 +1801,18 @@ fn exited_terminal_commit_discovers_host_but_pins_the_acknowledgement() {
 
 #[test]
 fn a_replacement_daemon_retires_the_previous_daemons_handoff() {
-    use crate::model::{
-        BootId, HostIncarnation, HostSessionId, LaunchRecipe, TerminalContinuity, TerminalSession,
-    };
+    use crate::model::HostIncarnation;
     let previous = HostSessionProof {
-        host_session_id: HostSessionId::new("session"),
-        boot_id: BootId::new("boot"),
         host_incarnation: HostIncarnation::new("previous"),
+        ..handoff_proof()
     };
     let replacement = HostSessionProof {
         host_incarnation: HostIncarnation::new("replacement"),
-        ..previous.clone()
+        ..handoff_proof()
     };
     // A closed card saved before its daemon was replaced still carries the
     // previous daemon's identity; its receipt went away with that daemon.
-    let terminal = TerminalSession {
-        owned_codex_listener: None,
-        recovery_origin: None,
-        predecessor: None,
-        id: TerminalId::new(),
-        launch: LaunchRecipe {
-            unset_environment: Default::default(),
-            program: "unused".into(),
-            arguments: Vec::new(),
-            working_directory: "/".into(),
-            environment: BTreeMap::new(),
-        },
-        continuity: TerminalContinuity::DetachedSameBoot {
-            host_session_id: previous.host_session_id.clone(),
-            boot_id: previous.boot_id.clone(),
-            host_incarnation: previous.host_incarnation.clone(),
-        },
-        resume_hint: None,
-        transcript_path: None,
-    };
+    let terminal = (TerminalId::new(), Some(previous));
     let (client, mut server) = UnixStream::pair().unwrap();
     let worker = thread::spawn(move || {
         server
@@ -2123,7 +2187,7 @@ fn a_lost_codex_resume_reply_attaches_its_allocated_listener() {
             &mut None,
             &mut None,
             Intent::RetryStart,
-            false,
+            Capabilities::default(),
             None,
             &|_| {},
         );
@@ -2350,7 +2414,7 @@ fn resume_stranded_exchange(
         &mut None,
         &mut resumed,
         Intent::Restore,
-        false,
+        Capabilities::default(),
         None,
         wake,
     );
@@ -3317,7 +3381,8 @@ fn explicit_retry_classifies_exact_history_reader_and_live_successor() {
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
-            for step in 0..2 {
+            // The inventory alone shows state 2 its transcript, open already.
+            for step in 0..if state == 2 { 1 } else { 2 } {
                 let request: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
                 let response = match (step, request.request) {
                     (0, ClientRequest::ChatList) => ServerResponse::ChatListed {
@@ -3387,7 +3452,7 @@ fn explicit_retry_classifies_exact_history_reader_and_live_successor() {
             &mut None,
             &mut None,
             Intent::RetryStart,
-            false,
+            Capabilities::default(),
             origin.as_ref(),
             &|_| {},
         );
@@ -3396,14 +3461,9 @@ fn explicit_retry_classifies_exact_history_reader_and_live_successor() {
             0 | 3 => assert!(
                 matches!(result, Ok(ClientRequest::ChatStart { session, source: None, terminate_source: false, .. }) if session == hosted)
             ),
-            1 | 7 => assert!(
+            // Read under an earlier daemon, a transcript opens again as such.
+            1 | 2 | 4 | 7 => assert!(
                 matches!(result, Ok(ClientRequest::ChatAttach { session }) if session == hosted)
-            ),
-            2 | 4 => assert!(
-                result
-                    .unwrap_err()
-                    .message
-                    .contains("changed the explicit retry request")
             ),
             5 | 6 => {
                 let failure = result.unwrap_err();
@@ -3508,7 +3568,7 @@ fn negotiate_with_restore_intent(
         &mut recovery,
         &mut None,
         intent,
-        true,
+        Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
         None,
         &|_| {},
     );
@@ -3997,7 +4057,7 @@ fn recovery_restore_keeps_exact_live_and_issued_history_attachments() {
         &mut None,
         &mut None,
         Intent::RestoreExisting,
-        true,
+        Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
         None,
         &|_| {},
     )
@@ -4075,7 +4135,7 @@ fn ordinary_restore_stops_if_sending_the_upgrade_lookup_fails() {
         &mut None,
         &mut None,
         Intent::Restore,
-        false,
+        Capabilities::default(),
         None,
         &|_| {},
     );
@@ -4547,7 +4607,7 @@ fn a_restarted_daemon_still_resumes_the_conversation_a_card_was_showing() {
         &mut None,
         &mut None,
         Intent::Restore,
-        false,
+        Capabilities::default(),
         None,
         &|_| {},
     )
@@ -5354,8 +5414,35 @@ fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
     handle.set_interest(true, true).unwrap();
     assert!(matches!(next(), Wake::Changed), "what it holds is shown");
     assert!(matches!(next(), Wake::Changed), "and then what it reads");
+    assert!(!handle.is_behind());
     drop(handle);
     worker.join().unwrap();
+}
+
+#[test]
+fn a_chat_shown_again_is_behind_until_a_read_is_answered_in_sight() {
+    let reads = Reads::new(
+        Arc::new(Publications::new(Snapshot::default())),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let visible = AtomicBool::new(false);
+    assert!(!reads.left_behind());
+    reads.fall_behind();
+    assert!(reads.left_behind(), "a read is to be made");
+    reads.mark_due();
+    assert!(!reads.left_behind(), "one is");
+    {
+        let mut state = reads.state();
+        state.due = false;
+        state.pending = Some(SentRead { id: 1, hidings: 0 });
+    }
+    assert!(!reads.left_behind(), "one is on its way");
+    assert!(!reads.catch_up(&visible), "answered out of sight");
+    assert!(reads.state().behind);
+    visible.store(true, Ordering::Release);
+    assert!(reads.catch_up(&visible));
+    assert!(!reads.state().behind);
+    assert!(!reads.catch_up(&visible), "it was already caught up");
 }
 
 #[test]
@@ -7888,13 +7975,16 @@ fn find_request(client: &ClientHandle) -> crate::chat::find::Request {
         home: None,
         retry: false,
         known: None,
+        words: false,
+        message: None,
     }
 }
 
-/// Shakes hands as a daemon that finds text, or as one that predates it.
+/// Shakes hands as a daemon that finds text and takes a Stop for one turn,
+/// or as one that predates both.
 fn finding_handshake(server: &mut UnixStream, codec: &mut FrameCodec, finds: bool) {
     use ipc::capabilities::Hello;
-    use ipc::named::{ChatFind, ResolveExistingChat};
+    use ipc::named::{ChatFind, ChatStop, ResolveExistingChat};
 
     server
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -7903,16 +7993,14 @@ fn finding_handshake(server: &mut UnixStream, codec: &mut FrameCodec, finds: boo
         .read_decoding(server, Hello::<ClientEnvelope>::decode)
         .unwrap()
         .unwrap();
-    assert!(
-        connect
-            .capabilities
-            .unwrap()
-            .unwrap()
-            .contains(ChatFind::CAPABILITY)
-    );
+    let offered = connect.capabilities.unwrap().unwrap();
+    assert!(offered.contains(ChatFind::CAPABILITY));
+    assert!(offered.contains(ChatStop::CAPABILITY));
     let mut answered = Capabilities::only(ResolveExistingChat::CAPABILITY);
     if finds {
-        answered = answered.with(ChatFind::CAPABILITY);
+        answered = answered
+            .with(ChatFind::CAPABILITY)
+            .with(ChatStop::CAPABILITY);
     }
     ipc::write_frame(
         server,
@@ -7976,6 +8064,40 @@ fn attached_for_find(
 }
 
 #[test]
+fn a_message_too_large_to_send_is_refused_and_the_chat_goes_on() {
+    use crate::chat::{PromptMode, failure::delivery::OVERSIZED_INPUT};
+
+    let (client, peer) = attached_for_find(false, |server, codec| {
+        // Nothing of the large one came before it.
+        let next: ClientEnvelope = codec.read(server).unwrap().unwrap();
+        assert!(matches!(&next.request, ClientRequest::ChatCommand {
+            command: Command::Prompt { text, .. }, ..
+        } if text == "shorter"));
+        handoff_reply(
+            server,
+            codec,
+            Some(next.request_id),
+            &handoff_proof(),
+            ServerMessage::Response {
+                response: ServerResponse::Accepted,
+            },
+        );
+    });
+    let send = |text: String| {
+        client.send(Command::Prompt {
+            text,
+            attachments: vec![],
+            mode: PromptMode::Send,
+        })
+    };
+    let refused = send("x".repeat(ipc::MAX_CLIENT_FRAME_BYTES));
+    assert_eq!(refused.unwrap_err(), OVERSIZED_INPUT);
+    assert!(client.is_connected());
+    send("shorter".into()).unwrap();
+    peer.join().unwrap();
+}
+
+#[test]
 fn find_is_answered_on_the_chats_own_connection() {
     use crate::chat::find::{Earlier, Found, Place};
     use ipc::named::{ChatFind, ChatFindReply, Frame, NamedEnvelope};
@@ -7986,13 +8108,14 @@ fn find_is_answered_on_the_chats_own_connection() {
         end: 0,
         next: Place {
             item: 1,
-            inside: None,
+            ..Place::default()
         },
         known: None,
         newest: None,
         since: None,
         done: true,
         earlier: Earlier::None,
+        words: false,
     };
     let answer = found.clone();
     let (client, peer) = attached_for_find(true, move |server, codec| {
@@ -8035,12 +8158,123 @@ fn find_is_answered_on_the_chats_own_connection() {
     let request = find_request(&client);
     let first = client.ask_find(&request).unwrap().unwrap();
     let second = client.ask_find(&request).unwrap().unwrap();
-    assert_eq!(first.wait(), Ok(Some(found)));
+    assert_eq!(first.wait(FIND_TIMEOUT), Ok(Some(found)));
     assert_eq!(
-        second.wait(),
+        second.wait(FIND_TIMEOUT),
         Err("The transcript could not be read".to_owned())
     );
     assert!(client.inner.find_pending.lock().unwrap().is_empty());
+    peer.join().unwrap();
+}
+
+#[test]
+fn a_search_asked_before_the_daemon_hears_the_chat_is_shown_goes_out_behind_that() {
+    use ipc::named::{ChatFind, Frame};
+
+    let (client, peer) = attached_for_find(true, |server, codec| {
+        let mut next = || {
+            codec
+                .read_decoding(server, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+                .expect("a request")
+        };
+        // The frame that shows the chat comes first, and the search once.
+        let Frame::Baseline(shown) = next() else {
+            panic!("the daemon would refuse a search of a hidden chat");
+        };
+        assert!(matches!(
+            shown.request,
+            ClientRequest::ChatVisibility { visible: true, .. }
+        ));
+        let find = loop {
+            match next() {
+                Frame::Named(find) => break find,
+                Frame::Baseline(read) => {
+                    assert!(matches!(read.request, ClientRequest::ChatRead { .. }));
+                }
+            }
+        };
+        assert_eq!(find.capability(), Some(ChatFind::CAPABILITY));
+        handoff_reply(
+            server,
+            codec,
+            Some(find.request_id),
+            &handoff_proof(),
+            ServerMessage::Error(ipc::ProtocolError::new(
+                ipc::ProtocolErrorCode::TerminalUnavailable,
+                "The transcript could not be read",
+                false,
+            )),
+        );
+    });
+    // The window shows the chat while its worker has yet to say so.
+    client.inner.visible.store(true, Ordering::Release);
+    let asked = client.ask_find(&find_request(&client)).unwrap().unwrap();
+    assert_eq!(client.inner.wire.lock().unwrap().waiting_finds.len(), 1);
+    transmit(
+        &client.inner.wire,
+        &client.inner.proof,
+        client.inner.next.fetch_add(1, Ordering::Relaxed),
+        ClientRequest::ChatVisibility {
+            chat_id: client.inner.id,
+            visible: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        asked.wait(FIND_TIMEOUT),
+        Err("The transcript could not be read".to_owned())
+    );
+    assert!(client.inner.wire.lock().unwrap().waiting_finds.is_empty());
+    peer.join().unwrap();
+}
+
+/// A search that waits for the chat to be shown ends when the chat is hidden
+/// instead, or nobody waits for it, and is never sent.
+#[test]
+fn a_search_that_waits_ends_with_the_chat_hidden_or_nobody_waiting() {
+    let (client, peer) = attached_for_find(true, |server, codec| {
+        while let Ok(Some(frame)) =
+            codec.read_decoding(server, ipc::named::Frame::<ClientEnvelope>::decode)
+        {
+            assert!(
+                matches!(frame, ipc::named::Frame::Baseline(_)),
+                "no search is sent"
+            );
+        }
+    });
+    let waiting = || client.inner.wire.lock().unwrap().waiting_finds.len();
+    let show = |visible: bool| {
+        transmit(
+            &client.inner.wire,
+            &client.inner.proof,
+            client.inner.next.fetch_add(1, Ordering::Relaxed),
+            ClientRequest::ChatVisibility {
+                chat_id: client.inner.id,
+                visible,
+            },
+        )
+        .unwrap();
+    };
+    client.inner.visible.store(true, Ordering::Release);
+    let request = find_request(&client);
+
+    let asked = client.ask_find(&request).unwrap().unwrap();
+    assert_eq!(waiting(), 1);
+    show(false);
+    assert_eq!(waiting(), 0);
+    let ended = asked.answer.try_recv().expect("it ends at once");
+    assert!(ended.is_err());
+    drop(asked);
+
+    let asked = client.ask_find(&request).unwrap().unwrap();
+    assert_eq!(waiting(), 1);
+    drop(asked);
+    assert_eq!(waiting(), 0);
+    assert!(client.inner.find_pending.lock().unwrap().is_empty());
+    show(true);
+
+    drop(client);
     peer.join().unwrap();
 }
 
@@ -8052,6 +8286,84 @@ fn an_older_daemon_is_not_asked_to_find() {
     });
     assert!(client.find(&find_request(&client)).unwrap().is_none());
     stop.send(()).unwrap();
+    peer.join().unwrap();
+}
+
+#[test]
+fn a_stop_says_what_was_on_screen() {
+    use ipc::named::{ChatStop, ChatStopReply, Frame, NamedEnvelope};
+
+    let (client, peer) = attached_for_find(true, move |server, codec| {
+        let ask = |server: &mut UnixStream, codec: &mut FrameCodec| {
+            let Some(Frame::Named(frame)) = codec
+                .read_decoding(server, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+            else {
+                panic!("a named request expected");
+            };
+            assert_eq!(frame.capability(), Some(ChatStop::CAPABILITY));
+            (
+                frame.request_id,
+                frame.decode_payload::<ChatStop>().unwrap().seen,
+            )
+        };
+        for (shown, late) in [(6, false), (7, true)] {
+            let (taken, seen) = ask(server, codec);
+            assert_eq!(seen, shown);
+            let reply = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                taken,
+                handoff_proof(),
+                ChatStop::CAPABILITY,
+                ChatStopReply { late },
+            )
+            .unwrap();
+            ipc::write_frame(server, &reply.wire()).unwrap();
+        }
+        let (refused, seen) = ask(server, codec);
+        assert_eq!(seen, 8);
+        handoff_reply(
+            server,
+            codec,
+            Some(refused),
+            &handoff_proof(),
+            ServerMessage::Error(ipc::ProtocolError::new(
+                ipc::ProtocolErrorCode::TerminalUnavailable,
+                "The agent can't be stopped",
+                false,
+            )),
+        );
+    });
+    assert_eq!(client.stop_from(client.place(), 6), Ok(false));
+    assert_eq!(client.stop_from(client.place(), 7), Ok(true));
+    let refused = client.stop_from(client.place(), 8).unwrap_err();
+    assert_eq!(refused.message, "The agent can't be stopped");
+    assert!(client.inner.pending.lock().unwrap().is_empty());
+    peer.join().unwrap();
+}
+
+#[test]
+fn an_older_daemon_is_sent_the_plain_stop() {
+    let (client, peer) = attached_for_find(false, move |server, codec| {
+        let request: ClientEnvelope = codec.read(server).unwrap().unwrap();
+        assert!(matches!(
+            request.request,
+            ClientRequest::ChatCommand {
+                command: Command::Interrupt,
+                ..
+            }
+        ));
+        handoff_reply(
+            server,
+            codec,
+            Some(request.request_id),
+            &handoff_proof(),
+            ServerMessage::Response {
+                response: ServerResponse::Accepted,
+            },
+        );
+    });
+    assert_eq!(client.stop_from(client.place(), 7), Ok(false));
     peer.join().unwrap();
 }
 
@@ -8267,6 +8579,7 @@ fn text_copy_expired_deadline_does_not_wait_for_writer_or_send_a_frame() {
         body_requested: Arc::new(AtomicBool::new(true)),
         announced: false,
         hidings: 0,
+        waiting_finds: Vec::new(),
     });
     let _held = wire.lock().unwrap();
     let error = transmit_text_copy(
@@ -8284,6 +8597,45 @@ fn text_copy_expired_deadline_does_not_wait_for_writer_or_send_a_frame() {
     )
     .unwrap_err();
     assert!(error.contains("timed out"));
+}
+
+/// The daemon would read the next frame as the rest of one cut short.
+#[test]
+fn a_request_cut_short_by_a_full_socket_ends_the_connection() {
+    let (stream, mut server) = UnixStream::pair().unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let wire = Mutex::new(Wire {
+        stream,
+        codec: FrameCodec::new(ipc::MAX_CLIENT_FRAME_BYTES),
+        body_requested: Arc::new(AtomicBool::new(true)),
+        announced: false,
+        hidings: 0,
+        waiting_finds: Vec::new(),
+    });
+    let text = "x".repeat(ipc::MAX_CLIENT_FRAME_BYTES / 2);
+    let length = text.len();
+    transmit(
+        &wire,
+        &host_proof("cut-short"),
+        1,
+        ClientRequest::ChatCommand {
+            chat_id: TerminalId::new(),
+            command: Command::Prompt {
+                text,
+                attachments: vec![],
+                mode: super::super::PromptMode::Send,
+            },
+        },
+    )
+    .unwrap_err();
+    let mut sent = Vec::new();
+    io::Read::read_to_end(&mut server, &mut sent).expect("the connection ends");
+    assert!(!sent.is_empty() && sent.len() < length);
 }
 
 #[test]
@@ -9814,7 +10166,7 @@ fn starting_a_chat_connects_to_the_daemon_once() {
 fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
     use crate::device::{DeviceEndpoint, DeviceId};
     use ipc::capabilities::{Capabilities, Capability, read_hello};
-    use ipc::named::{ChatFind, ResolveExistingChat};
+    use ipc::named::{ChatFind, ChatStop, ResolveExistingChat};
 
     const CHILD: &str = "CAGENTS_TEST_LOCAL_CHAT_IDENTITY";
     if std::env::var_os(CHILD).is_none() {
@@ -9875,7 +10227,10 @@ fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
         std::fs::remove_file(path).unwrap();
         daemon.join().unwrap()
     };
-    let today = Capabilities::only(ResolveExistingChat::CAPABILITY).with(ChatFind::CAPABILITY);
+    let today = Capabilities::only(ResolveExistingChat::CAPABILITY)
+        .with(ChatFind::CAPABILITY)
+        .with(ChatStop::CAPABILITY)
+        .with(Capability::ChatClaudeSettings);
 
     assert_eq!(handshake(&socket), (today, None));
     assert_eq!(DeviceEndpoint::LOCAL.device_id(), None);

@@ -197,6 +197,10 @@ pub enum Action {
     Open,
     /// Opens on the saved commands, as Ctrl+P and the header's Commands do.
     OpenCommands,
+    /// Opens on `:`, for the number of a line to go to.
+    OpenGoToLine,
+    /// Goes to a line of the file in the pane.
+    GoToLine(CardId, crate::line_target::LineTarget),
     SavedCommand(command_run::Action),
     MovePane(CardId),
     /// The move picker on other projects' channels alone.
@@ -227,6 +231,8 @@ pub enum Action {
     FocusPane(CardId),
     /// Opens Settings on one of its pages.
     OpenSettingsPage(SettingsCategory),
+    /// Opens the settings file itself, for what no page offers.
+    OpenSettingsFile,
     /// Opens the palette as the slot picker for `pick`.
     PickSlotPane(slots::Pick),
 }
@@ -264,16 +270,18 @@ enum EntryIdentity {
     Workboard,
     NextFailed,
     MarkAllRead,
-    Agents,
     MovePane(CardId, crate::model::ChannelId),
     SlotPane(slots::Pick, CardId),
     Diagnostic(CardId, bool),
     SavedCommand(uuid::Uuid),
     NewCommand,
     ManageCommands,
+    LoadCommandsAgain,
     Commit(CardId),
+    GoToLine,
     Accounts,
     SettingsPage(SettingsCategory),
+    SettingsFile,
 }
 
 impl EntryIdentity {
@@ -294,7 +302,6 @@ impl EntryIdentity {
             Message::Sidebar(SidebarAction::OpenWork) => Self::Workboard,
             Message::Sidebar(SidebarAction::NextFailed) => Self::NextFailed,
             Message::Sidebar(SidebarAction::MarkAllRead) => Self::MarkAllRead,
-            Message::AgentsUi(crate::agents_ui::Action::Open) => Self::Agents,
             Message::MovePaneToChannel { card, channel } => Self::MovePane(*card, *channel),
             Message::Slots(slots::Action::Choose { pick, card }) => Self::SlotPane(*pick, *card),
             Message::Repository(RepositoryAction::Language {
@@ -308,9 +315,14 @@ impl EntryIdentity {
             Message::Palette(Action::SavedCommand(command_run::Action::Manage)) => {
                 Self::ManageCommands
             }
+            Message::Palette(Action::SavedCommand(command_run::Action::LoadAgain)) => {
+                Self::LoadCommandsAgain
+            }
             Message::ContextSection(context_sections::Action::Commit(card)) => Self::Commit(*card),
+            Message::Palette(Action::GoToLine(..)) => Self::GoToLine,
             Message::AccountUi(account_ui::Action::OpenPane) => Self::Accounts,
             Message::Palette(Action::OpenSettingsPage(page)) => Self::SettingsPage(*page),
+            Message::Palette(Action::OpenSettingsFile) => Self::SettingsFile,
             _ => return None,
         })
     }
@@ -327,7 +339,6 @@ impl EntryIdentity {
             (Self::Workboard, Message::Sidebar(SidebarAction::OpenWork)) => true,
             (Self::NextFailed, Message::Sidebar(SidebarAction::NextFailed)) => true,
             (Self::MarkAllRead, Message::Sidebar(SidebarAction::MarkAllRead)) => true,
-            (Self::Agents, Message::AgentsUi(crate::agents_ui::Action::Open)) => true,
             (Self::ResumeConversation, Message::ResumeConversation(resume_ui::Action::Open)) => {
                 true
             }
@@ -357,15 +368,21 @@ impl EntryIdentity {
             | (
                 Self::ManageCommands,
                 Message::Palette(Action::SavedCommand(command_run::Action::Manage)),
+            )
+            | (
+                Self::LoadCommandsAgain,
+                Message::Palette(Action::SavedCommand(command_run::Action::LoadAgain)),
             ) => true,
             (
                 Self::Commit(expected),
                 Message::ContextSection(context_sections::Action::Commit(actual)),
             ) => expected == actual,
             (Self::Accounts, Message::AccountUi(account_ui::Action::OpenPane)) => true,
+            (Self::GoToLine, Message::Palette(Action::GoToLine(..))) => true,
             (Self::SettingsPage(expected), Message::Palette(Action::OpenSettingsPage(actual))) => {
                 expected == actual
             }
+            (Self::SettingsFile, Message::Palette(Action::OpenSettingsFile)) => true,
             _ => false,
         }
     }
@@ -412,7 +429,7 @@ const REASSIGN_BUTTON: &str = "palette.recording.reassign";
 fn palette_query(query: &str) -> (Option<char>, &str) {
     let query = query.trim();
     match query.chars().next() {
-        Some(prefix @ ('>' | '@' | '#' | '/')) => (Some(prefix), query[1..].trim_start()),
+        Some(prefix @ ('>' | '@' | '#' | '/' | ':')) => (Some(prefix), query[1..].trim_start()),
         _ => (None, query),
     }
 }
@@ -433,7 +450,8 @@ fn search_label(label: &str, moving: bool) -> &str {
     }
     [
         "Focus pane: ",
-        "Open workspace: ",
+        "Open project: ",
+        "Open worktree: ",
         "Open channel: ",
         "Settings: ",
     ]
@@ -449,6 +467,7 @@ fn entry_category(message: &Message) -> char {
         }
         Message::Sidebar(SidebarAction::ActivateRow(_)) => '#',
         Message::Palette(Action::SavedCommand(_)) => '/',
+        Message::Palette(Action::GoToLine(..)) => ':',
         _ => '>',
     }
 }
@@ -477,7 +496,6 @@ enum RecentKey {
     OpenWork,
     NextFailed,
     MarkAllRead,
-    OpenAgents,
     SavedCommand(uuid::Uuid),
     NewSavedCommand,
     ManageSavedCommands,
@@ -505,7 +523,6 @@ impl RecentKey {
             Self::OpenWork => "command:open_work".into(),
             Self::NextFailed => "command:next_failed".into(),
             Self::MarkAllRead => "command:mark_all_read".into(),
-            Self::OpenAgents => "command:open_agents".into(),
             Self::SavedCommand(id) => format!("saved-command:{id}"),
             Self::NewSavedCommand => "command:new_saved_command".into(),
             Self::ManageSavedCommands => "command:manage_saved_commands".into(),
@@ -533,7 +550,6 @@ impl RecentKey {
             Message::Sidebar(SidebarAction::OpenWork) => Some(Self::OpenWork),
             Message::Sidebar(SidebarAction::NextFailed) => Some(Self::NextFailed),
             Message::Sidebar(SidebarAction::MarkAllRead) => Some(Self::MarkAllRead),
-            Message::AgentsUi(crate::agents_ui::Action::Open) => Some(Self::OpenAgents),
             Message::Palette(Action::SavedCommand(command_run::Action::Choose(id))) => {
                 Some(Self::SavedCommand(*id))
             }
@@ -561,7 +577,6 @@ impl RecentKey {
                 "open_work" => Some(Self::OpenWork),
                 "next_failed" => Some(Self::NextFailed),
                 "mark_all_read" => Some(Self::MarkAllRead),
-                "open_agents" => Some(Self::OpenAgents),
                 "new_saved_command" => Some(Self::NewSavedCommand),
                 "manage_saved_commands" => Some(Self::ManageSavedCommands),
                 "commit" => Some(Self::Commit),
@@ -629,7 +644,7 @@ impl RecentRanks {
     }
 }
 
-mod matching;
+pub(super) mod matching;
 
 #[cfg(test)]
 thread_local! {
@@ -736,7 +751,7 @@ fn command_icon(command: Command) -> crate::ui_controls::Icon {
         Command::ToggleCheckouts | Command::OpenWorktrees => Icon::Worktree,
         Command::OpenProject => Icon::OpenFolder,
         Command::RenamePane => Icon::Rename,
-        Command::NewThread => Icon::Chat,
+        Command::NewThread | Command::QuickChat => Icon::Chat,
         Command::ChatAccount => Icon::Avatar,
         Command::ChatModel => Icon::Agent,
         Command::ChatPermissions => Icon::Permission,
@@ -756,6 +771,10 @@ fn command_icon(command: Command) -> crate::ui_controls::Icon {
         Command::CycleWorkspace(_) => Icon::Repeat,
         Command::ReviewToggleViewed => Icon::Check,
         Command::ToggleTabFocus => Icon::Keyboard,
+        Command::GoBack => Icon::ChevronLeft,
+        Command::GoForward => Icon::ChevronRight,
+        Command::GoToLine => Icon::Jump,
+        Command::SearchFiles => Icon::Search,
         command if command.assigned_slot().is_some() => Icon::Grid,
         Command::ToggleWorkspace => Icon::Grid,
         _ => Icon::Jump,
@@ -902,9 +921,10 @@ impl Cagents {
                         self.retry_shortcut_drafts();
                         self.palette.recording = None;
                         self.palette.recording_error = None;
+                        let save = self.save_settings_task(false);
                         self.refresh_settings_feedback();
                         Task::batch([
-                            self.save_settings_task(false),
+                            save,
                             self.synchronize_settings(&previous),
                             self.return_recorder_focus(),
                         ])
@@ -954,6 +974,13 @@ impl Cagents {
                 };
                 Task::batch([focus, read])
             }
+            Action::OpenGoToLine => {
+                if self.workspace_inputs_blocked() || self.line_count_in_front().is_none() {
+                    return Task::none();
+                }
+                self.show_palette_page(":".into())
+            }
+            Action::GoToLine(card, target) => self.go_to_line(card, target),
             Action::SavedCommand(action) => self.update_command_run(action),
             Action::MovePane(card) | Action::MovePaneElsewhere(card) => {
                 if self.workspace_inputs_blocked() || !self.pane_has_move_destination(card) {
@@ -986,9 +1013,7 @@ impl Cagents {
                 self.palette.command_run = None;
                 self.palette.query_entered = false;
                 self.refresh_palette();
-                self.workspace
-                    .focused()
-                    .map_or_else(Task::none, |card| self.focus_pane_keyboard(card))
+                self.leave_window_overlay()
             }
             Action::Dismiss => {
                 if self.palette_records_keys() {
@@ -1047,6 +1072,7 @@ impl Cagents {
                 let open = self.dispatch(Message::Sidebar(SidebarAction::OpenSettings));
                 open.chain(self.dispatch(Message::SelectSettingsCategory(page)))
             }
+            Action::OpenSettingsFile => self.open_settings_file(),
             Action::FocusPane(id) => {
                 if self.modal_is_open() || self.focused_repository_is_saving() {
                     return Task::none();
@@ -1126,6 +1152,13 @@ impl Cagents {
                     .find(|(_, _, message)| selected.matches(message));
                 match entry {
                     Some((_, _, message)) => self.run_palette_command(message),
+                    // Already loading them: the first is highlighted once
+                    // they are here.
+                    None if *selected == EntryIdentity::LoadCommandsAgain
+                        && self.commands.reading =>
+                    {
+                        Task::none()
+                    }
                     None => self.unavailable_palette_result(),
                 }
             }
@@ -1191,9 +1224,11 @@ impl Cagents {
     }
 
     fn run_palette_command(&mut self, message: Message) -> Task<Message> {
-        // A saved command runs inside the palette, which shows how it went.
-        if let Message::Palette(Action::SavedCommand(action @ command_run::Action::Choose(_))) =
-            message
+        // A saved command runs inside the palette, which shows how it went,
+        // and so does reading the commands again.
+        if let Message::Palette(Action::SavedCommand(
+            action @ (command_run::Action::Choose(_) | command_run::Action::LoadAgain),
+        )) = message
         {
             return self.update_command_run(action);
         }
@@ -1320,20 +1355,20 @@ impl Cagents {
     }
 
     fn finish_palette_command(&mut self, command: Task<Message>) -> Task<Message> {
-        let save = if self.settings_path.is_some() {
+        // Opening the settings file is not ranked, so nothing rewrites the
+        // file while an editor is reading it.
+        let changed = self.settings != *self.settings_persistence.base;
+        let save = if self.settings_path.is_some() && changed {
             self.save_settings_task(false)
         } else {
             Task::none()
         };
         let command = Task::batch([command, save]);
-        // A command can move focus to another pane synchronously. Restore
-        // that current pane before running the command's explicit focus
-        // effects, which may instead land in a dialog or another control.
-        let restore = self
-            .workspace
-            .focused()
-            .map_or_else(Task::none, |card| self.focus_pane_keyboard(card));
-        restore.chain(command)
+        // A command can move focus to another pane synchronously. Give the
+        // keyboard back, there or to where it was, before running the
+        // command's explicit focus effects, which may instead land in a dialog
+        // or another control.
+        self.leave_window_overlay().chain(command)
     }
 
     fn palette_workspace_hold_reason(&self, message: &Message) -> Option<&'static str> {
@@ -1419,10 +1454,14 @@ impl Cagents {
                 ..
             } = event
             {
+                let space = keyboard::Key::Character(" ".into());
+                // The Space that pressed the button which records isn't the
+                // shortcut, however long it is held.
+                if *key == space && crate::interaction::space_press_held() {
+                    return Some((Task::none(), Projection::Unchanged));
+                }
                 let name = match key {
-                    keyboard::Key::Character(value) if value.as_str() == " " => {
-                        Some("Space".into())
-                    }
+                    key if *key == space => Some("Space".into()),
                     keyboard::Key::Character(value) if value.chars().count() == 1 => {
                         workspace_widget::recordable_shortcut_character(key, *physical_key)
                             .map(|character| character.to_ascii_uppercase().to_string())
@@ -1575,6 +1614,21 @@ impl Cagents {
                 Projection::Full,
             ));
         }
+        // On a saved command, it changes what the command would run on.
+        if let keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            modifiers,
+            ..
+        } = event
+            && *modifiers == keyboard::Modifiers::COMMAND
+            && let Some(id) = self.selected_saved_command()
+            && self.command_subject(id).is_some()
+        {
+            return Some((
+                self.update_command_run(command_run::Action::Ask(id)),
+                Projection::Full,
+            ));
+        }
         // Shift+Enter edits the selected saved command, rather than run it.
         if let keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(keyboard::key::Named::Enter),
@@ -1704,15 +1758,21 @@ impl Cagents {
         crate::ui_trace::latency_to_next_frame("palette shown", Instant::now());
         self.chrome_ui.close();
         self.set_command_run_aside();
+        let opens = !self.window_overlay_open();
         self.palette.open_page(query);
         self.palette.reset_mode();
         configure(&mut self.palette);
         self.refresh_palette();
         self.capture_first_palette_entry();
         let field = widget::Id::new("palette.query");
-        iced::widget::operation::focus(field.clone())
-            .chain(widget::text_input::move_cursor_to_end(field))
-            .map(cosmic::Action::App)
+        // Another page of the open palette takes it from the palette itself.
+        let focus = if opens {
+            self.enter_window_overlay(field.clone())
+        } else {
+            iced::widget::operation::focus(field.clone()).map(cosmic::Action::App)
+        };
+        focus
+            .chain(widget::text_input::move_cursor_to_end(field).map(cosmic::Action::App))
             .chain(self.reveal_palette_selection())
     }
 
@@ -1898,8 +1958,31 @@ impl Cagents {
         self.filter_palette();
     }
 
+    /// Shows the saved commands just read. The first is highlighted if none
+    /// was there to be, or if "Load commands again" was and went with the
+    /// failure it answered. An Enter still held doesn't run it.
+    pub(super) fn show_read_commands(&mut self) {
+        self.refresh_palette();
+        if matches!(
+            self.palette.selected,
+            None | Some(EntryIdentity::LoadCommandsAgain)
+        ) && self.selected_palette_index().is_none()
+            && !self.palette.matches.is_empty()
+        {
+            self.capture_first_palette_entry();
+            self.input_focus.held_key.forget();
+        }
+    }
+
     /// Matches the results already built against the query.
     fn filter_palette(&mut self) {
+        // The line the query names is a result of its own, not one of those
+        // built when the palette opened.
+        self.palette.entries.retain(|entry| entry.category != ':');
+        if let Some(entry) = self.queried_line() {
+            let entry = self.palette_entry(entry, false, true, &RecentRanks::from_recents(&[]));
+            self.palette.entries.push(entry);
+        }
         let matches = self.palette_matches(&self.palette.entries);
         // With nothing to list, the results' scrollable goes, and comes back
         // at the top.
@@ -1907,6 +1990,15 @@ impl Cagents {
             self.palette.results.reset();
         }
         self.palette.matches = matches;
+    }
+
+    /// The result for a query that names a line, as `:42` does.
+    fn queried_line(&self) -> Option<(String, Detail, Message)> {
+        if self.palette_is_picker() {
+            return None;
+        }
+        let (label, detail, message) = self.palette_line_result(self.palette.query.as_deref()?)?;
+        Some((label, detail.into(), message))
     }
 
     /// Whether the palette is a picker, the move picker or the slot
@@ -1962,6 +2054,12 @@ impl Cagents {
         let moving = self.palette_is_picker();
         let (category, query) =
             palette_mode_query(self.palette.query.as_deref().unwrap_or(""), moving);
+        // There only while the query names a line, which nothing answers
+        // better.
+        let line = entries.iter().position(|entry| entry.category == ':');
+        if category == Some(':') {
+            return line.into_iter().collect();
+        }
         let query = matching::lowercase(query);
         let picked = moving.then(|| crate::search_match::PreparedQuery::new(&query));
         let ranked = ranking::Query::new(&query);
@@ -1969,7 +2067,12 @@ impl Cagents {
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| {
-                if category.is_some_and(|category| entry.category != category) {
+                if entry.identity == Some(EntryIdentity::LoadCommandsAgain) {
+                    return None;
+                }
+                if category.is_some_and(|category| entry.category != category)
+                    || Some(index) == line
+                {
                     return None;
                 }
                 let (recent, common) = entry.rank;
@@ -1996,7 +2099,19 @@ impl Cagents {
             })
             .collect();
         scored.sort_by_key(|(key, _)| *key);
-        scored.into_iter().map(|(_, index)| index).collect()
+        let mut matches: Vec<_> = (line.into_iter())
+            .chain(scored.into_iter().map(|(_, index)| index))
+            .collect();
+        // The way out of a list that failed to load stays below the commands
+        // whatever is typed: nothing typed can match what isn't there.
+        if category == Some('/') {
+            matches.extend(
+                entries
+                    .iter()
+                    .position(|entry| entry.identity == Some(EntryIdentity::LoadCommandsAgain)),
+            );
+        }
+        matches
     }
 
     fn palette_detail<'a>(&self, detail: &'a Detail) -> Cow<'a, str> {
@@ -2217,21 +2332,26 @@ impl Cagents {
     /// whether it has news. An idle pane says nothing, so the panes doing
     /// something, or waiting on the reader, stand out among the rest.
     fn palette_pane_status(&self, card: CardId) -> String {
-        use crate::agent::ActivityState;
+        use crate::agent::standing::Standing;
         let unread = self.sidebar_state.has_card_update(card);
-        let state = self
-            .sidebar_state
-            .card_activity(card)
-            .map(|activity| activity.state)
-            // One that only runs again later is idle until then.
-            .filter(|state| *state != ActivityState::Scheduled);
-        match state.and_then(|state| Some((state, state.words()?))) {
-            Some((state, words)) => {
-                let mark = if state == ActivityState::Working {
+        let standing = self
+            .card_state(card)
+            .and_then(|card| self.card_agent(card))
+            .map(|(_, standing)| standing)
+            .filter(|standing| {
+                !matches!(
+                    standing,
+                    Standing::Idle | Standing::Running | Standing::NotRunning
+                )
+            });
+        match standing {
+            Some(standing) => {
+                let mark = if matches!(standing, Standing::Working | Standing::Stopping) {
                     '●'
                 } else {
                     '◌'
                 };
+                let words = standing.words();
                 let news = if unread { " · Unread" } else { "" };
                 format!("{mark} {words}{news}")
             }
@@ -2243,7 +2363,9 @@ impl Cagents {
     /// The results the query matches, best first, built afresh from the
     /// workspace rather than read from what the palette keeps.
     pub(super) fn palette_entries(&self) -> Vec<(String, String, Message)> {
-        self.filter_palette_entries(self.palette_candidates(false))
+        let mut candidates = self.palette_candidates(false);
+        candidates.extend(self.queried_line());
+        self.filter_palette_entries(candidates)
     }
 
     /// Everything the palette can offer, unranked.
@@ -2308,9 +2430,10 @@ impl Cagents {
             .map(|(descriptor, label)| {
                 (
                     label,
-                    Detail::shortcut(workspace_widget::shortcut_keys(
+                    Detail::shortcut(&workspace_widget::shortcut_keys_in(
                         descriptor.action,
                         &self.settings.keyboard_shortcuts,
+                        self.focused_pane(),
                     )),
                     Message::RunCommand(descriptor.action),
                 )
@@ -2357,6 +2480,11 @@ impl Cagents {
             )
         }));
         entries.push((
+            "Open settings.toml".into(),
+            "Edit the settings file".into(),
+            Message::Palette(Action::OpenSettingsFile),
+        ));
+        entries.push((
             "Next failed chat".into(),
             super::decision_inbox::failed_detail(self.sidebar_state.decisions()).into(),
             Message::Sidebar(SidebarAction::NextFailed),
@@ -2379,16 +2507,19 @@ impl Cagents {
             "Every worktree and branch in progress".into(),
             Message::Sidebar(SidebarAction::OpenWork),
         ));
-        entries.push((
-            "Open Agents".into(),
-            "Who needs you, what stopped, what is running and what is done".into(),
-            Message::AgentsUi(crate::agents_ui::Action::Open),
-        ));
-        let context = self.command_context();
+        use crate::commands::Accepts;
+        let [anywhere, pull_request, issue] =
+            [Accepts::Nothing, Accepts::PullRequest, Accepts::Issue]
+                .map(|accepts| self.command_context(accepts));
         entries.extend(self.commands.rows.iter().map(|command| {
+            let context = match command.accepts {
+                Accepts::Nothing => &anywhere,
+                Accepts::PullRequest => &pull_request,
+                Accepts::Issue => &issue,
+            };
             (
                 command.name.clone(),
-                command_run::detail(command, &context).into(),
+                command_run::detail(command, context, &anywhere).into(),
                 Message::Palette(Action::SavedCommand(command_run::Action::Choose(
                     command.id,
                 ))),
@@ -2404,6 +2535,13 @@ impl Cagents {
             "Edit, remove and approve commands".into(),
             Message::Palette(Action::SavedCommand(command_run::Action::Manage)),
         ));
+        if matches!(self.commands.catalog, crate::command_ui::Catalog::Failed(_)) {
+            entries.push((
+                "Load commands again".into(),
+                String::new().into(),
+                Message::Palette(Action::SavedCommand(command_run::Action::LoadAgain)),
+            ));
+        }
         entries.extend(self.palette_pane_entries(live_status));
         if let Some(card) = self.workspace.focused() {
             entries.extend(self.pane_move_palette_entries(card));
@@ -2413,7 +2551,7 @@ impl Cagents {
         for project in &self.sidebar_model.projects {
             if project.kind == ProjectKind::Folder {
                 entries.push((
-                    format!("Open workspace: {}", project.name),
+                    format!("Open project: {}", project.name),
                     String::new().into(),
                     open(Current::Project(project)),
                 ));
@@ -2427,7 +2565,7 @@ impl Cagents {
             }
             for worktree in &project.worktrees {
                 entries.push((
-                    format!("Open workspace: {} · {}", worktree.label(), project.name),
+                    format!("Open worktree: {} · {}", worktree.label(), project.name),
                     String::new().into(),
                     open(Current::Worktree(project, worktree)),
                 ));
@@ -2504,6 +2642,10 @@ impl Cagents {
                 places.sum::<usize>() > 1
             }
             Command::FindInPane => self.focused_pane_can_find(),
+            Command::GoBack => self.can_travel(repository_widget::Travel::Back),
+            Command::GoForward => self.can_travel(repository_widget::Travel::Forward),
+            Command::GoToLine => self.line_count_in_front().is_some(),
+            Command::SearchFiles => self.file_search_pane().is_some(),
             _ => true,
         }
     }
@@ -2756,7 +2898,7 @@ impl Cagents {
                 "Move pane to another project's channel…".into()
             }
             None if self.palette.move_pane.is_some() => "Move pane to channel…".into(),
-            None => "Search everything: / commands, > actions, @ panes, # workspaces".into(),
+            None => "Search everything: / commands, > actions, @ panes, # channels, : line".into(),
         };
         let input = crate::ui_controls::field::search(placeholder, query)
             .id(widget::Id::new("palette.query"))
@@ -2786,7 +2928,24 @@ impl Cagents {
             results_id(),
             "Results",
         );
-        let keys = if selected_is_saved_command {
+        let keys = if let Some(kind) = self
+            .selected_saved_command()
+            .and_then(|command| self.command_subject(command))
+        {
+            crate::interaction::key_hints([
+                (&["Up", "Down"][..], "choose"),
+                (&["Enter"][..], "run"),
+                (
+                    &[NEW_SLOT_CHORD][..],
+                    match kind {
+                        crate::commands::SubjectKind::PullRequest => "change PR",
+                        crate::commands::SubjectKind::Issue => "change issue",
+                    },
+                ),
+                (&["Shift+Enter"][..], "edit"),
+                (&["Escape"][..], "close"),
+            ])
+        } else if selected_is_saved_command {
             crate::interaction::key_hints([
                 (&["Up", "Down"][..], "choose"),
                 (&["Enter"][..], "run"),
@@ -2977,12 +3136,12 @@ impl Cagents {
             Message::MovePaneToChannel { .. } => Icon::Channel,
             Message::Palette(Action::SavedCommand(command_run::Action::New)) => Icon::Plus,
             Message::Palette(Action::SavedCommand(command_run::Action::Manage)) => Icon::Edit,
+            Message::Palette(Action::SavedCommand(command_run::Action::LoadAgain)) => Icon::Refresh,
             Message::Palette(Action::SavedCommand(_)) => Icon::Command,
             Message::ResumeConversation(_) => Icon::History,
             Message::Sidebar(SidebarAction::OpenWork) => Icon::Board,
             Message::Sidebar(SidebarAction::NextFailed) => Icon::Warning,
             Message::Sidebar(SidebarAction::MarkAllRead) => Icon::Check,
-            Message::AgentsUi(crate::agents_ui::Action::Open) => Icon::Agent,
             Message::Repository(_) => Icon::Warning,
             Message::RunCommand(command) => command_icon(*command),
             Message::ContextSection(context_sections::Action::Commit(_)) => Icon::Changes,
@@ -2990,6 +3149,7 @@ impl Cagents {
             Message::Palette(Action::OpenSettingsPage(page)) => {
                 cagents_ui_settings::category_icon(*page)
             }
+            Message::Palette(Action::OpenSettingsFile) => Icon::Edit,
             _ => Icon::Jump,
         }
         .handle()
@@ -3060,6 +3220,12 @@ impl Cagents {
             }
         } else if palette_query(query).0 == Some('/') {
             "No matching commands"
+        } else if palette_query(query).0 == Some(':') {
+            if self.line_count_in_front().is_some() {
+                "Type a line, or a line and column such as 42:7"
+            } else {
+                "The pane in front doesn't show a file's text"
+            }
         } else {
             "No matching results"
         }
@@ -3072,11 +3238,12 @@ impl Cagents {
         }
         match &self.commands.catalog {
             crate::command_ui::Catalog::Reading if self.commands.rows.is_empty() => {
-                Some("Reading your commands…".into())
+                Some("Loading commands…".into())
             }
-            crate::command_ui::Catalog::Failed(error) => {
-                Some(format!("Your commands couldn't be read. {error}"))
-            }
+            crate::command_ui::Catalog::Failed(error) => Some(format!(
+                "Commands couldn't be loaded. {}",
+                design::failure_cause(error)
+            )),
             _ => None,
         }
     }
@@ -3300,17 +3467,18 @@ impl Cagents {
             Command::NewThread => {
                 self.update_chrome(chrome_ui::Action::Launch(chrome_ui::NewTab::Thread))
             }
+            Command::QuickChat => self.open_quick_chat(),
             Command::ToggleInspector => self.dispatch(Message::ToggleContextInspector),
             Command::ToggleAllInspectors => self.dispatch(Message::ToggleAllInspectors),
             Command::OpenSettings => self.dispatch(Message::Sidebar(SidebarAction::OpenSettings)),
             Command::OpenWorktrees => self.open_worktrees(),
             Command::OpenCandidates => self.open_candidates(None),
-            Command::NextDecision => self.dispatch(Message::DecisionInbox(
-                super::decision_inbox::Action::Go(super::decision_inbox::Way::Next),
-            )),
-            Command::PreviousDecision => self.dispatch(Message::DecisionInbox(
-                super::decision_inbox::Action::Go(super::decision_inbox::Way::Previous),
-            )),
+            Command::NextDecision => {
+                self.dispatch(Message::DecisionInbox(super::decision_inbox::Way::Next))
+            }
+            Command::PreviousDecision => {
+                self.dispatch(Message::DecisionInbox(super::decision_inbox::Way::Previous))
+            }
             Command::RunSavedCommand => self.update_palette(Action::OpenCommands),
             Command::NewTerminal => self.dispatch(Message::NewTerminal),
             Command::NewEditor => self.dispatch(Message::NewEditor),
@@ -3329,6 +3497,10 @@ impl Cagents {
                 _ => Task::none(),
             },
             Command::FocusProjectSearch => self.dispatch(Message::FocusProjectSearch),
+            // As in a browser, the shortcut searches something everywhere.
+            Command::FindInPane if !self.focused_pane_can_find() => {
+                self.dispatch(Message::FocusProjectSearch)
+            }
             Command::FindInPane => {
                 if self.settings_card_focused() {
                     return iced::widget::operation::focus(crate::settings_widgets::search_id())
@@ -3340,8 +3512,6 @@ impl Cagents {
                         self.update_worktrees_ui(crate::worktrees_ui::Action::Filter(open))
                     } else if self.work_ui.shows_candidates() {
                         self.update_candidates_ui(crate::candidates_ui::Action::Find)
-                    } else if self.work_ui.shows_agents() {
-                        self.update_agents_ui(crate::agents_ui::Action::Filter(open))
                     } else {
                         self.update_work_ui(crate::work_ui::Action::Filter(open))
                     };
@@ -3375,6 +3545,10 @@ impl Cagents {
             }
             Command::ToggleWorkspace => Task::none(),
             Command::ToggleTabFocus => self.toggle_tab_focus(),
+            Command::GoBack => self.travel(repository_widget::Travel::Back),
+            Command::GoForward => self.travel(repository_widget::Travel::Forward),
+            Command::GoToLine => self.update_palette(Action::OpenGoToLine),
+            Command::SearchFiles => self.search_files(),
             Command::AssignSlot1
             | Command::AssignSlot2
             | Command::AssignSlot3
@@ -3429,7 +3603,9 @@ impl Cagents {
             | Command::ReviewPreviousFile
             | Command::ReviewNextUnviewed
             | Command::ReviewNextChange
-            | Command::ReviewPreviousChange => {
+            | Command::ReviewPreviousChange
+            | Command::ReviewNextPullRequest
+            | Command::ReviewPreviousPullRequest => {
                 let Some(card) = self.workspace.focused() else {
                     return Task::none();
                 };
@@ -3440,8 +3616,12 @@ impl Cagents {
                     return Task::none();
                 }
                 let action = match command {
+                    Command::ReviewNextPullRequest => return self.step_pull_request(card, true),
+                    Command::ReviewPreviousPullRequest => {
+                        return self.step_pull_request(card, false);
+                    }
                     Command::ReviewToggleViewed => {
-                        pull_request_review::Action::ToggleViewedAndAdvance
+                        pull_request_review::Action::MarkViewedAndAdvance
                     }
                     Command::ReviewNextFile => pull_request_review::Action::NextFile,
                     Command::ReviewNextUnviewed => pull_request_review::Action::NextUnviewed,

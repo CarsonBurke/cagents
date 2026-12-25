@@ -3,13 +3,6 @@
 package dev.cagents.mobile.android.ui
 
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.rememberModalBottomSheetState
-import kotlinx.coroutines.flow.combine
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +18,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -32,13 +27,17 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -77,11 +76,13 @@ import androidx.window.core.layout.WindowSizeClass
 import dev.cagents.mobile.client.ChannelPlace
 import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.RowState
+import dev.cagents.mobile.client.limitHeadline
 import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.place
 import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Surface as SessionSurface
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -116,7 +117,6 @@ fun ChannelScreen(
     val agents by vm.agents.collectAsStateWithLifecycle()
     val link by vm.link.collectAsStateWithLifecycle()
     val computer by vm.name.collectAsStateWithLifecycle()
-    val among by vm.among.collectAsStateWithLifecycle()
     val starting by vm.starting.collectAsStateWithLifecycle()
     val tree = agents?.tree
     val dismissed = agents?.dismissed.orEmpty()
@@ -126,6 +126,7 @@ fun ChannelScreen(
     }
     // A short window, as a phone on its side, keeps the chrome to a line each.
     val short = !currentWindowAdaptiveInfoV2().windowSizeClass.isHeightAtLeastBreakpoint(WindowSizeClass.HEIGHT_DP_MEDIUM_LOWER_BOUND)
+    val among = vm.tellingApart(place?.project?.name)
     val frame = PlaceFrame(vm, link, computer, among, snackbar, onBack, onSettings, onUsage, onShown, onOpenWork, short)
     // A closed tab's conversation is no longer followed, even when it was the place's last.
     val stores = viewModel { TabStores() }
@@ -143,8 +144,8 @@ fun ChannelScreen(
     val channel = place?.channel
     val project = place?.project?.takeIf { link.startWork && link.projects.orEmpty().any { listed -> listed.id == it.id } }
     var newWork by rememberSaveable(route.place, stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
-    val startHere: ((SessionSurface?) -> Unit)? = if (project != null && channel != null) {
-        { kind -> newWork = NewWorkTarget.of(project.id, channel.id, kind, vm.id) }
+    val startHere: (() -> Unit)? = if (project != null && channel != null) {
+        { newWork = NewWorkTarget.of(project.id, channel.id, vm.id) }
     } else {
         null
     }
@@ -162,7 +163,7 @@ fun ChannelScreen(
     CompositionLocalProvider(LocalLive provides link.live, LocalClockAhead provides link.clockAhead) {
         when {
             place != null && place.tabs.isNotEmpty() -> key(place.key) {
-                Tabs(frame, place, route, dismissed, stores, pending, onNewTab = startHere?.let { { it(null) } })
+                Tabs(frame, place, route, dismissed, stores, pending, onNewTab = startHere)
             }
             else -> PlaceScaffold(frame, place, route.place, chat = false, bannerHasData = link.loaded) { _ ->
                 when {
@@ -183,7 +184,7 @@ fun ChannelScreen(
                         DesktopMark.Channel,
                         "Nothing open in ${placeTitle(place)}",
                         when {
-                            startHere != null -> "Start an agent here, or open one in this channel on $computer. Each shows here as a tab."
+                            startHere != null -> "Start a chat here, or open one in this channel on $computer. Each shows here as a tab."
                             link.startWorkWithheld && place.channel != null ->
                                 "Agents and terminals opened in this channel on $computer show here as tabs. ${pairAgainToStartWork(computer)}"
                             else -> "Agents and terminals opened in this channel on $computer show here as tabs."
@@ -352,8 +353,6 @@ private fun Tabs(
     } ?: current
     SideEffect { slid[0] = if (pager.isScrollInProgress) sliding else null }
     val terminal = remember(vm) { vm.remote.map { it.terminal } }.collectAsStateWithLifecycle(null).value
-    // What the bar asks of the tab showing, such as opening its settings.
-    val asks = remember { ChannelChrome() }
     var showingTabs by rememberSaveable { mutableStateOf(false) }
     val showing = tabs.firstOrNull { it.id == selected } ?: tabs.first()
     val showingView by remember(vm, showing.id) {
@@ -386,27 +385,28 @@ private fun Tabs(
         bar = {
             val note = worktreeNote(showing, place)
             val conversation = showingView.conversation?.takeIf { showsConversation(showing) && it.loaded }
-            val failed = RowMark.stateOf(showing, dismissed) == RowState.Failed
+            val state = RowMark.stateOf(showing, dismissed)
+            val failed = state == RowState.Failed
+            val limit = if (state == RowState.Limited) limitHeadline(showing, rememberLocalClock()) ?: stateText(showing) else null
             SessionBar(
                 heading = if (conversation != null) {
-                    SessionHeading.of(showingView, conversation.state, note, failed)
+                    SessionHeading.of(showingView, conversation.state, note, failed, limit, conversation.catalog, showing.standing)
                 } else {
-                    SessionHeading.of(showing, note, kind = "Terminal".takeIf { showsTerminal(showing) }, failed = failed)
+                    SessionHeading.of(showing, note, kind = "Terminal".takeIf { showsTerminal(showing) }, failed = failed, limit = limit)
                 },
                 fallbackTitle = sessionTitle(showing),
                 onBack = frame.onBack,
                 live = if (conversation != null) showingView.live && !conversation.stale else frame.link.live,
                 plan = conversation?.state?.plan.orEmpty(),
-                onSettings = { asks.settingsFor = showing.id }.takeIf { conversation != null && showingView.settingsOpen },
                 onChanges = changes?.let { item -> { frame.onOpenWork(item) } },
                 tabs = TabsBadge(
                     // A tab still starting counts, as the strip of tabs showed it.
                     count = tabs.size + (if (pending?.takeIf { !it.late && tabs.none(it::isOf) } != null) 1 else 0),
-                    othersNeedYou = tabs.any { it.id != showing.id && RowMark.stateOf(it, dismissed).needsYou() },
+                    othersNeedYou = tabs.any { it.id != showing.id && RowMark.stateOf(it, dismissed)?.needsYou == true },
                 ),
                 onTabs = { showingTabs = true }.takeIf { switchable },
                 short = frame.short,
-                place = listOfNotNull(frame.among?.let { "on $it" }, place.channel?.let { placeTitle(place) }).joinToString(" · ").ifEmpty { null },
+                place = listOfNotNull(whereItRuns(vm, showingView)?.let { "on $it" }, place.channel?.let { placeTitle(place) }?.takeIf { it != sessionTitle(showing) }).joinToString(" · ").ifEmpty { null },
             )
         },
     ) { chrome ->
@@ -421,7 +421,7 @@ private fun Tabs(
                             onBack = null,
                             onSettings = frame.onSettings,
                             onUsage = frame.onUsage,
-                            inChannel = InChannel(above = chrome, shown = shown, chrome = asks),
+                            inChannel = InChannel(above = chrome, shown = shown),
                         )
                     }
                 } else {
@@ -566,9 +566,6 @@ private fun PlaceTitle(place: ChannelPlace?, key: String, among: String?, short:
     }
 }
 
-/** Whether a tab in [this] state waits on the person, as one asking or failed does. */
-private fun dev.cagents.mobile.client.RowState?.needsYou(): Boolean = this != null && this != dev.cagents.mobile.client.RowState.Working
-
 /**
  * The channel's tabs, as the desktop's strip has them, behind the bar's
  * title: what each is and is doing, the one showing marked, an agent still
@@ -592,6 +589,7 @@ private fun TabsSheet(
             Column(Modifier.selectableGroup()) {
                 place.tabs.forEachIndexed { index, session ->
                     val state = RowMark.stateOf(session, dismissed)
+                    val limit = if (state == RowState.Limited) limitHeadline(session, rememberLocalClock()) else null
                     val current = session.id == selected
                     ListItem(
                         leadingContent = {
@@ -610,7 +608,7 @@ private fun TabsSheet(
                         supportingContent = {
                             Text(
                                 listOfNotNull(
-                                    stateText(session),
+                                    limit ?: stateText(session),
                                     "Terminal".takeIf { session.surface == SessionSurface.Terminal },
                                     worktreeNote(session, place),
                                 ).joinToString(" · "),

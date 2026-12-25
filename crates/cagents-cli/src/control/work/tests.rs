@@ -62,6 +62,7 @@ pub(super) fn item() -> Item {
             title: None,
             state: cagents::agent::ActivityState::Working,
             background: None,
+            standing: None,
         }],
         last_activity: Some(Activity {
             at_unix_ms: NOW - 60_000,
@@ -241,6 +242,7 @@ fn a_cards_sessions_are_counted_busiest_first() {
         title: None,
         state,
         background: None,
+        standing: None,
     };
     assert_eq!(sessions(&[]), "-");
     assert_eq!(
@@ -255,7 +257,53 @@ fn a_cards_sessions_are_counted_busiest_first() {
             session(Scheduled),
             session(LeftRunning),
         ]),
-        "2 working, 1 waiting, 1 background, 1 left running, 1 scheduled, 2 idle, 1 running"
+        "2 working, 1 waiting, 1 background, 1 left running, 1 scheduled, 2 idle, 1 unknown"
+    );
+}
+
+/// What the daemon knows of a session comes before what its provider last
+/// said, in the words of `cagents ls`.
+#[test]
+fn a_cards_sessions_are_counted_by_what_they_really_do() {
+    use cagents::agent::{
+        ActivityState::{self, Idle, Unknown, Working},
+        standing::{Failure, Standing},
+    };
+    let session = |state: ActivityState, standing| Session {
+        id: cagents::model::TerminalId::new(),
+        provider: Some(cagents::agent::Provider::Claude),
+        title: None,
+        state,
+        background: None,
+        standing: Some(standing),
+    };
+    let mut card = item();
+    card.sessions = vec![
+        session(Idle, Standing::Idle),
+        session(Idle, Standing::Starting),
+        session(Idle, Standing::Failed(Failure::CutOff)),
+        session(Working, Standing::Limited),
+        session(Working, Standing::Stopping),
+        session(Unknown, Standing::NotConnected),
+        // It was tried again between the two reads.
+        session(Working, Standing::Failed(Failure::Failed)),
+    ];
+    assert_eq!(
+        sessions(&card.sessions),
+        "1 working, 1 stopping, 1 starting, 1 cut off, 1 limited, 1 idle, 1 unknown"
+    );
+    let rows = card_json(&card, None, None, None, Detail::Sparse, NOW);
+    let states = rows["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["state"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        states,
+        [
+            "idle", "starting", "cut_off", "limited", "stopping", "unknown", "working"
+        ]
     );
 }
 
@@ -270,6 +318,7 @@ fn a_cards_shells_are_counted_apart_from_its_agents() {
         title: None,
         state,
         background: None,
+        standing: None,
     };
     let shell = || session(None, Unknown);
     let claude = Some(cagents::agent::Provider::Claude);
@@ -281,7 +330,7 @@ fn a_cards_shells_are_counted_apart_from_its_agents() {
             shell(),
             session(claude, Unknown)
         ]),
-        "1 working, 1 running, 2 shells"
+        "1 working, 1 unknown, 2 shells"
     );
     let mut card = item();
     card.sessions = vec![shell(), session(claude, Unknown)];
@@ -627,7 +676,7 @@ fn a_listing_names_the_session_that_holds_each_card() {
     assert!(cells[1].starts_with("1a2b3c4d-6 idle, warm  "), "{human}");
     assert!(cells[2].starts_with("-  "), "{human}");
     assert!(
-        human.contains("still reading what earlier sessions did"),
+        human.contains("still reading what earlier chats did"),
         "{human}"
     );
     let json = board_json(&board, &Scope::All, &held, &[], NOW);
@@ -918,22 +967,10 @@ fn a_removal_says_where_its_snapshot_can_be_restored() {
     };
     let restore = format!(
         "Removed /repo/.worktrees/login\n\
-         Unsaved work is in {SNAPSHOT}; restore it with `git stash apply --index {SNAPSHOT}` \
-         in any worktree of"
+         Unsaved work is in {SNAPSHOT}; bring the worktree back with `{} work restore 1`",
+        super::super::format::program()
     );
-    assert_eq!(
-        removed_human(&removed("/repo/.git"), None),
-        format!("{restore} /repo")
-    );
-    assert_eq!(
-        removed_human(&removed("/repo/.git"), Some("fw16")),
-        format!("{restore} /repo on fw16")
-    );
-    // A bare repository has no checkout of its own to name.
-    assert_eq!(
-        removed_human(&removed("/srv/repo.git"), None),
-        format!("{restore} /srv/repo.git")
-    );
+    assert_eq!(removed_human(&removed("/repo/.git")), restore);
 }
 
 #[test]
@@ -1096,8 +1133,8 @@ fn work_setup_cli_shows_trusts_and_prepares_worktree_config() {
         .unwrap()
         .to_owned();
 
-    // Prepare is refused before trust.
-    let untrusted = match execute_with_context(
+    // Before trust, prepare copies `.env` but gives no command.
+    let untrusted = execute_with_context(
         WorkCommand::Setup {
             command: WorkSetupCommand::Prepare {
                 worktree: linked.clone(),
@@ -1106,11 +1143,13 @@ fn work_setup_cli_shows_trusts_and_prepares_worktree_config() {
             },
         },
         &user,
-    ) {
-        Err(error) => error,
-        Ok(_) => panic!("prepare must fail before trust"),
-    };
-    assert_eq!(untrusted.kind, "work_setup_trust_required");
+    )
+    .unwrap();
+    assert_eq!(untrusted.data["prepared"]["trust_required"], true);
+    assert!(untrusted.data["prepared"]["command"].is_null());
+    assert!(!untrusted.human.contains("echo ready"));
+    assert!(untrusted.human.contains("cagents work setup trust"));
+    std::fs::remove_file(linked.join(".env")).unwrap();
 
     // Hosted agent sessions cannot grant trust.
     let agent_trust = match execute_with_context(
@@ -1226,6 +1265,7 @@ fn work_setup_run_enforces_trust_executes_recipe_and_preserves_worktree_on_failu
     };
     assert_eq!(untrusted.kind, "work_setup_trust_required");
     assert!(!linked.join("setup-ran.txt").exists());
+    assert!(!linked.join(".env").exists());
 
     // --skip short-circuits even before execution.
     let skipped = execute_with_context(

@@ -570,7 +570,7 @@ impl LocalHandle {
                     }))
                 }
                 .unwrap_or_else(|_| {
-                    Err("Native chat worker panicked; exact provider state is unconfirmed".into())
+                    Err("cagents lost track of this chat's agent, which may still be working. Check what it did before you continue.".into())
                 });
                 // The actor has stopped answering commands, yet teardown below can
                 // take seconds. Reject commands now so a caller is told the provider
@@ -582,9 +582,30 @@ impl LocalHandle {
                     state.worked_at_exit = Some(worked);
                 }
                 draining.store(true, Ordering::Release);
-                let result = if !cancelled
-                    && actor.native_holder.as_ref().is_some_and(Holder::memory_exit)
-                {
+                let held = actor.native_holder.as_ref().filter(|_| !cancelled);
+                let memory = held.is_some_and(Holder::memory_exit);
+                let exit = held.and_then(Holder::provider_exit);
+                // How a server ended changes what is said, not what becomes
+                // of its holder: that follows from the connection alone.
+                let unexpected_loss = !cancelled && (result.is_err() || memory);
+                let result = match exit {
+                    // One that ended in order with nothing left to do.
+                    Some(exit)
+                        if result.is_ok()
+                            && exit.status.is_none_or(|status| status.success()) =>
+                    {
+                        result
+                    }
+                    Some(exit) => {
+                        actor.stderr = exit.stderr.into();
+                        Err(native_exit_report(
+                            exit.status,
+                            result.as_ref().err().map(String::as_str),
+                        ))
+                    }
+                    None => result,
+                };
+                let result = if memory {
                     let detail = result
                         .as_ref()
                         .err()
@@ -597,7 +618,6 @@ impl LocalHandle {
                 } else {
                     result
                 };
-                let unexpected_loss = result.is_err() && !cancelled;
                 // Only a run that ended in order left its output consistent,
                 // and only a courier still waiting needs what followed it.
                 // Anything else lets go of the pipe, so a provider that keeps
@@ -645,10 +665,10 @@ impl LocalHandle {
                         error
                     };
                     *failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(error.clone());
-                    let message = if unsupported || stderr.is_empty() {
+                    let message = if unsupported {
                         error
                     } else {
-                        format!("{error}\nProvider stderr (last 16 KiB): {stderr}")
+                        with_printed_errors(error, actor.stderr.make_contiguous())
                     };
                     actor.apply(Event::Error {
                         message,
@@ -1401,9 +1421,8 @@ impl LocalHandle {
         })
     }
 
-    pub(super) fn interrupt_turn(&self, generation: u64) -> Result<(), String> {
+    pub(super) fn interrupt_turn(&self, generation: u64) -> Result<(), Rejection> {
         self.ownership_command(ActorCommand::InterruptTurn { generation })
-            .map_err(String::from)
     }
 
     pub(super) fn wake(&self) {
@@ -1471,11 +1490,15 @@ impl LocalHandle {
         &self,
         request: &crate::chat::find::Request,
     ) -> Result<crate::chat::find::Found, String> {
-        use crate::chat::find::{Earlier, Start};
+        use crate::chat::find::{Earlier, Side, Start};
         let store = || self.0.store.lock().unwrap_or_else(|p| p.into_inner());
         let had_earlier = store().has_provider_earlier();
         let mut found = self.0.cache_reader.find(request)?;
-        if found.done && !matches!(request.from, Start::After(_)) {
+        let later = match request.message {
+            Some(side) => side == Side::Later,
+            None => matches!(request.from, Start::After(_)),
+        };
+        if found.done && !later {
             let live = !self.0.history_only
                 && !self.0.completed.load(Ordering::Acquire)
                 && !self.0.stop.load(Ordering::Acquire);
@@ -1557,6 +1580,10 @@ impl LocalHandle {
             .permission_mode
             .clone()
     }
+    pub(crate) fn waiting_content(&self) -> Option<crate::notifications::Content> {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        super::super::notification::waiting_content(state.title.as_deref(), state.open_requests())
+    }
     /// Bounded resident metadata only; never reads or hydrates transcript pages.
     #[cfg(test)]
     pub(crate) fn notification_content(
@@ -1587,7 +1614,7 @@ impl LocalHandle {
         directory: Option<&std::path::Path>,
     ) -> Option<crate::chat::RequestSummary> {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
-        let request = crate::chat::leading_request(&state.requests)?;
+        let request = crate::chat::leading_request(state.open_requests())?;
         request.summary(directory, state.request_readings.get(&request.id))
     }
     /// How the provider read `action` of the pending request `request_id`
@@ -2082,8 +2109,8 @@ impl LocalHandle {
             .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .requests
-            .clone()
+            .open_requests()
+            .to_vec()
     }
     pub(crate) fn work_hold(&self) -> super::super::WorkHold {
         self.0

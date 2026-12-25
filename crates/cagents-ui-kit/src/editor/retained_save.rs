@@ -18,6 +18,12 @@ use crate::{
 pub enum RetainedSaveError {
     #[error("{0}")]
     Io(String),
+    /// Nothing is at the save target's path; see [`recreate_file_at`].
+    #[error("{0}")]
+    Missing(String),
+    /// The file's permissions let nobody write it; see [`write_protected`].
+    #[error("The file is read-only, so your text was not saved.")]
+    WriteProtected,
     #[error("{message}")]
     Recovery {
         message: String,
@@ -28,7 +34,7 @@ impl RetainedSaveError {
     pub fn recovery_authority(&self) -> Option<&RecoveryAuthority> {
         match self {
             Self::Recovery { authority, .. } => Some(authority),
-            Self::Io(_) => None,
+            Self::Io(_) | Self::Missing(_) | Self::WriteProtected => None,
         }
     }
 }
@@ -124,6 +130,14 @@ pub(crate) fn finish_context(
     }
 }
 
+/// Why a file isn't saved where the filesystem can't rename without the risk
+/// of replacing an entry. Making do with links would not be safe: a newer
+/// file could be removed along with the one being replaced.
+const NO_SAFE_REPLACEMENT: &str = "This folder's filesystem can't guarantee that a save won't \
+    replace a newer version of the file; some network folders and older ZFS can't. Nothing was \
+    written, and your text is still here. Copy it and save it with another editor, or work on a \
+    copy of the project on a local disk.";
+
 fn io_error(error: impl std::fmt::Display) -> FileIoError {
     FileIoError::Io(error.to_string())
 }
@@ -153,6 +167,93 @@ pub(crate) fn save_file_at(
         fs_safety::sync_directory,
     )
 }
+
+/// Whether nothing is at `relative_path` beneath the original read root, so
+/// that a save which failed can be answered by [`recreate_file_at`].
+pub(crate) fn target_is_missing(root: &Root, relative_path: &Path) -> bool {
+    root.is_current()
+        && fs_safety::metadata_beneath(root, relative_path).is_err_and(|error| error.is_not_found())
+}
+
+/// Whether the save target's own permissions let nobody write it. A save
+/// replaces the file rather than writing into it, which those permissions
+/// would not stop, so the reader is asked first.
+pub(crate) fn write_protected(root: &Root, relative_path: &Path) -> bool {
+    fs_safety::metadata_beneath(root, relative_path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().readonly())
+}
+
+/// Creates the save target again after it was deleted, with the folders
+/// above it that went with it. `executable` holds the bits of the mode it
+/// had that let it run; the rest are a new file's.
+///
+/// Nothing is replaced, so there is no earlier content to take recovery
+/// custody of: a file that has appeared at the path meanwhile is a conflict,
+/// and stays as it is.
+pub(crate) fn recreate_file_at(
+    root: &Root,
+    relative_path: &Path,
+    text: &str,
+    executable: u32,
+) -> Result<RetainedSaveOutcome, RetainedSaveError> {
+    let _protection = crate::worktree_cleanup::protect(root.path()).map_err(io_error)?;
+    validate_repo_path(relative_path).map_err(io_error)?;
+    if text.len() as u64 > MAX_EDITABLE_FILE_BYTES {
+        return Err(io_error("The edited file exceeds the save size limit"));
+    }
+    if !root.is_current() {
+        return Err(io_error(
+            "The folder this file was opened from no longer exists, so the file can't be created again there.",
+        ));
+    }
+    let parent = create_parents(root, relative_path).map_err(io_error)?;
+    let name = relative_path
+        .file_name()
+        .expect("a validated path has a final name");
+    let (mut temporary, temporary_name) =
+        fs_safety::create_temporary_in(&parent, 0o666 | (executable & 0o111))
+            .map_err(resolve_error)?;
+    let published = temporary
+        .write_all(text.as_bytes())
+        .and_then(|()| temporary.sync_all())
+        .map_err(|error| ResolveError::io(&parent.path().join(name), &error))
+        .and_then(|()| fs_safety::publish_new_between(&parent, &temporary_name, &parent, name));
+    if let Err(error) = published {
+        let cleanup = fs_safety::unlink_within(&parent, &temporary_name);
+        if error.is_already_exists()
+            && cleanup.is_ok()
+            && let Ok(mut file) = fs_safety::open_beneath(&parent, Path::new(name))
+            && let Ok(bytes) = fs_safety::read_bounded(&mut file, MAX_EDITABLE_FILE_BYTES)
+        {
+            return Ok(RetainedSaveOutcome {
+                outcome: SaveOutcome::Conflict {
+                    disk_hash: blake3::hash(&bytes),
+                },
+                recovery: None,
+                published_revision: None,
+            });
+        }
+        return Err(io_error(match cleanup {
+            Ok(()) if error.lacks_exclusive_rename() => NO_SAFE_REPLACEMENT.to_owned(),
+            Ok(()) => error.to_string(),
+            Err(cleanup) => format!("{error}; could not remove partial save: {cleanup}"),
+        }));
+    }
+    Ok(RetainedSaveOutcome {
+        outcome: SaveOutcome::Saved {
+            content_hash: blake3::hash(text.as_bytes()),
+            durability: match fs_safety::sync_directory(&parent) {
+                Ok(()) => super::SaveDurability::Durable,
+                Err(error) => super::SaveDurability::Unconfirmed {
+                    error: error.to_string(),
+                },
+            },
+        },
+        recovery: None,
+        published_revision: fs_safety::FileRevision::of(&temporary).ok(),
+    })
+}
+
 fn save_file_with_hooks(
     root: &Root,
     relative_path: &Path,
@@ -445,6 +546,14 @@ fn changed() -> FileIoError {
 
 fn directory_error(error: fs_safety::RecoveryDirectoryError) -> FileIoError {
     match error {
+        fs_safety::RecoveryDirectoryError::Rejected(error)
+            if error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<ResolveError>())
+                .is_some_and(ResolveError::lacks_exclusive_rename) =>
+        {
+            io_error(NO_SAFE_REPLACEMENT)
+        }
         fs_safety::RecoveryDirectoryError::Rejected(error) => io_error(error),
         fs_safety::RecoveryDirectoryError::Retained { cause, recovery } => FileIoError::Recovery {
             message: cause.to_string(),
@@ -1132,6 +1241,53 @@ mod tests {
         assert!(matches!(result.outcome(), SaveOutcome::Saved {
             durability: super::super::SaveDurability::Unconfirmed { error }, ..
         } if error.contains("acquired original directory durability unconfirmed")));
+    }
+
+    /// As on NFS, sshfs and older ZFS.
+    #[test]
+    fn a_save_without_an_exclusive_rename_says_why_and_leaves_the_file() {
+        let (directory, root) = fixture();
+        let context = fixture_context(&root).unwrap();
+        let _fault = fs_safety::fixture_no_exclusive_rename();
+        let Err(error) = save_file_at(
+            &root,
+            Path::new("file"),
+            "mine",
+            blake3::hash(b"base"),
+            false,
+            &context,
+        ) else {
+            panic!("the save could have replaced a newer file");
+        };
+        assert!(error.to_string().contains("on a local disk"), "{error}");
+        assert!(error.recovery_authority().is_none());
+        assert_eq!(fs::read(directory.path().join("file")).unwrap(), b"base");
+        for folder in [directory.path(), context.placement().directory().path()] {
+            let left = fs::read_dir(folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| name != "file")
+                .collect::<Vec<_>>();
+            assert!(left.is_empty(), "{left:?}");
+        }
+    }
+
+    #[test]
+    fn a_deleted_file_is_saved_again_without_an_exclusive_rename() {
+        let (directory, root) = fixture();
+        let file = directory.path().join("file");
+        fs::remove_file(&file).unwrap();
+        let _fault = fs_safety::fixture_no_exclusive_rename();
+        let saved = recreate_file_at(&root, Path::new("file"), "mine", 0).unwrap();
+        assert!(matches!(saved.outcome(), SaveOutcome::Saved { .. }));
+        assert_eq!(fs::read(&file).unwrap(), b"mine");
+
+        // One that has appeared meanwhile stays.
+        fs::write(&file, "newer").unwrap();
+        let refused = recreate_file_at(&root, Path::new("file"), "mine", 0).unwrap();
+        assert!(matches!(refused.outcome(), SaveOutcome::Conflict { .. }));
+        assert_eq!(fs::read(&file).unwrap(), b"newer");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]

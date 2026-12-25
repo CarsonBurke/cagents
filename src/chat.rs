@@ -11,6 +11,7 @@ pub mod compose;
 pub mod coordination;
 #[cfg(any(test, feature = "ui", feature = "host"))]
 pub mod cut_markdown;
+pub mod draft_model;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod draft_permission;
 pub mod edit_preview;
@@ -22,6 +23,7 @@ pub mod managed_permission;
 pub mod notification;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod omp_rpc;
+pub mod omp_task_result;
 pub mod permission_mode;
 #[cfg(any(test, feature = "ui", feature = "host", feature = "test-support"))]
 pub mod plan;
@@ -40,13 +42,14 @@ pub mod step_title;
 pub mod subject;
 pub mod tool_title;
 pub mod turn_outcome;
+pub mod unanswered;
 pub mod unfinished;
 pub use read_only::ReadOnlyReason;
 pub use request_answer::{AnswerError, PlainAnswer, QUICK_CHOICES, QUICK_LABEL_CHARS, QuickAnswer};
 pub use request_summary::{
     ApprovalLine, ApprovalTarget, CLAUDE_QUESTION_WAITING, CODEX_OPTIONAL_QUESTION,
-    CODEX_QUESTION_WAITING, QUESTION_WAITING, RequestReading, RequestSummary, SUMMARY_CHARS,
-    redact_credentials,
+    CODEX_QUESTION_WAITING, CONFIRM, QUESTION_WAITING, RequestReading, RequestSummary,
+    SUMMARY_CHARS, redact_credentials, runs_commands,
 };
 pub use schedule::{Schedule, ScheduledJob, Wakeup};
 pub use subject::{Detail, Subject};
@@ -118,6 +121,11 @@ pub const DENY_AND_REMEMBER: &str = "Always deny";
 /// How a label ends for an answer that lasts until its conversation closes.
 pub const FOR_THIS_CHAT: &str = " in this chat";
 
+/// Action IDs that allow an MCP tool past the call Codex asks about: until the
+/// conversation closes, and for good.
+pub const ALLOW_TOOL_IN_CHAT: &str = "accept-in-chat";
+pub const ALLOW_TOOL_ALWAYS: &str = "accept-remember";
+
 /// Whether `choice` is a decision Codex offers with terms, so it does more
 /// than answer its request. Codex's decisions are numbered, and only one with
 /// terms is described; one this version can't read has no other sign of it.
@@ -156,6 +164,9 @@ pub fn requires_sign_in(provider: Provider, message: &str) -> bool {
     }
     if provider != Provider::Codex {
         return false;
+    }
+    if let Some((code, _)) = failure::codex_error_parts(message) {
+        return code == failure::CodexErrorCode::Unauthorized;
     }
     let lower = message.to_ascii_lowercase();
     [
@@ -197,6 +208,10 @@ pub const ACP_NO_ALLOWANCE_PREFIX: &str = "No usage allowance: ";
 /// What the error of a request that Codex refused starts with. A turn it
 /// refused never began, so its message isn't in the conversation.
 pub const CODEX_REFUSED_PREFIX: &str = "Codex RPC error: ";
+
+/// What stands before the last line a provider printed as an error, in the
+/// report of a run that ended because its process did.
+pub const LAST_ERROR_OUTPUT: &str = ". Its last error output: ";
 
 /// The provider's reason, when `message` is an ACP conversation's report of
 /// a login with no usage allowance: only the adapter's own words begin one.
@@ -476,7 +491,14 @@ pub const UPDATE_RESTART_STOPPED: &str =
 /// The daemon's full refusal for [`UPDATE_RESTART_STOPPED`], naming the
 /// provider's own reason.
 pub fn update_restart_stopped(reason: &str) -> String {
-    let reason = reason.trim_end_matches('.');
+    // What went wrong reads better before how the agent ended than after it.
+    let ended = reason
+        .strip_prefix(failure::PROVIDER_EXITED)
+        .and_then(|report| report.split_once('\n'));
+    let reason = match ended {
+        Some((status, detail)) => format!("{} ({status})", detail.trim_end_matches('.')),
+        None => reason.trim_end_matches('.').to_owned(),
+    };
     format!("{UPDATE_RESTART_STOPPED}. {reason}. It isn't running, and nothing was resent.")
 }
 
@@ -596,6 +618,28 @@ impl Attachment {
                     .into_owned()
             })
     }
+}
+
+/// `text` naming every image of `attachments`. An image is sent where the text
+/// names it, and text that leaves one unnamed is refused; whoever wrote it may
+/// not have known the number the image store gave it. Each is named after the
+/// text, unless the text already does.
+pub fn naming_images(mut text: String, attachments: &[Attachment]) -> String {
+    for reference in attachments
+        .iter()
+        .filter_map(|attachment| attachment.reference.as_ref())
+    {
+        let token = reference.token();
+        if text.contains(&token) {
+            continue;
+        }
+        if !text.is_empty() && !text.ends_with(char::is_whitespace) {
+            // On a line of its own, it cannot fall on a closing code fence.
+            text.push(if text.contains('\n') { '\n' } else { ' ' });
+        }
+        text.push_str(&token);
+    }
+    text
 }
 
 pub mod attachment_assets;
@@ -983,6 +1027,22 @@ impl Session {
         self.native_continuity = NativeContinuity::ReconnectOnly;
     }
 
+    /// The arguments with which this Codex thread asks for its server.
+    ///
+    /// Without a remote, a begun thread joins the account's shared daemon just
+    /// as a bare `unix://` does. A Codex that a person ran by hand in a
+    /// terminal is saved that way.
+    fn codex_arguments_naming_remote(&self) -> Vec<String> {
+        let mut arguments = self.launch.recipe.arguments.clone();
+        if self.launch.provider == Provider::Codex
+            && self.launch.session_id.is_some()
+            && codex_remote_argument(&arguments).is_none()
+        {
+            arguments.extend(["--remote".into(), "unix://".into()]);
+        }
+        arguments
+    }
+
     /// Whether `started` resolved this Codex pane's requested allocation.
     ///
     /// A new or resumed pane asks for a listener with a bare `unix://`
@@ -1002,6 +1062,7 @@ impl Session {
             return false;
         }
         let mut recipe = self.launch.recipe.clone();
+        recipe.arguments = self.codex_arguments_naming_remote();
         let Some((index, remote)) = codex_remote_argument(&recipe.arguments) else {
             return false;
         };
@@ -1039,19 +1100,26 @@ impl Session {
 
     /// Point this existing Codex thread's bare `unix://` at its own listener.
     ///
-    /// A begun thread's bare remote names the account's shared daemon, which
-    /// owns the thread whenever it is running. Only the daemon calls this,
-    /// after finding the shared endpoint unserved and checking for another
-    /// process writing the thread. This method only assigns the listener;
-    /// the caller remains responsible for those launch checks.
+    /// A begun thread's bare or absent remote names the account's shared
+    /// daemon, which owns the thread whenever it is running. Only the daemon
+    /// calls this, after finding the shared endpoint unserved and checking for
+    /// another process writing the thread. This method only assigns the
+    /// listener; the caller remains responsible for those launch checks.
     pub fn claim_owned_codex_listener_for_unserved_thread(
         &mut self,
         root: &std::path::Path,
         allocator: &crate::model::HostSessionProof,
     ) -> bool {
-        self.launch.session_id.is_some()
-            && self.terminal.is_none()
-            && self.claim_codex_listener(root, allocator, true)
+        if self.launch.session_id.is_none() || self.terminal.is_some() {
+            return false;
+        }
+        let asking = self.codex_arguments_naming_remote();
+        let saved = std::mem::replace(&mut self.launch.recipe.arguments, asking);
+        let claimed = self.claim_codex_listener(root, allocator, true);
+        if !claimed {
+            self.launch.recipe.arguments = saved;
+        }
+        claimed
     }
 
     fn claim_codex_listener(
@@ -1137,6 +1205,28 @@ impl PromptSuggestion {
     }
 }
 
+/// A turn its provider said it started, and then that it ended.
+#[cfg(feature = "host")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndedTurn {
+    /// Its [`Snapshot::turn_generation`].
+    pub turn: u64,
+    /// The last [`Snapshot::generation`] published before it ended. What was
+    /// on screen at or before it shows that turn or an earlier one.
+    pub generation: u64,
+}
+
+#[cfg(feature = "host")]
+impl EndedTurn {
+    /// Whether a Stop given at the publication `seen` was for a turn that is
+    /// over, while something later would be stopped by it: `current`, a turn
+    /// that has started since, or a prompt that waits to be given, where
+    /// `next_waiting` says that there is one.
+    pub fn stop_came_late(self, seen: u64, current: u64, next_waiting: bool) -> bool {
+        seen <= self.generation && (current > self.turn || (next_waiting && current == self.turn))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub struct Snapshot {
@@ -1165,6 +1255,16 @@ pub struct Snapshot {
     #[serde(skip)]
     #[doc(hidden)]
     pub parent_turn_active: bool,
+    /// Whether the provider has confirmed that this generation started.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub turn_confirmed: bool,
+    /// The last confirmed turn known to have ended.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub ended_turn: Option<EndedTurn>,
     /// How the provider said the parent's last turn ended, until the next
     /// one starts. A conversation at rest says it in its `detail`, whatever
     /// the provider's own idle status reads; see [`TURN_OUTCOME_UNKNOWN`].
@@ -1587,12 +1687,14 @@ impl PermissionDenial {
 impl QueuedMessage {
     pub const LIMIT: usize = 128;
     pub const PREVIEW_BYTES: usize = 16 * 1024;
+    /// What ends the text of a message that is only listed by its beginning.
+    pub const CUT: &str = "\n[Queue preview truncated]";
     pub fn new(mut id: String, mut text: String) -> Self {
         id.truncate(id.floor_char_boundary(256));
         let whole = text.len() <= Self::PREVIEW_BYTES;
         if !whole {
             text.truncate(text.floor_char_boundary(Self::PREVIEW_BYTES));
-            text.push_str("\n[Queue preview truncated]");
+            text.push_str(Self::CUT);
         }
         Self {
             id,
@@ -1601,6 +1703,11 @@ impl QueuedMessage {
             delivery: QueueDelivery::default(),
             attachments: Vec::new(),
         }
+    }
+
+    /// The beginning of the message, when that is all its text holds of it.
+    pub fn cut_text(&self) -> Option<&str> {
+        self.text.strip_suffix(Self::CUT).filter(|_| !self.editable)
     }
 }
 
@@ -1635,6 +1742,12 @@ pub struct AgentAddress {
     pub address: String,
     /// The ID the conversation's snapshot lists the agent under.
     pub subagent: String,
+}
+
+/// The tool an Antigravity step ran. The ACP adapter shows its name, or the
+/// title Antigravity gives it, "Run send_message", where that came alone.
+pub fn antigravity_tool(name: &str) -> &str {
+    name.strip_prefix("Run ").unwrap_or(name)
 }
 
 /// The task a Codex agent was given, in words, as its agent path names it:
@@ -1858,7 +1971,13 @@ impl Snapshot {
     /// apart from its background children: the states in which it takes no
     /// prompt, and which no usage limit from an earlier turn stops.
     pub fn turn_accepted(&self) -> bool {
-        self.busy || self.waiting || !self.requests.is_empty()
+        self.busy || self.waiting || !self.open_requests().is_empty()
+    }
+    /// The requests an answer can still reach. One whose provider exited
+    /// stays among `requests` for its reader, with whatever they typed for
+    /// it, but nothing waits on it any more.
+    pub fn open_requests(&self) -> &[Request] {
+        if self.exited { &[] } else { &self.requests }
     }
     /// Whether closing the conversation now would end or abandon something:
     /// its turn, a question to the user, or a subagent working or waiting on
@@ -1947,6 +2066,38 @@ impl Snapshot {
     /// the background; see [`WAITING_ON_BACKGROUND_WORK`].
     pub fn waits_on_background_work(&self) -> bool {
         self.busy && self.detail == WAITING_ON_BACKGROUND_WORK
+    }
+
+    /// Whether the plan is pinned over the conversation, and if so whether
+    /// the agent is at work on its step in hand. The plan last changed in
+    /// `plan_turn`, or in `fallback_plan_turn` where the daemon didn't say.
+    ///
+    /// It is pinned through the turn that last changed it. Only that turn is
+    /// at work on its step in hand: a later one may be about anything else
+    /// until it changes the plan again. A finished plan is put away once a
+    /// later turn starts; an unfinished one stays while the next turn runs,
+    /// which may take it up again, and is put away once a turn has ended
+    /// without touching it.
+    pub fn pinned_plan(&self, fallback_plan_turn: u64) -> Option<bool> {
+        if self.plan.is_empty() {
+            return None;
+        }
+        let plan_turn = self.plan_turn.unwrap_or(fallback_plan_turn);
+        let current = plan_turn == self.turn_generation;
+        let finished = self.plan.iter().all(|step| step.status == PlanState::Done);
+        let resumable = !finished
+            && self.turn_accepted()
+            && self.turn_generation.checked_sub(plan_turn) == Some(1);
+        (current || resumable).then(|| current && self.works_on_plan())
+    }
+
+    /// Whether the agent is at work on its plan's step in hand. A turn that
+    /// ended, or one waiting on the reader, leaves the step pointed at
+    /// instead: a spinner there would say work goes on that doesn't.
+    /// A turn kept open only by background commands is not at work on it
+    /// either.
+    pub fn works_on_plan(&self) -> bool {
+        self.busy && !self.waiting && self.requests.is_empty() && !self.waits_on_background_work()
     }
 
     /// What goes on for an agent that does nothing itself, in the states
@@ -2130,6 +2281,74 @@ impl Command {
         }
     }
 
+    /// Whether a person who sends this directs the agent from then on, rather
+    /// than only reading its conversation.
+    pub fn directs_agent(&self) -> bool {
+        match self {
+            Self::ResumeAfterLogin { .. }
+            | Self::Prompt { .. }
+            | Self::Interrupt
+            | Self::StopSubagent { .. }
+            | Self::Answer { .. }
+            | Self::RevisePlan { .. }
+            | Self::SetModel { .. }
+            | Self::SetFastMode { .. }
+            | Self::SetPermissionMode { .. }
+            | Self::UpdatePermissionSettings { .. }
+            | Self::DismissPermissionDenial { .. }
+            | Self::Compact
+            | Self::Slash { .. }
+            | Self::RemoveQueued { .. }
+            | Self::StartQueued { .. }
+            | Self::SetInterruptMode { .. }
+            | Self::Branch { .. }
+            | Self::SendQueuedNow => true,
+            // Showing another part of the conversation, or reading what is
+            // known about it.
+            Self::Refresh
+            | Self::LoadEarlier
+            | Self::LoadLater
+            | Self::Seek { .. }
+            | Self::LoadFileChanges { .. }
+            | Self::LoadFileChangePatches { .. }
+            | Self::ReadTextCopy { .. }
+            | Self::ListBranches
+            | Self::RefreshPermissions => false,
+            // A side question reads the conversation without joining it, so
+            // asking one takes no agent over from its owner.
+            Self::SideQuestion(_) => false,
+            // Stopping a scheduled run, or running one the agent missed now,
+            // leaves who directs the agent as it is. Only the daemon shows or
+            // runs a schedule, so a person's request for either is refused
+            // without taking anything over.
+            Self::StopScheduled(_)
+            | Self::RunMissed(_)
+            | Self::ShowSchedule(_)
+            | Self::RunScheduled { .. } => false,
+        }
+    }
+
+    /// Whether this needs the provider back in a conversation the daemon let
+    /// it go from while it was idle. Anything else is answered from what the
+    /// conversation still holds.
+    pub fn resumes_parked(&self) -> bool {
+        matches!(
+            self,
+            Self::Prompt { .. }
+                | Self::Slash { .. }
+                | Self::Compact
+                | Self::Branch { .. }
+                | Self::ListBranches
+                | Self::SetModel { .. }
+                | Self::SetFastMode { .. }
+                | Self::SetPermissionMode { .. }
+                | Self::RefreshPermissions
+                | Self::UpdatePermissionSettings { .. }
+                | Self::DismissPermissionDenial { .. }
+                | Self::SetInterruptMode { .. }
+        )
+    }
+
     /// Whether files go to the provider with this command.
     pub fn carries_attachments(&self) -> bool {
         matches!(
@@ -2141,9 +2360,9 @@ impl Command {
 
     /// Whether the message this carries is answered by the provider's own
     /// reply to it, rather than once it is written: one Oh My Pi is sent, or
-    /// one Codex is given for its running turn or its queue. Without that
-    /// reply the provider may have the message all the same, so its outcome
-    /// is unknown and not a refusal.
+    /// one Codex is given for its running turn, its queue or its goal. Without
+    /// that reply the provider may have the message all the same, so its
+    /// outcome is unknown and not a refusal.
     pub fn awaits_prompt_receipt(&self, provider: crate::agent::Provider) -> bool {
         use crate::agent::Provider;
         matches!(
@@ -2159,7 +2378,7 @@ impl Command {
                 Self::Prompt {
                     mode: PromptMode::Steer | PromptMode::Queue,
                     ..
-                }
+                } | Self::Slash { .. }
             )
         )
     }
@@ -2968,6 +3187,13 @@ impl DeliveryKind {
 /// "Stopped" just above it nor reads as the agent giving up.
 pub const STOPPED_NOTICE: &str = "You stopped this turn";
 
+/// The summary of that notice where a cagents update stopped the turn.
+pub const STOPPED_BY_UPDATE_NOTICE: &str = "cagents stopped this turn to update";
+
+/// The summary of that notice where the turn ended with its process, because
+/// cagents or the computer stopped.
+pub const CUT_OFF_NOTICE: &str = "This turn was cut off";
+
 /// The status detail of a conversation whose last turn was stopped before it
 /// finished, whichever provider ran it.
 pub const TURN_INTERRUPTED: &str = "Turn interrupted";
@@ -3007,6 +3233,20 @@ pub const CHECK_AND_CONTINUE: &str = "Your last turn ended without reporting whe
 /// older client offering Send now to a turn that cannot take it.
 pub const TURN_STOPPING: &str = "Stopping";
 
+/// A snapshot's `detail` while the provider makes a request again that failed:
+/// `why` it did, and which attempt of `most` comes next. As with
+/// [`TURN_STOPPING`], clients know it by its words.
+pub fn trying_again(why: &str, attempt: u64, most: u64) -> String {
+    format!("{why}{TRYING_AGAIN}{attempt} of {most})")
+}
+
+const TRYING_AGAIN: &str = ". Trying again (";
+
+/// Whether `detail` is [`trying_again`]'s.
+pub fn is_trying_again(detail: &str) -> bool {
+    detail.contains(TRYING_AGAIN)
+}
+
 /// Where the person stopped a turn: a quiet marker in the timeline, in place
 /// of the provider's own record of the interruption, which reads as a
 /// message the person never typed or as a failure when nothing failed.
@@ -3042,6 +3282,14 @@ pub const CONTINUED_AFTER_UPDATE_NOTICE: &str = "Carried on after the cagents up
 /// without an answer, which only the conversation itself can tell.
 pub const CONTINUE_ON_ACCOUNT: &str = "cagents moved this conversation to another account because the one it was using ran out of usage, and that stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off. If a subagent was working for you, it may have stopped at the same limit: have it continue, or start it again. If a message above has no answer yet, answer it.";
 
+/// The same, where the account it was on has to sign in again. The person asked
+/// for that move: no conversation leaves such an account by itself.
+pub const CONTINUE_SIGNED_OUT: &str = "The user moved this conversation to another account because the one it was using was signed out, and that stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off. If a subagent was working for you, it stopped for the same reason: have it continue, or start it again. If a message above has no answer yet, answer it.";
+
+/// What the daemon asks an automation's agent it moved to another account
+/// because the one it was on was signed out or had no capacity for its model.
+pub const CONTINUE_ELSEWHERE: &str = "cagents moved this conversation to another account because the one it was using could take no more work, and that stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off. If a subagent was working for you, it may have stopped for the same reason: have it continue, or start it again. If a message above has no answer yet, answer it.";
+
 /// What the daemon asks an agent whose turn a usage limit stopped, once that
 /// limit has lifted where the agent is.
 ///
@@ -3063,8 +3311,53 @@ pub const CONTINUED_PAST_LIMIT_NOTICE: &str = "Carried on now that there is usag
 /// how far its last step got, so it looks before it does anything again.
 pub const CONTINUE_AFTER_CUT: &str = "You were cut off while working on this, because cagents or this computer stopped. It may have happened in the middle of a step. Check what you had already done, then carry on with the task from where you left off. A command, push, message or comment may have gone through even if its result isn't above, so find out before you do it again. Commands and subagents you had running may have stopped, and agents you started with cagents go on by themselves, so look at which still run before you start any again. If you had asked a question or for permission and it has no answer above, ask again.";
 
-/// The summary of the notice that stands for [`CONTINUE_AFTER_CUT`].
+/// How the notice that stands for [`CONTINUE_AFTER_CUT`] begins. One asked
+/// before [`continue_after_cut`] said more has only this.
 pub const CONTINUED_AFTER_CUT_NOTICE: &str = "Carried on after being cut off";
+
+/// What [`continue_after_cut`] adds where the computer went down under the
+/// agent, which its own work can have done.
+#[cfg(feature = "host")]
+const COMPUTER_WENT_DOWN: &str = "The computer went down without being shut down. If something you were running may have caused that, for example by using up its memory, don't run it the same way again.";
+
+/// What an agent that was cut off is asked. The reader sees its first line,
+/// which says that nobody asked for this but cagents, at what time, as in
+/// `15:03 on 24 December`, and which of how many attempts it is.
+#[cfg(feature = "host")]
+pub fn continue_after_cut(at: &str, cut: &crate::agent_execution::CutOff) -> String {
+    let mut text = format!(
+        "{CONTINUED_AFTER_CUT_NOTICE}. cagents did this by itself at {at} (attempt {} of {}).\n\n{CONTINUE_AFTER_CUT}",
+        cut.times,
+        crate::agent_execution::MOST_CUTS,
+    );
+    if cut.went_down {
+        text.push_str("\n\n");
+        text.push_str(COMPUTER_WENT_DOWN);
+    }
+    text
+}
+
+/// What the daemon asks an automation's agent whose turn a sign-in that had
+/// ended stopped, once its account is signed in again.
+pub const CONTINUE_SIGNED_IN: &str = "Your account was signed out, and that stopped your turn before it finished. It is signed in again. Check what you had already done, then carry on with the task from where you left off.";
+
+/// The summary of the notice that stands for [`CONTINUE_SIGNED_IN`].
+pub const CONTINUED_SIGNED_IN_NOTICE: &str = "Carried on now that the account is signed in";
+
+/// What the daemon asks an automation's agent whose turn ended because its
+/// provider had no capacity for its model.
+pub const CONTINUE_WITH_CAPACITY: &str = "Your model had no capacity, and that stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off.";
+
+/// The summary of the notice that stands for [`CONTINUE_WITH_CAPACITY`].
+pub const CONTINUED_WITH_CAPACITY_NOTICE: &str = "Carried on after the model had no capacity";
+
+/// What the daemon asks an automation's agent whose turn ended because its
+/// provider's service could not be reached, as on a computer without a
+/// network.
+pub const CONTINUE_CONNECTED: &str = "The connection to your model was lost, and that stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off.";
+
+/// The summary of the notice that stands for [`CONTINUE_CONNECTED`].
+pub const CONTINUED_CONNECTED_NOTICE: &str = "Carried on after the connection was lost";
 
 /// The sentence every prompt [`internal_prompt`] recognizes contains, for a
 /// search of encoded items that opens only those that may hold one.
@@ -3072,35 +3365,45 @@ pub const CARRY_ON: &str =
     "Check what you had already done, then carry on with the task from where you left off.";
 
 /// The prompt that carries a conversation on after a move to another
-/// account. `notice` is one line and says what happened to a reader; `ended`
-/// is how many background commands ended with the account's process.
+/// account. `notice` is one line and says what happened to a reader, `why` is
+/// [`CONTINUE_ON_ACCOUNT`], [`CONTINUE_SIGNED_OUT`] or [`CONTINUE_ELSEWHERE`],
+/// and `ended` is how many background commands ended with the account's process.
 #[cfg(feature = "host")]
-pub fn continue_on_account(notice: &str, ended: usize) -> String {
+pub fn continue_on_account(notice: &str, why: &str, ended: usize) -> String {
     let ended = match ended {
         0 => String::new(),
         1 => "\n\nThe move ended a command you had running in the background. Start it again if you still need it.".into(),
         ended => format!("\n\nThe move ended {ended} commands you had running in the background. Start again what you still need."),
     };
-    format!("{notice}\n\n{CONTINUE_ON_ACCOUNT}{ended}")
+    format!("{notice}\n\n{why}{ended}")
 }
 
 /// The line a reader sees for a prompt of cagents' own, and the words it
 /// stands for.
 fn internal_notice(text: &str) -> Option<(&str, &str)> {
     let text = text.trim();
-    if text == CONTINUE_AFTER_UPDATE {
-        return Some((CONTINUED_AFTER_UPDATE_NOTICE, text));
+    for (prompt, notice) in [
+        (CONTINUE_AFTER_UPDATE, CONTINUED_AFTER_UPDATE_NOTICE),
+        (CONTINUE_PAST_LIMIT, CONTINUED_PAST_LIMIT_NOTICE),
+        (CONTINUE_AFTER_CUT, CONTINUED_AFTER_CUT_NOTICE),
+        (CONTINUE_SIGNED_IN, CONTINUED_SIGNED_IN_NOTICE),
+        (CONTINUE_WITH_CAPACITY, CONTINUED_WITH_CAPACITY_NOTICE),
+        (CONTINUE_CONNECTED, CONTINUED_CONNECTED_NOTICE),
+    ] {
+        if text == prompt {
+            return Some((notice, text));
+        }
     }
-    if text == CONTINUE_PAST_LIMIT
-        || CONTINUE_PAST_LIMIT.strip_suffix(ANSWER_THOSE_ABOVE) == Some(text)
-    {
+    if CONTINUE_PAST_LIMIT.strip_suffix(ANSWER_THOSE_ABOVE) == Some(text) {
         return Some((CONTINUED_PAST_LIMIT_NOTICE, text));
     }
-    if text == CONTINUE_AFTER_CUT {
-        return Some((CONTINUED_AFTER_CUT_NOTICE, text));
-    }
     let (notice, words) = text.split_once("\n\n")?;
-    (!notice.contains('\n') && words.starts_with(CONTINUE_ON_ACCOUNT)).then_some((notice, words))
+    let moved = [CONTINUE_ON_ACCOUNT, CONTINUE_SIGNED_OUT, CONTINUE_ELSEWHERE]
+        .iter()
+        .any(|why| words.starts_with(why));
+    let cut =
+        notice.starts_with(CONTINUED_AFTER_CUT_NOTICE) && words.starts_with(CONTINUE_AFTER_CUT);
+    (!notice.contains('\n') && (moved || cut)).then_some((notice, words))
 }
 
 /// A prompt cagents itself sent a conversation, as the notice a reader sees
@@ -3144,13 +3447,60 @@ pub fn recognize_internal_prompt(item: &mut Item) -> bool {
     }
 }
 
-/// Whether `content` is the marker [`stopped_notice`] makes.
+/// Whether `content` is the marker [`stopped_notice`] makes, whoever it says
+/// stopped the turn.
 pub fn is_stopped_notice(content: &ItemContent) -> bool {
     matches!(
         content,
         ItemContent::Delivery { kind: DeliveryKind::Notice, from, sender, summary, body }
-            if summary == STOPPED_NOTICE && body.is_empty() && from.is_empty() && sender.is_empty()
+            if matches!(
+                summary.as_str(),
+                STOPPED_NOTICE | STOPPED_BY_UPDATE_NOTICE | CUT_OFF_NOTICE
+            ) && body.is_empty() && from.is_empty() && sender.is_empty()
     )
+}
+
+/// What the marker of a stopped turn says when `next` is what the
+/// conversation was asked after it.
+///
+/// A provider records only that a turn was interrupted, so its marker reads
+/// as the person's own stop. The prompt with which cagents carries on a turn
+/// that an update stopped, or that was cut off, stays in the conversation
+/// right after the marker and tells those stops from theirs.
+pub fn stop_explained_by(next: &Item) -> Option<&'static str> {
+    if next.role != Role::User {
+        return None;
+    }
+    let recognized = internal_prompt(next);
+    match recognized.as_ref().unwrap_or(&next.content) {
+        ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            from,
+            sender,
+            summary,
+            ..
+        } if from.is_empty() && sender.is_empty() => match summary.as_str() {
+            CONTINUED_AFTER_UPDATE_NOTICE => Some(STOPPED_BY_UPDATE_NOTICE),
+            summary if summary.starts_with(CONTINUED_AFTER_CUT_NOTICE) => Some(CUT_OFF_NOTICE),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Has `item` say `notice` if it is the marker of a stopped turn. Whether
+/// that changed it.
+pub fn explain_stop(item: &mut Item, notice: &str) -> bool {
+    if !is_stopped_notice(&item.content) {
+        return false;
+    }
+    match &mut item.content {
+        ItemContent::Delivery { summary, .. } if summary != notice => {
+            *summary = notice.into();
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Who sent a delivery, as one phrase: its name, or failing that its

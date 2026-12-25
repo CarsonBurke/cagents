@@ -532,6 +532,22 @@ fn an_unreadable_record_still_makes_the_offer() {
 }
 
 #[test]
+fn the_message_does_not_claim_queued_messages_were_undelivered() {
+    let message = |count: usize| {
+        continue_prompt(&InFlight {
+            id: TerminalId::new(),
+            queued: (0..count).map(|index| format!("queued-{index}")).collect(),
+            ..InFlight::default()
+        })
+    };
+    assert!(!message(0).contains("queued"));
+    assert!(message(1).contains("\n- 1 queued message, which you may not have received\n"));
+    assert!(
+        message(2).contains("\n- 2 queued messages, some of which you may not have received\n")
+    );
+}
+
+#[test]
 fn rows_say_what_stopped_in_plain_words() {
     let id = TerminalId::new();
     let work = |edit: fn(&mut InFlight)| {
@@ -572,7 +588,7 @@ fn rows_say_what_stopped_in_plain_words() {
     );
     assert_eq!(
         work(|work| work.queued.push("q".into())),
-        "1 queued message wasn't delivered"
+        "1 message was still queued"
     );
     assert_eq!(
         work(|work| {
@@ -580,7 +596,7 @@ fn rows_say_what_stopped_in_plain_words() {
             work.queued.push("q".into());
             work.queued.push("r".into());
         }),
-        "Stopped a reply in progress; 2 queued messages weren't delivered"
+        "Stopped a reply in progress; 2 messages were still queued"
     );
 }
 

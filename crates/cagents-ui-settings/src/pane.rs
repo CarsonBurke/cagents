@@ -28,12 +28,6 @@ use super::{
     shortcut_conflicts::{self, DraftShortcut},
 };
 
-mod new_chats;
-#[cfg(test)]
-mod new_chats_tests;
-
-pub use new_chats::{NewChats, NewChatsAction, NewChatsAgent, NewChatsChoice, NewChatsScope};
-
 #[derive(Debug, Clone)]
 pub enum Action {
     SelectSettingsCategory(SettingsCategory),
@@ -46,6 +40,11 @@ pub enum Action {
     SettingsDraftChanged {
         field: SettingsField,
         value: String,
+    },
+    /// Changes an answer the person gave about trusting a project.
+    TrustProject {
+        project: String,
+        trusted: bool,
     },
     ResetSettings,
     SetDefaultAccount(account::AccountId),
@@ -64,7 +63,6 @@ pub enum Action {
     InstallDictationModel(&'static str),
     FilterByKey,
     RecordShortcut(SettingsField),
-    NewChats(NewChatsAction),
 }
 
 /// One account the pane offers as a provider's default.
@@ -72,7 +70,18 @@ pub enum Action {
 pub struct DefaultChoice {
     pub id: account::AccountId,
     pub label: String,
+    /// Its plan and what it has left, or why it can't be chosen.
+    pub standing: Option<String>,
     pub selected: bool,
+}
+
+/// Whether new chats trust one project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectAnswer {
+    /// The project, as the settings keep it.
+    pub project: String,
+    pub name: String,
+    pub trusted: bool,
 }
 
 /// What the About settings page shows about updates.
@@ -93,7 +102,7 @@ pub struct UpdateSummary {
     /// its release notes and the command to copy.
     pub installer: Option<(String, String)>,
     /// Why this window would refuse to apply `available` right now.
-    pub apply_blocker: Option<&'static str>,
+    pub apply_blocker: Option<Cow<'static, str>>,
     pub detail: String,
 }
 
@@ -356,45 +365,6 @@ fn pane_width_setting<'a>(value: &str) -> Setting<'a, Action> {
     )
 }
 
-/// How long a hidden pane is kept before its memory is freed.
-fn hibernation_setting<'a>(value: &str) -> Setting<'a, Action> {
-    let current = value
-        .parse::<u64>()
-        .unwrap_or_else(|_| settings::AppSettings::default().hibernation_delay_ms);
-    let (options, selected) = with_current(
-        [0, 10_000, 30_000, 60_000, 300_000, 900_000, 3_600_000]
-            .map(|delay| (delay, delay_name(delay))),
-        current,
-        |a, b| a == b,
-        delay_name,
-    );
-    let (values, names): (Vec<_>, Vec<_>) = options.into_iter().unzip();
-    settings_widgets::choice(
-        SettingsField::HibernationDelayMs.label(),
-        "Showing it again then takes a moment. For any other time, set hibernation_delay_ms in settings.toml.",
-        names,
-        Some(selected),
-        move |index| Action::SettingsChanged {
-            field: SettingsField::HibernationDelayMs,
-            value: values[index].to_string(),
-        },
-    )
-    .keywords("hibernation delay hibernate suspend milliseconds hibernation_delay_ms")
-}
-
-/// A delay in milliseconds, in the largest unit that says it exactly.
-fn delay_name(milliseconds: u64) -> String {
-    let count =
-        |amount: u64, unit: &str| format!("{amount} {unit}{}", if amount == 1 { "" } else { "s" });
-    match milliseconds {
-        0 => "Right away".to_owned(),
-        delay if delay.is_multiple_of(3_600_000) => count(delay / 3_600_000, "hour"),
-        delay if delay.is_multiple_of(60_000) => count(delay / 60_000, "minute"),
-        delay if delay.is_multiple_of(1_000) => count(delay / 1_000, "second"),
-        delay => format!("{} seconds", delay as f64 / 1_000.0),
-    }
-}
-
 const SAME_AS_TERMINAL: &str = "Same as the terminal";
 
 /// How many panes this window has room for whatever the setting, so a person
@@ -450,6 +420,47 @@ fn toggle<'a>(
             value: on.to_string(),
         }
     })
+}
+
+/// Whether chats trust projects, and the projects answered for one by one.
+fn trust_settings<'a>(
+    draft: &SettingsDraft,
+    answers: &[ProjectAnswer],
+) -> Vec<Setting<'a, Action>> {
+    let mut settings = vec![
+        toggle(
+            SettingsField::TrustProjectsInChats,
+            "Uses the permission rules, tools and settings a project brings. When off, a chat asks first. In a terminal, the provider asks you itself.",
+            draft.trust_projects_in_chats,
+        )
+        .keywords("trust folder workspace MCP hooks security trust_projects_in_chats"),
+    ];
+    if !answers.is_empty() {
+        let switches = answers.iter().map(|answer| {
+            let project = answer.project.clone();
+            ui_controls::field::toggle(answer.trusted)
+                .label(answer.name.clone())
+                .spacing(space::M)
+                .width(Length::Fill)
+                .on_toggle(move |trusted| Action::TrustProject {
+                    project: project.clone(),
+                    trusted,
+                })
+                .into()
+        });
+        settings.push(
+            setting_field(
+                "Trusted projects",
+                "New chats leave out what a project you turn off brings.",
+                widget::column::with_children(switches)
+                    .spacing(space::S)
+                    .into(),
+            )
+            .stacked()
+            .keywords("trust project_trust"),
+        );
+    }
+    settings
 }
 
 /// The switch for one experiment, saying when it waits for a restart.
@@ -526,15 +537,11 @@ fn default_account_choice<'a>(
 ) -> Setting<'a, Action> {
     use agent::Provider;
 
-    let label = match provider {
-        Provider::Claude => "Claude",
-        Provider::Codex => "ChatGPT (Codex)",
-        _ => provider.label(),
-    };
+    // Only what differs from the other agents is said here.
     let detail = if provider == Provider::Antigravity {
-        "Automatic picks by what each account has left. An account you choose comes first, and others stand in only while it is out. Open chats keep their account."
+        "Open chats keep their account when it runs out."
     } else {
-        "Automatic picks by what each account has left, and moves to another when one runs out. An account you choose comes first, and others stand in only while it is out. A project with its own account keeps to it."
+        ""
     };
     let selected = Some(
         choices
@@ -543,16 +550,28 @@ fn default_account_choice<'a>(
             .map_or(0, |index| index + 1),
     );
     let labels = std::iter::once("Automatic".to_owned())
-        .chain(choices.iter().map(|choice| choice.label.clone()))
+        .chain(choices.iter().map(|choice| match &choice.standing {
+            Some(standing) => format!("{} · {standing}", choice.label),
+            None => choice.label.clone(),
+        }))
         .collect::<Vec<_>>();
     let ids = std::iter::once(None)
         .chain(choices.iter().map(|choice| Some(choice.id.clone())))
         .collect::<Vec<_>>();
-    settings_widgets::choice(label, detail, labels, selected, move |index| {
-        match &ids[index] {
+    settings_widgets::choice(
+        provider.label(),
+        detail,
+        labels,
+        selected,
+        move |index| match &ids[index] {
             Some(id) => Action::SetDefaultAccount(id.clone()),
             None => Action::SetAutomaticAccount(provider),
-        }
+        },
+    )
+    .keywords(match provider {
+        Provider::Codex => "chatgpt openai",
+        Provider::Claude => "anthropic",
+        _ => "",
     })
 }
 
@@ -569,16 +588,18 @@ pub struct SettingsContext<'a> {
     pub accounts: Vec<(agent::Provider, Vec<DefaultChoice>)>,
     /// Every provider, in the order the app lists them, and how it stands.
     pub providers: Vec<(agent::Provider, Cow<'a, str>)>,
+    /// The projects the person added.
+    pub project_trust: Vec<ProjectAnswer>,
     pub updates: UpdateSummary,
     /// How CEF browser frames are currently drawn, if a CEF host has reported it.
     pub browser_frames: Option<Cow<'a, str>>,
     pub testing_notification: bool,
+    /// Where the notifications of the device this window works with appear.
+    pub device_notifications: Option<String>,
     pub dictation: DictationSettings<'a>,
     /// How wide the workspace's panes are laid out, for saying how many fit
     /// side by side; zero before it is measured.
     pub workspace_width: f32,
-    /// What new chats start with.
-    pub new_chats: NewChats,
 }
 
 /// How the speech models stand, for the Dictation settings.
@@ -623,14 +644,26 @@ fn settings_category_controls<'a>(
                 settings_group(
                     "",
                     "",
-                    vec![
+                    std::iter::once(
                         toggle(
                             SettingsField::Notifications(Field::Enabled),
                             "Also while every cagents window is closed.",
                             on,
                         )
                         .keywords("system notifications desktop alerts"),
-                    ],
+                    )
+                    .chain(context.device_notifications.clone().map(|explanation| {
+                        setting_field(
+                            "Where they appear",
+                            "",
+                            design::body(explanation)
+                                .wrapping(iced::widget::text::Wrapping::Word)
+                                .width(Length::Fill)
+                                .into(),
+                        )
+                        .keywords("device computer desktop")
+                    }))
+                    .collect(),
                 ),
                 settings_group(
                     "Notify me when",
@@ -769,7 +802,7 @@ fn settings_category_controls<'a>(
             }
             fields.push(setting_field(
                 "Updates",
-                match updates.apply_blocker {
+                match &updates.apply_blocker {
                     Some(reason) => format!("{} {reason}", updates.detail),
                     None => updates.detail.clone(),
                 },
@@ -818,7 +851,7 @@ vec![settings_group("", "", fields),            settings_group(
                 vec![
                     setting_field(
                         "Reset all settings",
-                        "Your chats, channels and accounts stay.",
+                        "Your chats, channels and accounts stay. Chats trust your projects again.",
                         ui_controls::button::destructive("Reset…")
                             .name("Reset all settings")
                             .id(widget::Id::new("settings.reset"))
@@ -830,22 +863,20 @@ vec![settings_group("", "", fields),            settings_group(
             )]
         }
         SettingsCategory::Accounts => {
-            let mut settings: Vec<Setting<'a, Action>> = context
+            let defaults: Vec<Setting<'a, Action>> = context
                 .accounts
                 .iter()
                 .filter(|(_, choices)| !choices.is_empty())
                 .map(|(provider, choices)| default_account_choice(*provider, choices))
                 .collect();
-            settings.push(
-                setting_field(
-                    "All accounts",
-                    "Sign in, rename or remove accounts, and compare what each has left.",
-                    ui_controls::button::secondary("Open Accounts")
-                        .on_press(Action::OpenAccounts)
-                        .into(),
-                )
-                .keywords("manage accounts add login"),
-            );
+            // The choices say the rest. That a chosen account is not used
+            // strictly shows nowhere else, and matters once there are others
+            // to stand in for it.
+            let explanation = if context.accounts.iter().any(|(_, choices)| choices.len() > 1) {
+                "When the account you choose runs out, another stands in until it’s back."
+            } else {
+                ""
+            };
             let providers = context
                 .providers
                 .iter()
@@ -867,10 +898,24 @@ vec![settings_group("", "", fields),            settings_group(
             vec![
                 settings_group(
                     "New chats use",
-                    "A project can choose its own.",
-                    settings,
+                    explanation,
+                    defaults,
                 )
-                .keywords("default accounts"),
+                .keywords("default accounts automatic picks what is left runs out project"),
+                settings_group(
+                    "",
+                    "",
+                    vec![
+                        setting_field(
+                            "Add, rename or remove accounts",
+                            "",
+                            ui_controls::button::secondary("Open Accounts")
+                                .on_press(Action::OpenAccounts)
+                                .into(),
+                        )
+                        .keywords("all default manage sign in login compare what is left"),
+                    ],
+                ),
                 settings_group(
                     "Usage limits",
                     "",
@@ -885,10 +930,10 @@ vec![settings_group("", "", fields),            settings_group(
                 ),
                 settings_group(
                     "Agents",
-                    "One you turn off is no longer offered or checked. Its open chats keep running.",
+                    "Open chats keep running when you turn one off.",
                     providers,
                 )
-                .keywords("providers"),
+                .keywords("providers offered checked"),
             ]
         }
         SettingsCategory::Projects => {
@@ -951,6 +996,7 @@ vec![settings_group("", "", fields),            settings_group(
                     )
                     .collect(),
                 ),
+                settings_group("Trust", "", trust_settings(draft, &context.project_trust)),
                 settings_group(
                     "Work",
                     "",
@@ -969,7 +1015,18 @@ vec![settings_group("", "", fields),            settings_group(
                             draft.candidates_enabled,
                         )
                         .keywords("show candidates candidates_enabled draft"),
-                    ],
+                    ]
+                    .into_iter()
+                    // Only Linux can say that no other program uses a folder.
+                    .chain(cfg!(target_os = "linux").then(|| {
+                        toggle(
+                            SettingsField::DeleteFinishedWorktrees,
+                            "A day after its pull request merged, if it holds no unsaved work and nothing in cagents uses it. Its branch stays.",
+                            draft.delete_finished_worktrees,
+                        )
+                        .keywords("clean up cleanup merged landed remove disk space automatic delete_finished_worktrees")
+                    }))
+                    .collect(),
                 ),
                 settings_group(
                     "Commits",
@@ -1078,12 +1135,8 @@ vec![settings_group("", "", fields),            settings_group(
             let composer_status_bar =
                 settings_group("Under the message box", "", status_bar_toggles)
                     .keywords("composer status bar");
-            [
-                new_chats::group(&context.new_chats),
-                messages,
-                composer_status_bar,
-            ]
-            .into_iter()
+            [messages, composer_status_bar]
+                .into_iter()
                 .chain(dictation_group(draft, &context.dictation))
                 .collect()
         }
@@ -1179,6 +1232,11 @@ vec![settings_group("", "", fields),            settings_group(
                         field: SettingsField::EditorAutoSave,
                         value: enabled.to_string(),
                     },
+                    draft.editor_auto_close,
+                    |enabled| Action::SettingsChanged {
+                        field: SettingsField::EditorAutoClose,
+                        value: enabled.to_string(),
+                    },
                     |enabled| Action::SettingsChanged {
                         field: SettingsField::EditorWrapLines,
                         value: enabled.to_string(),
@@ -1199,6 +1257,14 @@ vec![settings_group("", "", fields),            settings_group(
                         draft.diff_hide_unchanged,
                     )
                     .keywords("hide unchanged diff lines diff_hide_unchanged"),
+                );
+                options.push(
+                    toggle(
+                        SettingsField::DiffIgnoreWhitespace,
+                        "Re-indented lines read as unchanged.",
+                        draft.diff_ignore_whitespace,
+                    )
+                    .keywords("diff whitespace indent spaces diff_ignore_whitespace"),
                 );
                 options
             }),
@@ -1249,6 +1315,18 @@ vec![settings_group("", "", fields),            settings_group(
                         draft.show_worktree_changes_icons,
                     )
                     .keywords("show worktree change badges changes icons show_worktree_changes_icons"),
+                    settings_choice(
+                        "",
+                        SettingsField::SidebarTitles,
+                        settings::SidebarTitles::ALL.map(|titles| {
+                            (
+                                titles.label(),
+                                titles.key(),
+                                draft.sidebar_titles == titles,
+                            )
+                        }),
+                    )
+                    .keywords("sidebar titles names wrap long two lines one line row height sidebar_titles"),
                 ],
             ),
             settings_group(
@@ -1278,22 +1356,6 @@ vec![settings_group("", "", fields),            settings_group(
                 ],
             )
             .keywords("workspace layout"),
-            settings_group(
-                "Hidden panes",
-                "",
-                vec![
-                    setting_amount(
-                        "More of them show at once, and use more memory.",
-                        &draft.max_hot_cards,
-                        "panes",
-                        SettingsField::MaxHotCards,
-                        invalid,
-                    )
-                    .keywords("maximum hot panes max_hot_cards"),
-                    hibernation_setting(&draft.hibernation_delay_ms),
-                ],
-            )
-            .keywords("general performance background"),
         ],
         SettingsCategory::Terminal => vec![
             settings_group(
@@ -1426,6 +1488,18 @@ vec![settings_group("", "", fields),            settings_group(
                         percent,
                     )
                     .keywords("terminal_scroll_speed"),
+                    toggle(
+                        SettingsField::TerminalScrollOnInput,
+                        "When you’ve scrolled up.",
+                        draft.terminal_scroll_on_input,
+                    )
+                    .keywords("scroll to bottom on keystroke typing terminal_scroll_on_input"),
+                    toggle(
+                        SettingsField::TerminalClipboardWrite,
+                        "Only the focused terminal can. Programs can never read the clipboard.",
+                        draft.terminal_clipboard_write,
+                    )
+                    .keywords("osc 52 tmux vim yank copy ssh terminal_clipboard_write"),
                     toggle(
                         SettingsField::ConfirmMultilinePaste,
                         "Only where each line would run as it arrives.",
@@ -1635,7 +1709,7 @@ fn save_status<'a>(
             .into()
     };
     Some(match feedback? {
-        SettingsFeedback::Saved => design::caption(SAVED).into(),
+        SettingsFeedback::Saved => design::announced(design::caption(SAVED)).into(),
         SettingsFeedback::Pending => design::caption(SAVING).into(),
         SettingsFeedback::Invalid => refused_text(match refused {
             1 => "1 setting not saved".to_owned(),
@@ -1718,6 +1792,7 @@ fn settings_layout<'a>(
             let picker = ui_controls::field::select(labels, selected, move |index| {
                 Action::SelectSettingsCategory(listed[index])
             })
+            .name("Settings page")
             .width(Length::Fill)
             .into();
             // The report keeps the room of every fixed-length one, so the
@@ -1846,18 +1921,26 @@ fn settings_layout<'a>(
     } else if results.is_empty() {
         results.push(design::body("No matching settings").into());
     }
-    if let Some(SettingsFeedback::Error(message)) = feedback {
-        // Not any one field's fault, so it leads the page rather than
-        // sitting under a control.
-        results.insert(
-            0,
+    // Not any one field's fault, so it leads the page rather than sitting
+    // under a control. Its place is there without it too: were it one more
+    // section, each control below would take its neighbour's focus. The notice
+    // of the same words is what a screen reader hears.
+    let failed: Element<'a, Action> = if let Some(SettingsFeedback::Error(message)) = feedback {
+        widget::container(
             design::body(message)
                 .class(cosmic::theme::Text::Custom(design::destructive_text))
                 .wrapping(iced::widget::text::Wrapping::Word)
-                .width(Length::Fill)
-                .into(),
-        );
-    }
+                .width(Length::Fill),
+        )
+        .padding(iced::Padding {
+            bottom: design::rhythm::SECTION_TO_SECTION,
+            ..iced::Padding::ZERO
+        })
+        .width(Length::Fill)
+        .into()
+    } else {
+        iced::widget::Space::new().into()
+    };
     // The page title outranks the section titles under it. A narrow page
     // leaves the category's name, and its save state, to the picker above it.
     let titled = searching || !narrow;
@@ -1929,10 +2012,15 @@ fn settings_layout<'a>(
     });
     let scroll = widget::scrollable(
         widget::container(
-            widget::column::with_children(results)
-                .spacing(design::rhythm::SECTION_TO_SECTION)
-                .width(Length::Fill)
-                .max_width(content_max_width),
+            widget::column::with_children(vec![
+                failed,
+                widget::column::with_children(results)
+                    .spacing(design::rhythm::SECTION_TO_SECTION)
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .width(Length::Fill)
+            .max_width(content_max_width),
         )
         .padding(iced::Padding {
             top: design::rhythm::PAGE_TO_SECTION,
@@ -2138,17 +2226,21 @@ fn shortcut_group(field: SettingsField) -> &'static str {
         | Action::ChatModel
         | Action::ChatAccount
         | Action::Dictate
-        | Action::NewThread => "Chat",
+        | Action::NewThread
+        | Action::QuickChat => "Chat",
         Action::ReviewToggleViewed
         | Action::ReviewNextFile
         | Action::ReviewPreviousFile
         | Action::ReviewNextUnviewed
         | Action::ReviewNextChange
+        | Action::ReviewNextPullRequest
+        | Action::ReviewPreviousPullRequest
         | Action::ReviewPreviousChange => "Review",
         Action::CycleWorkspace(_)
         | Action::CommandPalette
         | Action::RunSavedCommand
         | Action::FocusProjectSearch
+        | Action::SearchFiles
         | Action::ToggleProjects
         | Action::FilterAttention
         | Action::ToggleCheckouts
@@ -2158,7 +2250,7 @@ fn shortcut_group(field: SettingsField) -> &'static str {
         | Action::OpenCandidates
         | Action::NextDecision
         | Action::PreviousDecision => "Navigation",
-        Action::ToggleTabFocus => "Editor",
+        Action::ToggleTabFocus | Action::GoBack | Action::GoForward | Action::GoToLine => "Editor",
         _ => "Panes",
     }
 }
@@ -2285,8 +2377,19 @@ fn keyboard_groups<'a>(
                 selection,
                 move |index| Action::SelectConflictLayout(layouts[index]),
             )
+            .name("Conflict layout")
             .into(),
         ));
+    }
+    if pressed_key.is_none() && !conflicts_only {
+        controls.push(
+            toggle(
+                SettingsField::TerminalKeepsShellKeys,
+                "In a terminal, default shortcuts that shells and terminal programs also use go to the program in it. Shortcuts you changed still go to cagents.",
+                draft.terminal_keeps_shell_keys,
+            )
+            .keywords("shell readline vim terminal_keeps_shell_keys"),
+        );
     }
     let mut groups = vec![
         settings_group(
@@ -2369,6 +2472,11 @@ fn keyboard_groups<'a>(
     groups
 }
 
+/// The Reset button of a shortcut row.
+fn reset_shortcut_button(field: SettingsField) -> widget::Id {
+    widget::Id::new(format!("settings.shortcut.reset.{field:?}"))
+}
+
 /// The Record button of a shortcut row.
 pub fn record_shortcut_button(field: SettingsField) -> widget::Id {
     widget::Id::new(format!("settings.shortcut.record.{field:?}"))
@@ -2380,6 +2488,9 @@ fn former_shortcut_words(field: SettingsField) -> &'static str {
         SettingsField::ShortcutNewThread => "thread conversation",
         SettingsField::ShortcutChatPermissions => "permission mode conversation",
         SettingsField::ShortcutToggleCheckouts => "checkouts",
+        SettingsField::ShortcutOpenProject => "new project add project",
+        SettingsField::ShortcutPreviousWorkspace => "previous workspace",
+        SettingsField::ShortcutNextWorkspace => "next workspace",
         _ => "",
     }
 }
@@ -2450,6 +2561,7 @@ fn shortcut_input<'a>(
                     .on_press(Action::RecordShortcut(field))
                     .into(),
                 ui_controls::icon_button(Icon::Undo, format!("Reset {label} shortcut"))
+                    .id(reset_shortcut_button(field))
                     .compact()
                     .on_press_maybe((value != default).then_some(Action::SettingsDraftChanged {
                         field,
@@ -2504,13 +2616,25 @@ fn shortcut_input<'a>(
         .min_label(SHORTCUT_LABEL_MIN_WIDTH)
         .spacing(2.0)
         .label_gap(space::S);
-    let mut children = vec![row.into()];
+    // The last of the keys to go, or Reset once there is nothing to reset,
+    // hands the keyboard to the button beside it.
+    let row = interaction::region_focus_fallback(
+        row,
+        interaction::Watch::Leaving,
+        record_shortcut_button(field),
+    );
+    let mut children = vec![interaction::focus_fallbacks(
+        row,
+        vec![(
+            (value != default).then(|| reset_shortcut_button(field)),
+            record_shortcut_button(field),
+        )],
+    )];
     let (feedback, keywords) = if let Some(reason) = error {
         (
-            Some(
-                design::caption(reason)
-                    .class(cosmic::theme::Text::Custom(design::destructive_text)),
-            ),
+            Some(design::announced(design::caption(reason).class(
+                cosmic::theme::Text::Custom(design::destructive_text),
+            ))),
             "conflicts unsaved",
         )
     } else if let Some(warning) = warning {
@@ -2966,7 +3090,7 @@ mod keyboard_table_tests {
             found
                 .1
                 .iter()
-                .any(|(text, _)| text.contains("Open chats keep their account."))
+                .any(|(text, _)| text.contains("Open chats keep their account"))
         );
         assert!(!found.1.iter().any(|(text, _)| text.contains("terminals")));
     }
@@ -3080,6 +3204,7 @@ mod keyboard_table_tests {
                 .into_iter()
                 .map(|provider| (provider, "Ready".into()))
                 .collect(),
+            project_trust: Vec::new(),
             updates: UpdateSummary {
                 status: String::new(),
                 failed: false,
@@ -3093,9 +3218,9 @@ mod keyboard_table_tests {
             },
             browser_frames: None,
             testing_notification: false,
+            device_notifications: None,
             dictation,
             workspace_width: 0.0,
-            new_chats: NewChats::default(),
         }
     }
 
@@ -3159,6 +3284,28 @@ mod keyboard_table_tests {
             .iter()
             .find(|control| control.name == name)
             .unwrap_or_else(|| panic!("no control named {name:?} in {controls:#?}"))
+    }
+
+    /// A window that works with a device says where the device's
+    /// notifications appear; one that works with this computer doesn't ask.
+    #[test]
+    fn a_device_window_says_where_its_notifications_appear() {
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        let labels = |device: Option<String>| {
+            let mut context = test_context(&invalid, DictationSettings::default());
+            context.device_notifications = device;
+            let group = settings_category_controls(
+                SettingsCategory::Notifications,
+                &draft,
+                &context,
+                false,
+            )
+            .remove(0);
+            group.view("Notifications", "where they appear").is_some()
+        };
+        assert!(!labels(None));
+        assert!(labels(Some("On this computer.".into())));
     }
 
     /// While the sidebar's checkouts experiment is off, Settings offers
@@ -3511,9 +3658,6 @@ mod keyboard_table_tests {
                 "Credit cagents in agents' commits",
                 SettingsField::CreditCagentsInCommits,
             ),
-            ("Maximum hot panes", SettingsField::MaxHotCards),
-            ("Hibernation delay", SettingsField::HibernationDelayMs),
-            ("Performance", SettingsField::HibernationDelayMs),
             ("Stale after (days)", SettingsField::WorkStaleAfterDays),
             ("Show candidates", SettingsField::CandidatesEnabled),
             ("Confirmations", confirm(Confirmation::DeleteChannel)),
@@ -3560,6 +3704,7 @@ mod keyboard_table_tests {
             ("Editor font family", SettingsField::EditorFontFamily),
             ("Editor font size", SettingsField::EditorFontSize),
             ("Auto-save", SettingsField::EditorAutoSave),
+            ("Auto-close", SettingsField::EditorAutoClose),
             ("Word wrap", SettingsField::EditorWrapLines),
             ("Syntax theme", SettingsField::EditorSyntaxTheme),
             (
@@ -3627,6 +3772,19 @@ mod keyboard_table_tests {
         }
     }
 
+    #[test]
+    fn long_sidebar_titles_are_found_by_what_they_do() {
+        for query in ["Long titles", "sidebar titles", "wrap", "one line"] {
+            let found = announced(SettingsCategory::About, query, DictationSettings::default());
+            assert!(
+                found
+                    .iter()
+                    .any(|control| control.name.contains("Long titles in the sidebar")),
+                "{query:?} finds {found:#?}"
+            );
+        }
+    }
+
     /// "Closing & restarting" was "General" and held more. The old name still
     /// finds all it held, wherever it is now.
     #[test]
@@ -3638,8 +3796,6 @@ mod keyboard_table_tests {
             .chain([
                 SettingsField::ResumeSessionsAfterReboot.label(),
                 SettingsField::RelaunchAgentsOnUpgrade.label(),
-                SettingsField::MaxHotCards.label(),
-                SettingsField::HibernationDelayMs.label(),
                 "Reset all settings",
             ]);
         for query in ["General", "general"] {
@@ -3676,11 +3832,13 @@ mod keyboard_table_tests {
             SettingsField::FocusFollowsMouse,
             SettingsField::WorkStaleAfterDays,
             SettingsField::ManagedWorktreeDirectory,
+            #[cfg(target_os = "linux")]
+            SettingsField::DeleteFinishedWorktrees,
             SettingsField::CreditCagentsInCommits,
             SettingsField::ResumeSessionsAfterReboot,
             SettingsField::RelaunchAgentsOnUpgrade,
-            SettingsField::MaxHotCards,
             SettingsField::PanesSideBySide,
+            SettingsField::TerminalKeepsShellKeys,
         ] {
             let page = announced_from(
                 &settings,
@@ -3698,9 +3856,9 @@ mod keyboard_table_tests {
     }
 
     /// Only Antigravity's open chats stay where they are when an account runs
-    /// out, so only its row says so and only the others' say they move.
+    /// out, so only its row says so.
     #[test]
-    fn automatic_says_what_it_does_for_each_agent() {
+    fn only_an_agent_whose_open_chats_stay_put_says_so() {
         for provider in agent::Provider::ALL {
             let found = laid_out_group(settings_group(
                 "",
@@ -3709,8 +3867,58 @@ mod keyboard_table_tests {
             ));
             let says = |words: &str| found.1.iter().any(|(text, _)| text.contains(words));
             let stays = provider == agent::Provider::Antigravity;
-            assert_eq!(says("moves to another when one runs out"), !stays);
             assert_eq!(says("Open chats keep their account"), stays);
+        }
+    }
+
+    /// The choices speak for themselves, so the page says only that another
+    /// account stands in for a chosen one, once there is another. A search
+    /// for what it no longer says still finds each row.
+    #[test]
+    fn default_accounts_say_only_what_the_choices_cannot() {
+        let settings = AppSettings::default();
+        let draft = SettingsDraft::from_settings(&settings);
+        let invalid = HashMap::new();
+        let mut context = test_context(&invalid, DictationSettings::default());
+        let choices = |count: usize| {
+            (0..count)
+                .map(|index| DefaultChoice {
+                    id: account::Account::system(agent::Provider::Claude).id(),
+                    label: format!("Account {index}"),
+                    standing: None,
+                    selected: false,
+                })
+                .collect::<Vec<_>>()
+        };
+        let shown = |context: &SettingsContext<'_>, query: &str| {
+            settings_category_controls(SettingsCategory::Accounts, &draft, context, false)
+                .into_iter()
+                .filter_map(|group| group.view("Accounts", query))
+                .count()
+        };
+        let detail = |context: &SettingsContext<'_>| {
+            settings_category_controls(SettingsCategory::Accounts, &draft, context, false)
+                .into_iter()
+                .find(|group| group.title() == "New chats use")
+                .map(|mut group| group.untitled())
+                .unwrap()
+        };
+        context.accounts = vec![(agent::Provider::Claude, choices(1))];
+        assert_eq!(detail(&context), "");
+        context.accounts = vec![(agent::Provider::Claude, choices(2))];
+        assert_eq!(
+            detail(&context),
+            "When the account you choose runs out, another stands in until it’s back."
+        );
+        for query in [
+            "automatic",
+            "project account",
+            "all accounts",
+            "sign in",
+            "compare",
+            "offered",
+        ] {
+            assert!(shown(&context, query) > 0, "{query:?} finds nothing");
         }
     }
 
@@ -3726,7 +3934,7 @@ mod keyboard_table_tests {
         for (category, shown) in [
             (
                 SettingsCategory::Appearance,
-                vec!["55% of the window", "Nord", "72", "12.345 seconds"],
+                vec!["55% of the window", "Nord"],
             ),
             (
                 SettingsCategory::Terminal,
@@ -3777,20 +3985,6 @@ mod keyboard_table_tests {
             (1.286, "1.286"),
         ] {
             assert_eq!(step_value(value), written);
-        }
-    }
-
-    #[test]
-    fn delays_are_named_in_the_largest_exact_unit() {
-        for (milliseconds, name) in [
-            (0, "Right away"),
-            (1_000, "1 second"),
-            (90_000, "90 seconds"),
-            (60_000, "1 minute"),
-            (7_200_000, "2 hours"),
-            (1_500, "1.5 seconds"),
-        ] {
-            assert_eq!(delay_name(milliseconds), name);
         }
     }
 
@@ -4162,5 +4356,163 @@ mod keyboard_table_tests {
                 .any(|label| label.contains("Settings could not be saved:")),
             "must not double-prefix SettingsFeedback::Error: {labels:#?}"
         );
+    }
+
+    /// The names of the controls that have the keyboard on `page`, after it
+    /// was given to `focus`.
+    fn keyboard_after(
+        tree: &mut iced::advanced::widget::Tree,
+        page: &mut Element<'_, Action>,
+        focus: Option<widget::Id>,
+    ) -> Vec<Option<widget::Id>> {
+        use iced::advanced::{
+            Layout, layout,
+            widget::{Operation, operation},
+        };
+        struct Focused(Vec<Option<widget::Id>>);
+        impl Operation for Focused {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&widget::Id>,
+                _: iced::Rectangle,
+                state: &mut dyn operation::Focusable,
+            ) {
+                if state.is_focused() {
+                    self.0.push(id.cloned());
+                }
+            }
+        }
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        tree.diff(page.as_widget_mut());
+        let node = page.as_widget_mut().layout(
+            tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 4000.0)),
+        );
+        if let Some(focus) = focus {
+            let mut focus = operation::focusable::focus::<()>(focus);
+            page.as_widget_mut()
+                .operate(tree, Layout::new(&node), &renderer, &mut focus);
+        }
+        let mut focused = Focused(Vec::new());
+        page.as_widget_mut()
+            .operate(tree, Layout::new(&node), &renderer, &mut focused);
+        focused.0
+    }
+
+    /// Reset has nothing to do once it is pressed, and a key's button goes
+    /// with its key: the keyboard goes on from the row's Record button.
+    #[test]
+    fn a_shortcut_that_is_reset_or_removed_keeps_the_keyboard_in_its_row() {
+        let field = SettingsField::ShortcutRenamePane;
+        let default = AppSettings::default();
+        assert_eq!(default.keyboard_shortcuts.rename_pane.len(), 1);
+        let mut changed = default.clone();
+        changed.keyboard_shortcuts.rename_pane = vec!["Ctrl+Alt+F9".into()];
+        let changed = SettingsDraft::from_settings(&changed);
+        let default = SettingsDraft::from_settings(&default);
+        let invalid = HashMap::new();
+        let context = test_context(&invalid, DictationSettings::default());
+        let page = |draft| settings_layout(SettingsCategory::Keyboard, draft, "", &context, 900.0);
+
+        let mut before = page(&changed);
+        let mut tree = iced::advanced::widget::Tree::new(before.as_widget());
+        let reset = reset_shortcut_button(field);
+        assert_eq!(
+            keyboard_after(&mut tree, &mut before, Some(reset.clone())),
+            [Some(reset)]
+        );
+        assert_eq!(
+            keyboard_after(&mut tree, &mut page(&default), None),
+            [Some(record_shortcut_button(field))]
+        );
+    }
+
+    /// The message above the page moves no control's focus to another.
+    #[test]
+    fn a_failed_save_leaves_the_keyboard_where_it_is() {
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        let failed = SettingsFeedback::Error("Couldn’t save your settings.".to_owned());
+        let page = |feedback| {
+            let mut context = test_context(&invalid, DictationSettings::default());
+            context.feedback = feedback;
+            settings_layout(SettingsCategory::Keyboard, &draft, "", &context, 900.0)
+        };
+        let record = record_shortcut_button(SettingsField::ShortcutRenamePane);
+        let before = page(None);
+        let mut tree = iced::advanced::widget::Tree::new(before.as_widget());
+        let mut focus = Some(record.clone());
+        for feedback in [None, Some(&failed), None] {
+            assert_eq!(
+                keyboard_after(&mut tree, &mut page(feedback), focus.take()),
+                [Some(record.clone())]
+            );
+        }
+    }
+
+    /// A setting that couldn't be saved says why without the keyboard leaving
+    /// it, and the choices drawn beside no label have a name.
+    #[test]
+    fn a_refused_setting_is_announced_and_every_menu_is_named() {
+        use iced::advanced::{Layout, layout, mouse, widget::Tree};
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        // What a page says, whether it has a value, as a menu has, and
+        // whether it is said by itself.
+        let read = |category, query: &str, invalid: &HashMap<_, _>, width| {
+            let context = test_context(invalid, DictationSettings::default());
+            let mut element = settings_layout(category, &draft, query, &context, width);
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 4000.0)),
+            );
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .filter_map(|node| {
+                    let node = node.node();
+                    Some((
+                        node.label()?.to_owned(),
+                        node.value().is_some(),
+                        node.live().is_some(),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let spoken = |said: &[(String, bool, bool)]| -> Vec<String> {
+            said.iter()
+                .filter(|(_, _, live)| *live)
+                .map(|(text, _, _)| text.clone())
+                .collect()
+        };
+        let menu = |said: &[(String, bool, bool)], name: &str| {
+            said.iter().any(|(text, chosen, _)| *chosen && text == name)
+        };
+
+        let none = HashMap::new();
+        let page = read(SettingsCategory::Keyboard, "conflicts", &none, 900.0);
+        assert_eq!(spoken(&page), Vec::<String>::new());
+        assert!(menu(&page, "Conflict layout"));
+
+        let reason = "This shortcut can’t be used.";
+        let shortcut = SettingsField::SHORTCUTS[0];
+        let refused = HashMap::from([(shortcut, reason.to_owned())]);
+        let page = read(SettingsCategory::Keyboard, "", &refused, 900.0);
+        assert_eq!(spoken(&page), [reason]);
+
+        let page = read(SettingsCategory::General, "", &none, 420.0);
+        assert!(menu(&page, "Settings page"));
     }
 }

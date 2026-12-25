@@ -12,13 +12,49 @@
 //! `HostState` can still clear terminal entries atomically.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, PoisonError, Weak},
+    time::{Duration, Instant},
 };
 
 use crate::model::{AgentId, RunId, TerminalId};
 
 use super::super::agent_execution::Undelivered;
+
+/// How long, in milliseconds, a run the daemon goes on with waits after each
+/// attempt to open its conversation again that failed. One more failure ends
+/// the run.
+#[cfg(not(test))]
+const REOPENING_WAITS: [u64; 4] = [15_000, 30_000, 60_000, 120_000];
+#[cfg(test)]
+const REOPENING_WAITS: [u64; 4] = [20; 4];
+
+/// How long, in milliseconds, after one run that was cut off the next goes on.
+/// A computer that has just started would otherwise open every conversation it
+/// was cut off in at once.
+#[cfg(not(test))]
+const BETWEEN_CUT_RUNS: u64 = 5_000;
+#[cfg(test)]
+const BETWEEN_CUT_RUNS: u64 = 20;
+
+/// A run whose conversation could not be opened again yet.
+struct Reopening {
+    run: RunId,
+    failures: usize,
+    /// When it is tried again, in milliseconds since the epoch.
+    due: u64,
+}
+
+/// How long a run that ended has had subagents at work. A computer's sleep
+/// doesn't count, as nothing works then.
+struct LeftAtWork {
+    since: Instant,
+    /// Since when each only waits on background work of its own.
+    waiting: Option<Instant>,
+    seen: Instant,
+    /// The names of those asked to stop.
+    stopped: Option<String>,
+}
 
 #[derive(Clone, Default)]
 pub(in crate::host) struct ExecutionCoordination(Arc<Mutex<Inner>>);
@@ -34,16 +70,22 @@ struct Inner {
     /// its conversation. Kept apart from `gates`: reopening adopts the
     /// successor under that gate.
     starts: BTreeMap<AgentId, Weak<Mutex<()>>>,
+    /// When the next run that was cut off may go on, in milliseconds since the
+    /// epoch, where one did.
+    next_cut_run: u64,
     /// The latest runs that went out once their agent's conversation was
     /// reopened for them, so a retry or a racing delivery still reports the
     /// reopening. Bounded, and lost with the daemon.
     reopened_runs: VecDeque<RunId>,
+    /// The run at the head of an agent's queue that waits to have its
+    /// conversation opened again. Lost with the daemon: the next one starts
+    /// over.
+    reopenings: BTreeMap<AgentId, Reopening>,
     /// Last run output acknowledged by each live automation console.
     console_run_reads: BTreeMap<TerminalId, (RunId, u64)>,
-    /// Agents whose pane shows their conversation only until they have a
-    /// console again. Lost with the daemon, which leaves the conversation
-    /// there.
-    panes_without_console: BTreeSet<AgentId>,
+    /// The runs whose chats their subagents keep open. Lost with the daemon,
+    /// after which they have the whole time again.
+    left_at_work: BTreeMap<RunId, LeftAtWork>,
 }
 
 impl ExecutionCoordination {
@@ -76,6 +118,82 @@ impl ExecutionCoordination {
         inner.reopened_runs.push_back(id);
     }
 
+    /// Whether opening the conversation of `agent` for `run` failed so
+    /// recently that it is not tried again yet.
+    pub(in crate::host) fn reopening_waits(&self, agent: AgentId, run: RunId, now: u64) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reopenings
+            .get(&agent)
+            .is_some_and(|reopening| reopening.run == run && reopening.due > now)
+    }
+
+    /// Records that opening the conversation of `agent` for `run` failed.
+    /// Whether it is to be tried again.
+    pub(in crate::host) fn reopening_failed(&self, agent: AgentId, run: RunId, now: u64) -> bool {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let failures = inner
+            .reopenings
+            .remove(&agent)
+            .filter(|reopening| reopening.run == run)
+            .map_or(0, |reopening| reopening.failures);
+        let Some(wait) = REOPENING_WAITS.get(failures) else {
+            return false;
+        };
+        inner.reopenings.insert(
+            agent,
+            Reopening {
+                run,
+                failures: failures + 1,
+                due: now.saturating_add(*wait),
+            },
+        );
+        true
+    }
+
+    /// Whether a run that was cut off waits because another has only just gone
+    /// on.
+    pub(in crate::host) fn cut_run_waits(&self, now: u64) -> bool {
+        let inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // A clock that was set back must not keep it waiting.
+        inner
+            .next_cut_run
+            .checked_sub(now)
+            .is_some_and(|left| (1..=BETWEEN_CUT_RUNS).contains(&left))
+    }
+
+    /// A run that was cut off goes on `now`.
+    pub(in crate::host) fn cut_run_goes_on(&self, now: u64) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_cut_run = now.saturating_add(BETWEEN_CUT_RUNS);
+    }
+
+    /// The conversation of `agent` is open again, or need not be.
+    pub(in crate::host) fn reopening_ended(&self, agent: AgentId) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reopenings
+            .remove(&agent);
+    }
+
+    /// When the first conversation that could not be opened is tried again, or
+    /// the next run that was cut off goes on, leaving out what was already due
+    /// at `since`: that was tried then, or its run is gone.
+    pub(in crate::host) fn next_reopening(&self, since: u64) -> Option<u64> {
+        let inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inner
+            .reopenings
+            .values()
+            .map(|reopening| reopening.due)
+            .chain([inner.next_cut_run])
+            .filter(|due| *due > since)
+            .min()
+    }
+
     pub(in crate::host) fn console_run_read(
         &self,
         terminal_id: TerminalId,
@@ -96,29 +214,56 @@ impl ExecutionCoordination {
             .insert(terminal_id, run);
     }
 
-    pub(in crate::host) fn set_pane_lacks_console(&self, id: AgentId, lacks: bool) {
-        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if lacks {
-            inner.panes_without_console.insert(id);
-        } else {
-            inner.panes_without_console.remove(&id);
-        }
-    }
-
-    pub(in crate::host) fn pane_lacks_console(&self, id: AgentId) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .panes_without_console
-            .contains(&id)
-    }
-
     pub(in crate::host) fn remove_console_run_read(&self, terminal_id: TerminalId) {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .console_run_reads
             .remove(&terminal_id);
+    }
+
+    /// Records that subagents of `run`, which ended, are still there, all
+    /// only `waiting` on background work of their own or not. How long that
+    /// has been so, and for how long all have only waited.
+    pub(in crate::host) fn left_at_work(
+        &self,
+        run: RunId,
+        waiting: bool,
+        now: Instant,
+    ) -> (Duration, Option<Duration>) {
+        /// They are looked at every minute; a run that isn't is let go of.
+        const FORGOTTEN: Duration = Duration::from_secs(60 * 60);
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inner
+            .left_at_work
+            .retain(|id, left| *id == run || now.duration_since(left.seen) < FORGOTTEN);
+        let left = inner.left_at_work.entry(run).or_insert(LeftAtWork {
+            since: now,
+            waiting: None,
+            seen: now,
+            stopped: None,
+        });
+        left.seen = now;
+        left.waiting = waiting.then(|| left.waiting.unwrap_or(now));
+        (
+            now.duration_since(left.since),
+            left.waiting.map(|since| now.duration_since(since)),
+        )
+    }
+
+    /// Remembers the names of the subagents of `run` that were asked to stop.
+    pub(in crate::host) fn stopped_at_work(&self, run: RunId, names: Option<String>) {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(left) = inner.left_at_work.get_mut(&run) {
+            left.stopped = left.stopped.take().or(names);
+        }
+    }
+
+    /// Forgets the subagents of `run`, whose chat has closed. The names of
+    /// those stopped for that.
+    pub(in crate::host) fn none_left_at_work(&self, run: RunId) -> Option<String> {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.left_at_work.remove(&run)?.stopped
     }
 
     #[cfg(test)]
@@ -168,7 +313,11 @@ fn shared_gate<T: Default>(
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, thread};
+    use std::{
+        sync::Arc,
+        thread,
+        time::{Duration, Instant},
+    };
 
     use crate::{
         host::state::{HostLock, HostState},
@@ -224,6 +373,43 @@ mod tests {
     }
 
     #[test]
+    fn a_reopening_is_tried_a_few_times_for_one_run() {
+        let coordination = super::ExecutionCoordination::default();
+        let (agent, run) = (AgentId::new(), RunId::new());
+        assert!(!coordination.reopening_waits(agent, run, 0));
+        let mut now = 0;
+        for wait in super::REOPENING_WAITS {
+            assert!(coordination.reopening_failed(agent, run, now));
+            assert!(coordination.reopening_waits(agent, run, now));
+            assert!(!coordination.reopening_waits(agent, RunId::new(), now));
+            assert_eq!(coordination.next_reopening(now), Some(now + wait));
+            now += wait;
+            assert!(!coordination.reopening_waits(agent, run, now));
+            assert_eq!(coordination.next_reopening(now), None);
+        }
+        assert!(!coordination.reopening_failed(agent, run, now));
+        assert!(coordination.reopening_failed(agent, run, now), "forgotten");
+        assert!(coordination.reopening_failed(agent, RunId::new(), now));
+        coordination.reopening_ended(agent);
+        assert_eq!(coordination.next_reopening(0), None);
+    }
+
+    #[test]
+    fn runs_that_were_cut_off_go_on_one_after_another() {
+        let coordination = super::ExecutionCoordination::default();
+        let gap = super::BETWEEN_CUT_RUNS;
+        let now = 1_000_000;
+        assert!(!coordination.cut_run_waits(now));
+        coordination.cut_run_goes_on(now);
+        assert!(coordination.cut_run_waits(now));
+        assert_eq!(coordination.next_reopening(now), Some(now + gap));
+        assert!(!coordination.cut_run_waits(now + gap));
+        assert_eq!(coordination.next_reopening(now + gap), None);
+        // The clock was set back since.
+        assert!(!coordination.cut_run_waits(1));
+    }
+
+    #[test]
     fn reopened_runs_evicts_oldest_at_capacity() {
         let coordination = super::ExecutionCoordination::default();
         let first = RunId::new();
@@ -237,5 +423,31 @@ mod tests {
         assert!(!coordination.is_reopened_run(first));
         assert!(coordination.is_reopened_run(second));
         assert!(coordination.is_reopened_run(third));
+    }
+
+    #[test]
+    fn a_subagent_that_works_again_has_not_only_waited() {
+        let execution = super::ExecutionCoordination::default();
+        let run = RunId::new();
+        let start = Instant::now();
+        let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
+        for (at, waiting, only_waited) in [
+            (0, true, Some(0)),
+            (50, true, Some(50)),
+            (55, false, None),
+            (70, true, Some(0)),
+            (80, true, Some(10)),
+        ] {
+            assert_eq!(
+                execution.left_at_work(run, waiting, start + minutes(at)),
+                (minutes(at), only_waited.map(minutes))
+            );
+        }
+        execution.stopped_at_work(run, Some("“Server”".into()));
+        assert_eq!(
+            execution.none_left_at_work(run).as_deref(),
+            Some("“Server”")
+        );
+        assert_eq!(execution.none_left_at_work(run), None);
     }
 }

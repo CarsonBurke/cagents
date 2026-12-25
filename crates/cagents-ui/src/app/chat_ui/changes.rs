@@ -582,6 +582,25 @@ impl State {
         }
     }
 
+    /// Follows `event` in the selected patch, whose file a copy names from
+    /// `place`.
+    pub(super) fn update_patch(
+        &mut self,
+        event: patch_view::Event,
+        place: &patch_view::Place,
+    ) -> Task<Message> {
+        match self.models.get(self.patch_index) {
+            Some(model) => model.update(&mut self.patch_view, event, place),
+            None => Task::none(),
+        }
+    }
+
+    /// The lines selected in the shown patch as the beginning of a message
+    /// about them.
+    pub(super) fn quote(&self, folder: &Path) -> Option<String> {
+        self.model()?.quote(&self.patch_view, folder)
+    }
+
     /// The selected patch, read as rows.
     fn model(&self) -> Option<&patch_view::PatchModel> {
         self.page()?;
@@ -615,6 +634,13 @@ fn prepare_page(
                 Path::new(&page.key.path),
                 patch.lines,
                 (patch.diff.len() <= CachedItem::HIGHLIGHT_LIMIT).then_some(theme),
+            )
+            .of_kind(patch.kind.clone())
+            .cut(patch.offset.saturating_add(patch.diff.len()) < patch.total_bytes)
+            .unpatchable(
+                (patch.kind == chat::ChangeKind::Added
+                    && patch.status != chat::ToolStatus::Succeeded)
+                    .then_some(request_card::MAY_EXIST),
             )
         })
         .collect()
@@ -1141,6 +1167,8 @@ impl Runtime {
                                         wrap: false,
                                         theme: self.syntax_theme,
                                         sides: patch_view::Sides::Change,
+                                        asks: self.quotable.get(),
+                                        place: self.patch_place(),
                                     },
                                     move |event| action(Action::ChangePatchView(target, event)),
                                 )
@@ -1268,7 +1296,7 @@ impl Cagents {
         if self.refuse_in_deleting_worktree(&full_path) {
             return Task::none();
         }
-        if let Some(task) = self.try_open_worktree_diff(target.card, &full_path) {
+        if let Some(task) = self.try_open_worktree_diff(target.card, &full_path, line) {
             return task;
         }
         self.chat_open_changed_file_at(target, full_path, line)
@@ -1276,13 +1304,17 @@ impl Cagents {
 
     /// Finds the most specific listed worktree owning `full_path` and opens
     /// its native working-tree or branch diff pane beside `opener` when that
-    /// file has a known diff in the worktree's source-control model.
-    fn try_open_worktree_diff(
+    /// file has a known diff in the worktree's source-control model. The diff
+    /// starts at `line` of the file, if there is one to go to. Questions about
+    /// its lines go to `opener`, which reported changing the file.
+    pub(in crate::app) fn try_open_worktree_diff(
         &mut self,
         opener: CardId,
         full_path: &Path,
+        line: Option<u32>,
     ) -> Option<Task<Message>> {
-        use crate::repository::{ChangeArea, DiffBasis, RepoPath};
+        use crate::repository::{ChangeArea, RepoPath};
+        use crate::repository_widget::DiffStart;
         use crate::sidebar::BranchChanges;
         let wt_key = self.longest_matching_worktree(full_path)?;
         let rel = full_path.strip_prefix(&wt_key.canonical_path).ok()?;
@@ -1301,27 +1333,45 @@ impl Cagents {
                 .group(area)
                 .is_some_and(|group| group.rows().iter().any(|row| row.entry.path == repo_path))
             {
-                return Some(self.open_working_change(wt_key, repo_path, area, Some(opener)));
+                let (open, card) =
+                    self.open_working_comparison(wt_key, repo_path.clone(), area, Some(opener));
+                self.note_reported_change(card);
+                if let Some(line) = line {
+                    self.start_comparison_at(card, &repo_path, DiffStart::Line(line));
+                }
+                return Some(open);
             }
         }
         if let BranchChanges::Ready(branch) = &source.branch_changes
             && let Some(row) = branch.rows.iter().find(|row| row.entry.path == repo_path)
         {
-            let basis = DiffBasis::MergeBaseToHead {
-                base_ref: branch.base_ref.clone(),
-                head: branch.head.clone(),
-                merge_base: branch.merge_base.clone(),
-            };
+            let basis = branch.basis();
             let old_path = row.entry.old_path.clone();
-            return Some(self.open_committed_file(
+            let (open, card) = self.open_committed_comparison(
                 wt_key,
-                repo_path,
+                repo_path.clone(),
                 old_path,
                 basis,
                 Some(opener),
-            ));
+            );
+            self.note_reported_change(card);
+            if let Some(line) = line {
+                self.start_comparison_at(card, &repo_path, DiffStart::Line(line));
+            }
+            return Some(open);
         }
         None
+    }
+
+    /// Records that the chat the comparison in `card` was just opened from
+    /// reported changing its file.
+    fn note_reported_change(&mut self, card: Option<CardId>) {
+        if let Some(CardRuntime::Repository(runtime)) =
+            card.and_then(|card| self.cards.get_mut(&card))
+            && let Some(from) = &mut runtime.opened_from
+        {
+            from.reported = true;
+        }
     }
 
     /// Most specific listed worktree (`canonical_path` longest prefix) holding
@@ -1384,6 +1434,9 @@ impl Cagents {
             if let Some(runtime) = self.chat_runtime_mut(target) {
                 runtime.request_cards.note_opened(&path);
             }
+            if let Some(task) = self.try_open_worktree_diff(target.card, &path, line) {
+                return task;
+            }
             return self.open_file_path_at(
                 target.card,
                 path,
@@ -1433,7 +1486,7 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.request_cards.note_opened(&reported);
                 }
-                if let Some(task) = self.try_open_worktree_diff(target.card, &path) {
+                if let Some(task) = self.try_open_worktree_diff(target.card, &path, line) {
                     return task;
                 }
                 self.open_file_path_at(target.card, path, line.map(|number| format!("L{number}")))

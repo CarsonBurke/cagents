@@ -61,7 +61,7 @@ pub(super) fn retained_helper_executable() -> std::path::PathBuf {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn committed_upgrade_tail_preserves_exact_claude_actor_and_successor_attachment() {
-    if crate::retained_fixture::run_isolated() {
+    if retained_upgrade_isolated() {
         return;
     }
     retained_upgrade_tail(false);
@@ -73,10 +73,22 @@ fn committed_upgrade_tail_preserves_exact_claude_actor_and_successor_attachment(
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn failed_final_upgrade_save_preserves_exact_claude_actor_and_successor_attachment() {
-    if crate::retained_fixture::run_isolated() {
+    if retained_upgrade_isolated() {
         return;
     }
     retained_upgrade_tail(true);
+}
+
+const RETAINED_UPGRADE_SCRATCH: &str = "CAGENTS_RETAINED_UPGRADE_SCRATCH";
+
+/// The supervisor owns the fixture's directory: it outlives every process the
+/// worker started, including its detached holder.
+fn retained_upgrade_isolated() -> bool {
+    crate::retained_fixture::run_isolated_with_scratch(
+        &std::env::temp_dir(),
+        RETAINED_UPGRADE_SCRATCH,
+        "ru-",
+    )
 }
 
 fn retained_upgrade_tail(fail_final_save: bool) {
@@ -92,8 +104,11 @@ fn retained_upgrade_tail(fail_final_save: bool) {
     };
     let _helper = retained_helper_executable();
     if std::env::var(CHILD).as_deref() != Ok(name) {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
+        let root = std::path::PathBuf::from(
+            std::env::var_os(RETAINED_UPGRADE_SCRATCH)
+                .expect("the retained upgrade fixture needs its supervisor's scratch directory"),
+        );
+        let root = root.as_path();
         fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
         for path in [
             "home/.claude",
@@ -157,19 +172,15 @@ fn retained_upgrade_tail(fail_final_save: bool) {
         };
         fs::write(root.join("child-stdout"), stdout).unwrap();
         fs::write(root.join("child-stderr"), stderr).unwrap();
-        // Retain original evidence until the external command guardian has
-        // settled every admitted owner, including after a failed child.
-        let retained = directory.keep();
         let output = result.expect("bounded retained-upgrade child must settle");
         assert!(
             output.success,
             "retained upgrade child failed (evidence {}):\n{}\n{}",
-            retained.display(),
+            root.display(),
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
-        println!("retained upgrade fixture evidence: {}", retained.display());
         return;
     }
     let expected_scope = match std::env::var(SCOPE).unwrap().as_str() {
@@ -1647,7 +1658,7 @@ fn wait_until_before_with_diagnostic(
     }
 }
 
-pub(super) fn install_provider(path: &Path) {
+pub(in crate::host) fn install_provider(path: &Path) {
     fs::write(path, r#"#!/usr/bin/python3
 import json, os, pathlib, signal, sys, time
 scriptroot=pathlib.Path(__file__).resolve().parent.parent
@@ -1758,11 +1769,23 @@ for line in sys.stdin:
             # Claude Code's live background tasks, which it reports when they change.
             send({'type':'system','subtype':'background_tasks_changed','uuid':'level-'+received,'session_id':session,'tasks':json.loads(level.read_text())})
             level.unlink()
-        if (root/'without-turn-result').exists():
+        if (root/'fail-turn').exists():
+            (root/'fail-turn').unlink()
+            send({'type':'result','uuid':f'final-{received}','subtype':'error_during_execution','is_error':True,'result':'The fixture turn failed','session_id':session})
+        elif (root/'without-turn-result').exists():
             send({'type':'system','subtype':'session_state_changed','state':'idle','session_id':session})
         else:
             send({'type':'result','uuid':f'final-{received}','subtype':'success','is_error':False,'session_id':session,'usage':{'input_tokens':7,'output_tokens':40}})
         (root/'provider-done').write_text('done')
+        if (root/'output-after-turn').exists():
+            # Adds to the transcript once the test removes the marker, starting no turn.
+            def trail():
+                while (root/'output-after-turn').exists(): time.sleep(0.02)
+                for part in range(1,5):
+                    send({'type':'system','subtype':'local_command_output','uuid':f'trailing-{part}','content':'Trailing output'})
+                    time.sleep(0.1)
+            import threading
+            threading.Thread(target=trail,daemon=True).start()
 finish_history_on_close()
 "#).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -3222,6 +3245,166 @@ fn unnamed_actor_adopts_without_forging_pane_writer_authority_before_first_provi
         retirement.scope().unwrap(),
         handle.launch_account_scope().unwrap()
     );
+    drop(lease);
+}
+
+/// A helper keeps the conversation's rows itself. The one that says what is off
+/// in an untrusted project is there once, also for the next daemon.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_helpers_chat_says_that_its_project_is_not_trusted() {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let _helper_executable = retained_helper_executable();
+    const MODE: &str = "CAGENTS_UNTRUSTED_ACTOR_TEST";
+    if std::env::var_os(MODE).is_none() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        for path in [
+            "home/.claude",
+            "run",
+            "data",
+            "config",
+            "cache",
+            "bin",
+            "project/.claude",
+        ] {
+            fs::create_dir_all(root.path().join(path)).unwrap();
+        }
+        let test = thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env_clear()
+            .envs(crate::retained_fixture::owner_env())
+            .env(
+                "CAGENTS_TEST_RETAINED_ACTOR_HELPER",
+                retained_helper_executable(),
+            )
+            .env(MODE, "1")
+            .env("CAGENTS_RETAINED_ACTOR_FIXTURE", "1")
+            .env("CAGENTS_HOLDER_ROOT", root.path())
+            .env("HOME", root.path().join("home"))
+            .env("CLAUDE_CONFIG_DIR", root.path().join("home/.claude"))
+            .env("XDG_RUNTIME_DIR", root.path().join("run"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.path().join("bin").display()),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "untrusted actor fixture failed: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_HOLDER_ROOT").unwrap());
+    install_provider(&root.join("bin/claude"));
+    let project = fs::canonicalize(root.join("project")).unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions": {"allow": ["Bash(make)"]}}"#,
+    )
+    .unwrap();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let proof = |name| HostSessionProof {
+        host_session_id: "untrusted-actor".into(),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        host_incarnation: HostIncarnation::new(name),
+    };
+    let first = proof("first");
+    let mut lease = Some(crate::daemon::HostLease::acquire(&paths, &first).unwrap());
+    let registry_path = root.join("registry.sqlite3");
+    let mut registry = super::super::model::Registry::at(&registry_path).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: project.clone(),
+            name: "project".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    let mut state = HostState::new(first);
+    state.install_model(registry);
+    let host = Arc::new(HostLock::new(state));
+    let launch = chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        project.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    let id = launch.id;
+    // Started by an agent, for which cagents trusts no project.
+    start_execution(
+        &host,
+        0,
+        launch,
+        Arc::new(chat::protocol::ExecutionContext::capture(&project).unwrap()),
+    )
+    .unwrap();
+    let handle = host.lock().unwrap().chats[&id].handle();
+    let identity = handle.actor_identity().expect("a helper serves the chat");
+    struct Cleanup(crate::daemon::holder_registry::Record);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for process in [&self.0.root, &self.0.holder] {
+                if process.is_current() {
+                    unsafe {
+                        libc::kill(process.pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+    let _cleanup = Cleanup(identity.record.clone());
+    let says_so = |handle: &Handle| {
+        handle.set_visible(true);
+        wait_until(
+            || {
+                handle.snapshot(None).is_some_and(|snapshot| {
+                    snapshot.ready
+                        && snapshot
+                            .items
+                            .iter()
+                            .filter(|item| {
+                                item.id == "cagents-project-not-trusted"
+                                    && matches!(
+                                        &item.content,
+                                        chat::ItemContent::Delivery { body, .. }
+                                            if body.contains("permission rule")
+                                    )
+                            })
+                            .count()
+                            == 1
+                })
+            },
+            "the chat never said that its project isn't trusted",
+        );
+    };
+    says_so(&handle);
+    drop(handle);
+    drop(host);
+    drop(lease.take());
+    let next = proof("successor");
+    lease = Some(crate::daemon::HostLease::acquire(&paths, &next).unwrap());
+    let mut state = HostState::new(next);
+    state.install_model(super::super::model::Registry::at(&registry_path).unwrap());
+    let successor = Arc::new(HostLock::new(state));
+    restore_orphaned_native(&successor, &[]).unwrap();
+    let handle = successor.lock().unwrap().chats[&id].handle();
+    assert_eq!(handle.actor_identity(), Some(identity));
+    says_so(&handle);
+    let replacement = successor.lock().unwrap().chats[&id].session();
+    handle.close().unwrap();
+    retained_actor::finish_close(&successor, &handle, &replacement).unwrap();
     drop(lease);
 }
 
@@ -4834,7 +5017,7 @@ fn a_same_boot_claude_actor_killed_without_retirement_closes_once_nothing_surviv
     let _helper_executable = retained_helper_executable();
     const MODE: &str = "CAGENTS_ABANDONED_CLAUDE_CLOSE_TEST";
     if std::env::var_os(MODE).is_none() {
-        for mode in ["abandoned", "survivor", "open", "paired"] {
+        for mode in ["abandoned", "survivor", "open", "paired", "settled"] {
             let directory = tempfile::tempdir_in("/var/tmp").unwrap();
             let root = directory.path();
             for path in [
@@ -5030,6 +5213,76 @@ fn a_same_boot_claude_actor_killed_without_retirement_closes_once_nothing_surviv
             !pair.root.is_current(),
             "closing the pane closes its paired console"
         );
+        return;
+    }
+    if mode == "settled" {
+        // Nobody closes it: the daemon finds the helper dead, and the window
+        // showing the conversation loses its connection, so it opens the
+        // conversation again.
+        let window = {
+            let mut state = host.lock().unwrap();
+            let window = state.register_client(17);
+            state.chats[&id].stream().subscribers.insert(17, false);
+            window
+        };
+        assert!(!retained_actor::settle_lost_helpers(&host));
+        assert!(
+            host.lock().unwrap().chats.contains_key(&id),
+            "a conversation whose helper runs is left alone"
+        );
+        unsafe { libc::kill(identity.record.holder.pid, libc::SIGKILL) };
+        wait_until(
+            || !identity.record.holder.is_current() && !identity.record.root.is_current(),
+            "the helper and its provider never exited",
+        );
+        wait_until(|| handle.lost_helper(), "the loss was never noticed");
+        drop(handle);
+        assert!(!window.is_closed());
+        assert!(!retained_actor::settle_lost_helpers(&host));
+        assert!(host.lock().unwrap().chats.is_empty());
+        assert!(window.is_closed());
+        // The conversation starts again where it was, from what the provider
+        // saved of it.
+        let saved = root.join("home/.claude/projects").join(
+            confirmed
+                .launch
+                .recipe
+                .working_directory
+                .to_str()
+                .unwrap()
+                .replace(|character: char| !character.is_ascii_alphanumeric(), "-"),
+        );
+        fs::create_dir_all(&saved).unwrap();
+        fs::write(
+            saved.join(format!(
+                "{}.jsonl",
+                confirmed.launch.session_id.as_deref().unwrap()
+            )),
+            "{}\n",
+        )
+        .unwrap();
+        let ServerResponse::ChatResumePrepared { session } = process(
+            &host,
+            0,
+            ClientRequest::ChatPrepareResume {
+                source: confirmed.clone(),
+            },
+        )
+        .unwrap() else {
+            panic!("expected a prepared resume");
+        };
+        assert_eq!(session.launch.session_id, confirmed.launch.session_id);
+        let reopened = session.id;
+        start_execution(
+            &host,
+            0,
+            session,
+            Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
+        )
+        .expect("a conversation whose helper died can be opened again");
+        let successor = host.lock().unwrap().chats[&reopened].handle();
+        assert_ne!(successor.actor_identity().unwrap(), identity);
+        process(&host, 0, ClientRequest::ChatClose { chat_id: reopened }).unwrap();
         return;
     }
     if mode == "open" {
@@ -6283,8 +6536,20 @@ fn a_full_daemon_stops_a_finished_hidden_chat_to_make_room() {
         assert_eq!(row.unwrap().status, "stopped (no slot)");
     }
 
-    // Resuming the stopped chat while full stops the other finished one.
+    // Resuming the stopped chat while full stops the other finished one, also
+    // when that one wrote more since the daemon last heard from it.
+    fs::write(root.join("output-after-turn"), "").unwrap();
     let second_handle = finish_turn(second, &mut cleanup);
+    fs::remove_file(root.join("output-after-turn")).unwrap();
+    wait_until(
+        || {
+            second_handle.snapshot(None).is_some_and(|snapshot| {
+                snapshot.generation > second_handle.resident_generation()
+                    && snapshot.items.iter().any(|item| item.id == "trailing-4")
+            })
+        },
+        "the output after the turn was announced or never arrived",
+    );
     let ServerResponse::ChatResumePrepared { session: successor } = process_inner(
         &host,
         2,

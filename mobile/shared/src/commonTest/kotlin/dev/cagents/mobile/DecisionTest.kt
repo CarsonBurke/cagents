@@ -223,6 +223,7 @@ class DecisionTest {
     fun stakeReadsTheProvidersWords() {
         assertEquals(Stake.Refuse, choice("reject_once", "Reject").stake)
         assertEquals(Stake.Session, choice("allow_always", "Always allow").stake)
+        assertEquals(Stake.Session, choice("accept-in-chat", "Allow in this chat").stake)
         assertEquals(Stake.Once, choice("grant-turn", "Grant for this turn").stake)
         assertEquals(Stake.Refuse, choice("deny", "Skip question").stake)
     }

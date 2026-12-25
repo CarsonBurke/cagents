@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::{
-    commands::{RunError, RunRequest, Subject, UntrustedContext},
+    commands::{RunError, RunRequest, Subject, SubjectContext},
     github::{GitHubService, remote_repository_key},
     github_identity::GitHubRepoKey,
     model::ProjectKind,
@@ -13,6 +13,9 @@ pub(super) struct Target {
     pub(super) project: ModelProject,
     pub(super) repository: Option<GitHubRepoKey>,
     pub(super) subject: Option<Subject>,
+    /// The linked worktree of `project` the caller is in, where a new agent
+    /// starts. `None` for the project's main checkout.
+    pub(super) worktree: Option<PathBuf>,
     pub(super) remember: bool,
 }
 
@@ -36,6 +39,7 @@ pub(super) fn resolve(
             git.remotes(project, &cancellation)
                 .map_err(|error| RunError::ContextUnavailable(error.to_string()))
         },
+        Path::exists,
     )
 }
 
@@ -46,6 +50,7 @@ fn resolve_with(
     uses_repository: bool,
     remembered: impl FnOnce(&GitHubRepoKey) -> Result<Option<PathBuf>, RunError>,
     remotes: impl Fn(&Path) -> Result<Vec<RemoteRecord>, RunError>,
+    exists: impl Fn(&Path) -> bool,
 ) -> Result<Target, RunError> {
     let project = request
         .project
@@ -82,6 +87,7 @@ fn resolve_with(
                     saved_path.as_deref(),
                     project.map(|project| project.repository.as_path()),
                     &remotes,
+                    &exists,
                 )?;
                 (project, Some(repository), false)
             }
@@ -99,8 +105,17 @@ fn resolve_with(
         ..subject.clone()
     });
 
+    // Only the project the caller named: one found for a link elsewhere, or
+    // an existing agent's, says nothing about where in it to work.
+    let worktree = request
+        .project
+        .as_deref()
+        .filter(|_| existing.is_none())
+        .and_then(|selector| linked_worktree(selector, project));
+
     Ok(Target {
         project: project.clone(),
+        worktree,
         repository,
         subject,
         remember,
@@ -132,12 +147,60 @@ fn open_project<'a>(
     })
 }
 
+/// The linked worktree of `project` that holds `selector`, from inside a
+/// submodule or clone nested in it too.
+fn linked_worktree(selector: &Path, project: &ModelProject) -> Option<PathBuf> {
+    if project.kind != ProjectKind::Git || selector == project.repository {
+        return None;
+    }
+    let mut selector = selector.to_path_buf();
+    loop {
+        let placed = crate::project_location::place_among(&selector, std::slice::from_ref(project));
+        if placed.project.as_deref() != Some(&project.repository) {
+            return None;
+        }
+        let checkout = placed.worktree?;
+        // Refuses the checkout of a clone or submodule nested in the project.
+        if let Ok(Some(linked)) =
+            crate::workspace_model::canonical_checkout(&project.repository, &checkout)
+        {
+            return Some(linked);
+        }
+        selector = checkout.parent()?.to_path_buf();
+    }
+}
+
+impl Target {
+    /// The checkout it works in, which tells apart runs of a command that
+    /// takes no pull request or issue.
+    pub(super) fn place(&self) -> &Path {
+        self.worktree.as_deref().unwrap_or(&self.project.repository)
+    }
+
+    /// Works in the linked worktree that has the pull request's `branch`, if
+    /// one does, whichever checkout the caller is in. The main checkout is
+    /// left out, where runs go when nothing says otherwise.
+    pub(super) fn follow_branch(&mut self, branch: &str) {
+        let project = &self.project.repository;
+        let found = crate::workspace_model::linked_worktrees(project)
+            .into_iter()
+            .find(|checkout| {
+                crate::workspace_model::checkout_branch(project, checkout).as_deref()
+                    == Some(branch)
+            });
+        if found.is_some() {
+            self.worktree = found;
+        }
+    }
+}
+
 fn find_matching_project<'a>(
     projects: &'a [ModelProject],
     repository: &GitHubRepoKey,
     remembered: Option<&Path>,
     mismatched: Option<&Path>,
     remotes: &impl Fn(&Path) -> Result<Vec<RemoteRecord>, RunError>,
+    exists: &impl Fn(&Path) -> bool,
 ) -> Result<&'a ModelProject, RunError> {
     let remembered = remembered.filter(|path| Some(*path) != mismatched);
     let remembered_project =
@@ -147,18 +210,36 @@ fn find_matching_project<'a>(
     {
         return Ok(project);
     }
-    let matching: Vec<_> = projects
-        .iter()
-        .filter(|project| {
+    let mut matching = Vec::new();
+    let mut unread = None;
+    for project in projects {
+        if Some(project.repository.as_path()) == mismatched {
+            continue;
+        }
+        match matches_repository(project, repository, remotes) {
+            Ok(true) => matching.push(project),
+            Ok(false) => {}
+            // One whose folder is gone can't be where to run it.
+            Err(_) if !exists(&project.repository) => {}
             // A broken checkout must not prevent commands in the other projects.
-            Some(project.repository.as_path()) != mismatched
-                && !remembered.is_some_and(|path| path == project.repository)
-                && matches_repository(project, repository, remotes).unwrap_or(false)
-        })
-        .collect();
+            Err(error) => unread = unread.or(Some((project, error))),
+        }
+    }
     match matching.as_slice() {
-        [] => Err(RunError::UnknownRepository {
-            repository: repository.clone(),
+        [] => Err(match unread {
+            // The project that couldn't be read may be the one asked for.
+            Some((project, error)) => RunError::Unavailable(format!(
+                "No open project is {}, but the remotes of {} couldn't be read: {}",
+                repository.gh_selector(),
+                crate::workspace_model::primary_checkout(&project.repository).display(),
+                match error {
+                    RunError::ContextUnavailable(reason) => reason,
+                    error => error.to_string(),
+                },
+            )),
+            None => RunError::UnknownRepository {
+                repository: repository.clone(),
+            },
         }),
         [project] => Ok(project),
         _ => Err(RunError::AmbiguousRepository {
@@ -200,17 +281,31 @@ fn infer_repository(
             (key.host == "github.com" && key.port.is_none()).then_some((remote, key))
         })
     };
-    // Respect the choice GitHub CLI already stores for a fork checkout.
+    // Respect the choice GitHub CLI already stores for a fork checkout: the
+    // remote's own repository, or one it names that no remote has.
     let mut defaults =
-        github_remotes().filter(|(remote, _)| remote.gh_resolved.as_deref() == Some("base"));
-    if let Some((_, default)) = defaults.next()
-        && defaults.all(|(_, other)| other.same_repository(&default))
+        github_remotes().filter_map(|(remote, key)| match remote.gh_resolved.as_deref()? {
+            "base" => Some(key),
+            other => {
+                let (owner, name) = other.split_once('/')?;
+                GitHubRepoKey::new(key.host, key.port, owner, name).ok()
+            }
+        });
+    if let Some(default) = defaults.next()
+        && defaults.all(|other| other.same_repository(&default))
     {
         return Ok(canonical(default));
     }
+    // Without one, a fork's pull requests and issues are its parent's, which
+    // GitHub CLI names `upstream` and offers first.
+    if let Some((_, upstream)) = github_remotes().find(|(remote, _)| remote.name == "upstream") {
+        return Ok(canonical(upstream));
+    }
     let mut repositories = github_remotes().map(|(_, key)| key);
     let repository = repositories.next().ok_or_else(|| {
-        RunError::InvalidRequest("This project has no github.com fetch remote".into())
+        RunError::InvalidRequest(
+            "This project has no GitHub remote. Use the complete pull request or issue URL".into(),
+        )
     })?;
     if repositories.any(|other| !other.same_repository(&repository)) {
         return Err(RunError::InvalidRequest(
@@ -227,7 +322,7 @@ fn canonical(mut repository: GitHubRepoKey) -> GitHubRepoKey {
     repository
 }
 
-pub(super) fn fetch(subject: &Subject) -> Result<UntrustedContext, RunError> {
+pub(super) fn fetch(subject: &Subject) -> Result<SubjectContext, RunError> {
     GitHubService::system("gh")
         .command_context(subject, &CancellationToken::new())
         .map_err(|error| RunError::ContextUnavailable(error.reported_detail()))
@@ -240,6 +335,26 @@ mod tests {
     use super::*;
     use crate::commands::SubjectKind;
     use uuid::Uuid;
+
+    /// [`super::resolve_with`] among projects whose folders all exist.
+    fn resolve_with(
+        projects: &[ModelProject],
+        request: &RunRequest,
+        existing_project: Option<&Path>,
+        uses_repository: bool,
+        remembered: impl FnOnce(&GitHubRepoKey) -> Result<Option<PathBuf>, RunError>,
+        remotes: impl Fn(&Path) -> Result<Vec<RemoteRecord>, RunError>,
+    ) -> Result<Target, RunError> {
+        super::resolve_with(
+            projects,
+            request,
+            existing_project,
+            uses_repository,
+            remembered,
+            remotes,
+            |_| true,
+        )
+    }
 
     fn project(path: &str) -> ModelProject {
         ModelProject {
@@ -402,13 +517,12 @@ mod tests {
             |_| {
                 Ok(vec![
                     remote.clone(),
-                    fetch_remote("upstream", "https://github.com/another/repo"),
+                    fetch_remote("colleague", "https://github.com/another/repo"),
                 ])
             },
         );
         assert!(matches!(error, Err(RunError::InvalidRequest(_))));
-        let mut upstream = fetch_remote("upstream", "https://github.com/another/repo");
-        upstream.gh_resolved = Some("base".into());
+        let upstream = fetch_remote("upstream", "https://github.com/another/repo");
         let target = resolve_with(
             &projects,
             &request,
@@ -421,6 +535,37 @@ mod tests {
         assert_eq!(
             target.subject.unwrap().url().unwrap(),
             "https://github.com/another/repo/pull/7"
+        );
+        // GitHub CLI's own choice comes before the remote's name.
+        let mut remote = remote;
+        remote.gh_resolved = Some("base".into());
+        let target = resolve_with(
+            &projects,
+            &request,
+            None,
+            false,
+            |_| unreachable!(),
+            |_| Ok(vec![remote.clone(), upstream.clone()]),
+        )
+        .unwrap();
+        assert_eq!(
+            target.subject.unwrap().url().unwrap(),
+            "https://github.com/owner/repo/pull/7"
+        );
+        // Which may be a repository that no remote has.
+        remote.gh_resolved = Some("parent/repo".into());
+        let target = resolve_with(
+            &projects,
+            &request,
+            None,
+            false,
+            |_| unreachable!(),
+            |_| Ok(vec![remote.clone(), upstream.clone()]),
+        )
+        .unwrap();
+        assert_eq!(
+            target.subject.unwrap().url().unwrap(),
+            "https://github.com/parent/repo/pull/7"
         );
         let request = run(Some("7"), None);
         assert!(matches!(
@@ -443,6 +588,30 @@ mod tests {
         assert!(matches!(
             resolve_with(&projects, &request, None, false, |_| Ok(None), |_| Ok(vec![])),
             Err(RunError::UnknownRepository { repository }) if repository.owner == "owner" && repository.name == "repo"
+        ));
+        // The project that can't be read may be the one asked for.
+        let error = resolve_with(
+            &projects,
+            &request,
+            None,
+            false,
+            |_| Ok(None),
+            |_| Err(RunError::ContextUnavailable("bad config line 3".into())),
+        );
+        assert!(matches!(&error, Err(RunError::Unavailable(reason))
+                if reason.contains("/open") && reason.ends_with(": bad config line 3")),);
+        // One whose folder is gone can't be: the way forward is to open one.
+        assert!(matches!(
+            super::resolve_with(
+                &projects,
+                &request,
+                None,
+                false,
+                |_| Ok(None),
+                |_| Err(RunError::ContextUnavailable("no such directory".into())),
+                |_| false,
+            ),
+            Err(RunError::UnknownRepository { .. })
         ));
         let request = run(None, Some("/closed"));
         assert!(matches!(
@@ -478,5 +647,65 @@ mod tests {
         assert_eq!(target.project.repository, Path::new("/agent"));
         assert_eq!(target.subject.unwrap().number, 7);
         assert!(!target.remember);
+    }
+
+    #[test]
+    fn a_new_agent_starts_in_the_worktree_it_is_about() {
+        let checkouts = crate::workspace_model::CheckoutFixture::new();
+        let main = ModelProject {
+            repository: checkouts.repository.clone(),
+            ..project("/ignored")
+        };
+        let projects = [main];
+        let from = |directory: &Path, subject: Option<&str>| {
+            let directory = directory.to_str().unwrap();
+            resolve_with(
+                &projects,
+                &run(subject, Some(directory)),
+                None,
+                false,
+                |_| Ok(None),
+                |_| Ok(vec![fetch_remote("origin", "https://github.com/x/y.git")]),
+            )
+            .unwrap()
+        };
+        let inside = checkouts.linked.join("inside");
+        std::fs::create_dir(&inside).unwrap();
+        let nested = checkouts.linked.join("nested");
+        let made = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(&nested)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        for directory in [&checkouts.linked, &inside, &nested] {
+            let target = from(directory, None);
+            assert_eq!(target.project.repository, checkouts.repository);
+            assert_eq!(target.place(), checkouts.linked);
+        }
+        for directory in [&checkouts.repository, &checkouts.main] {
+            assert_eq!(from(directory, None).place(), checkouts.repository);
+        }
+
+        // On a pull request, where its branch is rather than where it was
+        // asked for, and there when its branch has no worktree.
+        let mut target = from(&checkouts.main, Some("48"));
+        target.follow_branch("feature");
+        assert_eq!(target.place(), checkouts.linked);
+        let mut target = from(&checkouts.linked, Some("48"));
+        target.follow_branch("main");
+        assert_eq!(target.place(), checkouts.linked);
+
+        // An existing agent keeps the directory it has.
+        let target = resolve_with(
+            &projects,
+            &run(None, checkouts.linked.to_str()),
+            Some(&checkouts.repository),
+            false,
+            |_| Ok(None),
+            |_| Ok(Vec::new()),
+        )
+        .unwrap();
+        assert_eq!(target.worktree, None);
     }
 }

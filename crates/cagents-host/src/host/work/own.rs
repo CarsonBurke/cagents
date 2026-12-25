@@ -24,6 +24,23 @@ pub(super) struct Commit {
     pub summary: Option<String>,
 }
 
+/// What Git said of the commits some heads reach and the default branch lacks.
+#[derive(Debug, Default)]
+pub(super) struct Log {
+    pub commits: Vec<(String, Commit)>,
+    /// The heads whose commits could not be read.
+    pub unread: Vec<String>,
+}
+
+impl FromIterator<(String, Commit)> for Log {
+    fn from_iter<I: IntoIterator<Item = (String, Commit)>>(commits: I) -> Self {
+        Self {
+            commits: commits.into_iter().collect(),
+            unread: Vec::new(),
+        }
+    }
+}
+
 /// The commits a branch adds, from the ones they build on to its head. A
 /// fetch that moves the default branch on leaves it as it was, unless the
 /// default branch took some of them in.
@@ -64,7 +81,7 @@ impl OwnCommits {
         previous: Option<&Arc<Self>>,
         base: &str,
         heads: BTreeMap<&str, bool>,
-        log: impl FnOnce(&[&str]) -> Result<Vec<(String, Commit)>, E>,
+        log: impl FnOnce(&[&str]) -> Result<Log, E>,
     ) -> Arc<Self> {
         let kept = previous.filter(|previous| previous.base == base);
         if let Some(kept) = kept
@@ -82,7 +99,7 @@ impl OwnCommits {
             .filter(|head| kept.is_none_or(|kept| !kept.asked.contains_key(*head)))
             .collect::<Vec<_>>();
         let read = if missing.is_empty() {
-            Ok(Vec::new())
+            Ok(Log::default())
         } else {
             log(&missing)
         };
@@ -93,19 +110,26 @@ impl OwnCommits {
             Err(_) => (previous, previous.map_or(base, |previous| &previous.base)),
         };
         let mut commits = known.map(|known| known.commits.clone()).unwrap_or_default();
-        let answered = match read {
+        let (answered, unread) = match read {
             Ok(read) => {
-                commits.extend(read);
-                true
+                commits.extend(read.commits);
+                (true, read.unread.into_iter().collect::<HashSet<_>>())
             }
             Err(error) => {
                 tracing::debug!(%error, "the commits of the Work board's branches could not be read");
-                false
+                (false, HashSet::new())
             }
         };
         let described = heads
             .keys()
-            .filter_map(|head| Some(((*head).to_owned(), describe(&commits, head, &heads)?)))
+            .filter_map(|head| {
+                let own = describe(&commits, head, &heads).or_else(|| {
+                    unread
+                        .contains(*head)
+                        .then(|| previous?.heads.get(*head).cloned())?
+                })?;
+                Some(((*head).to_owned(), own))
+            })
             .collect::<HashMap<_, _>>();
         let mut reached = HashSet::new();
         for head in heads.keys() {
@@ -122,7 +146,8 @@ impl OwnCommits {
             asked: heads
                 .into_iter()
                 .filter(|(head, _)| {
-                    answered || known.is_some_and(|known| known.asked.contains_key(*head))
+                    answered && !unread.contains(*head)
+                        || known.is_some_and(|known| known.asked.contains_key(*head))
                 })
                 .map(|(head, branch)| (head.to_owned(), branch))
                 .collect(),
@@ -212,7 +237,7 @@ mod tests {
 
     /// Commits by name, each with its parents. A commit's subject is its name
     /// in capitals.
-    fn log(commits: &[(&str, &[&str])]) -> Vec<(String, Commit)> {
+    fn log(commits: &[(&str, &[&str])]) -> Log {
         commits
             .iter()
             .map(|(name, parents)| {
@@ -404,5 +429,37 @@ mod tests {
         assert_eq!(own.base(), "main2");
         assert_eq!(subject(&own, "c").as_deref(), Some("C"));
         assert_eq!(forks(&own, "c"), ["a"]);
+    }
+
+    #[test]
+    fn a_branch_that_can_t_be_read_costs_no_other_its_words() {
+        let partly =
+            |previous: Option<&Arc<OwnCommits>>, base: &str, commits: &[(&str, &[&str])]| {
+                let heads = BTreeMap::from([("a", true), ("b", true)]);
+                OwnCommits::read(previous, base, heads, |_| {
+                    Ok::<_, String>(Log {
+                        unread: vec!["b".into()],
+                        ..log(commits)
+                    })
+                })
+            };
+        let own = partly(None, "main", &[("a", &["fork"])]);
+        assert_eq!(subject(&own, "a").as_deref(), Some("A"));
+        assert_eq!(own.of("b"), None);
+        // It alone is asked about again.
+        let (own, asked) = read(Some(&own), "main", &["a", "b"], &[("b", &["fork"])]);
+        assert_eq!(asked, ["b"]);
+        assert_eq!(subject(&own, "b").as_deref(), Some("B"));
+
+        // Its words stand while it can't be read for a default branch that
+        // moved, however often.
+        let mut own = own;
+        for base in ["main2", "main3"] {
+            own = partly(Some(&own), base, &[("a", &["fork"])]);
+            assert_eq!(own.base(), base);
+            assert_eq!(subject(&own, "b").as_deref(), Some("B"));
+        }
+        let (_, asked) = read(Some(&own), "main3", &["a", "b"], &[]);
+        assert_eq!(asked, ["b"]);
     }
 }

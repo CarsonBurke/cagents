@@ -31,6 +31,26 @@ fn candidate_steward_trigger_downgrades_to_manual_before_protocol_318() {
 }
 
 #[test]
+fn a_steward_queue_trigger_reads_as_run_by_hand_before_its_protocol() {
+    use crate::automations::Trigger;
+
+    let attempt = uuid::Uuid::from_u128(42);
+    let trigger = Trigger::StewardQueue {
+        attempt,
+        work: "fix/quota".into(),
+        pull_request: None,
+        mode: crate::candidates::steward::Mode::Merge,
+    };
+    let older = encoding_for(STEWARD_QUEUE - 1, || postcard::to_stdvec(&trigger)).unwrap();
+    assert_eq!(
+        postcard::from_bytes::<Trigger>(&older).unwrap(),
+        Trigger::Manual { request: attempt }
+    );
+    let current = encoding_for(STEWARD_QUEUE, || postcard::to_stdvec(&trigger)).unwrap();
+    assert_eq!(postcard::from_bytes::<Trigger>(&current).unwrap(), trigger);
+}
+
+#[test]
 fn a_confirmed_empty_transcript_reports_ordinary_coverage_to_an_older_peer() {
     use crate::work::TranscriptCoverage;
 

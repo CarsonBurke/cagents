@@ -4,7 +4,7 @@ use super::{SharedHost, caller, registry};
 use crate::host::chat::Availability;
 use crate::host::model::Registry;
 use crate::{
-    account::{AccountId, probe},
+    account::AccountId,
     agent::{ActivityState, Provider},
     agent_execution::{
         Accepted, Authority, Destination, Lineage, Origin, Placement, Spec, State, Submit, Surface,
@@ -262,6 +262,7 @@ pub(in crate::host) fn deliver_author(
         wait_ms: None,
     };
     outgoing.validate()?;
+    let stops = crate::host::unfinished::stops(host);
     let registry = registry(host)?;
     let message = Message {
         id: MessageId::from_uuid(feedback_id),
@@ -316,6 +317,7 @@ pub(in crate::host) fn deliver_author(
         store.post_message(&message)?;
     }
     drop(store);
+    crate::host::unfinished::wrote(host, session, crate::host::unfinished::Who::Person, stops);
     super::mailbox::wake(host);
     Ok(FeedbackDelivery::Sent {
         message: message.id,
@@ -466,7 +468,7 @@ fn delivery(accepted: Accepted) -> FeedbackDelivery {
     }
 }
 
-fn choose_provider(
+pub(super) fn choose_provider(
     host: &SharedHost,
     candidate: &Candidate,
     provider: Option<Provider>,
@@ -505,32 +507,11 @@ fn choose_provider(
             })
     });
     let settings = super::starting::settings()?;
-    let defaults = Defaults::of(&settings);
-    let provider = if defaults.are_set() {
-        let computer = crate::device_service::computer(&settings);
-        defaults
-            .harness(None, |provider| computer.standing(provider))
-            .provider
-    } else {
-        let installed = probe::provider_installations(probe::current_search_path().as_deref());
-        // Match the order in the automation provider picker when the author
-        // does not suggest an installed provider.
-        let providers = [
-            Provider::Claude,
-            Provider::Codex,
-            Provider::Antigravity,
-            Provider::Muse,
-            Provider::Omp,
-        ];
-        author_provider
-            .into_iter()
-            .chain(providers)
-            .find(|provider| {
-                provider.has_native_chat()
-                    && settings.uses_provider(*provider)
-                    && installed[provider]
-            })
-    };
+    let computer = crate::device_service::computer(&settings);
+    // The author's, while it can start a chat and no default is set.
+    let provider = Defaults::elsewhere(&settings)
+        .harness(author_provider, |provider| computer.standing(provider))
+        .provider;
     provider.ok_or_else(|| {
         "No enabled native provider is installed. Choose a provider for the feedback session."
             .into()

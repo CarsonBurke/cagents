@@ -12,8 +12,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * A conversation the app asked to show, such as from a notification it
- * posted, until it is shown.
+ * A conversation, or what waits for the person, that the app asked to show,
+ * such as from a notification it posted, until it is shown.
  *
  * Only the app itself can ask: [OpenConversationActivity] isn't exported,
  * and it hands the session over here, in process, rather than in the
@@ -24,8 +24,8 @@ import kotlinx.coroutines.flow.asStateFlow
  * nothing, since a session ID means nothing on another computer.
  */
 class ConversationLinks(private val known: (computer: String) -> Boolean) {
-    /** [session] on [computer], a computer ID. */
-    data class Requested(val computer: String, val session: String)
+    /** [session] on [computer], a computer ID, or without one what waits for the person. */
+    data class Requested(val computer: String, val session: String?)
 
     private val _requested = MutableStateFlow<Requested?>(null)
     val requested: StateFlow<Requested?> = _requested.asStateFlow()
@@ -33,6 +33,11 @@ class ConversationLinks(private val known: (computer: String) -> Boolean) {
     /** Asks to show [session] on [computer], a computer ID, if the phone still has that computer. */
     fun request(computer: String, session: String) {
         if (session.isNotBlank() && known(computer)) _requested.value = Requested(computer, session)
+    }
+
+    /** Asks to show what waits for the person, for a notification about [computer] that doesn't say which agent it is. */
+    fun requestAttention(computer: String) {
+        if (known(computer)) _requested.value = Requested(computer, null)
     }
 
     /** The requested conversation is showing; a later one may be asked for. */
@@ -53,13 +58,21 @@ class ConversationLinks(private val known: (computer: String) -> Boolean) {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
+        /** What a notification that only says an agent on [computer] needs the person opens; see [pendingIntent]. */
+        fun attentionIntent(context: Context, computer: String): PendingIntent = PendingIntent.getActivity(
+            context,
+            requestCode(computer, ""),
+            OpenConversationActivity.attention(context, computer),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+
         /** Each session's own, so no two notifications' intents share one. */
         fun requestCode(computer: String, session: String): Int = "$computer/$session".hashCode()
     }
 }
 
 /**
- * Opens a conversation for the app's own intents, then gets out of the way.
+ * Opens a conversation, or what waits for the person, for the app's own intents, then gets out of the way.
  * It isn't exported, so other apps can't start it; see [ConversationLinks].
  */
 class OpenConversationActivity : Activity() {
@@ -69,7 +82,11 @@ class OpenConversationActivity : Activity() {
         if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
             val computer = intent.getStringExtra(EXTRA_COMPUTER)
             val session = intent.getStringExtra(EXTRA_SESSION)
-            if (computer != null && session != null) graph.conversationLinks.request(computer, session)
+            when {
+                computer == null -> Unit
+                session != null -> graph.conversationLinks.request(computer, session)
+                else -> graph.conversationLinks.requestAttention(computer)
+            }
         }
         startActivity(
             Intent(this, MainActivity::class.java)
@@ -82,7 +99,7 @@ class OpenConversationActivity : Activity() {
         /** The computer it is on, by [ConnectionSettings.computerId]. */
         const val EXTRA_COMPUTER = "dev.cagents.mobile.extra.COMPUTER"
 
-        /** The session whose conversation to open. */
+        /** The session whose conversation to open; without one, what waits for the person. */
         const val EXTRA_SESSION = "dev.cagents.mobile.extra.SESSION"
 
         /** Opens [session]'s conversation on [computer], a computer ID. */
@@ -92,5 +109,11 @@ class OpenConversationActivity : Activity() {
                 .setData(Uri.Builder().scheme("cagents-session").authority(computer).appendPath(session).build())
                 .putExtra(EXTRA_COMPUTER, computer)
                 .putExtra(EXTRA_SESSION, session)
+
+        /** Opens what waits for the person, for a notification about [computer], a computer ID. */
+        fun attention(context: Context, computer: String): Intent =
+            Intent(context, OpenConversationActivity::class.java)
+                .setData(Uri.Builder().scheme("cagents-attention").authority(computer).build())
+                .putExtra(EXTRA_COMPUTER, computer)
     }
 }

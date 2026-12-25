@@ -24,6 +24,7 @@ pub mod fs_watch;
 pub mod git_marker;
 pub mod heap;
 pub mod instance_identity;
+pub mod loopback;
 #[cfg(feature = "host")]
 pub mod peer_confinement;
 pub mod pinned_process;

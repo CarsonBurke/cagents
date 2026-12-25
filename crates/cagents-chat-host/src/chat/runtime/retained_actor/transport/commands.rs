@@ -881,13 +881,21 @@ impl RemoteActor {
         including_subagents: bool,
         by_owner: bool,
     ) -> Result<(), Rejection> {
-        let receiver = self
-            .enqueue_payload(InputPayload::Interrupt {
-                run,
-                including_subagents,
-                by_owner,
-            })
-            .map_err(Rejection::Refused)?;
+        self.request_stop(InputPayload::Interrupt {
+            run,
+            including_subagents,
+            by_owner,
+        })
+    }
+
+    /// Stops the parent turn numbered `generation`, for a helper that
+    /// [`stops_one_turn`](super::Resident::stops_one_turn).
+    pub fn interrupt_turn(&self, generation: u64) -> Result<(), Rejection> {
+        self.request_stop(InputPayload::InterruptTurn { generation })
+    }
+
+    fn request_stop(&self, payload: InputPayload) -> Result<(), Rejection> {
+        let receiver = self.enqueue_payload(payload).map_err(Rejection::Refused)?;
         receiver
             .recv_timeout(ACKNOWLEDGEMENT_WAIT)
             .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_STOP.into()))?
@@ -1287,6 +1295,16 @@ impl RemoteActor {
             thread::sleep(Duration::from_millis(10));
         }
     }
+    pub(in crate::chat::runtime) fn awaits_close(&self) -> bool {
+        self.state().completed
+            && self
+                .0
+                .final_snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none()
+            && self.0.identity.record.holder.is_current()
+    }
     pub(crate) fn decide_detached_work(&self, detached: DetachedWork) {
         self.0
             .spare_detached
@@ -1358,14 +1376,16 @@ impl chat::protocol::LaunchCleanup for RemoteActor {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .is_some_and(|startup| {
-                startup
-                    .owner
-                    .progress
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .reaped
-            })
+            .is_some_and(|startup| startup.owner.startup_reaped())
+    }
+
+    fn killed_startup(&self) -> Option<chat::protocol::KilledStartup> {
+        self.0
+            .startup
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|startup| startup.owner.killed_startup())
     }
 
     fn cleanup(&self) -> Result<chat::protocol::LaunchOutcome, String> {

@@ -11,6 +11,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     provider: Provider::Omp,
     executable: "omp",
     aliases: &[],
+    packaged_program: |_| false,
     label: "Oh My Pi",
     recognizes_script: |path| {
         matches!(

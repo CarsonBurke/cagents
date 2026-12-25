@@ -51,6 +51,37 @@ impl Registry {
         self.compact_worktree_scopes(Some([repository_key(repository)?, path]))
     }
 
+    /// Whether something saved would open in one of `directories` or below
+    /// it: a pane, an agent that isn't closed, or an automation, even one
+    /// turned off. Any mention of the path counts, whatever it is there for.
+    pub(crate) fn names_directory(&self, directories: &[&Path]) -> Result<bool, String> {
+        const NAMED: &str = "SELECT EXISTS (
+            SELECT 1 FROM panes p JOIN view_scopes s ON s.id = p.scope WHERE s.worktree = ?1
+        ) OR EXISTS (
+            SELECT 1 FROM (
+                SELECT descriptor AS record FROM panes
+                UNION ALL SELECT record FROM live_agents
+                UNION ALL SELECT record FROM automations WHERE deleted_ms IS NULL
+            ) saved, json_tree(saved.record) named
+            WHERE named.type = 'text' AND (named.atom = ?1
+                OR substr(named.atom, 1, length(?1) + 1) = ?1 || '/')
+        )";
+        for directory in directories {
+            let directory = directory
+                .to_str()
+                .ok_or("The worktree path is not valid UTF-8")?;
+            let named = self
+                .db
+                .prepare_cached(NAMED)
+                .and_then(|mut statement| statement.query_row([directory], |row| row.get(0)))
+                .map_err(|error| error.to_string())?;
+            if named {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn compact_worktree_scopes(&self, target: Option<[&str; 2]>) -> Result<RemovalEdge, String> {
         let mut statement = self
             .db

@@ -27,7 +27,7 @@ export const features = {
   chat: {
     path: "chat/",
     name: "Native chat",
-    summary: "Readable agent conversations that switch to a terminal and back",
+    summary: "Readable agent chats that switch to a terminal and back",
     group: "Agents",
     icon: "chat",
     title: "Native chat for Claude Code, Codex and more · cagents",
@@ -68,7 +68,7 @@ export const features = {
     highlights: [
       "Session and week left on every login, and a warning before one runs out",
       "Automatic moves to another account when one runs out",
-      "Pin an account to a conversation or a project",
+      "Pin an account to a chat or a project",
     ],
     docs: { href: `${DOCS}accounts/`, label: "Set up your accounts" },
   },
@@ -79,11 +79,11 @@ export const features = {
     group: "Agents",
     icon: "devices",
     title: "Run coding agents on a remote machine over SSH · cagents",
-    description: "Connect cagents to a Linux server or a Mac over SSH. Terminals and agents run there and keep going when you disconnect, with no open ports.",
+    description: "Connect cagents to a Linux server or a Mac over SSH. Terminals and agents run there and can keep going when you disconnect, with no open ports.",
     screenshot: "devices",
     highlights: [
       "Ordinary SSH, with no open ports",
-      "Agents keep running when you disconnect",
+      "Agents can keep running when you disconnect",
       "The device's CPU, memory and disk in the status bar",
     ],
     docs: { href: `${DOCS}devices/`, label: "Set up a device" },
@@ -162,7 +162,7 @@ export const features = {
     group: "Code",
     icon: "editor",
     title: "Ceditor: a code editor beside your coding agents · cagents",
-    description: "Edit the files your agent is changing, with language servers, find and replace and editable diffs, or run Ceditor as a standalone editor on Linux.",
+    description: "Edit the files your agent is changing, with language servers, find and replace and diffs, or run Ceditor as a standalone editor on Linux.",
     screenshot: "editor",
     highlights: [
       "Autosaves, and never overwrites a file changed on disk",
@@ -200,7 +200,7 @@ export const features = {
     screenshot: "codex-terminal",
     highlights: [
       "Switch between chat and a terminal mid-response",
-      "Branch a conversation from a finished turn",
+      "Branch a chat from a finished turn",
       "Subagents in tabs of their own, nested ones too",
     ],
     docs: { href: `${DOCS}chat/`, label: "Read the chat guide" },

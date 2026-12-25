@@ -76,6 +76,20 @@ impl Operation for CloseRaised {
     }
 }
 
+/// Finds whether a popup is open in the tree it runs over.
+#[derive(Debug, Default)]
+pub(super) struct AnyRaised(pub(super) bool);
+
+impl Operation for AnyRaised {
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+        visit(self);
+    }
+
+    fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
+        self.0 |= state.is::<Raised>();
+    }
+}
+
 thread_local! {
     /// The openers of the popovers a front that holds the keyboard over the
     /// window, such as the command palette, closed: see

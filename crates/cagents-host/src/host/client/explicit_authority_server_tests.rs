@@ -559,8 +559,17 @@ fn actual_server_reauthenticates_the_issued_caller_and_never_replays_accepted_pt
     );
     server.source_release.send(()).unwrap();
     handle.wait_until_attached(Duration::from_secs(5)).unwrap();
+    // Whether the first input arrived was never answered, so what was typed
+    // before the reader could look is not sent after it.
+    thread::sleep(Duration::from_millis(1_200));
+    assert!(handle.take_typing_lost());
+    assert_eq!(
+        fs::read(child.launch.working_directory.join("input")).unwrap(),
+        FIRST
+    );
+    handle.input(SECOND).unwrap();
     let expected = [FIRST, SECOND].concat();
-    wait_until("queued input after real reauthentication", || {
+    wait_until("input after real reauthentication", || {
         fs::read(child.launch.working_directory.join("input"))
             .ok()
             .as_deref()

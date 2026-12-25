@@ -708,6 +708,9 @@ fn read_refusals_are_recognized_from_the_daemons_message() {
         load("large.log", &vec![b'x'; MAX_TEXT_BYTES as usize + 1]),
         Some(ReadRefusal::TooLarge)
     );
+    let mut photo = vec![b'x'; MAX_TEXT_BYTES as usize + 1];
+    photo[4] = 0;
+    assert_eq!(load("photo.raw", &photo), Some(ReadRefusal::Binary));
     let missing = execute(Operation::Read {
         root: directory.path().into(),
         path: "missing".into(),
@@ -896,6 +899,47 @@ fn remote_unstage_refuses_damaged_head_without_changing_the_index() {
 }
 
 #[test]
+fn device_git_errors_read_like_the_others() {
+    const ADDRESS: &str = "https://user:made-up-token@example.invalid/a.git";
+    const SHOWN: &str = "https://[redacted]@example.invalid/a.git";
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    git_output(root, &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join("a.txt"), "a\n").unwrap();
+
+    // Git quotes a setting that isn't the yes or no it wants.
+    git_output(root, &["config", "add.ignoreErrors", ADDRESS]);
+    let printed = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["add", "--", "a.txt"])
+        .output()
+        .unwrap();
+    assert!(!printed.status.success());
+    let printed = String::from_utf8(printed.stderr).unwrap();
+    assert!(printed.contains(ADDRESS), "{printed}");
+    let refused = execute(Operation::Git {
+        root: root.into(),
+        operation: GitOperation::Stage {
+            paths: vec!["a.txt".into()],
+        },
+    })
+    .unwrap_err();
+    assert_eq!(refused, printed.replace(ADDRESS, SHOWN));
+
+    // This one stops Git from finding the repository.
+    git_output(root, &["config", "core.bare", ADDRESS]);
+    let cancellation = crate::process::CancellationToken::new();
+    for refused in [
+        execute(Operation::Discover { path: root.into() }).unwrap_err(),
+        crate::git_lock::common_dir(root, &cancellation).unwrap_err(),
+        crate::git_lock::primary_checkout(root, &cancellation).unwrap_err(),
+    ] {
+        assert!(refused.contains(SHOWN), "{refused}");
+        assert!(!refused.contains(ADDRESS), "{refused}");
+    }
+}
+
+#[test]
 fn worktree_creation_uses_the_exact_device_branch_tip() {
     let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
         module_path!(),
@@ -1067,6 +1111,12 @@ fn a_removed_worktree_is_recreated_on_its_own_branch_where_it_was() {
         recreated_branch_recorded(&other_branch, "main"),
         Some("feat/report")
     );
+    let named = "sk-upload-retries-2024";
+    let other_branch = recreate(&path, Some(named)).unwrap_err();
+    assert_eq!(
+        recreated_branch_recorded(&other_branch, named),
+        Some("feat/report")
+    );
     assert_eq!(recreate(&path, None), created);
     assert_eq!(checked_out(), ("feat/report\n".into(), tip.clone()));
 
@@ -1092,6 +1142,10 @@ fn a_removed_worktree_is_recreated_on_its_own_branch_where_it_was() {
     git(&["branch", "-D", "feat/report"]);
     let gone = recreate(&path, Some("feat/report")).unwrap_err();
     assert_eq!(recreated_branch_gone(&gone), Some("feat/report"), "{gone}");
+    // The window starts the new branch's name from this one, as it is.
+    let named = "sk-upload-retries-2024";
+    let gone = recreate(&path, Some(named)).unwrap_err();
+    assert_eq!(recreated_branch_gone(&gone), Some(named));
     assert!(
         recreate(&path, Some("-b"))
             .unwrap_err()
@@ -1176,6 +1230,66 @@ fn a_removed_worktree_is_recreated_on_its_own_branch_where_it_was() {
         .contains("selected repository")
     );
     assert_eq!(git(&["branch", "--show-current"]), "main\n");
+}
+
+/// Git keeps a missing worktree's detached HEAD and index in its record, which
+/// recreating it would replace.
+#[test]
+fn recreating_a_missing_worktree_keeps_the_work_only_its_record_holds() {
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::recreating_a_missing_worktree_keeps_the_work_only_its_record_holds"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = directory.path().canonicalize().unwrap();
+    git_output(&root, &["init", "-q", "-b", "main"]);
+    git_output(&root, &["config", "user.name", "Test"]);
+    git_output(&root, &["config", "user.email", "test@example.invalid"]);
+    git_output(&root, &["commit", "--allow-empty", "-m", "initial"]);
+    for (name, work) in [
+        ("detached", "1 commit on no branch"),
+        ("staged", "staged changes"),
+    ] {
+        let path = root.join(".worktrees").join(name);
+        let folder = path.to_str().unwrap();
+        git_output(&root, &["worktree", "add", "-q", "-b", name, folder]);
+        if name == "detached" {
+            git_output(&path, &["checkout", "-q", "--detach"]);
+            git_output(&path, &["commit", "--allow-empty", "-m", "only here"]);
+        } else {
+            std::fs::write(path.join("staged"), "only here\n").unwrap();
+            git_output(&path, &["add", "staged"]);
+        }
+        std::fs::remove_dir_all(&path).unwrap();
+        let recreate = || {
+            execute(Operation::Git {
+                root: root.clone(),
+                operation: GitOperation::RecreateWorktree {
+                    repository: root.join(".git"),
+                    path: path.clone(),
+                    branch: Some(name.into()),
+                },
+            })
+        };
+        let refused = recreate().unwrap_err();
+        assert!(refused.contains(work), "{refused}");
+        assert!(!path.exists());
+        assert!(
+            root.join(".git/worktrees")
+                .join(name)
+                .join("HEAD")
+                .is_file()
+        );
+
+        // Discarded as the refusal says, it can be made again.
+        git_output(&root, &["worktree", "remove", "--force", folder]);
+        assert_eq!(
+            recreate(),
+            Ok(Reply::WorktreeCreated { path: path.clone() })
+        );
+    }
 }
 
 #[test]
@@ -1794,6 +1908,35 @@ fn git_operations_and_worktrees_target_the_daemon_directory() {
     assert!(
         matches!(invoke(GitOperation::Diff {staged:false}).unwrap(),Reply::Text(text) if text.contains("+changed"))
     );
+    // A submodule's own patch would be made by the program its repository names.
+    let ran = directory.path().join(".git/ran");
+    run(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        root.to_str().unwrap(),
+        "module",
+    ]);
+    run(&["config", "diff.submodule", "diff"]);
+    let external = format!("touch '{}'; :", ran.display());
+    run(&["-C", "module", "config", "diff.external", &external]);
+    std::fs::write(root.join("module/-option"), "elsewhere\n").unwrap();
+    assert!(
+        matches!(invoke(GitOperation::Diff {staged:false}).unwrap(),Reply::Text(text) if text.contains("-dirty"))
+    );
+    assert!(!ran.exists());
+    run(&["diff"]);
+    assert!(
+        ran.exists(),
+        "the setting runs a program where it is followed"
+    );
+    run(&["rm", "-qf", "--cached", "module", ".gitmodules"]);
+    run(&["config", "--unset", "diff.submodule"]);
+    std::fs::remove_file(root.join(".gitmodules")).unwrap();
+    std::fs::remove_dir_all(root.join("module")).unwrap();
+    std::fs::remove_dir_all(root.join(".git/modules")).unwrap();
     std::fs::write(root.join(".gitignore"), "!/.worktrees/\n").unwrap();
     assert!(
         invoke(GitOperation::CreateWorktree {
@@ -2181,7 +2324,7 @@ fn a_device_save_retains_the_folder_selected_for_its_lock() {
     crate::repository::editor_file::publish_replacement(
         &selected,
         path,
-        b"saved",
+        b"saved".as_slice(),
         || verify_editor_text(&selected, path, "first", Some(revision)),
         crate::fs_safety::sync_directory,
     )
@@ -2305,4 +2448,37 @@ fn writes_remote_file_and_refuses_conflicts_and_escape() {
         })
         .is_err()
     );
+}
+
+/// A device's repository is read as any other: with the shared settings, and
+/// a bare one only when it is what was opened.
+#[cfg(feature = "host")]
+#[test]
+fn repository_reads_carry_the_shared_settings() {
+    use cagents_repository::git_read;
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let settings = |root: &Path| {
+        let command = git_read_command(root);
+        let last = |setting: &str| {
+            command
+                .arguments
+                .iter()
+                .rev()
+                .filter_map(|argument| argument.to_str())
+                .find(|argument| argument.starts_with(setting))
+                .unwrap_or_else(|| panic!("no {setting} in {:?}", command.arguments))
+                .to_owned()
+        };
+        assert_eq!(command.timeout, Some(DEVICE_GIT_TIMEOUT));
+        assert_eq!(last("core.fsmonitor="), git_read::NO_MONITOR);
+        last("safe.bareRepository=")
+    };
+    assert_eq!(
+        settings(directory.path()),
+        git_read::NO_FOUND_BARE_REPOSITORY
+    );
+    let bare = directory.path().join("bare.git");
+    crate::repository::test_fixture::git::git(directory.path(), &["init", "--bare", "bare.git"]);
+    assert_eq!(settings(&bare), git_read::bare_repositories(&bare));
+    assert_ne!(settings(&bare), git_read::NO_FOUND_BARE_REPOSITORY);
 }

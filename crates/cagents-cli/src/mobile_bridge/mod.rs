@@ -28,8 +28,10 @@ mod conversation;
 mod details;
 mod files;
 mod history;
+mod merge;
 mod overview;
 mod partials;
+mod pictures;
 mod presence;
 mod publish;
 mod push;
@@ -59,8 +61,12 @@ use cagents_mobile_api as api;
 use cagents::{
     chat,
     control::{ControlClient, ControlError},
-    mobile::access::{self, Ability, Allowed, Claim},
+    mobile::{
+        access::{self, Ability, Allowed, Claim},
+        introductions,
+    },
     model::{HostSessionProof, TerminalId},
+    terminal::ipc::capabilities::Capability::PullRequestMerge,
 };
 
 /// How many reads of what can start one phone may have under way at once.
@@ -91,6 +97,17 @@ const MAX_BACKLOG: usize = 8;
 /// read or not.
 const CLOSING: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How often to look whether the computers that let the phone in changed.
+const COMPUTERS_CHECK: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 20 } else { 3_000 });
+
+/// Who is at the other end.
+struct Caller<'a> {
+    claim: Claim,
+    /// sshd's own account of the connection.
+    ssh: Option<&'a str>,
+}
+
 /// What a phone may do beyond reading and answering, from what the person
 /// allowed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +117,8 @@ pub struct Scope {
     pub start_work: bool,
     /// It may commit, push and open pull requests.
     pub publish: bool,
+    /// It may merge pull requests.
+    pub merge: bool,
 }
 
 impl From<Allowed> for Scope {
@@ -107,6 +126,7 @@ impl From<Allowed> for Scope {
         Self {
             start_work: allowed.allows(Ability::StartWork),
             publish: allowed.allows(Ability::Publish),
+            merge: allowed.allows(Ability::Merge),
         }
     }
 }
@@ -119,6 +139,7 @@ impl Scope {
             api::Access::Read | api::Access::Attend | api::Access::Direct => return Ok(()),
             api::Access::StartWork => (self.start_work, "start work"),
             api::Access::Publish => (self.publish, "commit, push or open pull requests"),
+            api::Access::Merge => (self.merge, "merge pull requests"),
         };
         if allowed {
             return Ok(());
@@ -133,11 +154,14 @@ impl Scope {
         })
     }
 
-    /// The features [`FEATURES`] lists that this pairing doesn't allow.
+    /// The features this bridge knows that this pairing doesn't allow.
     fn withheld(self) -> Vec<api::Feature> {
         [
             (self.start_work, api::Feature::StartWork),
             (self.publish, api::Feature::Publish),
+            (self.merge, api::Feature::Merge),
+            // Files an agent names, which it could be led to name.
+            (self.start_work, api::Feature::Pictures),
         ]
         .into_iter()
         .filter_map(|(allowed, feature)| (!allowed).then_some(feature))
@@ -206,10 +230,15 @@ pub fn serve_bridge(claim: Claim) -> io::Result<()> {
         std::process::exit(0)
     };
     let ssh = std::env::var("SSH_CONNECTION").ok();
+    let mut computers = introductions::Computers::of(&claim);
+    let caller = Caller {
+        claim,
+        ssh: ssh.as_deref(),
+    };
     match serve(
         &socket,
-        claim,
-        ssh.as_deref(),
+        caller,
+        move || computers.changed(),
         &mut input,
         &outbox,
         files,
@@ -226,12 +255,13 @@ pub fn serve_bridge(claim: Claim) -> io::Result<()> {
 
 /// The phone's side of the session: negotiate, then answer each request.
 /// Returns the reason the bridge stops, when the phone isn't what ended it.
-/// `ssh` is sshd's own account of the connection, and `files` holds what the
-/// phone sends to go with a message. `end` runs once what the phone may do has changed and it was told so.
+/// `computers` reads which others let the phone in, if that may have changed,
+/// and `files` holds what it sends to go with a message. `end` runs once what
+/// the phone may do has changed and it was told so.
 fn serve(
     socket: &Path,
-    claim: Claim,
-    ssh: Option<&str>,
+    caller: Caller<'_>,
+    mut computers: impl FnMut() -> Option<Vec<api::IntroducedComputer>> + Send + 'static,
     input: &mut impl BufRead,
     outbox: &Outbox,
     files: Arc<files::Ledger>,
@@ -262,7 +292,8 @@ fn serve(
         );
         return Ok(());
     };
-    let (scope, lease) = match admitted(socket, claim) {
+    let introducible = matches!(caller.claim, Claim::Phone(_));
+    let (scope, lease) = match admitted(socket, caller.claim) {
         Ok(admitted) => admitted,
         Err(Unserved::Refused(error)) => {
             outbox.error(None, error);
@@ -284,7 +315,7 @@ fn serve(
     let mut control = ControlClient::connect(socket).map_err(|error| {
         format!("Could not reach the computer's cagents background service: {error}")
     })?;
-    if let Some(endpoints) = ssh.and_then(ssh_endpoints) {
+    if let Some(endpoints) = caller.ssh.and_then(ssh_endpoints) {
         control
             .register_mobile_bridge(endpoints)
             .map_err(|error| format!("Could not register the phone connection: {error}"))?;
@@ -299,7 +330,28 @@ fn serve(
     if welcome.features.contains(&api::Feature::MessageKeys) {
         welcome.service = sent::service(control.proof());
     }
+    if introducible {
+        welcome.computers = computers().unwrap_or_default();
+    }
+    let mut told = welcome.computers.clone();
     outbox.send(api::ServerLine::Welcome(welcome));
+    if introducible {
+        let outbox = outbox.clone();
+        thread::Builder::new()
+            .name("mobile-computers".into())
+            .spawn(move || {
+                loop {
+                    thread::sleep(COMPUTERS_CHECK);
+                    if let Some(now) = computers()
+                        && now != told
+                    {
+                        told.clone_from(&now);
+                        outbox.event(api::Event::Computers { computers: now });
+                    }
+                }
+            })
+            .map_err(|error| format!("Could not watch the phone's computers: {error}"))?;
+    }
     let mut bridge = Bridge::new(socket.to_owned(), scope, control, outbox.clone(), offer);
     bridge.files = files::Files::new(files);
     loop {
@@ -374,6 +426,7 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::Publish,
     api::Feature::Usage,
     api::Feature::AccountDefault,
+    api::Feature::Pictures,
 ];
 
 /// How long the computer waits to take an answer given outside its
@@ -450,6 +503,10 @@ struct Daemon {
     stages_files: bool,
     /// It says what became of a message whose answer was lost.
     tells_what_was_sent: bool,
+    /// It starts an agent whose first message carries files.
+    starts_attached: bool,
+    /// It merges pull requests.
+    merges: bool,
 }
 
 impl Daemon {
@@ -460,6 +517,8 @@ impl Daemon {
             limit_waits: control.tells_limit_waits(),
             stages_files: control.stages_files(),
             tells_what_was_sent: control.tells_what_was_sent(),
+            starts_attached: control.starts_attached(),
+            merges: control.supports(PullRequestMerge),
         }
     }
 }
@@ -468,16 +527,23 @@ impl Daemon {
 /// computer's VAPID key to name, without which a phone couldn't subscribe,
 /// and [`api::Feature::AnswerUnwatched`], [`api::Feature::History`],
 /// [`api::Feature::LimitWaits`], [`api::Feature::AttachFiles`],
-/// [`api::Feature::ResumeUploads`] and [`api::Feature::MessageKeys`] only when
-/// the daemon serves them. What `scope` doesn't allow is withheld.
+/// [`api::Feature::ResumeUploads`], [`api::Feature::MessageKeys`],
+/// [`api::Feature::StartAttachments`] and [`api::Feature::Merge`] only when
+/// the daemon serves them. What `scope` doesn't allow is withheld, unless the
+/// daemon couldn't do it anyway.
 fn welcome(
     api_version: u32,
     scope: Scope,
     push: Option<api::PushKey>,
     daemon: Daemon,
 ) -> api::Welcome {
-    let withheld = scope.withheld();
+    let mut withheld = scope.withheld();
     let mut features = FEATURES.to_vec();
+    if daemon.merges {
+        features.push(api::Feature::Merge);
+    } else {
+        withheld.retain(|feature| *feature != api::Feature::Merge);
+    }
     features.retain(|feature| !withheld.contains(feature));
     if daemon.answers_pending {
         features.push(api::Feature::AnswerUnwatched);
@@ -495,6 +561,9 @@ fn welcome(
     if daemon.tells_what_was_sent {
         features.push(api::Feature::MessageKeys);
     }
+    if daemon.starts_attached && daemon.stages_files && scope.start_work {
+        features.push(api::Feature::StartAttachments);
+    }
     if push.is_some() {
         features.push(api::Feature::PushWake);
     }
@@ -508,6 +577,7 @@ fn welcome(
         withheld,
         service: None,
         now: chat::now_ms(),
+        computers: Vec::new(),
     }
 }
 
@@ -902,7 +972,7 @@ impl Bridge {
             outcome_slots: Arc::new(()),
             searches: Arc::default(),
             settings: work::installation_settings(),
-            detail: Arc::default(),
+            detail: Arc::new(details::Shared::new(scope.start_work)),
             terminal: None,
             outbox,
             push,
@@ -1068,6 +1138,26 @@ impl Bridge {
                     Ok(done)
                 })
             }
+            call @ (api::Call::AskMerge { .. } | api::Call::MergePullRequest { .. }) => {
+                let request = merge::Request::of(call).expect("a merge");
+                let slot = if request.merges() {
+                    Slot::take(
+                        &self.publish_slot,
+                        1,
+                        "The computer is still merging or pushing other work; try again \
+                         shortly.",
+                    )
+                } else {
+                    Slot::take(
+                        &self.board_slots,
+                        MAX_BOARD_READS,
+                        "The computer is still reading other work; try again shortly.",
+                    )
+                }?;
+                self.apart(id, "mobile-merge", slot, move |control, _| {
+                    request.run(control)
+                })
+            }
             api::Call::AcknowledgeNotification { id: notice } => {
                 let notice = uuid::Uuid::parse_str(&notice)
                     .map_err(|_| Failure::Refused(not_found("No such notice.")))?;
@@ -1140,8 +1230,17 @@ impl Bridge {
             api::Call::ReadImage {
                 session,
                 item,
+                picture,
                 cursor,
-            } => self.read_detail(id, &session, details::Request::Image { item, cursor }),
+            } => self.read_detail(
+                id,
+                &session,
+                details::Request::Image {
+                    item,
+                    picture,
+                    cursor,
+                },
+            ),
             api::Call::SendImage {
                 session,
                 text,
@@ -1287,12 +1386,14 @@ impl Bridge {
             | api::Call::CreateWorktree { .. }
             | api::Call::CreateChannel { .. }
             | api::Call::StartSession { .. }
+            | api::Call::StartAttached(_)
             | api::Call::ReopenConversation { .. }
             | api::Call::ResumeConversation { .. }
             | api::Call::SearchHistory { .. }) => {
-                let request = work::Request::of(call)
+                let mut request = work::Request::of(call)
                     .expect("a call about work to start or go on with")
                     .map_err(Failure::Refused)?;
+                request.take_files(&self.files);
                 if matches!(request, work::Request::SearchHistory(_)) {
                     self.search(id, request)
                 } else {
@@ -1330,7 +1431,7 @@ impl Bridge {
                 let slot = Slot::take(
                     &self.limit_slot,
                     1,
-                    "Another conversation is still being asked to go on; try again shortly.",
+                    "Another chat is still being asked to go on; try again shortly.",
                 )?;
                 self.apart(id, "mobile-limit", slot, move |control, _| {
                     usage::change_wait(control, session, change)
@@ -1754,7 +1855,7 @@ fn unconfirmed_answer(error: ControlError) -> api::Error {
             open_url: None,
             code: api::ErrorCode::OutcomeUnknown,
             message: format!(
-                "The computer's cagents background service didn't say whether the session took the answer: {error}"
+                "The computer's cagents background service didn't say whether the chat took the answer: {error}"
             ),
         },
     }
@@ -1797,7 +1898,7 @@ fn not_found(message: &str) -> api::Error {
 fn parse_session(session: &str) -> Result<TerminalId, Failure> {
     session
         .parse()
-        .map_err(|_| Failure::Refused(not_found("No such session.")))
+        .map_err(|_| Failure::Refused(not_found("No such chat or terminal.")))
 }
 
 /// A request, or the error that answers a line that isn't one: its `id`

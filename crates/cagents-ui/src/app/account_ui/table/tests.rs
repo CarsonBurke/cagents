@@ -229,29 +229,58 @@ fn a_provider_warning_tones_only_the_window_it_leads_with() {
     // 80% of the week left is not running low because the session is.
     assert_eq!(account.usage_tone(week, 1_000), ChipTone::Current);
 
-    // Without a forecast, the session says it is low in words beside a
-    // glyph, not in its bar's colour; the week says nothing of the kind.
-    let label = |window| {
-        accessible(
-            meter(
-                Some(window),
-                None,
-                None,
-                1_000,
-                AccountUsageDisplay::Left,
-                Some(&account),
-                false,
-                false,
-            ),
-            iced::Size::new(240.0, 60.0),
+    // Without a forecast, the session warns with its reset beside a glyph,
+    // which a screen reader hears in words; the week does nothing of the
+    // kind.
+    let session_meter = |window: &UsageWindow, narrow: bool| {
+        meter(
+            Ok(window),
+            None,
+            None,
+            1_000,
+            AccountUsageDisplay::Left,
+            Some(&account),
+            false,
+            narrow,
         )
-        .into_iter()
-        .map(|(label, _, _)| label)
-        .collect::<Vec<_>>()
-        .join("\n")
+    };
+    let label = |window| {
+        accessible(session_meter(window, false), iced::Size::new(240.0, 60.0))
+            .into_iter()
+            .map(|(label, _, _)| label)
+            .collect::<Vec<_>>()
+            .join("\n")
     };
     assert!(label(session).contains("Running low"), "{}", label(session));
     assert!(!label(week).contains("Running low"), "{}", label(week));
+    let countdown = reset_countdown(session, 1_000).unwrap();
+    let unscheduled = UsageWindow {
+        resets_at: None,
+        ..session.clone()
+    };
+    let passed = UsageWindow {
+        resets_at: Some(0),
+        ..session.clone()
+    };
+    for narrow in [false, true] {
+        let texts = rendered_texts(session_meter(session, narrow), METER_WIDTH);
+        let warns = if narrow {
+            countdown.clone()
+        } else {
+            format!("resets {countdown}")
+        };
+        assert!(texts.contains(&warns), "{narrow}: {texts:?}");
+        assert!(
+            !texts.iter().any(|text| text.contains("low")),
+            "{narrow}: {texts:?}"
+        );
+        // A reading may still carry a reset that has passed.
+        let texts = rendered_texts(session_meter(&passed, narrow), METER_WIDTH);
+        assert!(texts.contains(&"reset".to_owned()), "{narrow}: {texts:?}");
+        // With no reset to give, the word stands in for it.
+        let texts = rendered_texts(session_meter(&unscheduled, narrow), METER_WIDTH);
+        assert!(texts.contains(&"low".to_owned()), "{narrow}: {texts:?}");
+    }
 
     // A warning a model's own allowance explains is not the session's.
     let mut account = account_with(Provider::Claude, 2, Some((0.1, resets_at)));
@@ -310,6 +339,122 @@ fn columns_no_listed_account_reports_are_left_out() {
     // An account the pane does not list does not keep a column.
     state.accounts[2] = AccountState::new(Account::system(Provider::Codex));
     assert!(!shown_columns(&state, &providers).contains(&Column::Session));
+}
+
+/// A figure an account has none of is a dash beside the others' figures,
+/// which says why.
+#[test]
+fn a_missing_figure_says_why() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let id = Account::system(Provider::Claude).id();
+    app.account_ui.set_session_usage_fixture(&id, Some(0.4));
+    let account = app.account_ui.account(&id).unwrap();
+    let columns = [Column::Session, Column::Weekly, Column::Credits];
+    let labels: Vec<String> = accessible(
+        row(
+            &app,
+            account,
+            &layout_of(1_200.0, &columns),
+            None,
+            None,
+            None,
+        ),
+        iced::Size::new(1_160.0, 200.0),
+    )
+    .into_iter()
+    .map(|(label, _, _)| label)
+    .collect();
+    for reason in [
+        "Claude Code reported no weekly limit for this account",
+        "Claude Code reported no extra usage for this account",
+    ] {
+        assert!(labels.iter().any(|label| label == reason), "{labels:?}");
+    }
+    assert!(
+        !labels.iter().any(|label| label.contains("session limit")),
+        "{labels:?}"
+    );
+}
+
+/// A provider's heading titles the figures beneath it, so it has no titles
+/// while there are none. Accounts are added from the pane's one Add account.
+#[test]
+fn a_heading_titles_only_figures_and_adds_no_account() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let id = Account::system(Provider::Claude).id();
+    let width = 1_200.0;
+    let texts = |app: &Cagents| {
+        let (_, layout) = table_layout(&app.account_ui, width);
+        assert!(!layout.stacked);
+        rendered_texts(
+            group(app, Provider::Claude, &layout, None),
+            width - 2.0 * GUTTER,
+        )
+    };
+    app.account_ui.set_session_usage_fixture(&id, Some(0.4));
+    let figures = texts(&app);
+    assert!(figures.contains(&"Session".to_owned()), "{figures:?}");
+
+    let account = app.account_ui.account_mut(&id).unwrap();
+    account.usage_for_test().snapshot = None;
+    account.usage_for_test().failure = Some(account::claude::USAGE_UNREAD.into());
+    let failed = texts(&app);
+    assert!(
+        failed.contains(&"Couldn't check usage".to_owned()),
+        "{failed:?}"
+    );
+    assert!(
+        !failed
+            .iter()
+            .any(|text| text == "Session" || text == "Week" || text.contains("could not read")),
+        "{failed:?}"
+    );
+
+    let adds = accessible(table(&app, width), iced::Size::new(width, 2_000.0))
+        .into_iter()
+        .filter(|(label, _, _)| label.starts_with("Add "))
+        .map(|(label, _, _)| label)
+        .collect::<Vec<_>>();
+    assert!(
+        !adds.is_empty() && adds.iter().all(|label| label == "Add account"),
+        "{adds:?}"
+    );
+}
+
+/// Archived accounts are folded away under their own heading, and each then
+/// says whose it is and offers Restore.
+#[test]
+fn archived_accounts_are_folded_away_until_asked_for() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    assert!(archived_section(&app.account_ui).is_none());
+    let id = app.account_ui.add_managed_fixture(Provider::Codex, 8);
+    let key = app
+        .account_ui
+        .account(&id)
+        .and_then(|account| account.account.registry_key())
+        .unwrap();
+    let mut registry = app.account_ui.registry.clone();
+    assert!(registry.archive_duplicate(key, &Account::system(Provider::Codex)));
+    app.account_ui.registry = registry;
+    let labels = |app: &Cagents| -> Vec<String> {
+        accessible(
+            archived_section(&app.account_ui).expect("the section is offered"),
+            iced::Size::new(1_160.0, 200.0),
+        )
+        .into_iter()
+        .map(|(label, _, _)| label)
+        .collect()
+    };
+    let restore = format!("Restore {}@example.com", uuid::Uuid::from_u128(8));
+    let folded = labels(&app);
+    assert!(
+        folded.iter().any(|label| label == "Show archived accounts"),
+        "{folded:?}"
+    );
+    assert!(!folded.contains(&restore), "{folded:?}");
+    drop(app.update(Message::AccountUi(Action::ShowArchived(true))));
+    let shown = labels(&app);
+    assert!(shown.contains(&restore), "{shown:?}");
 }
 
 #[test]
@@ -384,6 +529,24 @@ fn rows_sort_by_headroom_reset_or_name_with_unknowns_last() {
     // its address is known; the system account is named for its CLI.
     assert_eq!(keys(Sort::Name)[0], 1);
     assert_eq!(*keys(Sort::Name).last().unwrap(), 0);
+}
+
+#[test]
+fn a_figure_that_is_not_a_number_sorts_after_those_that_are() {
+    let state = State {
+        accounts: vec![
+            account_with(Provider::Claude, 1, Some((0.9, 500))),
+            account_with(Provider::Claude, 2, Some((f32::NAN, 900))),
+            account_with(Provider::Claude, 3, Some((0.2, 100))),
+        ],
+        now_ms: 1_000,
+        ..State::default()
+    };
+    let last = rows(&state, Provider::Claude, Sort::Headroom)
+        .last()
+        .and_then(|row| row.account.registry_key())
+        .map(|key| key.as_u128());
+    assert_eq!(last, Some(2));
 }
 
 #[test]
@@ -752,7 +915,7 @@ fn a_failed_check_keeps_usage_and_explains_it_in_wide_and_narrow_rows() {
     // unbounded body. Unicode stays intact, and what the figures are is
     // outside the cap.
     let long_failure = "界🙂é ".repeat(4_000);
-    probe(&mut app, &id, Outcome::Failed(long_failure.clone()));
+    probe(&mut app, &id, Outcome::Failed(long_failure.clone().into()));
     let state = app.account_ui.account(&id).unwrap();
     assert_eq!(state.usage().failure.as_ref(), Some(&long_failure));
     assert_eq!(state.usage().snapshot.as_ref(), Some(&snapshot));
@@ -780,8 +943,11 @@ fn a_failed_check_keeps_usage_and_explains_it_in_wide_and_narrow_rows() {
         Outcome::Failed("Codex could not read usage just now.".into()),
     );
     let (texts, _, _) = measure(&app, &id, 520.0);
-    assert!(texts.iter().any(|(text, _)| text
-        == "Check failed: Codex could not read usage just now · showing figures from just now"));
+    assert!(
+        texts
+            .iter()
+            .any(|(text, _)| text == "Couldn't check usage · showing figures from just now")
+    );
     // A first failed check explains the failure without claiming cached figures.
     let unchecked = app.account_ui.add_managed_fixture(Provider::Codex, 1168);
     probe(&mut app, &unchecked, Outcome::Failed(failure.into()));
@@ -1065,7 +1231,9 @@ fn a_missing_cli_is_explained_once_for_the_group_with_its_remedy() {
     let texts = texts.0;
     let count = |wanted: &str| texts.iter().filter(|text| text.as_str() == wanted).count();
     assert_eq!(
-        count("Codex CLI not found on PATH. Install it; Accounts will pick it up automatically."),
+        count(
+            "Codex isn't installed on this computer. Install runs its maker's own command in a terminal."
+        ),
         1
     );
     assert_eq!(count("Install Codex"), 1);
@@ -1222,7 +1390,7 @@ fn one_escape_in_an_account_menu_answers_only_the_innermost_thing() {
 }
 
 #[test]
-fn removal_menus_keep_managed_files_and_only_allow_linked_forget() {
+fn removal_menus_say_what_stays_and_send_the_confirmation() {
     use iced::advanced::{clipboard, widget::Operation};
     use iced::runtime::{UserInterface, user_interface::Cache};
     use iced::{Event, Point, Rectangle, Size, mouse};
@@ -1258,7 +1426,26 @@ fn removal_menus_keep_managed_files_and_only_allow_linked_forget() {
     let linked = Account::linked(Provider::Codex, linked_key, linked_home).id();
     let mut renderer = crate::app::tests::headless_renderer();
     for width in [700.0, 320.0] {
-        for (id, enabled) in [(managed.clone(), false), (linked.clone(), true)] {
+        let gone = Account::linked(Provider::Codex, uuid::Uuid::new_v4(), "/gone".into()).id();
+        for (id, forget, chats, copy_to, enabled) in [
+            // Removing one waits until its chats are counted.
+            (&managed, false, SavedChats::Counting, None, false),
+            (&managed, false, SavedChats::Counted(12), None, true),
+            (
+                &managed,
+                false,
+                SavedChats::Counted(12),
+                Some(&linked),
+                true,
+            ),
+            // Its chats aren't left behind because their new place is gone.
+            (&managed, false, SavedChats::Counted(12), Some(&gone), false),
+            (&linked, true, SavedChats::Counted(12), None, true),
+        ] {
+            let id = id.clone();
+            app.account_ui.table.confirm_chats = chats;
+            app.account_ui.table.confirm_copy_to = copy_to.cloned();
+            app.account_ui.table.forget_missing(|id| *id != gone);
             app.account_ui.table.confirm_remove = Some(id.clone());
             app.account_ui.table.confirm_in_use = 1;
             let account = app.account_ui.account(&id).unwrap();
@@ -1271,10 +1458,10 @@ fn removal_menus_keep_managed_files_and_only_allow_linked_forget() {
             );
             let mut texts = Texts::default();
             ui.operate(&renderer, &mut texts);
-            let button = if enabled {
+            let button = if forget {
                 "Forget home"
             } else {
-                "Removal unavailable"
+                "Remove account"
             };
             assert!(
                 !texts
@@ -1282,10 +1469,10 @@ fn removal_menus_keep_managed_files_and_only_allow_linked_forget() {
                     .iter()
                     .any(|(text, _)| text.contains("Resuming saved chats will require"))
             );
-            let caption = if enabled {
+            let caption = if forget {
                 "This only removes the home from cagents. Its login, sessions and files stay where they are."
             } else {
-                "Managed accounts can't be removed yet. This one stays, with its login, chats and files unchanged."
+                "It is signed out and moves to Archived. Its files stay on this computer, where you can restore it and sign in again."
             };
             let bounds = texts
                 .0
@@ -1322,7 +1509,7 @@ fn removal_menus_keep_managed_files_and_only_allow_linked_forget() {
             } else {
                 assert!(
                     messages.is_empty(),
-                    "managed removal has no native callback"
+                    "nothing is removed before it is settled where its chats go"
                 );
             }
         }
@@ -1546,18 +1733,26 @@ fn a_row_without_figures_says_why_and_offers_the_remedy() {
         failed.remedy,
         Some(("Try again", Some(Message::AccountUi(Action::Refresh(ref retried))))) if *retried == id
     ));
-    // The figures' place says the check failed; beneath is why.
+    // The figures' place says that the check failed, which is all there is
+    // to say until the provider gives a cause.
+    assert_eq!(failure_caption(&account, now, true), None);
+    account.usage_for_test().failure = Some("Codex did not answer within 30 seconds".into());
     assert_eq!(
-        failure_caption(&account, now).unwrap(),
-        "Codex could not read usage just now"
+        failure_caption(&account, now, true).unwrap(),
+        "Codex did not answer within 30 seconds"
     );
     account.schedule_for_test().start(Trigger::Manual, now);
     let retrying = problem_of(&account).unwrap();
     assert_eq!(retrying.text, "Checking…");
     assert!(retrying.busy);
     assert_eq!(
-        failure_caption(&account, now).unwrap(),
-        "Check failed: Codex could not read usage just now · checking again…"
+        failure_caption(&account, now, true).unwrap(),
+        "Check failed: Codex did not answer within 30 seconds"
+    );
+    // Beside something else, such as a sign-out, the line says it all.
+    assert_eq!(
+        failure_caption(&account, now, false).unwrap(),
+        "Check failed: Codex did not answer within 30 seconds · checking again…"
     );
     account.schedule_for_test().fail(now + 1);
 
@@ -1588,14 +1783,14 @@ fn a_row_without_figures_says_why_and_offers_the_remedy() {
         .unwrap()
         .observed_at;
     assert_eq!(
-        failure_caption(&account, observed).unwrap(),
+        failure_caption(&account, observed, false).unwrap(),
         "Check failed: Codex did not answer · showing figures from just now"
     );
     assert_eq!(
-        failure_caption(&account, observed + 2 * 60 * 60 * 1_000).unwrap(),
+        failure_caption(&account, observed + 2 * 60 * 60 * 1_000, false).unwrap(),
         "Check failed: Codex did not answer · showing figures from 2 hours ago"
     );
-    let older = failure_caption(&account, observed + 10 * 24 * 60 * 60 * 1_000).unwrap();
+    let older = failure_caption(&account, observed + 10 * 24 * 60 * 60 * 1_000, false).unwrap();
     assert!(
         older.starts_with("Check failed: Codex did not answer · showing figures from ")
             && !older.contains("from on "),
@@ -1608,7 +1803,7 @@ fn a_row_without_figures_says_why_and_offers_the_remedy() {
         .unwrap()
         .observed_at = 0;
     assert_eq!(
-        failure_caption(&account, now).unwrap(),
+        failure_caption(&account, now, false).unwrap(),
         "Check failed: Codex did not answer · showing the last figures"
     );
 
@@ -1659,7 +1854,7 @@ fn a_meter_says_when_its_forecast_runs_it_out_before_the_reset() {
     let texts = |forecast: &WindowForecast, narrow: bool| {
         rendered_texts(
             meter(
-                Some(&window),
+                Ok(&window),
                 Some(forecast),
                 None,
                 now,
@@ -1682,6 +1877,26 @@ fn a_meter_says_when_its_forecast_runs_it_out_before_the_reset() {
     // A narrow meter keeps only when it runs out.
     let narrow = texts(&runs_out, true);
     assert!(narrow.contains(&out), "{narrow:?}");
+    // One already empty reads so, and keeps when it comes back instead.
+    let empty = UsageWindow {
+        used: 1.0,
+        ..window.clone()
+    };
+    let spent = rendered_texts(
+        meter(
+            Ok(&empty),
+            None,
+            None,
+            now,
+            AccountUsageDisplay::Left,
+            None,
+            false,
+            true,
+        ),
+        METER_WIDTH,
+    );
+    assert!(spent.contains(&countdown), "{spent:?}");
+    assert!(!spent.contains(&"out now".to_owned()), "{spent:?}");
     // One that only the fastest plausible pace runs out says it may.
     let may = forecast(Verdict::MayRunOut {
         earliest: at,
@@ -1997,6 +2212,41 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
     );
 }
 
+/// With several accounts to go to, the one named for new chats is the one the
+/// background service would choose: whose allowance would otherwise expire
+/// unused, though another has more left.
+#[test]
+fn new_chats_are_said_to_start_where_the_background_service_starts_them() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.account_ui.now_ms = now_ms();
+    let provider = Provider::Claude;
+    let [default, fuller, sooner] =
+        [421, 422, 423].map(|key| app.account_ui.add_managed_fixture(provider, key));
+    let account = app.account_ui.account(&default).unwrap().account.clone();
+    app.choose_accounts_for_test(|registry| registry.set_default(&account));
+    const HOUR: i64 = 3_600;
+    for (id, used, resets_in) in [
+        (&default, 1.0, 72 * HOUR),
+        (&fuller, 0.2, 144 * HOUR),
+        (&sooner, 0.4, 72 * HOUR),
+    ] {
+        app.account_ui.set_session_usage_fixture(id, Some(used));
+        let now = unix_seconds(app.account_ui.now_ms);
+        let state = app.account_ui.account_mut(id).unwrap();
+        let snapshot = state.usage_for_test().snapshot.as_mut().unwrap();
+        let window = &mut snapshot.windows[0];
+        window.kind = account::WindowKind::Weekly;
+        window.span_secs = Some(7 * 24 * 3_600);
+        window.resets_at = Some(now + resets_in);
+    }
+    assert_eq!(
+        app.account_ui
+            .new_work_account(provider, app.account_ui.now_ms)
+            .id(),
+        sooner
+    );
+}
+
 /// While the reader's default is out, new chats start on another account.
 /// The default stays their choice, and the pane and the status bar's list
 /// both show where new chats start meanwhile.
@@ -2222,7 +2472,7 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         assert!(shown.contains(&unavailable), "width {width}: {shown:?}");
         assert!(
             !shown.iter().any(|text| text.contains("History starts now")
-                || text.contains("Not enough history")
+                || text.contains("No pace yet")
                 || text.contains("too soon to tell")
                 || text.contains("Weekly forecast")),
             "width {width}: {shown:?}"
@@ -2247,6 +2497,85 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
     drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
     assert!(!texts(&app, 1_400.0).contains(&unavailable));
     assert_eq!(app.settings.usage_history_shown(Provider::Claude), None);
+}
+
+/// A summary of several accounts leads with what they have left together. One
+/// account's row already says that, so its summary doesn't.
+#[test]
+fn a_summary_of_one_account_leaves_its_figure_to_the_row() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let now = 1_790_000_000_000;
+    app.account_ui.now_ms = now;
+    let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
+    snapshot.windows = vec![UsageWindow {
+        key: "weekly".into(),
+        kind: account::WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 0.4,
+        resets_at: Some(unix_seconds(now) + 3 * 86_400),
+        span_secs: Some(7 * 86_400),
+        binding: false,
+    }];
+    let second = app.account_ui.add_managed_fixture(Provider::Claude, 7104);
+    let second = app.account_ui.account(&second).unwrap().account.clone();
+    let accounts = [Account::system(Provider::Claude), second];
+    for (count, leads) in [(1, false), (2, true)] {
+        let inputs = accounts[..count]
+            .iter()
+            .map(|account| forecast::Input {
+                id: account.id(),
+                name: "claude".into(),
+                cache_key: None,
+                account: account.clone(),
+                snapshot: Some(snapshot.clone()),
+                listed: true,
+                enabled: true,
+                signed_in: true,
+            })
+            .collect();
+        app.account_ui.forecasts = Arc::new(forecast::compute_from_remote_result(
+            inputs,
+            Ok(None),
+            &forecast::Forecasts::default(),
+            now,
+            forecast::ChartRange::ThreeDays,
+        ));
+        let summary = pool_summary(&app, Provider::Claude).expect("a measured account");
+        let texts = rendered_texts(summary, 1_000.0);
+        assert_eq!(
+            texts.iter().any(|text| text == "60% left"),
+            leads,
+            "{count}: {texts:?}"
+        );
+    }
+}
+
+/// The range picked for the usage charts is the one the app starts with.
+#[test]
+fn the_chart_range_is_remembered() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings_path = Some(path.clone());
+    app.settings_write_blocked = false;
+    let task = app.update(Message::AccountUi(Action::ChartRange(
+        forecast::ChartRange::SevenDays,
+    )));
+    crate::app::tests::settle_settings_task(&mut app, task);
+    let mut saved = crate::settings::load(&path).unwrap();
+    let mut started = crate::app::tests::context_inspector_test_app(false);
+    started.account_ui.start_chart_range(&saved);
+    assert_eq!(
+        started.account_ui.table.range,
+        forecast::ChartRange::SevenDays
+    );
+    // A range this build doesn't offer reads as the default.
+    saved.usage_history_days = 30;
+    started.account_ui.start_chart_range(&saved);
+    assert_eq!(
+        started.account_ui.table.range,
+        forecast::ChartRange::ThreeDays
+    );
 }
 
 /// A provider with usage history shows it without being asked, even when
@@ -2302,7 +2631,13 @@ fn usage_history_shows_by_default_until_hidden() {
     app.account_ui.forecasts = Arc::new(forecasts);
     let shows = |app: &Cagents, provider| {
         let (_, layout) = table_layout(&app.account_ui, 1_400.0);
-        rendered_texts(group(app, provider, &layout, None), 1_400.0 - 2.0 * GUTTER)
+        let texts = rendered_texts(group(app, provider, &layout, None), 1_400.0 - 2.0 * GUTTER);
+        // What the chart waits for is said in its place, and nowhere else.
+        assert!(
+            !texts.iter().any(|text| text.contains("No pace yet")),
+            "{texts:?}"
+        );
+        texts
             .iter()
             .any(|text| text.contains("Nothing to chart from the last"))
     };

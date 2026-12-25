@@ -1,5 +1,6 @@
-//! The open-descriptor limit of a process that holds many daemon connections,
-//! raised for that process and, where it starts them, never for its children.
+//! The open-descriptor limit of a process that holds many daemon connections
+//! or, on macOS, watches many directories. It is raised for that process and
+//! never for the daemons, terminals and agents started from it.
 //!
 //! Each terminal costs the daemon about fifteen descriptors - its PTY, its
 //! holder's socket and pidfds, and the pipes that wake its threads - so the
@@ -8,9 +9,11 @@
 //! because every one is its own SSH stream - the client and accepted sockets,
 //! the SSH child's pipes and the stream's wakeups - where a local connection
 //! costs one; a device window holding its cards and chats reaches 1024 at
-//! about ninety. Programs that still use `select` break on descriptors past
-//! 1024, and some size tables or close loops by the limit, so the daemon
-//! starts every child with the limit it was itself given.
+//! about ninety. FSEvents lets a process watch a twelfth as many directories
+//! as this limit, and the Dock starts a window with 256. Programs that still
+//! use `select` break on descriptors past 1024, and some size tables or close
+//! loops by the limit, so the daemon starts every child with the limit it was
+//! itself given.
 
 use std::{
     io,

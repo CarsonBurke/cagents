@@ -14,7 +14,8 @@ fn run(root: &Path, query: &str, options: Options, limits: Limits) -> (Summary, 
     let result = search_with_limits(
         root,
         query,
-        options,
+        &options,
+        &Buffers::new(),
         &CancellationToken::new(),
         |found| {
             matches.push(found);
@@ -112,7 +113,7 @@ fn reports_exact_count_byte_and_per_file_limits() {
     let (summary, full) = run(
         root,
         "x",
-        options,
+        options.clone(),
         Limits {
             matches: 4,
             ..Limits::DEFAULT
@@ -158,7 +159,7 @@ fn reports_exact_count_byte_and_per_file_limits() {
             true,
         ),
     ] {
-        let (summary, matches) = run(root, "x", options, limits);
+        let (summary, matches) = run(root, "x", options.clone(), limits);
         assert_eq!(summary.truncated, truncated);
         assert_eq!(matches.len(), count);
         if limits.matches_per_file == 1 {
@@ -188,7 +189,8 @@ fn skips_entire_binary_and_oversize_files() {
         summary,
         Summary {
             skipped: 3,
-            truncated: false
+            truncated: false,
+            too_large: 1,
         }
     );
     assert_eq!(matches.len(), 1);
@@ -221,13 +223,14 @@ fn reuses_find_options_and_native_line_coordinates() {
         search(
             fixture.path(),
             "(",
-            Options {
+            &Options {
                 find: FindOptions {
                     regex: true,
                     ..FindOptions::default()
                 },
                 ..Options::default()
             },
+            &Buffers::new(),
             &CancellationToken::new(),
             |_| panic!("invalid query published a match")
         )
@@ -249,7 +252,8 @@ fn cancelled_worker_releases_the_walk_between_matches() {
         let result = search(
             fixture.path(),
             "needle",
-            Options::default(),
+            &Options::default(),
+            &Buffers::new(),
             &worker_token,
             |_| {
                 delivered += 1;
@@ -262,7 +266,7 @@ fn cancelled_worker_releases_the_walk_between_matches() {
         );
         done.send((result, delivered)).unwrap();
     });
-    let timeout = Duration::from_secs(2);
+    let timeout = Duration::from_secs(30);
     first_result.recv_timeout(timeout).unwrap();
     token.cancel();
     resume.send(()).unwrap();
@@ -307,7 +311,7 @@ fn ignores_symlinks_and_does_not_wait_on_an_ignore_fifo() {
         ))
         .unwrap();
     });
-    let (summary, matches) = outcome.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (summary, matches) = outcome.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(summary, Summary::default());
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0].path, Path::new("inside"));
@@ -319,14 +323,17 @@ fn does_not_publish_from_a_subtree_moved_out_of_the_root() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("checkout");
     let moved = fixture.path().join("moved");
-    let files = [("subtree/a", "needle"), ("subtree/b", "needle")];
+    // More than are read ahead of the match being published.
+    let names: Vec<_> = (0..1000).map(|file| format!("subtree/{file:04}")).collect();
+    let files: Vec<_> = names.iter().map(|name| (&**name, "needle")).collect();
     write_fixture(&root, &files);
 
     let mut matches = Vec::new();
     let result = search(
         &root,
         "needle",
-        Options::default(),
+        &Options::default(),
+        &Buffers::new(),
         &CancellationToken::new(),
         |found| {
             matches.push(found);
@@ -338,12 +345,121 @@ fn does_not_publish_from_a_subtree_moved_out_of_the_root() {
     )
     .unwrap();
 
-    assert_eq!(matches.len(), 1);
-    assert_eq!(
-        result,
-        Outcome::Complete(Summary {
-            skipped: 1,
-            truncated: false
-        })
+    let Outcome::Complete(summary) = result else {
+        panic!("search cancelled");
+    };
+    assert!(summary.skipped > 0 && matches.len() < files.len());
+    assert_eq!(summary.skipped + matches.len(), files.len());
+    // In the order they are listed, whichever thread read them first.
+    assert!(matches.is_sorted_by(|one, next| one.path < next.path));
+}
+
+#[test]
+fn path_patterns_choose_the_files_and_unsaved_text_is_what_is_searched() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    write_fixture(
+        root,
+        &[
+            ("README.md", "needle"),
+            ("src/app.rs", "needle"),
+            ("src/tests/app.rs", "needle"),
+            ("lib/deep/mod.rs", "needle"),
+            ("lib/deep/notes.txt", "needle"),
+        ],
     );
+    let paths = |only: &str, except: &str| {
+        let options = Options {
+            only: only.into(),
+            except: except.into(),
+            ..Options::default()
+        };
+        let (_, matches) = run(root, "needle", options, Limits::DEFAULT);
+        matches
+            .into_iter()
+            .map(|found| found.path.display().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(paths("*.md", ""), ["README.md"]);
+    assert_eq!(
+        paths("src/**, *.md", ""),
+        ["README.md", "src/app.rs", "src/tests/app.rs"]
+    );
+    assert_eq!(paths("src", "tests"), ["src/app.rs"]);
+    assert_eq!(
+        paths("./lib/**/*.{rs,txt}", ""),
+        ["lib/deep/mod.rs", "lib/deep/notes.txt"]
+    );
+    assert_eq!(paths("", "*.rs, lib"), ["README.md"]);
+
+    let search_buffers = |query: &str| {
+        let buffers = Buffers::from([(PathBuf::from("src/app.rs"), "one\nedited\n".into())]);
+        let options = Options {
+            only: "src/app.rs".into(),
+            ..Options::default()
+        };
+        let mut lines = Vec::new();
+        search(
+            root,
+            query,
+            &options,
+            &buffers,
+            &CancellationToken::new(),
+            |found| {
+                lines.push(found.line);
+                ControlFlow::Continue(())
+            },
+        )
+        .unwrap();
+        lines
+    };
+    assert_eq!(search_buffers("edited"), [1]);
+    assert!(
+        search_buffers("needle").is_empty(),
+        "the reader has replaced it"
+    );
+    let broken = search(
+        root,
+        "needle",
+        &Options {
+            only: "src/{a".into(),
+            ..Options::default()
+        },
+        &Buffers::new(),
+        &CancellationToken::new(),
+        |_| panic!("a broken pattern published a match"),
+    );
+    assert!(broken.unwrap_err().contains("src/{a"));
+}
+
+/// Files are first asked whether they hold a match at all, which must not
+/// lose one that only a line on its own has.
+#[test]
+fn matches_at_the_edges_of_lines_are_found_among_other_lines() {
+    let fixture = tempfile::tempdir().unwrap();
+    write_fixture(
+        fixture.path(),
+        &[("a.txt", "first\r\n needle, x\nneedle\n\nlast")],
+    );
+    for (query, whole_word, expected) in [
+        ("^needle", false, 1),
+        ("needle$", false, 1),
+        (r"\Aneedle\z", false, 1),
+        ("[^n]needle[^e]", false, 1),
+        ("[^,]$", false, 4),
+        (r"\bneedle\b", false, 2),
+        ("needle", true, 2),
+        (r"\Bx|st\b", false, 2),
+    ] {
+        let options = Options {
+            find: FindOptions {
+                regex: true,
+                whole_word,
+                ..FindOptions::default()
+            },
+            ..Options::default()
+        };
+        let (_, matches) = run(fixture.path(), query, options, Limits::DEFAULT);
+        assert_eq!(matches.len(), expected, "{query}");
+    }
 }

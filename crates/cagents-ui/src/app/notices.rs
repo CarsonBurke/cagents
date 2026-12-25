@@ -117,6 +117,14 @@ pub(super) enum NoticeKey {
     /// the pane again, a later unload, or the pane failing or closing
     /// withdraws it.
     PaneUnload(CardId),
+    /// Saving this window's changes, for which the daemon's disk has no room.
+    /// The first one saved withdraws it.
+    ChangesUnsaved,
+    /// Reading the settings file, which holds something cagents can't use. A
+    /// later read of it mended withdraws this.
+    SettingsFile,
+    /// Resetting every setting, or failing to.
+    SettingsReset,
     /// Finding the integrated browser, which the last check could not.
     #[cfg(target_os = "linux")]
     BrowserUnavailable,
@@ -168,15 +176,47 @@ pub(super) enum NoticeKey {
     /// Opening the image the app stores itself with this digest, read
     /// from the device, in another app.
     StoredImageOpen(String),
+    /// Worktrees whose deletion saved unsaved work, and bringing them back.
+    WorktreeRestore(uuid::Uuid),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
+    /// The device's home disk is almost full, said once until it has room.
+    DiskNearlyFull,
     /// Preparing to check out the pull request reviewed in this card.
     PrCheckout(CardId),
+    /// Finding the chat to ask about the lines selected in this card.
+    AskedLines(CardId),
+    /// Pinning a card of the Work board. Pinning again withdraws it.
+    WorkPin,
+    /// Queuing the work of the worktree at this path for stewarding.
+    StewardWorktree(PathBuf),
     /// The pane that last left the channel this window shows, and the way to
     /// it or back.
     PaneMoved,
-    /// The chats whose tabs were last closed while they carry on.
-    PutAway,
+}
+
+impl NoticeKey {
+    /// The pane this reports on, open or not.
+    pub(super) fn pane(&self) -> Option<CardId> {
+        match self {
+            Self::ChatAttach(card)
+            | Self::ChatReturn(card)
+            | Self::ChatClose(card)
+            | Self::CloseKept(card)
+            | Self::Terminal(card, _)
+            | Self::PaneFailure(card)
+            | Self::PaneUnload(card)
+            | Self::TerminalSave(card, _)
+            | Self::TerminalStart(card)
+            | Self::CardRestore(card)
+            | Self::SharedEditorChange(card)
+            | Self::SharedWorktreeClose(card)
+            | Self::CloseWaiting(card)
+            | Self::PrCheckout(card)
+            | Self::AskedLines(card) => Some(*card),
+            _ => None,
+        }
+    }
 }
 
 /// What a pane's terminal notice is about. Each holds its own report, so an
@@ -190,6 +230,9 @@ pub(super) enum TerminalTopic {
     Output,
     /// Input, pastes, drops, copies and searches it refused or held back.
     Input,
+    /// Typing that a dropped connection may have lost. It stands until the
+    /// reader dismisses it or closes the pane.
+    Typing,
     /// The terminal theme, which didn't reach it. Applying a theme to it
     /// again withdraws it.
     Theme,
@@ -199,7 +242,8 @@ pub(super) enum TerminalTopic {
 }
 
 impl TerminalTopic {
-    pub(super) const ALL: [Self; 5] = [
+    /// What no longer holds once the terminal has started or reconnected.
+    pub(super) const RECOVERABLE: [Self; 5] = [
         Self::Runtime,
         Self::Output,
         Self::Input,
@@ -520,6 +564,16 @@ impl NoticeLog {
         }
     }
 
+    /// Takes `key`'s answer out of the status bar because the row it is about
+    /// has shown it: one thing is told in one place. It stays in Notices, and
+    /// one with details says more than the row does, so it stays in both.
+    pub(super) fn shown_on_row(&mut self, key: NoticeKey) {
+        for entry in &mut self.entries {
+            entry.put_away |=
+                entry.notice.details.is_none() && entry.notice.key.as_ref() == Some(&key);
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.entries.clear();
     }
@@ -576,6 +630,12 @@ impl SaveHealthState {
             quarantined: Vec::new(),
             retry_requested: false,
         }
+    }
+
+    /// Whether this window has nothing to read its saved state from, nor to
+    /// write it to.
+    pub(super) fn writer_is_unavailable(&self) -> bool {
+        self.health == SessionSaveHealth::WriterUnavailable
     }
 
     pub(super) fn apply(&mut self, event: SessionSaveHealthEvent) -> bool {
@@ -678,6 +738,19 @@ pub(super) fn card_restore_notice(
     .with_key(NoticeKey::CardRestore(warning.card))
 }
 
+/// This window's saved data was damaged, and a new file has what could still
+/// be read of it. The damaged one is `kept`.
+pub(super) fn damaged_window_notice(kept: &std::path::Path) -> TransientNotice {
+    TransientNotice::warning(
+        Raised::Background,
+        "This window's saved data was damaged. What could still be read is back.",
+    )
+    .with_details(format!(
+        "Your chats and terminals are not affected, but panes, or messages you hadn't sent, can be missing. The damaged file is kept at {}.",
+        kept.display()
+    ))
+}
+
 /// Says that panes this window showed of other devices are missing from it,
 /// if `unread` layouts of theirs could not be restored. Not a count of
 /// devices: a damaged value may have held any number of them.
@@ -754,7 +827,7 @@ impl TransientNotice {
     /// work still under way.
     fn lifetime(&self) -> Option<Duration> {
         (self.severity == NoticeSeverity::Success && !self.kept).then_some(match self.key {
-            Some(NoticeKey::PaneMoved | NoticeKey::PutAway) => NOTICE_OFFER_LIFETIME,
+            Some(NoticeKey::PaneMoved) => NOTICE_OFFER_LIFETIME,
             _ => NOTICE_SUCCESS_LIFETIME,
         })
     }
@@ -890,6 +963,9 @@ pub(super) fn last_success_label(value: Option<i64>) -> String {
     value.map_or_else(|| "none in this run".to_owned(), unix_time_label)
 }
 
+/// The mark a notice in place leads with.
+pub(super) const NOTICE_ICON_SIZE: u16 = 16;
+
 /// A notice in place: its mark, its words and its controls on a raised
 /// surface. The severity's colour is the mark's alone, so that a notice reads
 /// as text to be read and not as an alarm, and its controls look as they do
@@ -898,9 +974,8 @@ pub(super) fn notice_surface<'a>(
     severity: NoticeSeverity,
     body: Element<'a, Message>,
     action: Option<Element<'a, Message>>,
-    compact: bool,
 ) -> Element<'a, Message> {
-    notice_surface_with_footer(severity, body, action, None, compact)
+    notice_surface_with_footer(severity, body, action, None)
 }
 
 /// [`notice_surface`], with `footer` beneath the body and its action, as wide
@@ -910,10 +985,8 @@ pub(super) fn notice_surface_with_footer<'a>(
     body: Element<'a, Message>,
     action: Option<Element<'a, Message>>,
     footer: Option<Element<'a, Message>>,
-    compact: bool,
 ) -> Element<'a, Message> {
-    const ICON_SIZE: u16 = 16;
-    let mut children = vec![severity.mark(ICON_SIZE), body];
+    let mut children = vec![severity.mark(NOTICE_ICON_SIZE), body];
     if let Some(action) = action {
         children.push(action);
     }
@@ -927,7 +1000,7 @@ pub(super) fn notice_surface_with_footer<'a>(
             row,
             widget::row::with_children(vec![
                 iced::widget::Space::new()
-                    .width(f32::from(ICON_SIZE) + space::S)
+                    .width(f32::from(NOTICE_ICON_SIZE) + space::S)
                     .into(),
                 footer,
             ])
@@ -938,7 +1011,7 @@ pub(super) fn notice_surface_with_footer<'a>(
         .into(),
         None => row,
     };
-    let mut surface = widget::container(content)
+    widget::container(content)
         .class(cosmic::theme::Container::custom(|theme| {
             let ink: iced::Color = theme.current_container().on.into();
             cosmic::iced::widget::container::Style {
@@ -953,18 +1026,9 @@ pub(super) fn notice_surface_with_footer<'a>(
                 ..Default::default()
             }
         }))
-        .padding(if compact {
-            Padding::from([0.0, space::M])
-        } else {
-            Padding::from(space::M)
-        })
-        .width(Length::Fill);
-    if compact {
-        surface = surface
-            .height(Length::Fixed(NOTICE_ROW_HEIGHT))
-            .align_y(Alignment::Center);
-    }
-    surface.into()
+        .padding(space::M)
+        .width(Length::Fill)
+        .into()
 }
 
 /// Notice text the user has to read and often copy.
@@ -995,18 +1059,13 @@ pub(super) fn notice_warning<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<
 pub(super) fn notice_command<'a>(command: &'a str, copy_id: widget::Id) -> Element<'a, Message> {
     command_text::command_row(
         command,
-        crate::interaction::tooltip(
-            widget::button::icon(Icon::Copy)
-                .id(copy_id)
-                .name(format!("Copy the command {command}"))
-                .width(ICON_CONTROL_SIZE)
-                .height(ICON_CONTROL_SIZE)
-                .class(notice_surface_button())
-                .on_press(Message::ChromeUi(chrome_ui::Action::CopyCommand(
-                    command.to_owned(),
-                ))),
-            "Copy command",
-        ),
+        crate::ui_controls::icon_button(Icon::Copy, "Copy command")
+            .id(copy_id)
+            .name(format!("Copy the command {command}"))
+            .on_press(Message::ChromeUi(chrome_ui::Action::CopyCommand(
+                command.to_owned(),
+            )))
+            .into(),
         design::raised,
     )
 }
@@ -1019,25 +1078,27 @@ pub(super) fn notice_detail<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'
 fn notice_detail_text<'a>(text: impl Into<Cow<'a, str>> + 'a) -> widget::SelectableText<'a> {
     widget::selectable_text(text)
         .size(design::TEXT_CAPTION)
+        // Named, so that measuring it shapes the same glyphs.
+        .font(cosmic::font::default())
         .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
         .width(Length::Fill)
         .class(cosmic::theme::Text::Custom(design::muted_text))
 }
 
 /// A notice's underlying reason, kept to a few lines so one long error chain
-/// cannot crowd the rest of the notices out of the popup. The whole of it is
-/// in the log, which records every warning and error with its details.
+/// cannot crowd the rest of the notices out of the popup. Notices offers the
+/// rest of it: see [`notice_details`](super::notice_details).
 pub(super) fn notice_surface_details<'a>(
     text: impl Into<Cow<'a, str>> + 'a,
 ) -> Element<'a, Message> {
-    notice_detail_text(text)
-        .ellipsize(cosmic::iced::widget::text::Ellipsize::End(
-            EllipsizeHeightLimit::Lines(NOTICE_DETAIL_LINES),
-        ))
-        .into()
+    notice_detail_text(text).ellipsize(NOTICE_DETAIL_CUT).into()
 }
 
 pub(super) const NOTICE_DETAIL_LINES: usize = 4;
+
+/// How [`notice_surface_details`] cuts them.
+pub(super) const NOTICE_DETAIL_CUT: cosmic::iced::widget::text::Ellipsize =
+    cosmic::iced::widget::text::Ellipsize::End(EllipsizeHeightLimit::Lines(NOTICE_DETAIL_LINES));
 
 /// Button styling for a control inside a `notice_surface`.
 pub(super) fn notice_surface_button() -> cosmic::theme::Button {
@@ -1129,16 +1190,14 @@ pub(super) fn quarantined_write_line<'a>(
             |title| format!("Window layout and panes (pane “{title}” was refused)"),
         ),
         WriteSubject::Pane { card } => card_title(*card).map_or_else(
-            || "Latest changes to a pane (storage keeps its last saved state)".to_owned(),
-            |title| {
-                format!("Latest changes to pane “{title}” (storage keeps its last saved state)")
-            },
+            || "Latest changes to a pane (its last saved state is kept)".to_owned(),
+            |title| format!("Latest changes to pane “{title}” (its last saved state is kept)"),
         ),
         WriteSubject::CardIdentity {
             card,
             kind: ReplacedIdentity::Terminal,
         } => card_title(*card).map_or_else(
-            || "A relaunched terminal's new identity".to_owned(),
+            || "A relaunched terminal".to_owned(),
             |title| format!("Relaunched terminal “{title}”"),
         ),
         WriteSubject::CardIdentity {
@@ -1160,14 +1219,15 @@ pub(super) fn quarantined_write_line<'a>(
         unix_time_label(write.refused_at_unix_ms),
     );
     // Changing the card cannot supersede a refusal of the card
-    // itself, so name the remedy the generic guidance only implies.
+    // itself, so name the remedy the generic guidance only implies, and
+    // what it costs.
     if matches!(
         write.subject,
         WriteSubject::CardIdentity { .. }
             | WriteSubject::Workspace { card: Some(_) }
             | WriteSubject::Pane { .. }
     ) {
-        line.push_str(" · closing the pane clears it");
+        line.push_str(" · closing the pane clears this, without saving what was refused");
     }
     match write.held_back {
         0 => {}
@@ -1190,8 +1250,15 @@ pub(super) fn save_quarantine_view<'a>(
         return None;
     }
     let title = match health.quarantined.len() {
-        1 => "A change cannot be saved — storage refused it".to_owned(),
-        count => format!("{count} changes cannot be saved — storage refused them"),
+        _ if health
+            .quarantined
+            .iter()
+            .any(|write| write.subject.is_whole_window()) =>
+        {
+            "Changes in this window aren't being saved".to_owned()
+        }
+        1 => "A change can't be saved".to_owned(),
+        count => format!("{count} changes can't be saved"),
     };
     let mut detail = health
         .quarantined
@@ -1205,10 +1272,11 @@ pub(super) fn save_quarantine_view<'a>(
     // A requested retry keeps its button, busy, so the recovery action
     // beside it stays put and the button itself says the retry is under
     // way; with the retry on the lane's notice, this one says so.
+    let guidance = quarantine_guidance(&health.quarantined);
     let guidance = if health.retry_requested && lane_offers_retry {
-        "Retry requested; waiting for the session writer."
+        format!("Retry requested. {guidance}").into()
     } else {
-        QUARANTINE_GUIDANCE
+        std::borrow::Cow::Borrowed(guidance)
     };
     let action =
         ((health.offers_retry() || health.retry_requested) && !lane_offers_retry).then(|| {
@@ -1216,7 +1284,7 @@ pub(super) fn save_quarantine_view<'a>(
                 "Retry save",
                 "Retrying save…",
                 health.retry_requested,
-                "Offer the refused changes to storage again",
+                "Try to save these changes again",
                 widget::Id::new("session-save.retry"),
                 Message::RetrySessionSave,
             )
@@ -1245,7 +1313,6 @@ pub(super) fn save_quarantine_view<'a>(
             .width(Length::Fill)
             .into(),
         None,
-        false,
     ))
 }
 
@@ -1258,7 +1325,7 @@ pub(super) fn save_lane_view(
         _,
         String,
         String,
-        &'static str,
+        Cow<'static, str>,
         Option<Element<'_, Message>>,
     ) = match &health.health {
         SessionSaveHealth::Healthy => return None,
@@ -1268,12 +1335,15 @@ pub(super) fn save_lane_view(
             attempts,
         } => (
             NoticeSeverity::Warning,
-            format!("Session changes are not saved — {}", category.label()),
             format!(
-                "Database: {path}\nFirst failure: {} · Attempts: {attempts}\nLast successful flush: {last_success}",
+                "Changes in this window aren't being saved — {}",
+                category.label()
+            ),
+            format!(
+                "Database: {path}\nFirst failure: {} · Attempts: {attempts}\nLast saved: {last_success}",
                 unix_time_label(*first_failed_at_unix_ms),
             ),
-            "Automatic retries are still running; cagents remains usable.",
+            "Automatic retries are still running; cagents remains usable.".into(),
             None,
         ),
         SessionSaveHealth::RetryExhausted {
@@ -1284,20 +1354,31 @@ pub(super) fn save_lane_view(
             // A requested retry keeps its button, busy, so the notice
             // doesn't jump while the writer works, and the button says
             // the retry is under way.
-            let guidance = category.guidance();
+            let guidance = if category.clears_by_itself() {
+                format!(
+                    "{} cagents also keeps trying on its own.",
+                    category.guidance()
+                )
+                .into()
+            } else {
+                category.guidance().into()
+            };
             let action = Some(notice_surface_busy_action(
                 "Retry save",
                 "Retrying save…",
                 health.retry_requested,
-                "Retry saving the session",
+                "Try to save this window again",
                 widget::Id::new("session-save.retry"),
                 Message::RetrySessionSave,
             ));
             (
                 NoticeSeverity::Error,
-                format!("Session changes are not saved — {}", category.label()),
                 format!(
-                    "Database: {path}\nFirst failure: {} · Attempts: {attempts}\nLast successful flush: {last_success}",
+                    "Changes in this window aren't being saved — {}",
+                    category.label()
+                ),
+                format!(
+                    "Database: {path}\nFirst failure: {} · Attempts: {attempts}\nLast saved: {last_success}",
                     unix_time_label(*first_failed_at_unix_ms),
                 ),
                 guidance,
@@ -1308,28 +1389,26 @@ pub(super) fn save_lane_view(
             recovered_at_unix_ms,
         } => (
             NoticeSeverity::Success,
-            "Session saving recovered".to_owned(),
+            "Saving works again".to_owned(),
             format!(
-                "Database: {path}\nRecovered: {}\nLast successful flush: {last_success}",
+                "Database: {path}\nRecovered: {}\nLast saved: {last_success}",
                 unix_time_label(*recovered_at_unix_ms),
             ),
-            "Changes are being saved again.",
-            Some(crate::interaction::tooltip(
-                widget::button::icon(Icon::Close)
+            "Changes are being saved again.".into(),
+            Some(
+                crate::ui_controls::icon_button(Icon::Close, "Dismiss")
                     .id(widget::Id::new("session-save.acknowledge-recovery"))
-                    .name("Acknowledge session save recovery")
-                    .width(ICON_CONTROL_SIZE)
-                    .height(ICON_CONTROL_SIZE)
-                    .class(notice_surface_button())
-                    .on_press(Message::AcknowledgeSessionRecovery),
-                "Acknowledge recovery",
-            )),
+                    .name("Dismiss that saving works again")
+                    .on_press(Message::AcknowledgeSessionRecovery)
+                    .into(),
+            ),
         ),
         SessionSaveHealth::WriterUnavailable => (
             NoticeSeverity::Error,
-            "Session changes cannot be saved — writer unavailable".to_owned(),
-            format!("Database: {path}\nLast successful flush: {last_success}"),
-            "Keep cagents open if you need the running terminals, then restart it to restore session saving.",
+            "Changes in this window can't be saved".to_owned(),
+            format!("Database: {path}\nLast saved: {last_success}"),
+            "Keep cagents open if you need the running terminals, then restart it to save again."
+                .into(),
             None,
         ),
     };
@@ -1344,6 +1423,5 @@ pub(super) fn save_lane_view(
         .width(Length::Fill)
         .into(),
         action,
-        false,
     ))
 }

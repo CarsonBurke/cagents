@@ -119,12 +119,17 @@ pub(super) fn card_accessible_name(
 /// bounded or stripped, and a restart must not reinstate one: the same title
 /// reaches the card header, the five accessibility strings and the compositor
 /// toplevel title as a freshly reported one does. A title left with nothing
-/// legible falls back to its card kind rather than blanking the header.
+/// legible falls back to its card kind rather than blanking the header. A
+/// browser card may still hold a page's own title from an earlier build, and
+/// is named by its site instead.
 pub(super) fn normalize_restored_titles(state: &mut WorkspaceState) {
     for index in 0..state.cards.len() {
         let card = &state.cards[index];
-        let title = normalize_card_name(&card.title)
-            .unwrap_or_else(|| card_kind_labels(Some(&card.kind)).type_label.to_owned());
+        let title = match &card.kind {
+            CardKind::Browser(session) => session.site().to_owned(),
+            kind => normalize_card_name(&card.title)
+                .unwrap_or_else(|| card_kind_labels(Some(kind)).type_label.to_owned()),
+        };
         if title != card.title {
             state.cards[index].title = title;
         }

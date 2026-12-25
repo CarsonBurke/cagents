@@ -124,6 +124,7 @@ pub(super) fn record_discovered_pull_requests<'a>(
                 recorded_at,
                 expires_at: recorded_at.saturating_add(ttl),
                 value: repo_cache::CachedNumberedValue::PullRequest(Box::new(pr.clone())),
+                missed: None,
             },
         ));
     }
@@ -272,6 +273,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                                         recorded_at,
                                         expires_at: recorded_at.saturating_add(ttl),
                                         value,
+                                        missed: None,
                                     },
                                 ));
                             }
@@ -402,7 +404,7 @@ fn decode_numbered(
 }
 
 /// Whether GraphQL can ask about `number`: its `Int` is 32 bits.
-fn askable(number: u64) -> bool {
+pub(super) fn askable(number: u64) -> bool {
     number > 0 && number <= i32::MAX as u64
 }
 

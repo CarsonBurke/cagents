@@ -59,17 +59,17 @@ fn installed(current: &str) -> Remote {
     }
 }
 
-fn older() -> Daemon {
+fn older() -> Daemon<Option<String>> {
     Daemon::Speaks(PROTOCOL_VERSION - 2)
 }
 
-fn action(remote: &Remote, daemon: &Daemon) -> Action {
+fn action(remote: &Remote, daemon: &Daemon<Option<String>>) -> Action {
     plan(&device("cagents"), &OURS, remote, daemon)
         .unwrap()
         .action
 }
 
-fn refusal(local: &Fake, remote: &Remote, daemon: &Daemon) -> String {
+fn refusal(local: &Fake, remote: &Remote, daemon: &Daemon<Option<String>>) -> String {
     plan(&device("cagents"), local, remote, daemon)
         .unwrap_err()
         .to_string()
@@ -86,8 +86,9 @@ fn apple_silicon_uses_the_verified_release_route_or_the_installer() {
         version: "0.2.4",
         glibc: Some(vec![2, 41]),
     };
-    let plan_mac =
-        |remote: &Remote, state: &Daemon| plan(&device("cagents"), &desired, remote, state);
+    let plan_mac = |remote: &Remote, state: &Daemon<Option<String>>| {
+        plan(&device("cagents"), &desired, remote, state)
+    };
     assert_eq!(
         plan_mac(&remote, &older()).unwrap().action,
         Action::MacRelease {
@@ -96,7 +97,7 @@ fn apple_silicon_uses_the_verified_release_route_or_the_installer() {
         }
     );
     assert_eq!(
-        plan_mac(&remote, &Daemon::Compatible(())).unwrap().action,
+        plan_mac(&remote, &Daemon::Compatible(None)).unwrap().action,
         Action::Nothing
     );
     assert!(plan_mac(&remote, &Daemon::Speaks(PROTOCOL_VERSION + 1)).is_err());
@@ -228,7 +229,7 @@ fn a_build_already_on_the_device_is_not_sent_again() {
 #[test]
 fn a_compatible_device_is_left_alone() {
     let remote = installed("0.2.4+local.old");
-    assert_eq!(action(&remote, &Daemon::Compatible(())), Action::Nothing);
+    assert_eq!(action(&remote, &Daemon::Compatible(None)), Action::Nothing);
     let mut stopped = remote;
     stopped.protocol = Some(PROTOCOL_VERSION);
     assert_eq!(action(&stopped, &Daemon::Stopped), Action::Nothing);
@@ -237,6 +238,47 @@ fn a_compatible_device_is_left_alone() {
         action(&stopped, &Daemon::Stopped),
         Action::Install { .. }
     ));
+}
+
+/// A usable device on an older release is behind, not broken: an update
+/// brings it to this release, but never past a newer one it already has.
+#[test]
+fn a_usable_device_on_an_older_release_is_updated() {
+    let mut remote = installed("0.2.3");
+    remote.protocol = Some(PROTOCOL_VERSION);
+    let serving = |version: &str| Daemon::Compatible(Some(version.to_owned()));
+    assert!(matches!(
+        action(&remote, &serving("0.2.3")),
+        Action::Install { upgrade: true, .. }
+    ));
+    assert!(matches!(
+        action(&remote, &Daemon::Stopped),
+        Action::Install { upgrade: true, .. }
+    ));
+    assert_eq!(
+        action(&installed(OURS.version), &serving("0.2.3")),
+        Action::Upgrade {
+            cli: "/home/user/.local/share/cagents-install/current/bin/cagents".into()
+        }
+    );
+    // Another build of this release, a newer one, and one it can't name.
+    for unchanged in [
+        serving("0.2.4+local.old"),
+        serving("0.2.5"),
+        serving("unknown"),
+        Daemon::Compatible(None),
+    ] {
+        assert_eq!(
+            action(&remote, &unchanged),
+            Action::Nothing,
+            "{unchanged:?}"
+        );
+    }
+    assert_eq!(
+        action(&installed("0.2.5"), &serving("0.2.3")),
+        Action::Nothing,
+        "an installed newer release is never replaced"
+    );
 }
 
 #[test]
@@ -697,7 +739,7 @@ fn glibc_requirements_include_the_browser_runtime() {
 }
 
 #[test]
-fn compatible_preflight_needs_only_the_handshake_even_when_build_info_fails() {
+fn a_daemon_that_cannot_name_its_build_is_still_compatible() {
     use crate::{
         model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
         terminal_ipc::{
@@ -711,7 +753,7 @@ fn compatible_preflight_needs_only_the_handshake_even_when_build_info_fails() {
     let socket = root.path().join("daemon.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let peer = thread::spawn(move || {
-        for verify in [false, true] {
+        for _ in 0..2 {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -739,27 +781,22 @@ fn compatible_preflight_needs_only_the_handshake_even_when_build_info_fails() {
             )
             .unwrap();
 
-            let next: Option<ClientEnvelope> = read_frame(&mut stream).unwrap();
-            if verify {
-                let request = next.expect("post-handoff BuildInfo");
-                assert!(matches!(request.request, ClientRequest::BuildInfo));
-                write_frame(
-                    &mut stream,
-                    &ServerEnvelope {
-                        version: PROTOCOL_VERSION,
-                        request_id: Some(request.request_id),
-                        proof,
-                        message: ServerMessage::Error(ProtocolError::new(
-                            ProtocolErrorCode::Internal,
-                            "fixture build is unavailable",
-                            false,
-                        )),
-                    },
-                )
-                .unwrap();
-            } else {
-                assert!(next.is_none(), "preflight must close after the handshake");
-            }
+            let request: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+            assert!(matches!(request.request, ClientRequest::BuildInfo));
+            write_frame(
+                &mut stream,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(request.request_id),
+                    proof,
+                    message: ServerMessage::Error(ProtocolError::new(
+                        ProtocolErrorCode::Internal,
+                        "fixture build is unavailable",
+                        false,
+                    )),
+                },
+            )
+            .unwrap();
         }
     });
 
@@ -769,7 +806,7 @@ fn compatible_preflight_needs_only_the_handshake_even_when_build_info_fails() {
     // The configured CLI lags the running daemon. Losing the compatible
     // state here would turn a no-op into a provisioning attempt.
     let remote = installed("0.2.4+local.old");
-    assert_eq!(state, Daemon::Compatible(()));
+    assert_eq!(state, Daemon::Compatible(None));
     assert_eq!(action(&remote, &state), Action::Nothing);
     assert!(
         matches!(build, Daemon::Unknown(ref error) if error.contains("fixture build is unavailable")),

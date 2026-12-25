@@ -32,9 +32,12 @@ impl EditorProjectionInputs {
         matches!(
             action,
             RepositoryAction::EditorAction { .. }
+                | RepositoryAction::EditLines { .. }
                 | RepositoryAction::ContextMenuAt { .. }
                 | RepositoryAction::ClipboardPasteRead { .. }
                 | RepositoryAction::DiffViewport { .. }
+                | RepositoryAction::MeasureDiffWrap { .. }
+                | RepositoryAction::DiffWrapMeasured { .. }
                 | RepositoryAction::DiskComparisonViewport { .. }
                 | RepositoryAction::EditorFocus { .. }
         )
@@ -68,6 +71,24 @@ impl EditorProjectionInputs {
 }
 
 impl Cagents {
+    /// Gives every open diff the saved choice of whether whitespace counts.
+    pub(super) fn update_diff_ignore_whitespace(&mut self) -> Vec<Task<Message>> {
+        let ignore = self.settings.diff_ignore_whitespace;
+        self.cards
+            .iter_mut()
+            .filter_map(|(&card, runtime)| {
+                let runtime = match runtime {
+                    CardRuntime::Repository(runtime) => runtime,
+                    CardRuntime::PullRequests(pane) => &mut pane.runtime,
+                    _ => return None,
+                };
+                Some(repository_task(
+                    runtime.update_diff_ignore_whitespace(card, ignore),
+                ))
+            })
+            .collect()
+    }
+
     pub(super) fn update_repository(&mut self, action: RepositoryAction) -> Handled {
         self.retain_repository_operation(&action);
         if matches!(
@@ -108,11 +129,24 @@ impl Cagents {
             return ControlFlow::Break(Task::none());
         }
         let card = action.card();
+        // Past a file's last change is the next file.
+        if let RepositoryAction::NextChange { .. } | RepositoryAction::PreviousChange { .. } =
+            &action
+        {
+            let forward = matches!(action, RepositoryAction::NextChange { .. });
+            if let Some(step) = self.step_past_changes(card, forward) {
+                return ControlFlow::Continue(step);
+            }
+        }
         let find_preferences_changed = matches!(
             &action,
             RepositoryAction::FindOptionsChanged { .. }
                 | RepositoryAction::PreserveCaseChanged { .. }
         );
+        let ignore_whitespace = match &action {
+            RepositoryAction::SetDiffIgnoreWhitespace { ignore, .. } => Some(*ignore),
+            _ => None,
+        };
         let completion_character = match &action {
             RepositoryAction::EditorAction {
                 action:
@@ -136,6 +170,23 @@ impl Cagents {
                 | RepositoryAction::DeviceSaveFinished { result: Ok(_), .. }
                 | RepositoryAction::RetainedSaveFinished { result: Ok(_), .. }
         );
+        // A refused save is answered too: the file holds what someone else
+        // wrote.
+        let landed = match &action {
+            RepositoryAction::SaveFinished {
+                result: Ok(outcome),
+                ..
+            }
+            | RepositoryAction::DeviceSaveFinished {
+                result: Ok(outcome),
+                ..
+            } => matches!(outcome, crate::editor::SaveOutcome::Saved { .. }),
+            RepositoryAction::RetainedSaveFinished {
+                result: Ok(outcome),
+                ..
+            } => matches!(outcome.outcome(), crate::editor::SaveOutcome::Saved { .. }),
+            _ => false,
+        };
         // A parked source-control navigation is answered by the very
         // file list it is waiting on, and only after the card has taken
         // that list.
@@ -153,6 +204,7 @@ impl Cagents {
             .dirty_repository_close
             .as_ref()
             .map(|close| close.card);
+        let holds_keyboard = self.card_holds_keyboard(card);
         let task = match self.cards.get_mut(&card) {
             Some(CardRuntime::Repository(runtime)) => runtime
                 .update(action)
@@ -167,7 +219,21 @@ impl Cagents {
             // from a fetched range, so the working-tree bookkeeping
             // below (source-control reloads, dirty closes) has
             // nothing to do for it.
-            Some(CardRuntime::PullRequests(pane)) => repository_task(pane.runtime.update(action)),
+            Some(CardRuntime::PullRequests(pane)) => {
+                let updated = repository_task(pane.runtime.update(action));
+                let read = pane
+                    .review
+                    .changes_read(&pane.runtime)
+                    .map(move |action| Message::PullRequestReview { card, action })
+                    .map(cosmic::Action::App);
+                // Someone typing in another pane, a web page included, goes
+                // on there.
+                if holds_keyboard {
+                    Task::batch([updated, read])
+                } else {
+                    updated
+                }
+            }
             _ => Task::none(),
         };
         // Every buffer transition the action caused is recorded on the
@@ -199,6 +265,15 @@ impl Cagents {
                 tasks.push(self.save_settings_task(false));
             }
         }
+        if let Some(ignore) = ignore_whitespace {
+            self.settings.diff_ignore_whitespace = ignore;
+            // Settings, if open, shows the choice too.
+            self.settings_ui
+                .draft
+                .set(SettingsField::DiffIgnoreWhitespace, ignore.to_string());
+            tasks.extend(self.update_diff_ignore_whitespace());
+            tasks.push(self.save_settings_task(false));
+        }
         tasks.push(self.restore_repository_editor_focus());
         if let Some(character) = completion_character
             && let Some(state) = self.lsp_ui.contexts.get(&card)
@@ -222,6 +297,10 @@ impl Cagents {
             }
             _ => None,
         };
+        let file_name = selected_view
+            .as_ref()
+            .and_then(|view| view.selected_file.as_deref()?.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
         if let Some(view) = selected_view
             && let Some(state) = self.card_state_mut(card)
             && state.kind != CardKind::Repository(view.clone())
@@ -230,6 +309,12 @@ impl Cagents {
             let file_changed = !crate::workspace_model::views::same_editor_file(&state.kind, &next);
             state.kind = next;
             if file_changed {
+                // The pane is called by its file, as one a link opens is.
+                let name = file_name.and_then(|name| normalize_card_name(&name));
+                if let Some(name) = name {
+                    state.title = name.clone();
+                    let _ = self.workspace.rename_card(card, name);
+                }
                 self.shared_views.pending_reveals.remove(&card);
             }
             // Saved now, though it is browsing: unlike where the editor is,
@@ -274,6 +359,9 @@ impl Cagents {
             })
         {
             tasks.push(self.reload_source_control(&key));
+        }
+        if save_finished {
+            tasks.push(self.stage_after_save_finished(card, landed));
         }
         if save_finished && closing_card == Some(card) {
             tasks.push(self.advance_dirty_close());

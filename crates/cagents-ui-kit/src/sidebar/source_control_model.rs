@@ -146,6 +146,9 @@ impl TreeGitStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRow {
     pub path: RepoPath,
+    /// The last of the folders that share the row; see
+    /// [`crate::repository::FileTreeEntry`].
+    pub innermost: RepoPath,
     pub depth: usize,
     pub directory: bool,
     pub ignored: bool,
@@ -285,7 +288,7 @@ impl ChangeGroup {
             .iter()
             .map(|row| row.entry.path.clone())
             .collect::<Vec<_>>();
-        let tree = file_rows(&paths);
+        let tree = change_rows(&paths);
         let mut path_order: Vec<usize> = (0..paths.len()).collect();
         path_order.sort_unstable_by(|left, right| paths[*left].cmp(&paths[*right]));
         Self {
@@ -471,33 +474,68 @@ pub struct ReviewFile {
     pub old_path: Option<RepoPath>,
 }
 
-/// Where a pane's file sits in its [`ReviewScope`], in the panel's order.
+/// A [`ReviewFile`] as its list names it, whichever kind of list that is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewEntry<'a> {
+    pub path: &'a RepoPath,
+    pub old_path: Option<&'a RepoPath>,
+}
+
+impl<'a> From<&'a crate::repository::DiffEntry> for ReviewEntry<'a> {
+    fn from(entry: &'a crate::repository::DiffEntry) -> Self {
+        Self {
+            path: &entry.path,
+            old_path: entry.old_path.as_ref(),
+        }
+    }
+}
+
+impl<'a> From<&'a crate::repository::ChangedPath> for ReviewEntry<'a> {
+    fn from(entry: &'a crate::repository::ChangedPath) -> Self {
+        Self {
+            path: &entry.path,
+            old_path: entry.old_path.as_ref(),
+        }
+    }
+}
+
+impl From<ReviewEntry<'_>> for ReviewFile {
+    fn from(entry: ReviewEntry<'_>) -> Self {
+        Self {
+            path: entry.path.clone(),
+            old_path: entry.old_path.cloned(),
+        }
+    }
+}
+
+/// Where a pane's file sits in its [`ReviewScope`], in the panel's order. It
+/// borrows the list: a diff's header asks for it whenever it is drawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReviewPosition {
-    pub files: Vec<ReviewFile>,
+pub struct ReviewPosition<'a> {
+    pub files: Vec<ReviewEntry<'a>>,
     /// `Ok` with the file's index while the list holds it; once it has left,
     /// as a staged file leaves Unstaged, `Err` with where it would be, so
     /// the files on either side of it are still its neighbours.
     pub at: Result<usize, usize>,
 }
 
-impl ReviewPosition {
+impl<'a> ReviewPosition<'a> {
     /// The pane's file while the list holds it, or the one that took its
     /// place; the last one once it has left the end.
-    pub fn current(&self) -> Option<&ReviewFile> {
+    pub fn current(&self) -> Option<ReviewEntry<'a>> {
         let (Ok(index) | Err(index)) = self.at;
-        self.files.get(index).or_else(|| self.files.last())
+        self.files.get(index).or_else(|| self.files.last()).copied()
     }
 
     /// The file before or after this one. Neither end wraps around: the
     /// last file is where a review of the list ends.
-    pub fn neighbor(&self, forward: bool) -> Option<&ReviewFile> {
+    pub fn neighbor(&self, forward: bool) -> Option<ReviewEntry<'a>> {
         let index = match (self.at, forward) {
             (Ok(index), true) => index.checked_add(1)?,
             (Ok(index) | Err(index), false) => index.checked_sub(1)?,
             (Err(index), true) => index,
         };
-        self.files.get(index)
+        self.files.get(index).copied()
     }
 }
 
@@ -507,13 +545,26 @@ pub(super) fn tree_position(listed: &[&RepoPath], path: &RepoPath) -> Result<usi
     if let Some(index) = listed.iter().position(|listed| *listed == path) {
         return Ok(index);
     }
-    let mut paths: Vec<RepoPath> = listed.iter().map(|path| (*path).clone()).collect();
-    paths.push(path.clone());
-    Err(file_rows(&paths)
-        .iter()
-        .filter(|row| !row.directory)
-        .position(|row| row.path == *path)
-        .unwrap_or(listed.len()))
+    Err(listed.partition_point(|listed| tree_order(listed, path).is_lt()))
+}
+
+/// How a file tree orders two files: in each folder, its folders before its
+/// files.
+fn tree_order(left: &RepoPath, right: &RepoPath) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut left = left.components().peekable();
+    let mut right = right.components().peekable();
+    loop {
+        let (a, b) = match (left.next(), right.next()) {
+            (Some(a), Some(b)) => (a, b),
+            (a, b) => return a.is_some().cmp(&b.is_some()),
+        };
+        let order = (left.peek().is_none().cmp(&right.peek().is_none()))
+            .then_with(|| crate::repository::natural_name_order(a, b));
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -544,6 +595,25 @@ pub struct BranchChangesModel {
 }
 
 impl BranchChangesModel {
+    /// What the diff of one of its files compares.
+    pub fn basis(&self) -> DiffBasis {
+        DiffBasis::MergeBaseToHead {
+            base_ref: self.base_ref.clone(),
+            head: self.head.clone(),
+            merge_base: self.merge_base.clone(),
+        }
+    }
+
+    /// Where `path` is, or would be, among the files the Branch view lists.
+    pub fn review_position(&self, path: &RepoPath) -> ReviewPosition<'_> {
+        let files: Vec<ReviewEntry<'_>> = (self.listed())
+            .map(|row| ReviewEntry::from(&row.entry))
+            .collect();
+        let paths: Vec<&RepoPath> = files.iter().map(|entry| entry.path).collect();
+        let at = tree_position(&paths, path);
+        ReviewPosition { files, at }
+    }
+
     /// The branch's changed files in the order the Branch view lists them,
     /// in a list as in a tree.
     pub fn listed(&self) -> impl Iterator<Item = &BranchChangeRow> {
@@ -590,7 +660,7 @@ impl BranchChangesModel {
             head: comparison.head,
             merge_base: comparison.merge_base,
             rows,
-            tree: file_rows(&paths),
+            tree: change_rows(&paths),
         }
     }
 }
@@ -661,6 +731,8 @@ pub struct SourceControlModel {
     /// pushed. The label the header shows is separate and may be lossy.
     pub branch: Option<ValidatedBranchName>,
     pub detached: bool,
+    /// What Git said is checked out, for an action to be held to.
+    pub head: HeadState,
     /// The commit `HEAD` names, or `None` when `HEAD` is unborn or could not be
     /// read. History is a walk from `HEAD`, so a `HEAD` that moved invalidates
     /// every page already loaded.
@@ -671,6 +743,9 @@ pub struct SourceControlModel {
     pub unborn: bool,
     /// The push target when the branch already has an upstream.
     pub upstream: Option<PushTarget>,
+    /// The commit the same snapshot has there, which `tracking` and
+    /// `upstream_replaced` count to.
+    pub(super) upstream_oid: Option<Oid>,
     /// True when the branch has an upstream and is not ahead of it.
     pub up_to_date: bool,
     /// What `git status` measured the branch against, retained so an
@@ -692,8 +767,12 @@ pub struct SourceControlModel {
     pub staged_count: usize,
     /// The merge, rebase, cherry-pick or revert the worktree stopped in.
     pub operation: Option<InProgressOperation>,
+    /// Too many untracked files to list, so their group is empty.
+    pub(super) untracked_overflow: bool,
     /// See [`crate::repository::RepositorySnapshot::upstream_replaced`].
     pub upstream_replaced: u64,
+    /// See [`crate::repository::RepositorySnapshot::upstream_others`].
+    pub(super) upstream_others: Option<UpstreamOthers>,
     pub files: Vec<FileRow>,
     pub(super) ignored_directory_errors: BTreeMap<RepoPath, String>,
     pub(super) groups: Vec<ChangeGroup>,
@@ -709,6 +788,9 @@ pub struct SourceControlModel {
     pub branch_changes: BranchChanges,
     pub history: Vec<CommitRow>,
     pub commit_changes: Option<CommitChanges>,
+    /// A commit the panel has gone back from while a pane still steps through
+    /// its files.
+    pub(super) reviewed_commit: Option<CommitChanges>,
     /// False until a page has landed. Without it an empty `history` is
     /// indistinguishable from a branch that has no commits.
     pub history_loaded: bool,
@@ -761,8 +843,14 @@ pub enum FileTree {
     Deferred,
 }
 
+#[cfg(test)]
 pub(super) fn file_rows(paths: &[RepoPath]) -> Vec<FileRow> {
-    file_rows_from_tree(build_file_tree(paths))
+    file_rows_from_tree(crate::repository::build_file_tree(paths))
+}
+
+/// The rows of a list of changes; see [`build_change_tree`].
+pub(super) fn change_rows(paths: &[RepoPath]) -> Vec<FileRow> {
+    file_rows_from_tree(build_change_tree(paths))
 }
 
 pub(super) fn file_rows_from_listing(
@@ -791,10 +879,11 @@ pub(super) fn file_rows_from_tree(entries: Vec<crate::repository::FileTreeEntry>
             let chrome = FileRowChrome {
                 folded: fold(&entry.path.display()),
                 accessible_name: format!("Open {kind} {}", entry.path.display()).into_boxed_str(),
-                label: entry.path.file_name().into_owned().into_boxed_str(),
+                label: entry.label.into_boxed_str(),
             };
             FileRow {
                 path: entry.path,
+                innermost: entry.innermost,
                 depth: entry.depth,
                 directory: entry.directory,
                 ignored: false,
@@ -957,7 +1046,7 @@ pub(super) struct SourceControlChrome {
     pub(super) publish_cancel_id: Id,
     pub(super) publish_branch_id: Id,
     pub(super) more_history_id: Id,
-    pub(super) section_ids: [Id; 4],
+    pub(super) section_ids: [Id; 5],
     pub(super) changes_tab_ids: [Id; 3],
     pub(super) panel_tab_ids: [Id; 3],
     pub(super) list_mode_id: Id,
@@ -1048,6 +1137,21 @@ pub(super) fn upstream_push_target(snapshot: &RepositorySnapshot) -> Option<Push
     })
 }
 
+/// The commit the checked-out branch's upstream was last seen at. `None` where
+/// a checkout during the read left the counts on another branch than the refs.
+pub(super) fn upstream_oid(snapshot: &RepositorySnapshot) -> Option<Oid> {
+    let head = snapshot.local_refs.iter().find(|record| record.head)?;
+    if head.name.as_str().strip_prefix("refs/heads/") != snapshot.status.branch() {
+        return None;
+    }
+    let upstream = head.upstream.as_ref()?;
+    snapshot
+        .remote_refs
+        .iter()
+        .find(|record| record.name == *upstream)
+        .map(|record| record.oid.clone())
+}
+
 /// The remote naming `refs/remotes/<remote>/<branch>`, taken from the
 /// configured remote names.
 ///
@@ -1099,10 +1203,13 @@ pub(super) fn conflict_label(conflict: ConflictKind) -> String {
 
 /// A widget-identity fragment for a repository path.
 ///
-/// The lossy display alone could collide between two paths that differ only in
-/// undecodable bytes, so the byte length disambiguates them.
+/// Two paths that differ only in undecodable bytes read the same, so such a
+/// path is named by its bytes, after a NUL no path can hold.
 pub(super) fn path_key(path: &RepoPath) -> String {
-    format!("{}#{}", path.display(), path.as_bytes().len())
+    match std::str::from_utf8(path.as_bytes()) {
+        Ok(path) => path.to_owned(),
+        Err(_) => format!("\0{:?}", path.as_bytes()),
+    }
 }
 
 /// A commit's time in full, on the clock the commit itself recorded, so a

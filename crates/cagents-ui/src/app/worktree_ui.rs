@@ -79,6 +79,20 @@ impl<'a> ResolveRoot<'a> for WorktreeRoots<'a> {
     }
 }
 
+/// The window's worktree roots, hashed at the first lookup.
+pub(super) struct LazyWorktreeRoots<'a> {
+    app: &'a Cagents,
+    roots: std::cell::OnceCell<WorktreeRoots<'a>>,
+}
+
+impl<'a> ResolveRoot<'a> for LazyWorktreeRoots<'a> {
+    fn resolve(&self, directory: &Path) -> Option<&'a Path> {
+        self.roots
+            .get_or_init(|| self.app.indexed_worktree_roots())
+            .resolve(directory)
+    }
+}
+
 /// Every worktree root this window has known, each with its canonical form.
 ///
 /// Pane ownership compares a pane's directory with these roots once
@@ -674,6 +688,9 @@ pub(super) struct WorktreePathIndex {
     /// Every worktree row at each path: a path listed under two projects is a
     /// row of both.
     rows: HashMap<PathBuf, Vec<(ProjectId, WorktreeId)>>,
+    /// Paths whose worktree row went away, so a file left in one is never
+    /// taken for the repository's around it. One listed again is a row first.
+    former: HashSet<PathBuf>,
     /// Counts rebuilds, so what is derived from the maps can tell they moved.
     generation: u64,
 }
@@ -707,8 +724,20 @@ fn path_sources<'a>(
                 project.repository.as_path(),
             )
         });
+        // Panes from before the main checkout was found started in the key.
+        let main = project
+            .is_relocated()
+            .then(|| project.primary_worktree())
+            .and_then(|primary| project.worktrees.iter().find(|row| row.path == primary))
+            .map(|row| {
+                (
+                    PathSource::Worktree(project.id, row.id, row.checkout_birth_time()),
+                    project.repository.as_path(),
+                )
+            });
         folder
             .into_iter()
+            .chain(main)
             .chain(project.worktrees.iter().map(|worktree| {
                 (
                     PathSource::Worktree(project.id, worktree.id, worktree.checkout_birth_time()),
@@ -784,6 +813,11 @@ impl WorktreePathIndex {
                 }
             }
         }
+        for (source, path, _) in &previous {
+            if matches!(source, PathSource::Worktree(..)) && !self.rows.contains_key(path) {
+                self.former.insert(path.clone());
+            }
+        }
         changed
     }
 
@@ -824,6 +858,25 @@ impl WorktreePathIndex {
             self.first_row(ancestor)
                 .map(|(project, _)| (project, ancestor))
         })
+    }
+
+    /// The listed checkout holding `directory`, as [`Self::checkout_of`]
+    /// finds it, but none for a directory in a worktree nested there that is
+    /// gone: one no longer listed, or one `retired` knows.
+    pub(super) fn checkout_holding(
+        &self,
+        directory: &Path,
+        retired: impl Fn(&Path) -> bool,
+    ) -> Option<&Path> {
+        for ancestor in directory.ancestors() {
+            if let Some((checkout, _)) = self.first_row.get_key_value(ancestor) {
+                return Some(checkout);
+            }
+            if self.former.contains(ancestor) || retired(ancestor) {
+                return None;
+            }
+        }
+        None
     }
 
     /// Every worktree row at `path`.
@@ -907,6 +960,57 @@ pub(super) fn worktree_state(
         }),
         existence,
     }
+}
+
+/// Closes the saved row at `project`'s key, which stood for its main checkout
+/// until that was found elsewhere and got a row of its own. The record stays,
+/// so the panes that name the key still belong to this project.
+pub(super) fn retired_key_row(project: &SidebarProject) -> Option<WorktreeState> {
+    let row = project
+        .worktrees
+        .iter()
+        .find(|row| row.path == project.repository)?;
+    Some(WorktreeState {
+        id: row.id,
+        project_id: project.id,
+        generation: 0,
+        path: row.path.clone(),
+        branch: row.branch.clone(),
+        existence: main_checkout_found(),
+    })
+}
+
+fn main_checkout_found() -> Existence {
+    project_ui::removed_existence("main checkout found in its own folder")
+}
+
+/// As [`retired_key_row`], for the restored records of projects whose main
+/// checkout already has a row, returning the ones that changed so they can be
+/// saved.
+pub(super) fn retire_key_rows(
+    projects: &[ProjectState],
+    worktrees: &mut [WorktreeState],
+) -> Vec<WorktreeState> {
+    projects
+        .iter()
+        .filter(|project| project.existence.is_open())
+        .filter_map(|project| {
+            let open =
+                |row: &WorktreeState| row.project_id == project.id && row.existence.is_open();
+            repository_load::saved_primary(
+                project,
+                worktrees
+                    .iter()
+                    .filter(|row| open(row))
+                    .map(|row| row.path.as_path()),
+            )?;
+            let row = worktrees
+                .iter_mut()
+                .find(|row| open(row) && row.path == project.repository)?;
+            row.existence = main_checkout_found();
+            Some(row.clone())
+        })
+        .collect()
 }
 
 /// How a record closes when its checkout left the disk by some other hand: a
@@ -1460,8 +1564,12 @@ impl Cagents {
         {
             // Choosing the channel already open still means going to it: the
             // keyboard returns to its focused pane unless something inside
-            // that pane already holds it.
+            // that pane already holds it. A change nobody asked for chose
+            // nothing, and gives it only where nothing in the window has it.
             return match self.workspace.focused() {
+                Some(_) if self.shows_unasked().is_some() => {
+                    self.focus_pane_keyboard_on_activation()
+                }
                 Some(card) if self.card_holds_keyboard(card) => {
                     self.focus_pane_keyboard_after_press(card)
                 }
@@ -1982,13 +2090,18 @@ impl Cagents {
                         .is_some_and(|physical| {
                             self.worktree_protections.protects_path(&active, physical)
                         });
-                if self.history_workspace() == Some(selected) && worktree_is_missing(&active) {
-                    return self.show_worktree_strip(active, false, DurableChange::Content, true);
-                }
-                self.show_resolved_worktree(active, false, DurableChange::Content, protected)
-                    .1
+                let missing_history =
+                    self.history_workspace() == Some(selected) && worktree_is_missing(&active);
+                self.unasked(|app| {
+                    if missing_history {
+                        app.show_worktree_strip(active, false, DurableChange::Content, true)
+                    } else {
+                        app.show_resolved_worktree(active, false, DurableChange::Content, protected)
+                            .1
+                    }
+                })
             });
-        self.adopt_strip_cards();
+        let followed = self.adopt_strip_cards_and_follow();
         let followup = if std::mem::take(&mut self.channel_ui.queued_background_worktree_owners)
             && self.has_unresolved_ownership_paths(None)
         {
@@ -1996,7 +2109,7 @@ impl Cagents {
         } else {
             Task::none()
         };
-        Task::batch([task, followup])
+        Task::batch([task, followed, followup])
     }
 
     /// Rebuilds the index of the paths Projects lists, and places each
@@ -2137,22 +2250,37 @@ impl Cagents {
         self.unchanneled_card_worktree(card)
     }
 
-    /// Where a session pane shown in `channel` works, when that is another
-    /// project than the channel's, as "Works in api · main": a pane moved to
-    /// another project's channel keeps its checkout (#6630). A checkout no
-    /// listed project holds, such as one whose project has since closed, is
-    /// named by its path once the channel's project has listed its own rows,
-    /// so a list still loading never marks a pane that works at home. `None`
-    /// for a pane working in the channel's own project.
+    /// Where a session pane works, when that is another project than the one
+    /// it is shown in, as "Works in api · main": a pane moved to another
+    /// project's channel keeps its checkout (#6630), and one opened in
+    /// another directory joins the view it was opened from (#6997). `channel`
+    /// is the channel holding it, if any does. A checkout no listed project
+    /// holds, such as one whose project has since closed, is named by its
+    /// path once the project showing the pane has listed its own rows, so a
+    /// list still loading never marks a pane that works at home. `None` for a
+    /// pane working in the project it is shown in, and for a sign-in or an
+    /// install, which work on an account or a provider wherever they run.
     pub(super) fn pane_works_elsewhere(
         &self,
         card: &CardState,
-        channel: &crate::model::ProjectChannel,
+        channel: Option<&crate::model::ProjectChannel>,
     ) -> Option<String> {
         let directory = match &card.kind {
-            CardKind::Terminal(session) => &session.launch.working_directory,
+            CardKind::Terminal(session)
+                if !crate::account::login::is_sign_in(&session.launch)
+                    && crate::account::install::installs(&session.launch).is_none() =>
+            {
+                &session.launch.working_directory
+            }
             CardKind::Chat(session) => &session.launch.recipe.working_directory,
             _ => return None,
+        };
+        let shown_in = match channel {
+            Some(channel) => channel.project_id,
+            // Without a filing of its own it is shown where it works.
+            None => self
+                .worktree_paths
+                .project_of(self.durable.card_scopes.get(&card.id)?)?,
         };
         let found = directory.ancestors().find_map(|at| {
             self.worktree_paths
@@ -2160,7 +2288,7 @@ impl Cagents {
                 .map(|(project, row)| (at, project, row))
         });
         let Some((at, project, row)) = found else {
-            let home = self.sidebar_model.project(channel.project_id)?;
+            let home = self.sidebar_model.project(shown_in)?;
             let outside = home.unreachable.is_none()
                 && !home.worktrees.is_empty()
                 && !home
@@ -2171,12 +2299,12 @@ impl Cagents {
                 .then(|| format!("Works in {}", crate::ui_controls::display_path(directory)));
         };
         // A checkout two projects list is at home in either.
-        if project == channel.project_id
+        if project == shown_in
             || self
                 .worktree_paths
                 .rows(at)
                 .iter()
-                .any(|(listed, _)| *listed == channel.project_id)
+                .any(|(listed, _)| *listed == shown_in)
         {
             return None;
         }
@@ -2202,25 +2330,42 @@ impl Cagents {
             return Some(scope.as_path());
         }
         let directory = card_directory(card)?;
-        Some(
-            worktree_root(
-                directory,
-                self.known_worktree_roots
-                    .iter()
-                    .map(PathBuf::as_path)
-                    .chain(self.sidebar_model.projects.iter().flat_map(|project| {
-                        project
-                            .worktrees
-                            .iter()
-                            .map(|worktree| worktree.path.as_path())
-                    })),
-            )
-            .unwrap_or(directory),
-        )
+        Some(self.nearest_worktree_root(directory).unwrap_or(directory))
+    }
+
+    /// The worktree root holding `directory`, for a single lookup. The known
+    /// roots, which can be thousands of deleted checkouts, are looked up by
+    /// `directory`'s ancestors; only the rows listed now are compared with it.
+    pub(super) fn nearest_worktree_root<'a>(&'a self, directory: &'a Path) -> Option<&'a Path> {
+        let known = nearest_root(directory, |ancestor| {
+            self.known_worktree_roots
+                .roots
+                .get(ancestor)
+                .map(PathBuf::as_path)
+        });
+        worktree_root(directory, known.into_iter().chain(self.listed_worktrees()))
     }
 
     pub(super) fn indexed_worktree_roots(&self) -> WorktreeRoots<'_> {
         WorktreeRoots::new(self.worktree_root_candidates())
+    }
+
+    /// [`Self::indexed_worktree_roots`], indexed once something is resolved.
+    /// Panes with a recorded owner resolve nothing.
+    pub(super) fn lazy_worktree_roots(&self) -> LazyWorktreeRoots<'_> {
+        LazyWorktreeRoots {
+            app: self,
+            roots: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn listed_worktrees(&self) -> impl Iterator<Item = &Path> {
+        self.sidebar_model.projects.iter().flat_map(|project| {
+            project
+                .worktrees
+                .iter()
+                .map(|worktree| worktree.path.as_path())
+        })
     }
 
     /// The roots `indexed_worktree_roots` indexes, owned, for an index that
@@ -2235,12 +2380,7 @@ impl Cagents {
         self.known_worktree_roots
             .iter()
             .map(PathBuf::as_path)
-            .chain(self.sidebar_model.projects.iter().flat_map(|project| {
-                project
-                    .worktrees
-                    .iter()
-                    .map(|worktree| worktree.path.as_path())
-            }))
+            .chain(self.listed_worktrees())
     }
 
     pub(super) fn unchanneled_card_worktree_indexed<'a>(
@@ -2276,6 +2416,32 @@ impl Cagents {
         create_if_empty: bool,
     ) -> (bool, Task<Message>) {
         self.show_worktree(path, create_if_empty, DurableChange::Content)
+    }
+
+    /// Opens the worktree at `path` as its row in `project` does.
+    pub(super) fn open_project_worktree(
+        &mut self,
+        project: Option<ProjectId>,
+        path: PathBuf,
+    ) -> Task<Message> {
+        let row = project
+            .and_then(|id| self.sidebar_model.project(id))
+            .and_then(|project| {
+                let worktree = project
+                    .worktrees
+                    .iter()
+                    .find(|worktree| worktree.path == path)?;
+                Some(SidebarAction::OpenWorktree {
+                    project_id: project.id,
+                    worktree_id: worktree.id,
+                    path: worktree.path.clone(),
+                })
+            });
+        match row {
+            Some(action) => self.dispatch(Message::Sidebar(action)),
+            // A worktree the sidebar has not listed yet still opens.
+            None => self.navigate_to_worktree(path, false),
+        }
     }
 
     /// Shows the worktree at `path` when nothing but where this window is
@@ -2537,7 +2703,10 @@ impl Cagents {
             return self.install_slots_strip(strip, change);
         }
         self.slots_ui.installed = false;
-        self.install_strip(Self::rebuild_workspace(&scoped), offset, change)
+        let strip = Self::rebuild_workspace(&scoped);
+        self.input_focus.awaiting_pane =
+            (strip.focused().is_none() && self.shows_unasked().is_none()).then(Instant::now);
+        self.install_strip(strip, offset, change)
     }
 
     /// Replaces the strip with `strip`, scrolled to `offset` or else to its
@@ -2711,8 +2880,9 @@ impl Cagents {
             .projects
             .iter()
             .filter_map(|project| {
-                let root = crate::workspace_model::primary_checkout(&project.repository);
+                let root = project.primary_worktree();
                 if !removed.starts_with(root)
+                    && !removed.starts_with(&project.repository)
                     && !project
                         .worktrees
                         .iter()
@@ -2743,7 +2913,12 @@ impl Cagents {
         let removed_scope = self.durable.active_worktree.clone().filter(|scope| {
             let catalogued = self.known_worktree_roots.contains(scope);
             (!worktree_directory_available(scope) && (has_saved_view || catalogued))
-                || (catalogued && self.sidebar_model.worktree_at(scope).is_none())
+                // A Git directory whose checkout was found gives way to it.
+                || (catalogued
+                    && self
+                        .sidebar_model
+                        .worktree_at(scope)
+                        .is_none_or(|key| key.canonical_path != *scope))
         });
         if let Some(scope) = &removed_scope {
             // Retained panes keep their former boundary instead of falling

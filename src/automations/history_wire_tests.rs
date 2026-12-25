@@ -27,6 +27,9 @@ fn counted_wire_firing() -> Firing {
             first_occurrence_ms: 60_000,
             last_occurrence_ms: 6_000_000,
         }),
+        account: None,
+        said: None,
+        stopped_by: None,
     }
 }
 #[test]
@@ -52,4 +55,171 @@ fn published_legacy_firing_json_defaults_to_no_count_not_a_fabricated_interval()
         .unwrap()
         .remove("skipped_occurrences");
     assert_eq!(serde_json::from_value::<Firing>(legacy).unwrap(), firing);
+}
+
+#[test]
+fn the_account_a_run_went_to_is_saved_but_leaves_the_positional_layout_alone() {
+    use crate::{account::routing::UsageGap, commands::RoutingReason};
+    let without = counted_wire_firing();
+    for (reason, says) in [
+        (
+            AccountReason::Chosen,
+            "Ran on Spare, the account this automation names.",
+        ),
+        (
+            AccountReason::Routed(RoutingReason::MissingUsage {
+                gap: UsageGap::Missing,
+            }),
+            "Ran on Spare: no usage reported yet to compare.",
+        ),
+    ] {
+        let used = RunAccount {
+            account: "claude/system".parse().unwrap(),
+            reason,
+            instead_of: None,
+        };
+        let firing = Firing {
+            account: Some(used),
+            said: Some("Labelled 4 issues.".into()),
+            stopped_by: Some(StartProblem::Folder),
+            ..without.clone()
+        };
+        let described = firing.describe_account(|_| "Spare".into());
+        assert_eq!(described.as_deref(), Some(says));
+        let saved = serde_json::to_string(&firing).unwrap();
+        assert_eq!(serde_json::from_str::<Firing>(&saved).unwrap(), firing);
+        let sent = postcard::to_allocvec(&firing).unwrap();
+        assert_eq!(sent, postcard::to_allocvec(&without).unwrap());
+        assert_eq!(postcard::from_bytes::<Firing>(&sent).unwrap(), without);
+    }
+}
+
+#[test]
+fn what_stopped_a_run_in_a_newer_version_still_reads() {
+    let mut saved = serde_json::to_value(counted_wire_firing()).unwrap();
+    saved["stopped_by"] = "something_newer".into();
+    let firing: Firing = serde_json::from_value(saved).unwrap();
+    assert_eq!(firing.stopped_by, Some(StartProblem::Other));
+}
+
+/// The doubts about a folder are read back from these words, by clients from
+/// a refusal and by the daemon from runs saved before. Reworded, the words
+/// here must still be recognized.
+#[test]
+fn what_is_said_of_a_folder_in_doubt_is_read_back() {
+    const UNCONFIRMED: &str = "cagents can't tell whether its folder is still the same one, which can happen after a restart. If it's the right folder, confirm it to let the automation run.";
+    const DIFFERENT: &str = "A different folder is now where its folder was. If it's the right folder, confirm it to let the automation run.";
+    const UNUSABLE: &str = "cagents couldn't use its folder: it may have been moved, deleted or replaced. Check it under Edit and save it again, then enable the automation.";
+    const REPLACED: &str =
+        "Automation target was replaced; review and save its target again before running";
+    let mut firing = counted_wire_firing();
+    for (words, saved, doubt) in [
+        (
+            UNCONFIRMED,
+            "folder_unconfirmed",
+            StartProblem::FolderUnconfirmed,
+        ),
+        (DIFFERENT, "folder_different", StartProblem::FolderDifferent),
+    ] {
+        assert_eq!(serde_json::to_value(doubt).unwrap(), saved);
+        assert_eq!(
+            LifecycleCause::StartPaused.why_paused(Some(doubt)),
+            Some(words)
+        );
+        for private in ["device", "inode", "fingerprint", "target"] {
+            assert!(!words.contains(private));
+        }
+        let refusal = format!("Couldn't change automations.\n{words}");
+        assert_eq!(StartProblem::folder_doubt(&refusal), Some(doubt));
+        assert!(!StartProblem::was_folder_doubt(&refusal));
+        assert!(StartProblem::blames_folder(words));
+        firing.diagnostic = Some(words.into());
+        assert_eq!(firing.folder_doubt(), Some(doubt));
+        firing.diagnostic = Some(format!("The first command printed: {words}"));
+        assert_eq!(firing.folder_doubt(), None);
+    }
+
+    assert_eq!(
+        serde_json::to_value(StartProblem::Folder).unwrap(),
+        "folder"
+    );
+    assert_eq!(StartProblem::Folder.why_paused(), UNUSABLE);
+    assert_eq!(StartProblem::folder_doubt(UNUSABLE), None);
+    assert!(StartProblem::blames_folder(UNUSABLE));
+    assert!(!StartProblem::blames_folder(
+        StartProblem::Account.why_paused()
+    ));
+
+    // An earlier version didn't tell the two apart, nor record either.
+    assert!(StartProblem::was_folder_doubt(REPLACED));
+    firing.diagnostic = Some(REPLACED.into());
+    for stopped_by in [None, Some(StartProblem::Folder)] {
+        firing.stopped_by = stopped_by;
+        assert_eq!(
+            firing.start_problem(),
+            Some(StartProblem::FolderUnconfirmed)
+        );
+    }
+    firing.diagnostic = Some("Automation target cannot be used: not found".into());
+    assert_eq!(firing.start_problem(), Some(StartProblem::Folder));
+    assert_eq!(
+        CONFIRM_ENABLING,
+        "Confirm unattended execution before enabling this automation"
+    );
+}
+
+#[test]
+fn a_run_says_in_one_sentence_which_account_it_went_to_and_why() {
+    use crate::{account::routing::ScoredWindow, commands::RoutingReason};
+    let says = |state, safe, because: Option<Option<LeftBecause>>| {
+        let firing = Firing {
+            state,
+            account: Some(RunAccount {
+                account: "codex/system".parse().unwrap(),
+                reason: AccountReason::Routed(RoutingReason::Capacity {
+                    remaining_basis_points: 6_000,
+                    committed_basis_points: 0,
+                    risk_basis_points: 0,
+                    risk_window: ScoredWindow::Weekly,
+                    safe,
+                    reset_ms: None,
+                }),
+                instead_of: because.map(|because| LeftAccount {
+                    account: "claude/system".parse().unwrap(),
+                    because,
+                }),
+            }),
+            ..counted_wire_firing()
+        };
+        firing
+            .describe_account(|id| {
+                if id.as_str() == "codex/system" {
+                    "Work".into()
+                } else {
+                    "Personal".into()
+                }
+            })
+            .unwrap()
+    };
+    let ended = FiringState::Succeeded;
+    assert_eq!(
+        says(ended, true, Some(Some(LeftBecause::Usage))),
+        "Ran on Work with 60% left when it started, because Personal was out of usage."
+    );
+    assert_eq!(
+        says(FiringState::Running, true, Some(Some(LeftBecause::SignIn))),
+        "Running on Work with 60% left when it started, because Personal was signed out."
+    );
+    assert_eq!(
+        says(ended, false, Some(None)),
+        "Ran on Work with 60% left when it started, because Personal could take no more work."
+    );
+    assert_eq!(
+        says(FiringState::Accepted, true, None),
+        "On Work with 60% left when it started, which would most likely have gone unused."
+    );
+    assert_eq!(
+        says(ended, false, None),
+        "Ran on Work with 60% left when it started. Every account may run out, and this one holds up the least work."
+    );
 }

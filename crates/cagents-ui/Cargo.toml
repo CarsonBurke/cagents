@@ -70,8 +70,6 @@ directories.workspace = true
 # Fast fixed-seed hashing of what the views draw (see `crates/cagents-ui-kit/src/fingerprint.rs`);
 # already in the resolved graph through hashbrown.
 foldhash.workspace = true
-# Follows sshd_config `Include` patterns to find the SSH port a phone uses.
-glob.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
 iced_accessibility.workspace = true
 # Exact same package/source as libcosmic's iced; only its hot feature is added.
@@ -86,7 +84,7 @@ notify.workspace = true
 postcard = { workspace = true, features = ["use-std"] }
 pulldown-cmark.workspace = true
 regex.workspace = true
-rusqlite = { workspace = true, features = ["bundled"] }
+rusqlite.workspace = true
 jiff.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true
@@ -108,6 +106,9 @@ raw-window-handle = "=0.6.2"
 wayland-client = { workspace = true, features = ["system"] }
 wayland-protocols = { version = "=0.32.13", features = ["client"] }
 wayland-server = { version = "=0.31.14", optional = true }
+# Asks systemd for the window's scope; the same zbus the Secret Service client
+# and libcosmic use.
+zbus = { workspace = true, features = ["tokio"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 # macOS has no XDG portal, so libcosmic's file dialogs use the native panels.
 libcosmic = { workspace = true, features = ["rfd"] }

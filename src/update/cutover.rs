@@ -984,8 +984,8 @@ impl SelectedRestart {
         unsafe { command.pre_exec(crate::daemon::seal_inherited_descriptors) };
         let failure = match command.status() {
             Ok(status) if status.success() => return Ok(()),
-            Ok(status) => format!("Selected daemon restart command reported {status}"),
-            Err(error) => format!("Could not start the selected daemon: {error}"),
+            Ok(status) => format!("Selected background service restart command reported {status}"),
+            Err(error) => format!("Could not start the selected background service: {error}"),
         };
         // A manual launch could have won recovery during the attempt. Keep
         // any verdict that has already moved the exact job past this stage.
@@ -1210,7 +1210,7 @@ pub(super) fn finish(
             };
             if !adoption_only || recovery::checkpoint_status()?.is_some() {
                 return Err(invalid(
-                    "Saved work had not finished reopening before the daemon restarted",
+                    "Saved work had not finished reopening before the background service restarted",
                 ));
             }
             let generation = client.inventory_generation()?;

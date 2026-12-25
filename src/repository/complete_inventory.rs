@@ -22,6 +22,7 @@ pub(super) fn require_complete_inventory(output: &ProcessOutput) -> Result<(), R
             .map(str::trim)
             .find(|line| !line.is_empty())
             .unwrap_or("Git inventory warning");
+        let line = cagents_os::credentials::without_credentials(line);
         let detail: String = line.chars().take(FAILURE_DETAIL_LIMIT).collect();
         return Err(RepositoryError::InvalidOutput {
             field: "worktree_safety",
@@ -46,8 +47,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     ) -> Result<StatusSnapshot, RepositoryError> {
         // A display preference must not hide tracked or untracked work inside
         // a submodule from an operation deciding whether local data is safe.
+        // What is at stake is compared file by file, without a monitor's word.
         let command = self
-            .status_command(worktree)
+            .git_read_anywhere(worktree, Self::status_arguments(true))
             .arg("--ignore-submodules=none");
         let output = self
             .run_checked(&command, cancellation)

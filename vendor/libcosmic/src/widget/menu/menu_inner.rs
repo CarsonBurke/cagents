@@ -322,6 +322,23 @@ pub(crate) struct MenuState {
     pub menu_bounds: MenuBounds,
 }
 impl MenuState {
+    /// The menu's bounds, and those of each of its items, in overlay space.
+    pub(crate) fn item_bounds(&self) -> (Rectangle, impl Iterator<Item = Rectangle> + '_) {
+        let menu = self.menu_bounds.children_bounds;
+        let items = self
+            .menu_bounds
+            .child_positions
+            .iter()
+            .zip(&self.menu_bounds.child_sizes)
+            .map(move |(position, size)| {
+                Rectangle::new(
+                    Point::new(menu.x, menu.y + position + self.scroll_offset),
+                    *size,
+                )
+            });
+        (menu, items)
+    }
+
     pub(super) fn layout<Message>(
         &mut self,
         overlay_offset: Vector,

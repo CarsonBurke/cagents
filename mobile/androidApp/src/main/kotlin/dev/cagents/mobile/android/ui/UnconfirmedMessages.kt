@@ -1,6 +1,7 @@
 package dev.cagents.mobile.android.ui
 
 import dev.cagents.mobile.android.data.Draft
+import dev.cagents.mobile.android.data.DraftFile
 import dev.cagents.mobile.android.data.Drafts
 import dev.cagents.mobile.android.data.Handed
 import dev.cagents.mobile.android.data.SendsUnderWay
@@ -13,6 +14,7 @@ import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.MessageOutcome
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -40,7 +42,7 @@ internal sealed interface Before {
     /** Nothing: it goes. */
     data object Clear : Before
 
-    /** The computer has it from then. It is no longer a draft, and mustn't go again. */
+    /** The computer has it from then. It is no longer in the draft, and mustn't go again. */
     data object Arrived : Before
 
     /** Nobody can say yet whether the one under [key] arrived: only the person can decide to send it again. */
@@ -53,7 +55,8 @@ internal sealed interface Before {
  * computer. It never sends one again: the person does, from the draft that is
  * still in the chat. Each belongs to the computer it was written to; [left]
  * holds those of the one that shows. Call it from the main thread. [say]
- * tells the person something wherever they are in the app.
+ * tells the person something wherever they are in the app, and [takenOff]
+ * hears what went from the draft of which session.
  */
 internal class UnconfirmedMessages(
     private val sends: SendsUnderWay,
@@ -62,6 +65,7 @@ internal class UnconfirmedMessages(
     private val now: () -> Long = System::currentTimeMillis,
     private val digesting: CoroutineDispatcher = Dispatchers.Default,
     private val say: (String) -> Unit,
+    private val takenOff: (session: String, sent: Draft) -> Unit,
 ) {
     /** Those on their way now, by key. */
     private val going = mutableMapOf<String, SentMessage>()
@@ -118,7 +122,7 @@ internal class UnconfirmedMessages(
         val earlier = all.firstOrNull { it.message.computer == computer && it.message.session == session } ?: return Before.Clear
         val key = earlier.message.key
         // Something else, or the same knowingly.
-        if (!earlier.maybeSent || key == again || !isOf(earlier.message, draft)) return Before.Clear
+        if (!earlier.maybeSent || key == again || partOf(earlier.message, draft) == null) return Before.Clear
         withTimeoutOrNull(ANSWER_WAIT) {
             while (true) {
                 val service = find(key)?.handed?.service ?: break
@@ -211,15 +215,15 @@ internal class UnconfirmedMessages(
         sends.forget(listOf(key))
     }
 
-    /** Forgets it with its draft, unless that has changed since. */
+    /** Forgets it and takes it off its draft, unless that has changed since. */
     suspend fun discard(key: String) {
         takeOff(find(key) ?: return)
         dismiss(key)
     }
 
-    /** Whether [message] is still what its chat's draft holds. */
+    /** Whether [message] is still in its chat's draft. */
     suspend fun inChat(message: SentMessage): Boolean =
-        drafts.load(message.computer, message.session)?.let { isOf(message, it) } == true
+        drafts.load(message.computer, message.session)?.let { partOf(message, it) } != null
 
     /**
      * Finds out what became of those the computer can say of, through [ask],
@@ -257,8 +261,9 @@ internal class UnconfirmedMessages(
         val left = all.firstOrNull { it.message.key == key && it.askable } ?: return
         val chat = left.message.chat
         when (outcome) {
-            MessageOutcome.Sent -> {
-                if (!arrived.add(key)) return
+            // Whole, even as the person stops the message that asked: half done, nobody would finish it.
+            MessageOutcome.Sent -> withContext(NonCancellable) {
+                if (!arrived.add(key)) return@withContext
                 takeOff(left.message)
                 dismiss(key)
                 say("Your message to “$chat” was sent.")
@@ -281,17 +286,18 @@ internal class UnconfirmedMessages(
 
     /**
      * Takes [message] off the chat's draft, here and on any screen of it, if
-     * it is still what the draft holds. The draft is gone from the phone when
-     * this returns, so whatever says it was sent can go after it.
+     * the draft still begins with it. It is gone from the phone when this
+     * returns, so whatever says it was sent can go after it.
      */
     private suspend fun takeOff(message: SentMessage) {
         val draft = drafts.load(message.computer, message.session) ?: return
-        if (!isOf(message, draft)) return
-        drafts.delivered(message.computer, message.session, draft)
+        val sent = partOf(message, draft) ?: return
+        drafts.delivered(message.computer, message.session, sent)
+        takenOff(message.session, sent)
         drafts.written()
     }
 
-    private suspend fun isOf(message: SentMessage, draft: Draft) = withContext(digesting) { message.isOf(draft) }
+    private suspend fun partOf(message: SentMessage, draft: Draft) = withContext(digesting) { message.partOf(draft) }
 
     private fun find(key: String): SentMessage? = all.firstOrNull { it.message.key == key }?.message
 
@@ -310,13 +316,16 @@ internal class UnconfirmedMessages(
 }
 
 /** What went with [message] beside its words, such as "build.log and 2 photos"; null when nothing did. */
-internal fun attachmentsOf(message: SentMessage): String? {
-    val photos = when (message.photos.size) {
+internal fun attachmentsOf(message: SentMessage): String? = attachments(message.photos.size, message.files)
+
+/** [files] and so many [photos], as [attachmentsOf] says them. */
+internal fun attachments(photos: Int, files: List<DraftFile>): String? {
+    val counted = when (photos) {
         0 -> null
         1 -> "1 photo"
-        else -> "${message.photos.size} photos"
+        else -> "$photos photos"
     }
-    val all = message.files.map { it.name } + listOfNotNull(photos)
+    val all = files.map { it.name } + listOfNotNull(counted)
     return when (all.size) {
         0 -> null
         1 -> all.single()

@@ -633,7 +633,14 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 327 appends `checks_at_unix_ms` to `work::Read`, as GitHub confirms
 /// a list of pull requests without saying whether their checks ran again; see
 /// `CHECK_READS`.
-pub const PROTOCOL_VERSION: u16 = 327;
+/// Version 328 appends `Keypad` and `Modifier` to `TerminalKey`, `pruned` to
+/// `ScrollSnapshot`, which search results and `CopyTerminalSelection` count
+/// their rows by, and `ClipboardWrite` to `WireTerminalEvent`; see
+/// `TERMINAL_PRUNED_ROWS` and `TERMINAL_CLIPBOARD_WRITES`.
+/// Version 329 appends `automations::Trigger::StewardQueue`; see
+/// `STEWARD_QUEUE`.
+/// Version 330 appends `Prompts` to `TerminalScroll`.
+pub const PROTOCOL_VERSION: u16 = 330;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
@@ -657,18 +664,28 @@ pub const TERMINAL_LINEAGE_PROTOCOL: u16 = 250;
 pub const TERMINAL_ID_BATCH_SIZE: usize = 8;
 /// The refusal of the retired Permission reviewer request.
 pub const RETIRED_PERMISSION_REVIEWER: &str = "The Permission reviewer is an automation now: turn it on or edit it with `cagents automations`";
-/// The refusal of a request to queue a candidate for stewarding, or to finish
-/// that, since the steward queue was removed. Only a window or command from
-/// before that sends one.
-pub const RETIRED_STEWARD_QUEUE: &str = "Candidates are no longer queued for stewarding. Ask an agent to steward the candidate's branch instead";
+/// The refusal of a request to queue a candidate for stewarding as part of the
+/// candidate, or to finish that. Only a window or command from before the
+/// steward queue held any branch or pull request sends one.
+pub const RETIRED_STEWARD_QUEUE: &str = "This window or command is from an older cagents, which can't change the steward queue. Update it, then mark the work again";
 /// The refusal of a retired channel-work request or workspace edit.
 pub const RETIRED_CHANNEL_WORK: &str =
     "Channel work was removed; the Work board (`cagents work`) tracks pull requests";
 /// The message for daemon contention before request admission.
 pub const DAEMON_BUSY: &str = "The daemon is finishing another operation. Wait for it and retry.";
 /// How a daemon that is stopping refuses every request but a status read.
+/// Windows and commands of other versions compare it, so it stays as it is;
+/// a client reads it as [`DAEMON_STOPPING`].
 pub const DAEMON_DRAINING: &str =
     "The daemon is already shutting down. It is waiting for its session processes to exit.";
+/// [`DAEMON_DRAINING`] as a person reads it. Any advice the daemon added
+/// follows it.
+pub const DAEMON_STOPPING: &str =
+    "The background service is stopping. It's waiting for its chats and terminals to close.";
+/// How a daemon that took over in an update refuses, before it does anything,
+/// what has to wait for the conversations it is still taking over. Commands
+/// compare it.
+pub const DAEMON_TAKING_OVER: &str = "The application update is still finishing";
 /// An inventory reader must drop every collected page and start again.
 pub const TERMINAL_INVENTORY_CHANGED: &str =
     "The terminal inventory changed while it was being read; start the listing again";
@@ -689,7 +706,7 @@ pub const TERMINAL_CLOSE_SOURCE_ABSENT: &str =
 pub const CANDIDATE_LINE_PROTOCOL: u16 = 128;
 
 mod failure;
-pub use failure::{Admission, FailureClass, RetryAdvice};
+pub use failure::{Admission, DISK_FULL, FailureClass, RetryAdvice, says_disk_is_full};
 mod peer_encoding;
 pub use peer_encoding::{
     ACP_REASONING_OBSERVATIONS, AGENT_NAMES, ANTIGRAVITY_AND_MUSE, AUTOMATION_MERGES,
@@ -701,15 +718,16 @@ pub use peer_encoding::{
     PATCH_TOO_LARGE, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_TURN, PLAN_WAITS, PROJECT_ORDER,
     PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT, READER_STEERS,
     READER_STOP_ATTRIBUTION, REQUEST_SUBJECTS, RESUMED_PANE_MOVES, SAVED_CONVERSATIONS, SCHEDULES,
-    SEND_QUEUED_NOW, SIDE_QUESTIONS, TERMINAL_HOOKS, TERMINAL_MINIMUM_CONTRAST,
-    TERMINAL_SCHEDULED_RUNS, UNCONFIRMED_TERMINAL_CLEANUP, USAGE_COMPACT_LIMIT, WAIT_KINDS,
-    WAITING_TOOL_STATUS, WORK_DESCRIPTIONS, WORKTREE_HEAD_COMPARISON, WithoutTrailing,
+    SEND_QUEUED_NOW, SIDE_QUESTIONS, STEWARD_QUEUE, TERMINAL_CLIPBOARD_WRITES, TERMINAL_HOOKS,
+    TERMINAL_MINIMUM_CONTRAST, TERMINAL_PRUNED_ROWS, TERMINAL_SCHEDULED_RUNS,
+    UNCONFIRMED_TERMINAL_CLEANUP, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
+    WORK_DESCRIPTIONS, WORKTREE_HEAD_COMPARISON, WithoutTrailing,
     before_acp_reasoning_observations, before_agent_names, before_background_work,
     before_browser_agents, before_check_reads, before_choices_only, before_compaction_status,
     before_conversation_issues, before_conversation_pull_request_files, before_conversation_taking,
     before_file_opens, before_history_extents, before_image_refusal, before_image_steers,
     before_kept_schedules, before_owned_schedules, before_plan_turn, before_project_order,
-    before_provider_parking, before_pull_request_reads, before_queue_holds,
+    before_provider_parking, before_pruned_rows, before_pull_request_reads, before_queue_holds,
     before_reader_stop_attribution, before_request_subjects, before_resumed_pane_moves,
     before_schedules, before_send_queued_now, before_side_questions,
     before_terminal_minimum_contrast, before_terminal_scheduled_runs, before_work_descriptions,

@@ -294,7 +294,9 @@ impl Cagents {
         // asks before discarding it. A close that discards it keeps nothing
         // for a reopened card (see `kept_draft`).
         (runtime.start_blocked.is_some()
-            && (!runtime.composer.text().trim().is_empty() || !runtime.attachments.is_empty()))
+            && (!runtime.composer.text().trim().is_empty()
+                || !runtime.attachments.is_empty()
+                || !runtime.history.set_aside().is_empty()))
         .then_some(runtime.session.id)
     }
 
@@ -602,7 +604,7 @@ impl Cagents {
         // Closing discards what the card kept unsent, so it is shown, and can
         // be copied, before the button that discards it.
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) {
-            let text = runtime.unsent_text();
+            let text = runtime.unsent_drafts_text();
             if !text.trim().is_empty() {
                 rows.push(
                     widget::column::with_children(vec![
@@ -1032,10 +1034,10 @@ impl Cagents {
                 },
             );
         } else {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
+            self.say_in_chat(
+                target.card,
                 "The shared chat couldn't be replaced. Try starting a new one again.",
-            ));
+            );
         }
         Task::none()
     }
@@ -1093,30 +1095,16 @@ impl Cagents {
         // mistaken for a repeat of the new conversation's first message.
         self.carry_unsent_chat(card, false);
         self.chat_ui.resuming_on_attach.remove(&card);
-        // Update-held prompts belong to the replaced conversation. The new
+        // Saved prompts belong to the replaced conversation. The new
         // runtime must receive them as draft text, never as a send queue.
-        let resume = self.chat_ui.held_for_start.remove(&card);
-        let held = self
-            .chat_ui
-            .held_for_update
-            .remove(&card)
-            .unwrap_or_default();
-        if resume.is_some() || !held.is_empty() {
+        self.draft_saved_queue(card);
+        if let Some(resume) = self.chat_ui.held_for_start.remove(&card) {
             let draft = self.chat_ui.drafts.entry(card).or_default();
-            *draft = resume
-                .iter()
-                .map(|resume| resume.text.as_str())
-                .chain(held.iter().map(|prompt| prompt.text.as_str()))
-                .chain(std::iter::once(draft.as_str()))
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            for attachment in held.into_iter().flat_map(|prompt| prompt.attachments) {
-                let attachments = self.chat_ui.draft_attachments.entry(card).or_default();
-                if !attachments.contains(&attachment) {
-                    attachments.push(attachment);
-                }
-            }
+            *draft = if draft.is_empty() {
+                resume.text
+            } else {
+                format!("{}\n{draft}", resume.text)
+            };
         }
         let kept = self.chat_ui.drafts.contains_key(&card)
             || self.chat_ui.draft_attachments.contains_key(&card);

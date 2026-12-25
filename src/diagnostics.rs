@@ -26,6 +26,8 @@ mod chat_send;
 pub use chat_send::ChatSendRefusal;
 #[cfg(feature = "ui")]
 pub use chat_send::start_writer as start_chat_send_writer;
+#[cfg(feature = "ui")]
+pub mod ui_trace_log;
 
 pub const SCHEMA_VERSION: u16 = 1;
 const GENERATIONS: usize = 5;
@@ -1177,7 +1179,7 @@ fn failure_label(value: Failure) -> &'static str {
         Failure::Corrupt => "corrupt",
         Failure::Conflict => "conflict",
         Failure::Serialization => "serialization",
-        Failure::InvalidData => "invalid data",
+        Failure::InvalidData => "change refused by storage",
         Failure::Io => "I/O",
         Failure::Database => "database",
         Failure::Unknown => "unknown",
@@ -2227,7 +2229,9 @@ mod tests {
 
         let human = inspect_at(path).unwrap().human_at(u64::MAX);
         assert!(
-            human.contains("final flush incomplete: 0 unsaved, 1 refused; invalid data"),
+            human.contains(
+                "final flush incomplete: 0 unsaved, 1 refused; change refused by storage"
+            ),
             "{human}"
         );
         let pane_line =

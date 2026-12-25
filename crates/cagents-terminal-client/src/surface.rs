@@ -121,6 +121,16 @@ impl TerminalSurface {
         self.handle.take_input_resumed()
     }
 
+    /// See [`HostedTerminalHandle::take_typing_lost`].
+    pub fn take_typing_lost(&self) -> bool {
+        self.handle.take_typing_lost()
+    }
+
+    /// See [`HostedTerminalHandle::take_paste_held`].
+    pub fn take_paste_held(&self) -> bool {
+        self.handle.take_paste_held()
+    }
+
     pub fn acknowledge_updates(&self) -> Result<(), TerminalSendError> {
         self.handle.acknowledge_updates()
     }
@@ -188,6 +198,11 @@ impl TerminalSurface {
 
     pub fn scroll_to_bottom(&self) -> Result<(), TerminalSendError> {
         self.handle.scroll_to_bottom()
+    }
+
+    /// Moves to the previous or next shell prompt, or that many of them.
+    pub fn scroll_prompts(&self, delta: isize) -> Result<(), TerminalSendError> {
+        self.handle.scroll_prompts(delta)
     }
 
     pub fn scroll_to_row(&self, row: u64) -> Result<(), TerminalSendError> {

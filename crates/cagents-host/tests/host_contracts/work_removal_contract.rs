@@ -174,9 +174,20 @@ fn work_rm_landed_removes_only_what_loses_nothing() {
     // The fixture's repository is made without Git's templates.
     let info = project.join(".git/info");
     std::fs::create_dir_all(&info).unwrap();
-    std::fs::write(info.join("exclude"), ".worktrees\n.env\ntarget\n").unwrap();
+    std::fs::write(info.join("exclude"), ".worktrees\n.env\ntarget\n*.pyc\n").unwrap();
     std::fs::create_dir(checkout("built").join("target")).unwrap();
     std::fs::write(checkout("built").join("target/output"), "built").unwrap();
+    // A virtual environment ignores itself, and Git then lists what is in it
+    // as well. Bytecode is often ignored only by its extension.
+    for (file, content) in [
+        (".venv/.gitignore", "*\n"),
+        (".venv/bin/python", "made"),
+        ("tools/__pycache__/a.pyc", "made"),
+    ] {
+        let file = checkout("built").join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, content).unwrap();
+    }
     std::fs::write(checkout("unsaved").join("draft"), "only copy").unwrap();
     std::fs::write(checkout("secret").join(".env"), "KEY=1").unwrap();
     let commit = |directory: &Path, date: Option<&str>| {

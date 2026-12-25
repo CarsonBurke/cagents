@@ -17,19 +17,21 @@ forward history.
 A window a page opens gets a pane of its own, beside the page's, and the two
 stay connected as in any browser: a sign-in's popup reaches the page that opened
 it through `window.opener`, and closing itself closes its pane and gives the
-keyboard back to the page. A page that opens one after the person has gone on to
-another pane or channel leaves them there; the window waits beside its page.
-While a page and a popup window it opened are both open, neither hibernates,
-which would part them, and the page stays another 30 seconds once the window
-closes, to finish what the window told it. Pages opened as tabs hibernate as
-usual. A restart, or a switch to drawing in software after a GPU failure,
-reopens each page on its own. An agent's page opens its windows through the
-daemon, as separate pages of the agent's. Only text reaches the
-clipboard: a page that copies an image is refused, and a page that reads
-the clipboard with `navigator.clipboard.read` or `readText` reads its text
-only, and only once the person allows it each time. A paste is plain
-text, and it reaches the page as an event the page's scripts could have
-made, so a page that ignores those sees nothing pasted.
+keyboard back to the page. A page opens one only by a press or key in it, which
+counts for a few seconds; one it tries to open by itself is refused, and the
+page told so, as by any browser's popup blocker. A page that opens one after the
+person has gone on to another pane or channel leaves them there; the window
+waits beside its page. While a page and a popup window it opened are both open,
+neither hibernates, which would part them, and the page stays another 30 seconds
+once the window closes, to finish what the window told it. Pages opened as tabs
+hibernate as usual. A restart, or a switch to drawing in software after a GPU
+failure, reopens each page on its own. An agent's page opens its windows through
+the daemon, as separate pages of the agent's. Only text reaches the clipboard: a
+page that copies an image is refused, and a page that reads the clipboard with
+`navigator.clipboard.read` or `readText` reads its text only, and only once the
+person allows it each time. A paste is plain text, and it reaches the page as an
+event the page's scripts could have made, so a page that ignores those sees
+nothing pasted.
 
 ## How it works
 
@@ -110,7 +112,10 @@ Chromium's subprocesses.
   `user.max_user_namespaces` at 0, in a container or Flatpak, or as root,
   the host runs its pages unsandboxed rather than refuse them, and says why
   in its greeting. The UI then shows a warning, once per reason and again
-  if the sandbox ran in between, saying how to turn it on; the profile's
+  if the sandbox ran in between, saying how to turn it on. Where only the
+  .deb's profile is missing, a copy the AppImage or `install.sh` installed
+  has to be removed first, because its menu entry hides the package's, so
+  the warning gives that copy's uninstall command. The profile's
   `cagents-profile.json` remembers it. Setting
   `CAGENTS_BROWSER_SANDBOX=off` turns the pane host's sandbox off, for tests
   and native evidence of that notice.
@@ -200,12 +205,20 @@ Chromium's subprocesses.
     text, and pastes that with a paste event and `insertText`. Input after
     the paste key, typing and clicks alike, waits for the paste, up to
     250 ms for it to start and a second more for it to finish, so it lands
-    after the pasted text.
-  - A middle click pastes nothing. Chromium's own selection buffer would
-    be the whole browser's, so in frames that run the script, the script
-    refuses that paste. Frames that run no script rely on the buffer
-    staying empty: offscreen panes never write a selection to it, and the
-    host has no window that could get the desktop's primary selection.
+    after the pasted text. Input after a middle click waits the same way,
+    until the script says that the click pastes nothing.
+  - What the person selects in a page becomes the desktop's primary
+    selection once they let go of the button or of Shift, unless it is in a
+    password field, and their middle click in a field pastes it, the way a paste
+    key pastes the clipboard. Chromium's own selection buffer would be the
+    whole browser's, so the script stops that paste and asks the UI for the
+    primary selection's text instead. A middle click pastes nothing in a
+    frame that runs no script: offscreen panes never write a selection to
+    the buffer, and the host has no window that could get the desktop's.
+    What an agent selects stays in the page, as does what a page selects
+    more than a second after the person's last key or left click in it;
+    Chromium doesn't say who made a selection. An agent's middle click
+    pastes nothing.
   - A drag stays in the pane it started in. A site's drag-and-drop, such
     as a sortable list built on `draggable`, works, and so does dragging
     selected text into a field of the same page. A drag carries Chromium's
@@ -216,8 +229,16 @@ Chromium's subprocesses.
     host takes a drag only while the person's button is down in the pane,
     so one a page or an agent starts without a press is refused, and
     Escape, hiding the pane or its losing focus cancels a drag under way.
-    Nothing can be dropped into a pane from outside it, a file from the
-    desktop included; a page's file dialog still opens. The pointer shows
+    Files are all that can be dropped into a pane from outside it, and only
+    into the person's own. While they are over the pane, the page hears that
+    a file is, so it can show where it takes one; on the drop the UI hands
+    the host their paths, the files enter the page anew, with their kinds,
+    which lets its renderer read them, and drop a few frames later, as a page
+    may show where it takes files only once it hears of some. The page gets
+    their contents as in any browser, unless it was hidden, left or asked
+    something meanwhile. Dropped where the page takes none, they don't open in its
+    place, as Chromium would have them do. An agent's page takes none, even
+    while the person controls it; its file dialog still opens. The pointer shows
     whether a drop would land, but no image of what is dragged follows it.
   - Chromium's PDF viewer shows a PDF in the person's pane, and its text
     can be selected and copied. It runs no clipboard script, and its

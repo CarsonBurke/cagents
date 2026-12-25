@@ -33,6 +33,11 @@
 //! one such thread runs at a time. Writes that never meet this mutex need no
 //! turn, and reads never wait for a WAL writer.
 //!
+//! A commit made while holding this mutex, or whose guard holds it, leaves
+//! the wait for the disk to `LateSync`, which syncs and checkpoints once both
+//! are unlocked. Only the first commit after a checkpoint emptied the log still
+//! syncs its header there.
+//!
 //! In debug builds, `write_order` watches every connection opened through
 //! `Registry::at` and reports a thread that, without the turn, begins or uses
 //! a write while holding this mutex or locks this mutex inside a write.
@@ -40,8 +45,10 @@
 #[cfg(debug_assertions)]
 pub(super) mod write_order;
 
+#[cfg(debug_assertions)]
+use std::cell::RefCell;
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::BTreeMap,
     marker::PhantomData,
     ops::{Deref, DerefMut},
@@ -480,15 +487,21 @@ impl LeafWatchSet {
 /// telemetry, and shared 120s stall-watchdog coverage through [`LeafWatchSet`].
 pub(crate) struct LeafMutex<T> {
     inner: Mutex<T>,
+    #[cfg(debug_assertions)]
     rank: u8,
     slot: Arc<WatchSlot>,
     watch: OnceLock<Arc<LeafWatchSet>>,
 }
 
 impl<T> LeafMutex<T> {
-    pub(crate) fn new(name: &'static str, rank: u8, value: T) -> Self {
+    pub(crate) fn new(
+        name: &'static str,
+        #[cfg_attr(not(debug_assertions), expect(unused_variables))] rank: u8,
+        value: T,
+    ) -> Self {
         Self {
             inner: Mutex::new(value),
+            #[cfg(debug_assertions)]
             rank,
             slot: Arc::new(WatchSlot::new(name)),
             watch: OnceLock::new(),

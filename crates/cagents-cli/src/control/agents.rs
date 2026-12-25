@@ -1,4 +1,5 @@
 use super::fields::Detail;
+use super::patience::patiently;
 use super::*;
 use cagents::control::grammar::agents::*;
 #[cfg(test)]
@@ -7,11 +8,12 @@ use cagents::control::transcript_output::{ARRIVED, PLACED_IN, PlacedIn};
 use cagents::{
     agent_execution::{
         Accepted, Agent, Authority, Control, Destination, HostedSession, Operation, Placement,
-        ProviderExit, Reply, Run, Spec, State, Submit, Summary, Surface, Target,
+        ProviderExit, Reply, Run, Spec, State, Submit, Summary, Surface,
+        TAKEN_OVER_AFTER_INTERRUPTION, Target,
         directory::{Member, Scope, UsageLimit},
     },
     model::{AgentId, RunId},
-    terminal::ipc::capabilities::Capability,
+    terminal::ipc::{capabilities::Capability, named::AgentLost},
     workspace_model::primary_checkout,
 };
 mod console;
@@ -27,27 +29,25 @@ const CHOOSE_PROVIDER: &str = "Choose --provider claude, codex, agy, muse or omp
 fn chosen_harness(
     snapshot: &serde_json::Value,
 ) -> Result<(cagents::agent::Provider, Option<String>), AppError> {
-    use cagents::new_agents::{Computer, Defaults, Subject};
+    use cagents::new_agents::{Computer, Defaults};
     let unnamed = || AppError::new("agent_request", CHOOSE_PROVIDER);
     let defaults: Defaults = snapshot
         .get("new_agents")
         .and_then(|defaults| serde::Deserialize::deserialize(defaults).ok())
-        .filter(Defaults::are_set)
+        .filter(Defaults::sets_start)
         .ok_or_else(unnamed)?;
     let computer = Computer::read(snapshot);
     let harness = defaults.harness(None, |provider| computer.standing(provider));
     let provider = harness.provider.ok_or_else(unnamed)?;
     Ok((
         provider,
-        harness
-            .stand_in()
-            .map(|replaced| replaced.sentence(Subject::ThisOne)),
+        harness.stand_in().map(|replaced| replaced.sentence()),
     ))
 }
 
-/// The permission mode the person fixed for `provider`'s new chats, as a
+/// The default permission mode the person set for `provider`'s new chats, as a
 /// launch names it, from `snapshot`, the daemon's Accounts. For a daemon that
-/// says what they fixed but doesn't start agents by it. Whether policy allows
+/// says what they set but doesn't start agents by it. Whether policy allows
 /// the mode is left to that computer, as for one they name themselves.
 fn fixed_permission_mode(
     snapshot: &serde_json::Value,
@@ -57,7 +57,7 @@ fn fixed_permission_mode(
     let defaults: Option<Defaults> = snapshot
         .get("new_agents")
         .and_then(|defaults| serde::Deserialize::deserialize(defaults).ok());
-    let Some(defaults) = defaults.filter(Defaults::are_set) else {
+    let Some(defaults) = defaults.filter(|defaults| defaults.sets_permission_mode(provider)) else {
         return Ok(None);
     };
     let Some(mode) = defaults.chosen_permission_mode(provider) else {
@@ -93,7 +93,8 @@ fn read(prompt: PromptArgs) -> Result<String, AppError> {
     )
 }
 
-/// Text given as an argument, in a file, or, for a lone `-`, on standard input.
+/// Text given as an argument, in a file, or, for a lone `-` as either, on
+/// standard input.
 pub(super) fn read_text(
     text: Option<String>,
     file: Option<PathBuf>,
@@ -108,6 +109,9 @@ pub(super) fn read_text(
         (Some(text), _) => {
             check_text_length(text.len(), code, limit)?;
             Ok(text)
+        }
+        (None, Some(path)) if standard_input(&path) => {
+            read_bounded_text(io::stdin().lock(), code, limit)
         }
         (None, Some(path)) => {
             let file = std::fs::File::open(&path)
@@ -160,7 +164,8 @@ trait ResultTail {
 
 impl ResultTail for ShowArgs {
     /// The end of a result, as much as was asked for, with a line saying how
-    /// much was left out.
+    /// much was left out. Pictures in what was left out are still named, or
+    /// whoever started the agent wouldn't know there is something to show.
     fn result(self, text: &str) -> String {
         let text = text.trim_end();
         let lines: Vec<&str> = text.lines().collect();
@@ -168,12 +173,40 @@ impl ResultTail for ShowArgs {
             return text.to_owned();
         }
         let hidden = lines.len() - self.tail;
-        format!(
-            "… {hidden} earlier line{} (--full for all)\n{}",
+        let (earlier, shown) = lines.split_at(hidden);
+        let mut pictures: Vec<&str> = earlier
+            .iter()
+            .rev()
+            .copied()
+            .filter(|line| names_picture(line))
+            .take(MAX_EARLIER_PICTURES)
+            .collect();
+        pictures.reverse();
+        let mut text = format!(
+            "… {hidden} earlier line{} (--full for all)",
             if hidden == 1 { "" } else { "s" },
-            lines[hidden..].join("\n")
-        )
+        );
+        if !pictures.is_empty() {
+            text.push_str(", with these pictures:\n");
+            text.push_str(&pictures.join("\n"));
+            text.push('\n');
+        }
+        text.push('\n');
+        text.push_str(&shown.join("\n"));
+        text
     }
+}
+
+/// How many lines with pictures are named of those a result's end leaves out.
+const MAX_EARLIER_PICTURES: usize = 8;
+
+/// Whether `line` shows a picture in Markdown, as `![After](/a/after.png)`.
+/// A long line is prose or carries the picture's own bytes.
+fn names_picture(line: &str) -> bool {
+    line.len() <= 1024
+        && line
+            .split_once("![")
+            .is_some_and(|(_, rest)| rest.contains("]("))
 }
 
 /// Refuses a working directory that the open project `containing` it, if
@@ -215,7 +248,14 @@ pub(super) fn state_label(state: cagents::agent_execution::State) -> &'static st
 }
 
 /// A compact row for an agent, separate from the full record printed by `agent status`. `created_at` is in Unix seconds.
-fn summary_row(summary: &Summary, projects: &[ModelProject], detail: Detail) -> Value {
+/// `taken_over` is whether a person took it over after its run was interrupted.
+fn summary_row(
+    summary: &Summary,
+    projects: &[ModelProject],
+    stopped: &[AgentLost],
+    taken_over: bool,
+    detail: Detail,
+) -> Value {
     use super::fields::{Row, seconds, word};
     let agent = &summary.agent;
     let target = &agent.spec.target;
@@ -234,7 +274,9 @@ fn summary_row(summary: &Summary, projects: &[ModelProject], detail: Detail) -> 
         .put("model", &agent.spec.model)
         .put("account", &agent.spec.account)
         .put("state", word(summary.state))
+        .put("taken_over", taken_over)
         .put("run", summary.run)
+        .put("stopped", stopped_note(summary, stopped))
         .put(
             "project",
             projects
@@ -255,8 +297,14 @@ fn summary_row(summary: &Summary, projects: &[ModelProject], detail: Detail) -> 
 /// tell their agent and run IDs apart. A project every agent works in is
 /// named once, after the rows, and their directories are shown relative to
 /// it; agents across projects each name theirs and show directories whole.
-fn list_human(summaries: &[Summary], projects: &[ModelProject], program: &str) -> String {
+fn list_human(
+    summaries: &[Summary],
+    projects: &[ModelProject],
+    stopped: &[AgentLost],
+    program: &str,
+) -> String {
     use super::format;
+    let others = other_stopped(summaries, stopped);
     // Handles name an agent or a run, so a prefix must tell both apart.
     let handles = Handles::among(summaries, &[]);
     let project_of = |summary: &Summary| {
@@ -303,6 +351,9 @@ fn list_human(summaries: &[Summary], projects: &[ModelProject], program: &str) -
                     Some(root) if directory == root => String::new(),
                     root => format::location(directory, root),
                 },
+                stopped_note(summary, stopped)
+                    .map(format::plain)
+                    .unwrap_or_default(),
             ]
         })
         .collect();
@@ -315,9 +366,14 @@ fn list_human(summaries: &[Summary], projects: &[ModelProject], program: &str) -
             "RUN",
             "PROJECT",
             "DIRECTORY",
+            "STOPPED",
         ],
         rows,
-        "No open agents",
+        if others.is_empty() {
+            "No open agents"
+        } else {
+            "No open agents started from here"
+        },
     );
     if let Some((name, root)) = &single {
         let location = format::location(root, None);
@@ -333,6 +389,25 @@ fn list_human(summaries: &[Summary], projects: &[ModelProject], program: &str) -
                 format::plain(name)
             ));
         }
+    }
+    if !others.is_empty() {
+        // Those outside the list above are known only by their whole IDs.
+        let rows = others
+            .iter()
+            .map(|lost| {
+                [
+                    lost.agent.to_string(),
+                    lost.name.as_deref().map(format::plain).unwrap_or_default(),
+                    format::plain(&lost.why),
+                ]
+            })
+            .collect();
+        out.push_str("\n\nOther agents that stopped:\n");
+        out.push_str(&format::sparse_table(
+            ["AGENT", "NAME", "STOPPED"],
+            rows,
+            "",
+        ));
     }
     // One agent is named in its hints; several leave the choice.
     let handle = |wanted: &dyn Fn(&Summary) -> bool| {
@@ -362,11 +437,110 @@ fn list_human(summaries: &[Summary], projects: &[ModelProject], program: &str) -
             "lists what it asks",
         ));
     }
+    if let Some(agent) = handle(&|summary| {
+        // An uncertain run is continued by its own ID, as the refusal says.
+        summary.state != State::Interrupted && stopped_note(summary, stopped).is_some()
+    }) {
+        steps.push((
+            format!("{program} agent send {agent} PROMPT"),
+            "goes on with one that stopped",
+        ));
+    }
+    if !others.is_empty() {
+        steps.push((
+            format!("{program} resume"),
+            "lists the other conversations that can be reopened",
+        ));
+    }
     if !steps.is_empty() {
         out.push('\n');
         out.push_str(&format::hint(&steps));
     }
     out
+}
+
+/// How long a list or status may wait to learn why agents stopped.
+const STOPPED_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Said when it couldn't be learned in that time.
+const STOPPED_UNKNOWN: &str = "Couldn't check whether anything was cut off";
+
+/// Why the agent of `summary` stopped, once its run is over: one still going
+/// is taken up by itself.
+fn stopped_note<'a>(summary: &Summary, stopped: &'a [AgentLost]) -> Option<&'a str> {
+    stopped
+        .iter()
+        .find(|lost| lost.agent == summary.agent.id)
+        .filter(|_| summary.state.is_terminal())
+        .map(|lost| lost.why.as_str())
+}
+
+/// The agents that stopped and `summaries`, the caller's own, leaves out. The
+/// person may read those another agent or an automation started.
+fn other_stopped<'a>(summaries: &[Summary], stopped: &'a [AgentLost]) -> Vec<&'a AgentLost> {
+    stopped
+        .iter()
+        .filter(|lost| {
+            summaries
+                .iter()
+                .all(|summary| summary.agent.id != lost.agent)
+        })
+        .collect()
+}
+
+/// The command that goes on with an agent that stopped after `run`: its
+/// owner's next message, or reopening its conversation for anyone else, unless
+/// it is `open` already and goes on in its pane.
+fn go_on(agent: &Agent, run: &Run, own: bool, open: bool, program: &str) -> Option<String> {
+    if !own {
+        let HostedSession::Chat(session) = agent.session.as_ref().filter(|_| !open)? else {
+            return None;
+        };
+        return Some(format!("{program} resume {}", session.id));
+    }
+    let uncertain = if run.state == State::Interrupted {
+        format!(" --acknowledge-interrupted {}", run.id)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{program} agent send {}{uncertain} PROMPT",
+        agent.id
+    ))
+}
+
+/// A status with `line` after its first, before what the run printed.
+fn with_second_line(lines: &str, line: &str) -> String {
+    match lines.split_once('\n') {
+        Some((head, rest)) => format!("{head}\n{line}\n{rest}"),
+        None => format!("{lines}\n{line}"),
+    }
+}
+
+/// Whether the run of `status` was interrupted and a person then took its
+/// agent over.
+fn taken_over(status: &ObservedStatus) -> bool {
+    status.run.state == State::Interrupted
+        && status
+            .run
+            .result
+            .diagnostic
+            .as_deref()
+            .is_some_and(|said| said.starts_with(TAKEN_OVER_AFTER_INTERRUPTION))
+}
+
+/// Names the listed agents whose interrupted work a person may have gone on
+/// with, so their owner doesn't start it again unawares.
+fn taken_over_note(agents: &[String]) -> Option<String> {
+    let (them, their) = match agents {
+        [] => return None,
+        [_] => ("it", "its chat"),
+        _ => ("them", "their chats"),
+    };
+    Some(format!(
+        "A person took over {} and may have had {them} carry on with the interrupted work. Check {their} before starting that work again.",
+        agents.join(", ")
+    ))
 }
 
 /// How long naming an accepted run may wait on the agent list.
@@ -385,6 +559,17 @@ impl Handles {
             .flat_map(|summary| [summary.agent.id.to_string(), summary.run.to_string()]);
         let ids: Vec<String> = listed.chain(also.iter().cloned()).collect();
         Self(super::format::abbreviation(ids.iter().map(String::as_str)))
+    }
+
+    /// The handles for output about `agent`. One the caller doesn't own, such
+    /// as an automation's, is in no list a prefix is looked up in, so only the
+    /// whole ID is accepted back.
+    fn about(self, agent: AgentId, listed: Option<&[Summary]>) -> Self {
+        let known = listed
+            .unwrap_or_default()
+            .iter()
+            .any(|summary| summary.agent.id == agent);
+        if known { self } else { Self(usize::MAX) }
     }
 
     fn name(self, id: impl std::fmt::Display) -> String {
@@ -461,7 +646,9 @@ fn observe_wait_turn(
         return Ok(());
     }
     if summary_cache.is_none() {
-        let reply = client.agent_before(authority.clone(), Operation::List, Some(deadline))?;
+        let reply = patiently(client, Some(deadline), |client| {
+            client.agent_before(authority.clone(), Operation::List, Some(deadline))
+        })?;
         let Reply::Listed(summaries) = reply else {
             return Err(ControlError::UnexpectedResponse {
                 expected: "the owned-agent list",
@@ -480,6 +667,21 @@ fn observe_wait_turn(
     Ok(())
 }
 
+fn read_wait_run(
+    client: &mut ControlClient,
+    authority: &Authority,
+    target: WaitTarget,
+    deadline: Instant,
+) -> Result<Reply, ControlError> {
+    patiently(client, Some(deadline), |client| {
+        client.agent_before(
+            authority.clone(),
+            Operation::Run(target.run()),
+            Some(deadline),
+        )
+    })
+}
+
 /// Read new messages with the caller's capability and acknowledge their receipt.
 pub(super) fn read_wait_mail(
     client: &mut ControlClient,
@@ -490,7 +692,10 @@ pub(super) fn read_wait_mail(
         all: false,
         replies_to: None,
     });
-    match client.agent_before(authority.clone(), inbox, Some(deadline))? {
+    let read = patiently(client, Some(deadline), |client| {
+        client.agent_before(authority.clone(), inbox.clone(), Some(deadline))
+    })?;
+    match read {
         Reply::Inbox(messages) => Ok(messages),
         _ => Ok(Vec::new()),
     }
@@ -511,7 +716,8 @@ impl WaitAgents for ControlClient {
     /// Polls the targets until all of them, or with `any` the first, settle or ask
     /// for input, or `timeout` passes. With `messages`, a message left for the
     /// caller also ends the wait, and is read: a session waiting here is busy,
-    /// so no message would otherwise reach it until its runs finish.
+    /// so no message would otherwise reach it until its runs finish. The wait
+    /// goes on with the daemon that takes over when this one is replaced.
     fn wait_agents(
         &mut self,
         authority: Authority,
@@ -531,8 +737,7 @@ impl WaitAgents for ControlClient {
         };
         let mut initial_summaries = None;
         for &target in targets {
-            let query = Operation::Run(target.run());
-            let mut status = match self.agent_before(authority.clone(), query, Some(deadline)) {
+            let mut status = match read_wait_run(self, &authority, target, deadline) {
                 Ok(reply) => status_reply(reply)?,
                 Err(error) if is_timeout_error(&error) => {
                     return waited(statuses, true, Vec::new());
@@ -606,8 +811,7 @@ impl WaitAgents for ControlClient {
             for (&target, status) in targets.iter().zip(statuses.iter_mut()) {
                 let mut next = None;
                 if !status.run.state.is_terminal() {
-                    let query = Operation::Run(target.run());
-                    match self.agent_before(authority.clone(), query, Some(deadline)) {
+                    match read_wait_run(self, &authority, target, deadline) {
                         Ok(reply) => next = Some(status_reply(reply)?),
                         Err(error) if is_timeout_error(&error) => {
                             return waited(statuses, true, Vec::new());
@@ -856,7 +1060,10 @@ fn resolve(summaries: &[Summary], handle: &str) -> Result<Option<Handle>, AppErr
             Ok(_) => Ok(None),
             Err(_) => Err(AppError::new(
                 "handle",
-                format!("No agent or run of yours starts with {handle}; see agent list"),
+                format!(
+                    "No open agent or run of yours is named or starts with {handle}; `{} agent list` lists them",
+                    super::format::program()
+                ),
             )),
         },
         candidates => Err(AppError::new(
@@ -930,6 +1137,42 @@ impl Session {
             })
     }
 
+    /// Interrupts `agent`: what still waits for an answer, and what became of
+    /// its queue, which an older daemon doesn't say.
+    fn interrupt(
+        &mut self,
+        agent: AgentId,
+        including_subagents: bool,
+    ) -> Result<
+        (
+            Vec<cagents::chat::Request>,
+            Option<cagents::agent_execution::Interrupted>,
+        ),
+        AppError,
+    > {
+        let authority = self.context.authority.clone();
+        let interrupted = self
+            .client()?
+            .interrupt_agent(authority, agent, including_subagents)
+            .map_err(protocol_error)?;
+        if interrupted.is_none() {
+            let requests = requests_reply(self.call(Operation::Control {
+                agent,
+                command: Control::Interrupt {
+                    including_subagents,
+                },
+            })?)?;
+            return Ok((requests, None));
+        }
+        // The interrupt is done, so failing to read what is left to answer,
+        // as of a provider that is gone, is no failure of it.
+        let requests = self
+            .call(Operation::Requests(agent))
+            .and_then(requests_reply)
+            .unwrap_or_default();
+        Ok((requests, interrupted))
+    }
+
     /// Waits for the targets. An agent's wait also ends when a message arrives
     /// for it. The user's shell has `cagents inbox` and is never busy.
     fn wait(
@@ -947,6 +1190,24 @@ impl Session {
             messages,
             Duration::from_secs_f64(timeout),
         )
+    }
+
+    /// Why agents the caller may read stopped, where the daemon knows, or
+    /// `None` if it couldn't say. One that predates the question knows of
+    /// none, rather than have every listing say so until it is updated. A run
+    /// that succeeded says nothing of the command its agent had left running,
+    /// which ended with the daemon or the computer. Read only briefly.
+    fn stopped(&mut self) -> Option<Vec<AgentLost>> {
+        let authority = self.context.authority.clone();
+        let deadline = Instant::now() + STOPPED_TIMEOUT;
+        match self.client().ok()?.agents_lost(authority, deadline) {
+            Ok(lost) => Some(lost.unwrap_or_default()),
+            Err(_) => {
+                // A late reply must not answer this session's next request.
+                self.connection = None;
+                None
+            }
+        }
     }
 
     fn summaries(&mut self) -> Result<&[Summary], AppError> {
@@ -980,6 +1241,14 @@ impl Session {
         Handles::among(self.summaries.as_deref().unwrap_or_default(), also)
     }
 
+    /// [`Self::handles`] for output about one agent and its `run`.
+    fn handles_about(&mut self, agent: AgentId, run: Option<RunId>) -> Handles {
+        let also: Vec<_> = std::iter::once(agent.to_string())
+            .chain(run.map(|run| run.to_string()))
+            .collect();
+        self.handles(&also).about(agent, self.summaries.as_deref())
+    }
+
     /// An agent handle, or the agent of a run handle. A whole ID outside the
     /// caller's open agents is taken as an agent, for the daemon to judge.
     fn agent(&mut self, handle: &str) -> Result<AgentId, AppError> {
@@ -998,6 +1267,30 @@ impl Session {
                     AppError::new("handle", format!("{handle} is not one of your agents"))
                 }),
         }
+    }
+
+    /// The interrupted run of `agent` that `given`, a run ID or the start of
+    /// one, names. A whole ID is the daemon's to judge: it may name a run
+    /// acknowledged already, whose submission is being retried.
+    fn interrupted_run(&mut self, agent: AgentId, given: &str) -> Result<RunId, AppError> {
+        if let Ok(run) = given.parse() {
+            return Ok(run);
+        }
+        self.summaries()?
+            .iter()
+            .filter(|summary| summary.agent.id == agent)
+            .filter(|summary| summary.state == cagents::agent_execution::State::Interrupted)
+            .map(|summary| summary.run)
+            .find(|run| run.to_string().starts_with(given))
+            .ok_or_else(|| {
+                AppError::new(
+                    "handle",
+                    format!(
+                        "This agent has no interrupted run to acknowledge that starts with {given}; `{} agent list` shows where it stands. To retry with an --idempotency-key, give the whole run ID",
+                        super::format::program()
+                    ),
+                )
+            })
     }
 
     /// Pin the agent's standing run at resolution while continuing to observe
@@ -1028,9 +1321,28 @@ impl Session {
     /// one's usage limit and account. A listing is context for a status, so
     /// one that fails leaves the status as it was rather than failing it.
     fn members(&mut self, agents: &[AgentId]) -> Vec<Member> {
-        let Ok(Reply::Sessions(listing)) = self.call(Operation::Sessions(Scope::All)) else {
+        let Ok(Reply::Sessions(mut listing)) = self.call(Operation::Sessions(Scope::All)) else {
             return Vec::new();
         };
+        let authority = self.context.authority.clone();
+        let standings = self
+            .client()
+            .and_then(|client| client.agent_standings(authority).map_err(protocol_error));
+        match standings {
+            Ok(standings) => super::sessions::tell_standings(
+                &mut listing.caller,
+                &mut listing.sessions,
+                &standings,
+            ),
+            Err(error) => {
+                tracing::debug!(
+                    error = error.message,
+                    "cannot read what each agent is doing"
+                );
+                // Its reply may still come, and is no answer to what is asked next.
+                self.connection = None;
+            }
+        }
         listing
             .caller
             .into_iter()
@@ -1061,16 +1373,27 @@ impl Session {
         }
     }
 
-    /// Sends a submission once, and once more if the daemon's answer was
-    /// lost: its key makes the retry return the first acceptance rather than
-    /// start the work twice. Says whether it retried.
+    /// Sends a submission, and again if the daemon's answer was lost: its key
+    /// makes that return the first acceptance rather than start the work
+    /// twice. A session's command starts no daemon, so it looks for the one
+    /// that takes over first. Says whether it sent it again.
     fn submit<T>(
         &mut self,
         send: impl Fn(&mut ControlClient, Authority) -> Result<T, ControlError>,
     ) -> Result<(T, bool), AppError> {
         let authority = self.context.authority.clone();
-        match send(self.client()?, authority.clone()) {
-            Ok(reply) => Ok((reply, false)),
+        let mut tries = 0;
+        let sent = if self.context.scoped() {
+            super::patience::repeating(self.client()?, |client| {
+                tries += 1;
+                send(client, authority.clone())
+            })
+        } else {
+            tries += 1;
+            send(self.client()?, authority.clone())
+        };
+        match sent {
+            Ok(reply) => Ok((reply, tries > 1)),
             Err(
                 ControlError::Frame(_) | ControlError::ConnectionClosed | ControlError::Connect(_),
             ) => {
@@ -1129,7 +1452,6 @@ pub(super) fn execute_with_context(
     let mut session = Session::new(context);
     match command {
         AgentCommand::Console { .. } => unreachable!("handled console presentation"),
-        AgentCommand::Limits { per_caller, total } => limits(per_caller, total, context),
         AgentCommand::Spawn {
             prompt,
             name,
@@ -1194,8 +1516,10 @@ pub(super) fn execute_with_context(
                         AppError::new(
                             "target",
                             format!(
-                                "No open project contains {}; open it in cagents or pass --project",
-                                here.display()
+                                "No open project contains {}. Open it with `{} project open {}`, or pass --project",
+                                here.display(),
+                                super::format::program(),
+                                super::format::shell_word(&here.to_string_lossy())
                             ),
                         )
                     })?;
@@ -1370,6 +1694,9 @@ pub(super) fn execute_with_context(
         } => {
             let prompt = read(prompt)?;
             let agent = session.agent(&agent)?;
+            let acknowledge_interrupted = acknowledge_interrupted
+                .map(|run| session.interrupted_run(agent, &run))
+                .transpose()?;
             // Before the prompt, so it runs under them; a refusal sends
             // nothing.
             let applied = match settings.settings() {
@@ -1449,15 +1776,45 @@ pub(super) fn execute_with_context(
                     .iter()
                     .find(|summary| summary.agent.id == agent && summary.run == status.run.id),
             );
-            let handles =
-                session.handles(&[status.agent.id.to_string(), status.run.id.to_string()]);
+            let handles = session.handles_about(status.agent.id, Some(status.run.id));
             let members = session.members(&[status.agent.id]);
             let member = member_of(&members, status.agent.id);
             let now = super::sessions::now_ms();
-            let human = with_standing(status.lines(false, show, handles, true), member, now);
+            let mut human = with_standing(status.lines(false, show, handles, true), member, now);
             let mut data = status.data();
             data["timed_out"] = json!(false);
             standing_json(&mut data, member, now);
+            if status.run.state.is_terminal() {
+                match session.stopped() {
+                    Some(stopped) => {
+                        if let Some(lost) =
+                            stopped.iter().find(|lost| lost.agent == status.agent.id)
+                        {
+                            let own = session
+                                .summaries()?
+                                .iter()
+                                .any(|summary| summary.agent.id == status.agent.id);
+                            let open = member.is_some_and(|member| !member.exited);
+                            let mut line = format!("Stopped: {}", super::format::plain(&lost.why));
+                            if let Some(command) = go_on(
+                                &status.agent,
+                                &status.run,
+                                own,
+                                open,
+                                &super::format::program(),
+                            ) {
+                                line.push_str(&format!("\nGo on with `{command}`"));
+                            }
+                            human = with_second_line(&human, &line);
+                            data["stopped"] = json!(lost.why);
+                        }
+                    }
+                    None => {
+                        human = with_second_line(&human, STOPPED_UNKNOWN);
+                        data["stopped_unknown"] = json!(true);
+                    }
+                }
+            }
             Ok(CommandOutput {
                 command: "agent.status",
                 data,
@@ -1478,17 +1835,54 @@ pub(super) fn execute_with_context(
                     .map(|(_, projects)| projects)
                     .unwrap_or_default()
             };
-            let human = list_human(&summaries, &projects, &super::format::program());
+            let read = session.stopped();
+            let unknown = read.is_none();
+            let stopped = read.unwrap_or_default();
+            let mut human = list_human(&summaries, &projects, &stopped, &super::format::program());
+            if unknown {
+                human = format!("{human}\n{STOPPED_UNKNOWN}");
+            }
+            // The listing alone doesn't say that a person took an agent over,
+            // only the interrupted run's own status does.
+            let taken_over: Vec<AgentId> = summaries
+                .iter()
+                .filter(|summary| summary.state == State::Interrupted)
+                .map(|summary| summary.agent.id)
+                .filter(|agent| {
+                    session
+                        .call(Operation::Status(*agent))
+                        .and_then(status_reply)
+                        .is_ok_and(|status| taken_over(&status))
+                })
+                .collect();
+            let handles = Handles::among(&summaries, &[]);
+            let names: Vec<_> = taken_over.iter().map(|agent| handles.name(agent)).collect();
+            if let Some(note) = taken_over_note(&names) {
+                human.push_str(&format!("\n\n{note}"));
+            }
             // Each agent's whole record is `agent status`'s to print.
             let detail = Detail::of(&fields);
             let rows = summaries
                 .iter()
-                .map(|summary| summary_row(summary, &projects, detail))
+                .map(|summary| {
+                    let taken_over = taken_over.contains(&summary.agent.id);
+                    summary_row(summary, &projects, &stopped, taken_over, detail)
+                })
                 .collect();
-            let data = match detail {
+            let mut data = match detail {
                 Detail::Sparse => json!({ "agents": rows }),
                 Detail::Complete => json!({"agents": super::fields::select(rows, &fields)}),
             };
+            let others = other_stopped(&summaries, &stopped);
+            if !others.is_empty() {
+                data["other_stopped"] = others
+                    .iter()
+                    .map(|lost| json!({"id": lost.agent, "name": lost.name, "stopped": lost.why}))
+                    .collect();
+            }
+            if unknown {
+                data["stopped_unknown"] = json!(true);
+            }
             Ok(CommandOutput {
                 command: "agent.list",
                 data,
@@ -1574,6 +1968,7 @@ pub(super) fn execute_with_context(
                 human.push_str(&super::format::hint(&steps));
             }
             let mut data = wait_data(&statuses, any, timed_out, ended_by);
+            results_background(&mut data, &statuses, &members, now);
             data["unresolved_runs"] = json!(
                 targets
                     .iter()
@@ -1595,7 +1990,7 @@ pub(super) fn execute_with_context(
             let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
             Ok(CommandOutput {
                 command: "agent.requests",
-                human: requests_lines(agent, &requests, session.handles(&[agent.to_string()])),
+                human: requests_lines(agent, &requests, session.handles_about(agent, None)),
                 data: json!({"agent": agent, "requests": requests}),
             })
         }
@@ -1621,7 +2016,7 @@ pub(super) fn execute_with_context(
                 human.push_str(&requests_lines(
                     agent,
                     &requests,
-                    session.handles(&[agent.to_string()]),
+                    session.handles_about(agent, None),
                 ));
             }
             Ok(CommandOutput {
@@ -1635,24 +2030,32 @@ pub(super) fn execute_with_context(
             including_subagents,
         } => {
             let agent = session.agent(&agent)?;
-            let requests = requests_reply(session.call(Operation::Control {
-                agent,
-                command: Control::Interrupt {
-                    including_subagents,
-                },
-            })?)?;
+            let (requests, interrupted) = session.interrupt(agent, including_subagents)?;
+            let mut human = format!(
+                "Interrupted agent {}{}",
+                session.handles(&[agent.to_string()]).name(agent),
+                if including_subagents {
+                    " including its background subagents"
+                } else {
+                    ""
+                }
+            );
+            let mut data = json!({"agent": agent, "requests": requests, "including_subagents": including_subagents});
+            if let Some(interrupted) = interrupted {
+                let runs: Vec<_> = interrupted
+                    .withdrawn
+                    .iter()
+                    .chain(&interrupted.next)
+                    .map(ToString::to_string)
+                    .collect();
+                human.push_str(&interrupted_queue(&interrupted, session.handles(&runs)));
+                data["withdrawn"] = json!(interrupted.withdrawn);
+                data["next"] = json!(interrupted.next);
+            }
             Ok(CommandOutput {
                 command: "agent.interrupt",
-                data: json!({"agent": agent, "requests": requests, "including_subagents": including_subagents}),
-                human: format!(
-                    "Interrupted agent {}{}",
-                    session.handles(&[agent.to_string()]).name(agent),
-                    if including_subagents {
-                        " including its background subagents"
-                    } else {
-                        ""
-                    }
-                ),
+                data,
+                human,
             })
         }
         AgentCommand::Close {
@@ -1680,6 +2083,37 @@ pub(super) fn execute_with_context(
             })
         }
     }
+}
+
+/// What an interrupt did to the runs waiting behind the one it stopped, said
+/// after it; nothing when none waited.
+fn interrupted_queue(
+    interrupted: &cagents::agent_execution::Interrupted,
+    handles: Handles,
+) -> String {
+    let mut said = String::new();
+    match interrupted.withdrawn.as_slice() {
+        [] => {}
+        [run] => said.push_str(&format!(
+            "\nWithdrew your waiting prompt, never sent: run {}",
+            handles.name(run)
+        )),
+        runs => said.push_str(&format!(
+            "\nWithdrew your {} waiting prompts, never sent: runs {}",
+            runs.len(),
+            runs.iter()
+                .map(|run| handles.name(run))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+    if let Some(next) = interrupted.next {
+        said.push_str(&format!(
+            "\nA message that was waiting runs next: run {}",
+            handles.name(next)
+        ));
+    }
+    said
 }
 
 /// What an agent's settings are now, and when they apply.
@@ -1785,63 +2219,6 @@ fn close_interrupted(session: &mut Session) -> Result<CommandOutput, AppError> {
     })
 }
 
-/// Shows the agent concurrency limits, after changing those given. Only a
-/// person changes them: a session's agents are what they limit.
-fn limits(
-    per_caller: Option<usize>,
-    total: Option<usize>,
-    context: &ServiceRequestContext,
-) -> Result<CommandOutput, AppError> {
-    use cagents::agent_execution::concurrency;
-    let refused = |message: String| AppError::new("agent.limits", message);
-    if cagents::device::is_remote() {
-        return Err(refused(
-            "Agent limits are set on the device itself; run this there".into(),
-        ));
-    }
-    let changed = per_caller.is_some() || total.is_some();
-    if changed && context.scoped() {
-        return Err(refused(
-            "Only a person can change the agent limits, from a shell cagents does not host".into(),
-        ));
-    }
-    let path = concurrency::path().map_err(|error| refused(error.to_string()))?;
-    let unreadable = |error| {
-        refused(format!(
-            "{}: {error}. The background service is using the defaults; `--per-caller N --total N` together replace the file",
-            path.display()
-        ))
-    };
-    let limits = if changed {
-        concurrency::update(per_caller, total).map_err(|error| match error {
-            concurrency::UpdateError::Read(error) => unreadable(error),
-            concurrency::UpdateError::Invalid(error) => refused(error),
-            concurrency::UpdateError::Write(error) => {
-                refused(format!("{}: {error}", path.display()))
-            }
-        })?
-    } else {
-        concurrency::load().map_err(unreadable)?
-    };
-    Ok(CommandOutput {
-        command: "agent.limits",
-        human: if changed {
-            format!(
-                "Each session or automation may now have {} agent runs at once; all runs together, yours included, may be {}. The background service applies this at its next submission.",
-                limits.per_caller, limits.total
-            )
-        } else {
-            format!(
-                "Each session or automation may have {} agent runs at once; all runs together, yours included, may be {} ({}).",
-                limits.per_caller,
-                limits.total,
-                path.display()
-            )
-        },
-        data: json!({ "limits": limits, "changed": changed, "path": path }),
-    })
-}
-
 /// The daemon's refusal of a follow-up for an agent a usage limit stops
 /// until a known reset, reported as `agent_limited`. The refusal names the
 /// reset in the provider's words; the limit read before submitting dates it
@@ -1903,17 +2280,12 @@ fn limit_message(
     handles: Handles,
     names: &std::collections::HashMap<AgentId, String>,
 ) -> String {
-    use cagents::agent_execution::{State, concurrency::Scope};
+    use cagents::agent_execution::State;
     let program = super::format::program();
     let (running, limit) = (refusal.running, refusal.limit);
-    let mut text = match refusal.scope {
-        Scope::Caller => format!(
-            "Agent limit reached: you have {running} agent runs active or unconfirmed, and may have {limit} at once. Nothing was started."
-        ),
-        Scope::Global => format!(
-            "Agent limit reached: {running} agent runs are active or unconfirmed across all callers, and the background service allows {limit} at once. Nothing was started."
-        ),
-    };
+    let mut text = format!(
+        "Agent limit reached: {running} agent runs are active or unconfirmed, and {limit} may be at once. Nothing was started."
+    );
     if !refusal.holders.is_empty() {
         text.push_str("\nYours:");
         for holder in &refusal.holders {
@@ -1945,16 +2317,9 @@ fn limit_message(
         .any(|holder| holder.state == State::Interrupted)
     {
         text.push_str(&format!(
-            " Use `{program} agent close --interrupted` to close your interrupted agents, or inspect a chat and transfer its slot to a new run with `{program} agent send --acknowledge-interrupted`."
+            " Use `{program} agent close --interrupted` to close your interrupted agents, or inspect a chat and transfer its slot to a new run with `{program} agent send AGENT --acknowledge-interrupted RUN PROMPT`."
         ));
     }
-    let flag = match refusal.scope {
-        Scope::Caller => "--per-caller",
-        Scope::Global => "--total",
-    };
-    text.push_str(&format!(
-        "\nA person can raise the limit with `{program} agent limits {flag} N`."
-    ));
     text
 }
 
@@ -1962,21 +2327,50 @@ fn limit_message(
 /// retry could still start the work.
 fn with_retry_key(mut error: AppError, key: &str) -> AppError {
     // A limit's refusal is definite: nothing was accepted to retry. A run
-    // that ended has spent its key: retrying reports the same end.
+    // that ended has spent its key: retrying reports the same end. One that
+    // stopped nothing still waits to go.
     if is_limited_refusal(&error) || ended_run(&error) || error.kind == "limit_reached" {
         return error;
     }
-    error.message = format!(
-        "{}; retry with --idempotency-key {key} to avoid starting the work twice",
-        error.message
-    );
+    if let Some(run) = waiting_run(&error) {
+        with_detail(&mut error, "run", json!(run));
+        return error;
+    }
+    if !refused(&error) {
+        error.message = format!(
+            "{}; retry with --idempotency-key {key} to avoid starting the work twice",
+            error.message.trim_end_matches('.')
+        );
+    }
+    with_detail(&mut error, "idempotency_key", json!(key));
+    error
+}
+
+/// Whether the daemon judged the request and turned it down, as for a name in
+/// use or a closed agent. One it had accepted, whose run still waits, says so.
+fn refused(error: &AppError) -> bool {
+    let detail = |name| error.details.as_ref().and_then(|details| details.get(name));
+    detail("code") == Some(&json!(ProtocolErrorCode::InvalidRequest))
+        && detail("retryable") == Some(&json!(false))
+        && !error.message.contains(" has not started: ")
+}
+
+fn with_detail(error: &mut AppError, name: &str, value: Value) {
     let mut details = match error.details.take() {
         Some(Value::Object(details)) => details,
         _ => serde_json::Map::new(),
     };
-    details.insert("idempotency_key".into(), json!(key));
+    details.insert(name.into(), value);
     error.details = Some(Value::Object(details));
-    error
+}
+
+/// The run of an interrupting follow-up that the daemon reports as accepted
+/// though it stopped nothing.
+fn waiting_run(error: &AppError) -> Option<RunId> {
+    let before = error
+        .message
+        .strip_suffix(cagents::agent_execution::WAITS_NEXT)?;
+    before.split_whitespace().next_back()?.parse().ok()
 }
 
 /// Whether the daemon reports the run a follow-up was accepted as having
@@ -1988,8 +2382,8 @@ fn ended_run(error: &AppError) -> bool {
         .any(|prefix| error.message.starts_with(prefix))
 }
 
-/// How a follow-up's acceptance line reports whether dispatch started or waits.
-fn start_phrase(start: &cagents::agent_execution::Start, handles: Handles) -> String {
+/// How an acceptance line reports whether dispatch started or waits.
+fn start_phrase(start: &cagents::agent_execution::Start, run: &Run, handles: Handles) -> String {
     use cagents::agent_execution::Start;
     match start {
         Start::Sent { resumed: false } => "; sending it to the agent".into(),
@@ -2001,6 +2395,9 @@ fn start_phrase(start: &cagents::agent_execution::Start, handles: Handles) -> St
         {
             "; a cagents update holds it, unsent, until the update ends, then it starts".into()
         }
+        Start::Queued { behind: None } if waits_for_slot(start, run) => {
+            "; no agent slot is free, so it waits, unsent, and starts once one is".into()
+        }
         Start::Queued { behind } => {
             let ahead = match behind {
                 Some(run) => format!("run {}", handles.name(*run)),
@@ -2009,6 +2406,33 @@ fn start_phrase(start: &cagents::agent_execution::Start, handles: Handles) -> St
             format!("; it waits, unsent, until {ahead} ends, then starts")
         }
     }
+}
+
+/// Whether an accepted run waits for an agent slot, so nothing of its agent's
+/// is what it waits for.
+fn waits_for_slot(start: &cagents::agent_execution::Start, run: &Run) -> bool {
+    use cagents::agent_execution::{Start, WAITS_FOR_SLOT};
+    *start == Start::Queued { behind: None }
+        && run.result.diagnostic.as_deref() == Some(WAITS_FOR_SLOT)
+}
+
+/// What shows and frees the slots a run waits for. An interrupted run
+/// keeps its slot until its owner says so, so waiting frees none of those.
+fn slot_steps(program: &str, summaries: &[Summary]) -> Vec<(String, &'static str)> {
+    let mut steps = vec![(
+        format!("{program} agent list"),
+        "shows your agents and their runs",
+    )];
+    if summaries
+        .iter()
+        .any(|summary| summary.state == State::Interrupted)
+    {
+        steps.push((
+            format!("{program} agent close --interrupted"),
+            "closes your interrupted agents, which keep their slots until then",
+        ));
+    }
+    steps
 }
 
 /// Reports an acceptance, after waiting on its run when asked to. A
@@ -2039,7 +2463,9 @@ fn submitted(
         Reply::Prompted { accepted, start } => (accepted, Some(start)),
         _ => return Err(AppError::new(command, "Unexpected submit response")),
     };
-    acceptance(session, command, accepted, start, retried, key, wait, show)
+    acceptance(
+        session, command, accepted, start, interrupt, retried, key, wait, show,
+    )
 }
 
 /// Starts a new agent on what `request` names and, for the rest, the
@@ -2051,15 +2477,20 @@ fn spawned(
     wait: WaitArgs,
     show: ShowArgs,
 ) -> Result<(CommandOutput, Vec<String>), AppError> {
+    use cagents::agent_execution::Start;
     let key = submission_key(&request)?;
     let (started, retried) = session
         .submit(|client, authority| client.start_agent(authority, request.clone()))
         .map_err(|error| with_retry_key(limit_holders(session, error), &key))?;
+    // A new agent's prompt goes as soon as it runs, unless it waits for a slot.
+    let start = Some(Start::Queued { behind: None })
+        .filter(|start| waits_for_slot(start, &started.accepted.run));
     let output = acceptance(
         session,
         "agent.spawn",
         started.accepted,
-        None,
+        start,
+        false,
         retried,
         key,
         wait,
@@ -2079,13 +2510,16 @@ fn submission_key(request: &Submit) -> Result<String, AppError> {
 }
 
 /// What a submission the daemon accepted prints, once its run settles where
-/// `wait` asks for that.
+/// `wait` asks for that. One that `interrupts` can go ahead of others that
+/// wait, so what waits for it names the run whole: its agent's handle and a
+/// prefix both stand for the last of them.
 #[allow(clippy::too_many_arguments)]
 fn acceptance(
     session: &mut Session,
     command: &'static str,
     mut accepted: Accepted,
     start: Option<cagents::agent_execution::Start>,
+    interrupts: bool,
     retried: bool,
     key: String,
     wait: WaitArgs,
@@ -2109,17 +2543,41 @@ fn acceptance(
         handles.name(accepted.run.id)
     );
     if let Some(start) = &start {
-        human.push_str(&start_phrase(start, handles));
+        human.push_str(&start_phrase(start, &accepted.run, handles));
     }
-    let steps = run_steps(
+    let mut steps = run_steps(
         &program,
         &handles.name(accepted.agent.id),
         accepted.agent.spec.provider,
         accepted.run.state,
     );
+    if interrupts && !accepted.run.state.is_terminal() {
+        steps.push((
+            format!("{program} agent wait {}", accepted.run.id),
+            "waits for this prompt, whatever waits behind it",
+        ));
+    }
+    let waits = super::human_output()
+        && start
+            .as_ref()
+            .is_some_and(|start| waits_for_slot(start, &accepted.run));
+    if waits {
+        // Without the list the first step still shows it.
+        steps.extend(slot_steps(
+            &program,
+            session.summaries().unwrap_or_default(),
+        ));
+        if interrupts {
+            human.push_str(". Nothing was stopped");
+        }
+    }
     if !steps.is_empty() {
         human.push('\n');
         human.push_str(&super::format::hint(&steps));
+    }
+    if wait.wait && waits {
+        // The wait's own output replaces this once the run has ended.
+        eprintln!("{human}");
     }
     let mut data = json!({
         "agent": accepted.agent,
@@ -2153,7 +2611,7 @@ fn acceptance(
         let steps = arrived_steps(
             &program,
             &messages,
-            format!("{program} agent wait {}", handles.name(agent.id)),
+            format!("{program} agent wait {}", run.id),
         );
         if !steps.is_empty() {
             human.push_str("\n\n");
@@ -2207,7 +2665,8 @@ fn woke(after: Option<&Value>, before: &Value) -> bool {
     after.is_none_or(|after| after["cache"]["expires_at"] != before["expires_at"])
 }
 
-/// A status with what stops the agent's provider, the account it runs on
+/// A status with what stops the agent's provider, what the agent left
+/// running, the account it runs on
 /// when that account could change what the caller does next, and whether
 /// its prompt cache has likely expired, as of `now`, after its first line,
 /// which readers of the output parse. Status and wait run in loops, so an
@@ -2230,6 +2689,17 @@ fn with_standing_once(
         return lines;
     };
     let mut standing = String::new();
+    if let Some(line) = provider_line(member) {
+        standing.push('\n');
+        standing.push_str(line);
+    }
+    // As in `ls`, a limit goes before what was left running.
+    if member.limit.is_none()
+        && let Some(left) = super::sessions::left_going(member, now)
+    {
+        standing.push('\n');
+        standing.push_str(&left);
+    }
     if let Some(limit) = &member.limit {
         standing.push_str(&format!(
             "\nStopped by a usage limit: {}",
@@ -2270,6 +2740,32 @@ fn with_standing_once(
     }
 }
 
+/// What the agent's provider is doing, where neither its run's state nor the
+/// limit said beside it tells.
+fn provider_line(member: &Member) -> Option<&'static str> {
+    use cagents::{
+        agent::standing::{Failure, Standing},
+        agent_execution::directory::Shown,
+    };
+    if member.standing == Some(Standing::NotConnected) && !member.exited {
+        return Some("The provider can't be reached. It may still be working.");
+    }
+    let run_failed = member
+        .session
+        .delegation
+        .as_ref()
+        .is_some_and(|delegation| delegation.run_state == Some(State::Failed));
+    match member.shown()? {
+        Shown::Starting => Some("The provider is starting."),
+        Shown::Stopping => Some("It was told to stop, and its turn hasn't ended yet."),
+        // One that was cut off or crashed is told of with what it lost.
+        Shown::Failed(Failure::Failed) if !run_failed => {
+            Some("The agent failed and hasn't been tried again.")
+        }
+        _ => None,
+    }
+}
+
 /// Whether an account's standing is worth a line in a run's status: its
 /// allowance is past the warning mark, used up, or needs a new sign-in.
 /// Once one of the reading's windows has reset, its Warning or Limited
@@ -2292,11 +2788,18 @@ fn account_needs_attention(account: &cagents::agent_execution::directory::Sessio
     }
 }
 
-/// The agent's usage limit and account, as `sessions --json` reports them,
-/// and its prompt cache where a message would find it cold.
+/// The agent's usage limit, account and what it left running, as
+/// `sessions --json` reports them, and its prompt cache where a message would
+/// find it cold.
 fn standing_json(data: &mut Value, member: Option<&Member>, now: u64) {
     data["limit"] = json!(member.and_then(|member| member.limit.as_ref()));
     data["account"] = json!(member.and_then(|member| member.account.as_ref()));
+    if let Some(standing) = member.and_then(|member| member.standing) {
+        data["standing"] = json!(standing.name());
+    }
+    if let Some(left) = member.and_then(|member| super::sessions::left_going(member, now)) {
+        data["background"] = json!(left);
+    }
     if let Some(member) = member.filter(|member| member.cold_context(now).is_some()) {
         data["cache"] = super::sessions::cache_json(member, now, super::fields::Detail::Sparse);
     }
@@ -2391,6 +2894,17 @@ fn wait_data(statuses: &[ObservedStatus], any: bool, timed_out: bool, ended_by: 
         "ended_by": ended_by,
         "outcome": wait_outcome(&states, any, timed_out, ended_by == "messages"),
     })
+}
+
+/// Adds to each result of a wait what its agent left running.
+fn results_background(data: &mut Value, statuses: &[ObservedStatus], members: &[Member], now: u64) {
+    for (index, status) in statuses.iter().enumerate() {
+        if let Some(left) = member_of(members, status.agent.id)
+            .and_then(|member| super::sessions::left_going(member, now))
+        {
+            data["results"][index]["background"] = json!(left);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

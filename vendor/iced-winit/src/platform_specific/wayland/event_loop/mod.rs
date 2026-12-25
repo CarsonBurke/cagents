@@ -476,20 +476,8 @@ impl SctkEventLoop {
                 log::info!("SCTK setup complete.");
                 let mut wayland_flush = WaylandFlush::default();
                 loop {
-                    match state
-                        .state
-                        .events_sender
-                        .unbounded_send(Control::AboutToWait)
-                    {
-                        Ok(_) => {}
-                        Err(err) => {
-                            log::error!(
-                                "SCTK failed to send Control::AboutToWait. {err:?}"
-                            );
-                            if state.state.events_sender.is_closed() {
-                                return Ok(());
-                            }
-                        }
+                    if state.state.events_sender.is_closed() {
+                        return Ok(());
                     }
 
                     if let Err(err) = wayland_flush.dispatch(
@@ -509,25 +497,19 @@ impl SctkEventLoop {
                         log::error!("SCTK stopped: Wayland dispatch failed: {err}");
                         return Err(Error::Calloop(err));
                     }
-                    let had_events = !state.state.sctk_events.is_empty();
-                    let mut wake_up = had_events;
-
-                    for e in state.state.sctk_events.drain(..) {
-                        if let SctkEvent::Winit(id, e) = e {
-                            _ = state
-                                .state
-                                .events_sender
-                                .unbounded_send(Control::Winit(id, e));
-                        } else {
-                            _ =
-                                state
-                                    .state
-                                    .events_sender
-                                    .unbounded_send(Control::PlatformSpecific(
-                                    crate::platform_specific::Event::Wayland(e),
-                                ));
-                        }
-                    }
+                    let mut turn: Vec<Control> = state
+                        .state
+                        .sctk_events
+                        .drain(..)
+                        .map(|event| match event {
+                            SctkEvent::Winit(id, event) => {
+                                Control::Winit(id, event)
+                            }
+                            event => Control::PlatformSpecific(
+                                crate::platform_specific::Event::Wayland(event),
+                            ),
+                        })
+                        .collect();
 
                     for s in
                         state
@@ -559,23 +541,21 @@ impl SctkEventLoop {
                         {
                             continue;
                         }
-                        wake_up = true;
-
                         _ = s.frame(&state.state.queue_handle, s.clone());
                         _ = state.state.frame_status.remove(&id);
-                        _ = state.state.events_sender.unbounded_send(
-                            Control::Winit(
-                                winit::window::WindowId::from_raw(
-                                    id.as_ptr() as usize
-                                ),
-                                winit::event::WindowEvent::RedrawRequested,
+                        turn.push(Control::Winit(
+                            winit::window::WindowId::from_raw(
+                                id.as_ptr() as usize
                             ),
-                        );
+                            winit::event::WindowEvent::RedrawRequested,
+                        ));
                     }
 
-                    if wake_up {
-                        state.state.proxy.wake_up();
-                    }
+                    crate::handoff::hand_over(
+                        &state.state.events_sender,
+                        turn,
+                        || state.state.proxy.wake_up(),
+                    );
                 }
             });
 

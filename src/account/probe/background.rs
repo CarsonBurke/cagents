@@ -662,7 +662,7 @@ done
             probes
                 .run_with_timeout(account.clone(), cache.clone(), Duration::from_secs(2))
                 .await,
-            Outcome::Failed(message) if message == "Account usage did not refresh in time"
+            Outcome::Failed(failure) if failure.message == "Account usage did not refresh in time"
         ));
         assert!(home.join("started").exists());
         std::fs::remove_file(hold).unwrap();

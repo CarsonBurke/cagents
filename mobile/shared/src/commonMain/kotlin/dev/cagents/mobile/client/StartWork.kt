@@ -1,7 +1,9 @@
 package dev.cagents.mobile.client
 
 import dev.cagents.mobile.protocol.Call
+import dev.cagents.mobile.protocol.Catalog
 import dev.cagents.mobile.protocol.ErrorCode
+import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.PermissionMode
 import dev.cagents.mobile.protocol.StartAccount
@@ -9,7 +11,8 @@ import dev.cagents.mobile.protocol.StartOffer
 import dev.cagents.mobile.protocol.StartProvider
 import dev.cagents.mobile.protocol.Surface
 import dev.cagents.mobile.protocol.WorkOptions
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
@@ -58,7 +61,8 @@ sealed interface Checkout {
  * which mode and on which model and reasoning, with what first message. Each
  * of [permissionMode], [model] and [reasoning] is what the sheet showed;
  * absent is the provider's own default, never what the computer remembers.
- * Without an [account] the computer picks one.
+ * Without an [account] the computer picks one. A chat's first message can
+ * carry [images] and [files], and [prompt] is never blank; see [firstPrompt].
  */
 data class StartRequest(
     val place: StartPlace,
@@ -69,14 +73,20 @@ data class StartRequest(
     val model: String? = null,
     val reasoning: String? = null,
     val account: String? = null,
+    val images: List<ImageAttachment> = emptyList(),
+    val files: List<OutgoingFile> = emptyList(),
 )
+
+/** The words a first message goes with: the person's [text], or what goes with it by name when they wrote none. */
+fun firstPrompt(text: String, images: List<ImageAttachment>, files: List<OutgoingFile>): String =
+    text.ifBlank { (images.map { it.name } + files.map { it.name }).joinToString(", ") }
 
 /** What a start made: the channel the agent is in, and the agent. */
 @Serializable
 data class Started(val channel: String, val agent: String, val session: String?)
 
 /** The request a start was making when it failed. */
-enum class StartStep { Worktree, Channel, Agent }
+enum class StartStep { Files, Worktree, Channel, Agent }
 
 /** A start failed at [step]; [cause] is the [RequestFailed] or [ConnectionLost] that ended it. */
 class StartFailed(val step: StartStep, override val cause: Exception) : Exception(cause.message, cause) {
@@ -85,7 +95,7 @@ class StartFailed(val step: StartStep, override val cause: Exception) : Exceptio
      * again with the same [WorkStarter] finds out without doing it twice.
      */
     val uncertain: Boolean
-        get() = mayHaveBeenDone(cause)
+        get() = step != StartStep.Files && mayHaveBeenDone(cause)
 }
 
 /** What a start's agent is, apart from its first message. */
@@ -100,7 +110,7 @@ data class AgentChoice(
 )
 
 /** What [this] start's agent is, apart from its first message. */
-private val StartRequest.agent: AgentChoice
+val StartRequest.agent: AgentChoice
     get() = AgentChoice(surface, provider, permissionMode, model, reasoning, account)
 
 /**
@@ -143,8 +153,8 @@ data class StartMemory(
 
     /**
      * [key] is for starting [agent] in [channel] with the first message
-     * [prompt] fingerprints: its length and hash, which keeps a long message
-     * out of what is saved.
+     * [prompt] fingerprints: its length and hash, and those of what goes
+     * with it, which keeps a long message out of what is saved.
      */
     @Serializable
     data class AgentKey(val channel: String, val agent: AgentChoice, val prompt: String, val key: String)
@@ -159,15 +169,17 @@ data class StartMemory(
     val agentFixed: Boolean get() = agent != null
 
     /**
-     * Whether [prompt] isn't the first message the agent that may have
+     * Whether [text], with [images] and [files], isn't the first message the agent that may have
      * started was asked for, as when the app was ended before it could keep
      * it: a retry needs that message again. Until the agent may have
      * been asked for, any message will do.
      */
-    fun lacksPrompt(prompt: String): Boolean = agentUnsure && agentKey != null && agentKey.prompt != fingerprint(prompt)
+    fun lacksPrompt(text: String, images: List<ImageAttachment> = emptyList(), files: List<OutgoingFile> = emptyList()): Boolean =
+        agentUnsure && agentKey != null && agentKey.prompt != fingerprint(firstPrompt(text, images, files), images, files)
 
-    /** Whether [prompt] is the first message of the agent that [started]: sent, so no longer a draft. */
-    fun sent(prompt: String): Boolean = started != null && agentKey?.prompt == fingerprint(prompt)
+    /** Whether [text], with [images] and [files], is the first message of the agent that [started]: sent, so no longer a draft. */
+    fun sent(text: String, images: List<ImageAttachment> = emptyList(), files: List<OutgoingFile> = emptyList()): Boolean =
+        started != null && agentKey?.prompt == fingerprint(firstPrompt(text, images, files), images, files)
 
     fun encode(): String = MemoryJson.encodeToString(serializer(), this)
 
@@ -193,16 +205,44 @@ interface StartRemote {
 
     /** Starts [request]'s agent, and says which it is. */
     suspend fun startSession(request: Call.StartSession): StartedAgent
+
+    /**
+     * Starts [request]'s agent with what goes with its first message. Fails
+     * with [ErrorCode.NotFound] when none was started before and the
+     * computer doesn't hold its files.
+     */
+    suspend fun startAttached(request: Call.StartAttached): StartedAgent
+
+    /**
+     * Has the computer hold [files] while [then] starts what takes them, by
+     * the names it is given. [progress] follows them from 0 to 1, and is null
+     * once they are all there: until then nothing has been started, and
+     * cancelling leaves nothing on the computer. Where [then] fails and the
+     * computer had [lost] them by then, they go once more, and so does it.
+     */
+    suspend fun <T> staged(
+        files: List<OutgoingFile>,
+        progress: (Float?) -> Unit,
+        lost: (Exception) -> Boolean,
+        then: suspend (uploads: List<String>) -> T,
+    ): T
 }
 
 private val MemoryJson = Json { ignoreUnknownKeys = true }
 
-private fun fingerprint(prompt: String): String = "${prompt.length}:${prompt.hashCode()}"
+private fun fingerprint(prompt: String, images: List<ImageAttachment>, files: List<OutgoingFile>): String {
+    val words = "${prompt.length}:${prompt.hashCode()}"
+    if (images.isEmpty() && files.isEmpty()) return words
+    val attached = images.map { "${it.name}:${it.pngBase64.length}:${it.pngBase64.hashCode()}" } + files.map { it.id }
+    return "$words:${images.size}:${files.size}:${attached.hashCode()}"
+}
+
+private val StartRequest.fingerprint: String get() = fingerprint(prompt, images, files)
 
 /**
  * Carries out one submission of the New chat sheet, however many times
- * the person presses Start: the worktree, then the channel, then the agent,
- * each only until it is done. The channel's ID and the agent's idempotency
+ * the person presses Start: the first message's files, then the worktree,
+ * the channel and the agent, each only until it is done. The channel's ID and the agent's idempotency
  * key are minted once by [newId] and kept across the retries, so a request
  * whose answer was lost is repeated as it was and nothing is made twice.
  *
@@ -223,9 +263,10 @@ class WorkStarter(
 ) {
     /**
      * Ended mid-start, an agent that was never asked for is the person's to
-     * change again: only one that may have started stays fixed.
+     * change again: only one that may have started stays fixed. So is where
+     * it starts, unless something may have been made there.
      */
-    var memory: StartMemory = memory.copy(agent = memory.agent.takeIf { memory.agentUnsure })
+    var memory: StartMemory = freed(memory)
         private set
 
     /**
@@ -233,6 +274,9 @@ class WorkStarter(
      * can be kept where it outlives the app being ended mid-start.
      */
     var onMemory: suspend (StartMemory) -> Unit = {}
+
+    /** Told how much of the first message's files the computer has, from 0 to 1, and null once it has them. */
+    var onFiles: (Float?) -> Unit = {}
 
     /** The channel this submission has made, once it has. */
     val madeChannel: String? get() = memory.madeChannel
@@ -254,16 +298,30 @@ class WorkStarter(
         }
         // After a lost answer the same key goes again, whatever changed:
         // the computer then says it can't tell rather than start another.
-        val key = memory.agentKey?.takeIf { memory.agentUnsure || (it.channel == channel && it.agent == agent && it.prompt == fingerprint(request.prompt)) }
-            ?: StartMemory.AgentKey(channel, agent, fingerprint(request.prompt), newId())
+        val key = memory.agentKey?.takeIf { memory.agentUnsure || (it.channel == channel && it.agent == agent && it.prompt == request.fingerprint) }
+            ?: StartMemory.AgentKey(channel, agent, request.fingerprint, newId())
         update(memory.copy(place = place as? StartPlace.NewChannel, agent = agent, channel = held ?: memory.channel, agentKey = key))
         val made = try {
-            if (place is StartPlace.NewChannel) channelFor(place)
-            val call = Call.StartSession(
-                channel, agent.surface, agent.provider, agent.permissionMode, request.prompt, key.key,
-                model = agent.model, reasoning = agent.reasoning, account = agent.account,
-            )
-            val agentStarted = step(StartStep.Agent) { remote.startSession(call) }
+            val agentStarted = withFiles(request.files) { uploads ->
+                if (place is StartPlace.NewChannel) channelFor(place)
+                step(StartStep.Agent) {
+                    if (request.images.isEmpty() && uploads.isEmpty()) {
+                        remote.startSession(
+                            Call.StartSession(
+                                channel, agent.surface, agent.provider, agent.permissionMode, request.prompt, key.key,
+                                model = agent.model, reasoning = agent.reasoning, account = agent.account,
+                            ),
+                        )
+                    } else {
+                        remote.startAttached(
+                            Call.StartAttached(
+                                channel, agent.provider, agent.permissionMode, request.prompt, key.key, request.images, uploads,
+                                model = agent.model, reasoning = agent.reasoning, account = agent.account,
+                            ),
+                        )
+                    }
+                }
+            }
             val done = Started(channel, agentStarted.agent, agentStarted.session)
             update(memory.copy(agent = null, placeUnsure = false, agentUnsure = false, started = done))
             done
@@ -282,13 +340,51 @@ class WorkStarter(
                 // attempt may have made stays fixed; the rest is the person's
                 // to change. A refusal after a lost answer, such as the
                 // computer being busy, says nothing about that answer.
-                val madeSomething = memory.madeChannel != null || memory.worktrees.isNotEmpty() || memory.placeUnsure
-                update(memory.copy(place = memory.place?.takeIf { madeSomething }, agent = memory.agent.takeIf { memory.agentUnsure }))
+                update(freed(memory))
             }
+            throw e
+        } catch (e: Exception) {
+            // Stopped while its files were on their way, or one can't be read any more: it asked for nothing.
+            if (!memory.placeUnsure && !memory.agentUnsure) withContext(NonCancellable) { update(freed(memory)) }
             throw e
         }
         return made
     }
+
+    /** [memory] with only what may have been made fixed. */
+    private fun freed(memory: StartMemory): StartMemory {
+        val madeSomething = memory.madeChannel != null || memory.worktrees.isNotEmpty() || memory.placeUnsure || memory.agentUnsure
+        return memory.copy(place = memory.place?.takeIf { madeSomething }, agent = memory.agent.takeIf { memory.agentUnsure })
+    }
+
+    /**
+     * Starts with [files] held by the computer. They go before anything is
+     * made, so stopping them, or a file it refuses, leaves nothing behind.
+     * While the agent may have started, it is asked for before they go
+     * again: one that did start has them already.
+     */
+    private suspend fun withFiles(files: List<OutgoingFile>, start: suspend (uploads: List<String>) -> StartedAgent): StartedAgent {
+        if (files.isEmpty()) return start(emptyList())
+        if (memory.agentUnsure) {
+            try {
+                return start(files.map { it.id })
+            } catch (e: StartFailed) {
+                if (!e.lacksFiles) throw e
+            }
+        }
+        return try {
+            // Connected anew while the channel was made, the computer may no longer hold them.
+            remote.staged(files, onFiles, lost = { it is StartFailed && it.lacksFiles }, start)
+        } catch (e: RequestFailed) {
+            throw StartFailed(StartStep.Files, e)
+        } catch (e: ConnectionLost) {
+            throw StartFailed(StartStep.Files, e)
+        }
+    }
+
+    /** Whether the computer started nothing, as when it doesn't hold the files. */
+    private val StartFailed.lacksFiles: Boolean
+        get() = step == StartStep.Agent && (cause as? RequestFailed)?.code == ErrorCode.NotFound
 
     /**
      * Forgets what may have been made and the agent's key, so the next start
@@ -352,6 +448,10 @@ fun pairAgainToStartWork(computer: String): String =
 fun pairAgainToPublish(computer: String): String =
     "To commit and push from this phone, allow it from the phone menu in cagents on ${computer.ifBlank { "the computer" }}."
 
+/** What a phone that isn't allowed to merge is told, where it would. */
+fun allowToMerge(computer: String): String =
+    "To merge from this phone, allow it from the phone menu in cagents on ${computer.ifBlank { "the computer" }}."
+
 /**
  * What went wrong with a start, for the person, on [computer]. [withheld]
  * says the computer withholds starting work from this phone, so its refusal
@@ -360,6 +460,7 @@ fun pairAgainToPublish(computer: String): String =
 fun StartFailed.describe(computer: String, withheld: Boolean = false): String {
     if (uncertain) {
         return when (step) {
+            StartStep.Files -> error("Nothing is made while files are on their way.")
             StartStep.Worktree -> "The answer about the new worktree was lost. Try again to carry on; nothing is made twice."
             StartStep.Channel -> "The answer about the new channel was lost. Try again to carry on; nothing is made twice."
             // The computer answered that it can't tell, which asking again may not settle.
@@ -375,6 +476,7 @@ fun StartFailed.describe(computer: String, withheld: Boolean = false): String {
     if (error?.code == ErrorCode.UnknownOp) return unknownOpHint(computer)
     if (error?.code == ErrorCode.NotAllowed && withheld) return pairAgainToStartWork(computer)
     val lead = when (step) {
+        StartStep.Files -> "Couldn't send the files."
         StartStep.Worktree -> "Couldn't make the worktree."
         StartStep.Channel -> "Couldn't add the channel."
         StartStep.Agent -> "Couldn't start the agent."
@@ -394,60 +496,30 @@ fun StartFailed.describe(computer: String, withheld: Boolean = false): String {
 // The sheet's choices
 // ---------------------------------------------------------------------------
 
-/** The longest channel name the computer takes, in characters. */
-const val MAX_CHANNEL_TITLE = 200
-
 /** The longest first message the computer takes, in UTF-8 bytes. */
 const val MAX_PROMPT_BYTES = 256 * 1024
 
-/** The kinds of agent the sheet offers, in its order. */
-val StartKinds = listOf(Surface.Chat, Surface.Terminal)
+/** The longest one it takes with photos or files, in UTF-8 bytes. */
+const val MAX_ATTACHED_PROMPT_BYTES = 64 * 1024
+
+/** The longest word taken into a branch's name; longer ones are rarely words, and may be keys. */
+private const val MAX_BRANCH_WORD = 12
+
+/** How many words it takes: with the longest, still within the 80 characters of a worktree's folder. */
+private const val MAX_BRANCH_WORDS = 5
 
 /**
- * What the person typed as a channel's name, as the computer takes it: one
- * line, at most [MAX_CHANNEL_TITLE] characters, without what the computer
- * refuses because it shows nothing or reorders the text around it, which
- * could make a name read otherwise than it is: bidirectional marks and
- * overrides, format characters other than the joiners emoji need, Hangul
- * fillers and tag characters.
+ * The branch of a new worktree for the chat [message] starts: its first
+ * plain words, to know it by on the computer, and [id], which tells it from
+ * any other's. Anything with digits in it stays out, as a key or token would
+ * otherwise end up in a name that is pushed.
  */
-fun channelTitleInput(text: String): String {
-    val kept = StringBuilder()
-    var i = 0
-    while (i < text.length) {
-        val c = text[i]
-        if (c.isHighSurrogate() && i + 1 < text.length && text[i + 1].isLowSurrogate()) {
-            val point = 0x10000 + ((c.code - 0xD800) shl 10) + (text[i + 1].code - 0xDC00)
-            if (!isSupplementaryFormat(point)) kept.append(c).append(text[i + 1])
-            i += 2
-            continue
-        }
-        when {
-            isBidiControl(c) || c in HangulFillers -> {}
-            c.category == CharCategory.FORMAT && c != '\u200C' && c != '\u200D' -> {}
-            c.isISOControl() || c.category == CharCategory.LINE_SEPARATOR || c.category == CharCategory.PARAGRAPH_SEPARATOR -> kept.append(' ')
-            else -> kept.append(c)
-        }
-        i++
-    }
-    return kept.toString().take(MAX_CHANNEL_TITLE).let { if (it.lastOrNull()?.isHighSurrogate() == true) it.dropLast(1) else it }
+fun worktreeBranch(message: String, id: String): String {
+    val words = message.lowercase().replace("'", "").replace("\u2019", "").split(Regex("[^\\p{L}\\p{N}_]+"))
+        .filter { word -> word.length <= MAX_BRANCH_WORD && word.isNotEmpty() && word.all { it in 'a'..'z' } }
+        .take(MAX_BRANCH_WORDS)
+    return (words.ifEmpty { listOf("chat") } + id).joinToString("-")
 }
-
-/**
- * The format characters beyond the Basic Multilingual Plane, as of Unicode
- * 16, which a [Char] can't tell: Kaithi and Egyptian format controls,
- * shorthand format controls, musical symbol formatting and the tags.
- */
-private fun isSupplementaryFormat(point: Int): Boolean =
-    point == 0x110BD || point == 0x110CD || point in 0x13430..0x1343F || point in 0x1BCA0..0x1BCA3 ||
-        point in 0x1D173..0x1D17A || point == 0xE0001 || point in 0xE0020..0xE007F
-
-/** Letters that show as blank space, which the computer refuses in names. */
-private const val HangulFillers = "\u115F\u1160\u3164\uFFA0"
-
-/** U+061C, U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069, which the computer refuses in names. */
-private fun isBidiControl(c: Char): Boolean =
-    c == '\u061C' || c == '\u200E' || c == '\u200F' || c in '\u202A'..'\u202E' || c in '\u2066'..'\u2069'
 
 /**
  * Why [branch] can't name a new worktree's branch, in the computer's words,
@@ -464,13 +536,15 @@ fun branchProblem(branch: String): String? {
     return if (fits) null else "A branch name can have at most 80 letters, digits, dots, hyphens, underscores or slashes, and can't start with a hyphen."
 }
 
-/** Why [prompt] can't be sent as a first message, or null when it can or is still empty. */
-fun promptProblem(prompt: String): String? =
-    if (prompt.encodeToByteArray().size > MAX_PROMPT_BYTES || escapedBytes(prompt) > MAX_ESCAPED_PROMPT_BYTES) {
-        "The first message is too long to send from the phone."
-    } else {
-        null
+/** Why [prompt] can't be sent as a first message, or, [attached], with photos or files; null when it can or is still empty. */
+fun promptProblem(prompt: String, attached: Boolean = false): String? {
+    val bytes = prompt.encodeToByteArray().size
+    return when {
+        bytes > MAX_PROMPT_BYTES || escapedBytes(prompt) > MAX_ESCAPED_PROMPT_BYTES -> "The first message is too long to send from the phone."
+        attached && bytes > MAX_ATTACHED_PROMPT_BYTES -> "The first message is too long to send with photos or files."
+        else -> null
     }
+}
 
 /**
  * The most the first message may take once escaped for the request's line,
@@ -496,77 +570,141 @@ sealed interface CheckoutChoice {
 }
 
 /** The model and reasoning effort the person chose, each null for the provider's own default. */
+@Serializable
 data class ModelPick(val model: String?, val reasoning: String?)
 
+/** The permission mode the person chose, null for the one the provider's own settings choose. */
+data class ModePick(val mode: String?)
+
 /**
- * What the person chose in the sheet, each null until they choose: the
- * computer's defaults fill in the rest once its options arrive.
+ * What the phone last started on a computer in place of what the computer
+ * would have, which the next chat there starts as: the provider, and with
+ * each provider its model and effort. Each holds for as long as the
+ * computer would still start the same thing, so a default made there since
+ * comes first. Permissions are never kept: the computer says which it used
+ * last, and leaves out those that let an agent act without asking.
+ */
+@Serializable
+data class LastStart(val provider: Used<String>? = null, val models: Map<String, Used<ModelPick>> = emptyMap()) {
+    /** [choice], used where the computer would have started [instead]. */
+    @Serializable
+    data class Used<T>(val choice: T, val instead: T?)
+
+    /** After [agent] started too, where the computer offered [options]. */
+    fun then(agent: AgentChoice, options: WorkOptions): LastStart {
+        val own = options.providers.firstOrNull { it.id == agent.provider }?.usual?.pick
+        val model = ModelPick(agent.model, agent.reasoning)
+        return LastStart(
+            Used(agent.provider, options.defaultProvider).takeIf { it.choice != it.instead },
+            if (own == null || model == own) models - agent.provider else models + (agent.provider to Used(model, own)),
+        )
+    }
+
+    /** The provider used last, unless [options] would start another one than then. */
+    internal fun provider(options: WorkOptions): String? = provider?.takeIf { it.instead == options.defaultProvider }?.choice
+
+    /** The model [provider] was used with last, unless the computer would start it on another one than then. */
+    internal fun model(provider: StartProvider?): ModelPick? =
+        models[provider?.id]?.takeIf { it.instead == provider?.usual?.pick }?.choice
+
+    fun encode(): String = MemoryJson.encodeToString(serializer(), this)
+
+    companion object {
+        /** What [encode] gave; nothing when it can't be read, as from another version of the app. */
+        fun decode(text: String): LastStart = try {
+            MemoryJson.decodeFromString(serializer(), text)
+        } catch (_: IllegalArgumentException) {
+            LastStart()
+        }
+    }
+}
+
+/**
+ * What the person chose in the sheet, each null until they choose: what
+ * they used last and the computer's defaults fill in the rest once its
+ * options arrive.
  */
 data class StartChoices(
-    val kind: Surface? = null,
+    /** Chosen with its model. */
     val provider: String? = null,
-    val permissionMode: String? = null,
+    val permissionMode: ModePick? = null,
     val checkout: CheckoutChoice = CheckoutChoice.Main,
     /** By its ID; null leaves it to the computer, which may pick one as the agent starts. */
     val account: String? = null,
     val model: ModelPick? = null,
 ) {
-    /** Chooses [kind]; a provider chosen that can't start as it gives way to the default. */
-    fun withKind(kind: Surface, options: WorkOptions): StartChoices {
-        val chosen = options.providers.firstOrNull { it.id == provider }
-        return if (chosen == null || kind in chosen.surfaces) copy(kind = kind) else forProvider(null).copy(kind = kind)
-    }
-
-    /** Chooses [provider]; the kind follows it when it can't start as the kind chosen. */
-    fun withProvider(provider: StartProvider, options: WorkOptions): StartChoices {
-        val shown = resolve(options)
-        val kind = shown.kind
-        // The provider shown already keeps what was chosen of it.
-        val kept = if (provider.id == shown.provider?.id) copy(provider = provider.id) else forProvider(provider.id)
-        return kept.copy(kind = if (kind != null && kind in provider.surfaces) kind else provider.kinds.firstOrNull())
-    }
-
-    /** An account, mode and model are one provider's own, so another starts from its defaults. */
-    private fun forProvider(provider: String?) = copy(provider = provider, permissionMode = null, account = null, model = null)
+    /**
+     * Chooses [provider], on the model it would start with. An account, mode
+     * and model are one provider's own, so another starts from its own;
+     * the one [shown] already keeps what was chosen of it.
+     */
+    fun withProvider(provider: StartProvider, shown: ResolvedStart): StartChoices =
+        if (provider.id == shown.provider?.id) {
+            copy(provider = provider.id)
+        } else {
+            copy(provider = provider.id, permissionMode = null, account = null, model = null)
+        }
 
     /**
      * Chooses the model of [row], keeping the reasoning effort [shown] where
-     * that model offers it, as switching a conversation's model does.
+     * that model offers it, as switching a conversation's model does. What
+     * was chosen before and is gone since is let go of.
      */
-    fun withModel(row: ModelRow, shown: ResolvedStart): StartChoices =
-        copy(model = ModelPick(row.id, shown.reasoning?.takeIf { it in row.reasoning }))
+    fun withModel(row: ModelRow, shown: ResolvedStart): StartChoices = copy(
+        provider = provider?.let { shown.provider?.id },
+        permissionMode = permissionMode?.takeIf { it.mode == null || it.mode == shown.permissionMode?.id },
+        account = account?.takeIf { it == shown.account?.id },
+        model = ModelPick(row.id, shown.reasoning?.takeIf { it in row.reasoning }),
+    )
 
-    /** Chooses the reasoning effort [level] of the model [shown], or with null that model's own. */
-    fun withReasoning(level: String?, shown: ResolvedStart): StartChoices = copy(model = ModelPick(shown.modelRow.id, level))
+    /**
+     * Chooses the reasoning effort [level] of the model [shown], or with null
+     * that model's own. A model Claude's settings name is left unnamed: its
+     * list calls `opus[1m]` just `opus`, which would lose its context size.
+     * That holds too where its row is the default's, both being one model.
+     */
+    fun withReasoning(level: String?, shown: ResolvedStart): StartChoices =
+        copy(model = ModelPick(shown.model ?: DEFAULT_ALIAS.takeIf { it == shown.modelRow.id && it == shown.offer.defaultModel }, level))
 
-    /** What starts, by these choices and [options]'s defaults. */
-    fun resolve(options: WorkOptions): ResolvedStart {
-        val providers = options.providers.filter { it.kinds.isNotEmpty() }
-        val kinds = StartKinds.filter { kind -> providers.any { kind in it.surfaces } }
-        val chosen = providers.firstOrNull { it.id == provider }
-        val kind = kind?.takeIf { it in kinds } ?: chosen?.kinds?.firstOrNull() ?: kinds.firstOrNull()
-        val starts = providers.filter { kind != null && kind in it.surfaces }
-        val agent = chosen?.takeIf { it in starts }
-            ?: starts.firstOrNull { it.id == options.defaultProvider }
-            ?: starts.firstOrNull()
+    /**
+     * What starts: these choices, else what was used [last] where [options]
+     * still offers it, else the computer's defaults.
+     */
+    fun resolve(options: WorkOptions, last: LastStart = LastStart()): ResolvedStart {
+        val providers = options.providers.filter { Surface.Chat in it.surfaces }
+        val named = providers.firstOrNull { it.id == provider } ?: last.provider(options)?.let { used -> providers.firstOrNull { it.id == used } }
+        val agent = named ?: providers.firstOrNull { it.id == options.defaultProvider } ?: providers.firstOrNull()
+        val used = last.model(agent)
         val accounts = agent?.accounts.orEmpty()
         val account = accounts.firstOrNull { it.id == account } ?: accounts.firstOrNull { it.id == agent?.defaultAccount }
         val offer = account?.offer ?: agent?.offer ?: StartOffer()
         val modes = offer.permissionModes
-        val chosenMode = modes.firstOrNull { it.id == permissionMode }
-        val mode = chosenMode ?: modes.firstOrNull { it.id == offer.defaultPermissionMode }
+        val picked = permissionMode?.takeIf { pick -> pick.mode == null || modes.any { it.id == pick.mode } }
+        val modeId = if (picked != null) picked.mode else offer.defaultPermissionMode
+        val mode = modes.firstOrNull { it.id == modeId }
+        // The provider's default by its name in a list, chosen where there is none.
+        val model = model?.let { if (it.model == DEFAULT_ALIAS && offer.models.none { listed -> listed.id == DEFAULT_ALIAS }) it.copy(model = null) else it }
         // Another account may not have the model chosen, or not at that
         // effort. The one the computer remembers is there to choose even
         // while its list isn't known.
         val chosenModel = model?.takeIf { pick -> pick.model == null || pick.model == offer.model || offer.models.any { it.id == pick.model } }
-            ?.let { pick -> pick.copy(reasoning = pick.reasoning?.takeIf { it in offer.modelRow(pick.model).reasoning }) }
-        val pick = chosenModel ?: ModelPick(offer.model, offer.reasoning)
-        // Each says why a default isn't what was chosen for new chats, until the person chooses here.
-        val replaced = listOfNotNull(
-            options.defaultProviderReplaced.takeIf { agent != chosen && agent?.id == options.defaultProvider },
-            offer.modelReplaced.takeIf { chosenModel == null },
-            offer.permissionModeReplaced.takeIf { chosenMode == null },
+            // Without a list, only the computer knows whether it still has the one used last.
+            ?: used?.takeIf { it.model == null && offer.models.isNotEmpty() || offer.models.any { model -> model.id == it.model } }
+        val pick = chosenModel?.let { pick -> pick.copy(reasoning = pick.reasoning?.takeIf { it in offer.modelRow(pick.model).reasoning }) }
+            ?: offer.pick
+        // Each says why a default isn't what was chosen for new chats, until the person chooses here,
+        // or that what they chose here is gone, as once the computer has read its models again.
+        val agentGone = provider != null && agent != null && agent.id != provider
+        val gone = listOfNotNull(
+            "model".takeIf { model != null && chosenModel?.model != model.model && (chosenModel != null || offer.modelReplaced == null) },
+            "permissions".takeIf { permissionMode != null && picked == null && offer.permissionModeReplaced == null },
+            "account".takeIf { this.account != null && account?.id != this.account },
         )
+        val replaced = listOfNotNull(
+            options.defaultProviderReplaced.takeIf { agent != named && agent?.id == options.defaultProvider },
+            offer.modelReplaced.takeIf { chosenModel == null },
+            offer.permissionModeReplaced.takeIf { picked == null },
+        ) + (if (agentGone) listOf("agent") else gone).map { "The $it you chose ${if (it == "permissions") "aren't" else "isn't"} offered here now." }
         val checkout = when (checkout) {
             CheckoutChoice.Main -> CheckoutChoice.Main
             is CheckoutChoice.Worktree -> checkout.takeIf { it.name in options.worktrees } ?: CheckoutChoice.Main
@@ -574,19 +712,60 @@ data class StartChoices(
         }
         val preferred = if (account == null) accounts.firstOrNull { it.id == agent?.preferredAccount } else null
         return ResolvedStart(
-            providers, kinds, kind, agent, mode, checkout, account, offer, pick.model, pick.reasoning, preferred,
+            providers, agent, mode, checkout, account, offer, pick.model, pick.reasoning, preferred,
             replaced, mustChoosePermissions = offer.mustChoosePermissionMode && mode == null,
         )
     }
+
+    /** The one list of models: each provider with its own, since choosing a model decides who runs it. */
+    fun modelGroups(options: WorkOptions, last: LastStart = LastStart()): List<ModelGroup> {
+        val now = resolve(options, last)
+        return now.providers.map { provider ->
+            val choices = withProvider(provider, now)
+            ModelGroup(provider, choices, choices.resolve(options, last), selected = provider.id == now.provider?.id)
+        }
+    }
+}
+
+/** The models of one [provider] to start on. */
+class ModelGroup(
+    val provider: StartProvider,
+    /** What choosing the provider alone asks for, as where the computer can't list its models. */
+    val choices: StartChoices,
+    /** What would start then. */
+    val shown: ResolvedStart,
+    /** Whether it is the one that starts now. */
+    val selected: Boolean,
+) {
+    val rows: List<ModelRow> get() = shown.offer.modelRows(shown.model)
+
+    /** What starts now, if it is one of these. */
+    val selectedRow: ModelRow? get() = shown.modelRow.takeIf { selected }
+
+    fun choose(row: ModelRow): StartChoices = choices.withModel(row, shown)
+}
+
+/**
+ * What starts otherwise than [options] would have it, of what the sheet
+ * doesn't show by itself: its permissions, account and worktree.
+ */
+fun ResolvedStart.changes(options: WorkOptions): List<String> {
+    val usual = StartChoices(provider = provider?.id).resolve(options)
+    return listOfNotNull(
+        permissionMode?.label?.takeIf { permissionMode.id != usual.permissionMode?.id },
+        account?.label?.takeIf { account.id != usual.account?.id },
+        when (checkout) {
+            CheckoutChoice.Main -> null
+            CheckoutChoice.New -> "New worktree"
+            is CheckoutChoice.Worktree -> checkout.name
+        },
+    )
 }
 
 /** What starts, once the computer's options fill in what the person left. */
 data class ResolvedStart(
-    /** The providers that can start something here. */
+    /** The providers that can start a chat here. */
     val providers: List<StartProvider>,
-    /** The kinds any of them can start as. */
-    val kinds: List<Surface>,
-    val kind: Surface?,
     val provider: StartProvider?,
     /** Null when the provider takes none, or leaves it to its own default. */
     val permissionMode: PermissionMode?,
@@ -604,20 +783,33 @@ data class ResolvedStart(
     val replaced: List<String> = emptyList(),
     /** The person has to choose [permissionMode] before anything starts: every one offered allows more than they chose for new chats. */
     val mustChoosePermissions: Boolean = false,
+    /** A chat, unless a start kept by an earlier version of the app asked for a terminal agent. */
+    val kind: Surface = Surface.Chat,
 ) {
     /** The row of [StartOffer.modelRows] that starts. */
     val modelRow: ModelRow get() = offer.modelRow(model)
 
     /**
      * The request Start sends for a new channel in [project] (when [channel]
-     * is null) or a new agent in [channel]; null while something it needs is
-     * missing or doesn't fit.
+     * is null) or a new agent in [channel], with [text], [images] and [files]
+     * as its first message; null while something it needs is missing or
+     * doesn't fit. Only a chat takes photos and files.
      */
-    fun request(project: String, channel: String?, title: String, branch: String, prompt: String): StartRequest? {
+    fun request(
+        project: String,
+        channel: String?,
+        title: String,
+        branch: String,
+        text: String,
+        images: List<ImageAttachment> = emptyList(),
+        files: List<OutgoingFile> = emptyList(),
+    ): StartRequest? {
         val provider = provider ?: return null
-        val kind = kind ?: return null
         if (mustChoosePermissions) return null
-        if (prompt.isBlank() || promptProblem(prompt) != null) return null
+        val attached = images.isNotEmpty() || files.isNotEmpty()
+        if (attached && kind != Surface.Chat) return null
+        val prompt = firstPrompt(text, images, files)
+        if (prompt.isBlank() || promptProblem(prompt, attached) != null) return null
         val place = if (channel != null) {
             StartPlace.InChannel(channel)
         } else {
@@ -631,7 +823,7 @@ data class ResolvedStart(
             }
             StartPlace.NewChannel(project, title.trim(), checkout)
         }
-        return StartRequest(place, kind, provider.id, permissionMode?.id, prompt, model, reasoning, account?.id)
+        return StartRequest(place, kind, provider.id, permissionMode?.id, prompt, model, reasoning, account?.id, images, files)
     }
 }
 
@@ -648,7 +840,6 @@ fun ResolvedStart.fixedTo(agent: AgentChoice): ResolvedStart {
     val mode = agent.permissionMode?.let { id -> offer.permissionModes.firstOrNull { it.id == id } ?: PermissionMode(id) }
     return copy(
         providers = providers + listOfNotNull(provider.takeIf { listed == null }),
-        kinds = (kinds + agent.surface).distinct(),
         kind = agent.surface,
         provider = provider,
         permissionMode = mode,
@@ -668,8 +859,17 @@ fun ResolvedStart.fixedTo(agent: AgentChoice): ResolvedStart {
 // Models and accounts, as the desktop's pickers name them
 // ---------------------------------------------------------------------------
 
+/** What a provider's default is called while it hasn't said which model that is. */
+const val UNNAMED_DEFAULT = "Default model"
+
 /** Claude lists its default as a model of its own, under this ID. */
 private const val DEFAULT_ALIAS = "default"
+
+/** What the computer would start on when nothing is chosen. */
+private val StartOffer.pick: ModelPick get() = ModelPick(model, reasoning)
+
+/** What [this] starts with when no account is chosen. */
+private val StartProvider.usual: StartOffer get() = accounts.firstOrNull { it.id == defaultAccount }?.offer ?: offer
 
 /** One row of the model list: a model by its [id], or with none the provider's own default. */
 data class ModelRow(
@@ -689,18 +889,25 @@ data class ModelRow(
  * isn't listed twice, unless it is the one [chosen]. One chosen that the
  * list doesn't have, as while it is unknown, is listed by its ID. The
  * effort the computer remembers is one its model has, listed or not.
+ *
+ * Claude's settings can start it on another model than the default it lists,
+ * which stays a choice of its own. Where they name one the list doesn't have,
+ * [StartOffer.defaultModel] is absent and a row of its own stands for it.
  */
 fun StartOffer.modelRows(chosen: String?): List<ModelRow> {
     val alias = models.firstOrNull { it.id == DEFAULT_ALIAS }
     val default = alias ?: models.firstOrNull { it.id == defaultModel }
     val label = when {
-        default == null -> "Default model"
+        default == null -> UNNAMED_DEFAULT
         default.label.startsWith("default", ignoreCase = true) -> default.label
         else -> "Default (${default.label})"
     }
     fun row(model: ModelChoice) = ModelRow(model.id, model.label, reasoning = model.reasoning, defaultReasoning = model.defaultReasoning)
     return buildList {
         add(ModelRow(alias?.id, label, isDefault = true, default?.reasoning.orEmpty(), default?.defaultReasoning))
+        if (alias != null && defaultModel == null) {
+            add(ModelRow(null, "Set in Claude's settings", reasoning = alias.reasoning, defaultReasoning = alias.defaultReasoning))
+        }
         models.filter { it != alias && (it.id == chosen || "Default (${it.label})" != label) }.mapTo(this, ::row)
         if (chosen != null && none { it.id == chosen }) add(ModelRow(chosen, chosen))
     }.distinctBy { it.id }.map { row ->
@@ -709,8 +916,31 @@ fun StartOffer.modelRows(chosen: String?): List<ModelRow> {
     }
 }
 
-/** The row of [StartOffer.modelRows] for the model [id], or the default's for null. */
-fun StartOffer.modelRow(id: String?): ModelRow = modelRows(id).let { rows -> rows.firstOrNull { it.id == id } ?: rows.first() }
+/** The row of [StartOffer.modelRows] for the model [id], or for null that of the one that runs when a start names none. */
+fun StartOffer.modelRow(id: String?): ModelRow = modelRows(id).let { rows ->
+    rows.firstOrNull { it.id == id } ?: rows.firstOrNull { it.id == defaultModel } ?: rows.first()
+}
+
+/** Whether [this] is a default its provider hasn't named, which says nothing without the provider beside it. */
+val ModelRow.unnamed: Boolean get() = isDefault && label == UNNAMED_DEFAULT
+
+/** What starts, as the button that changes it says: the model, and the effort where that isn't the model's own. */
+val ResolvedStart.modelLabel: String
+    get() = modelLabel(modelRow.label, reasoning, modelRow.defaultReasoning)
+
+/** The one of these a chat on [model] runs on: the provider's default where it names none. */
+fun Catalog.current(model: String?): ModelChoice? = models.firstOrNull { it.id == (model ?: DEFAULT_ALIAS) }
+
+/** What a list calls "Default (Opus 5.6)", by the model it stands for; "Default (recommended)" doesn't say which. */
+private val DEFAULT_OF = Regex("""Default \((.+)\)""", RegexOption.IGNORE_CASE)
+private fun modelName(name: String): String = when (val of = DEFAULT_OF.matchEntire(name)?.groupValues?.get(1)) {
+    null -> name
+    else -> if (of.equals("recommended", ignoreCase = true)) UNNAMED_DEFAULT else of
+}
+
+/** A model's button: its [name], a default's being the model it stands for, and [effort] unless that is its [usual] one. */
+fun modelLabel(name: String, effort: String?, usual: String?, fast: Boolean = false): String =
+    listOfNotNull(modelName(name), effort?.takeIf { it.isNotBlank() && it != usual }?.let(::reasoningLabel), "Fast".takeIf { fast }).joinToString(" · ")
 
 /** What [this] row's own effort is called: "Default (High)" where the provider says what it is. */
 val ModelRow.defaultReasoningLabel: String
@@ -731,9 +961,15 @@ fun StartAccount.standing(now: Long): String? = listOfNotNull(
 /** Whether [this] can take no work for now, so the computer picks another where it may. */
 private val StartAccount.out: Boolean get() = signedOut || limited
 
-/** What leaving the account to the computer is called: "Automatic (Personal)" while that says which it picks. */
+/**
+ * What leaving the account to the computer is called, as on the computer: "Default (Personal)" where the person has a
+ * default account, by name while that takes the work, and "Automatic" where the one with the most room does.
+ */
 val ResolvedStart.automaticAccountLabel: String
-    get() = preferredAccount?.takeIf { !it.out }?.let { "Automatic (${it.label})" } ?: "Automatic"
+    get() = when {
+        provider?.preferredAccount == null -> "Automatic"
+        else -> preferredAccount?.takeIf { !it.out }?.let { "Default (${it.label})" } ?: "Default"
+    }
 
 /** What leaving the account to the computer means now. */
 val ResolvedStart.automaticAccountDetail: String
@@ -775,9 +1011,3 @@ val Checkout.choice: CheckoutChoice
         is Checkout.Worktree -> CheckoutChoice.Worktree(name)
         is Checkout.NewWorktree -> CheckoutChoice.New
     }
-
-/** The kinds [this] provider starts as that the sheet offers. */
-val StartProvider.kinds: List<Surface> get() = StartKinds.filter { it in surfaces }
-
-/** Whether the sheet offers a choice of checkout: in a Git project, or one with worktrees. */
-fun WorkOptions.offersCheckouts(): Boolean = canCreateWorktrees || worktrees.isNotEmpty()

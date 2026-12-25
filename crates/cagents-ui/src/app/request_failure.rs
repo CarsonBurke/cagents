@@ -12,8 +12,6 @@ pub(super) enum Activity {
     ViewLifecycle,
     /// Running an automation now, or cancelling its run.
     RunAutomations,
-    /// Reading the agents and their sessions for the Agents pane.
-    ViewAgents,
     ViewWork,
     PinWork,
     MergePullRequest,
@@ -21,11 +19,15 @@ pub(super) enum Activity {
     /// Sending feedback, dismissing, promoting, or opening a candidate's
     /// channel.
     ChangeCandidates,
+    /// Marking work for the steward queue, moving it there or taking it off.
+    ChangeStewardQueue,
     /// Taking over or returning an agent's browser page, or opening its
     /// page's popup beside it.
     ControlBrowser,
     /// Removing the name an agent gave a pane or channel.
     RemoveAgentNames,
+    /// Continuing a chat its account stopped on another account.
+    MoveChat,
     ViewCommands,
     ChangeCommands,
     RunCommands,
@@ -81,14 +83,15 @@ impl Activity {
             Self::DecideApproval => "approve or decline automation requests",
             Self::ViewLifecycle => "view this automation's history",
             Self::RunAutomations => "run or cancel automations",
-            Self::ViewAgents => "view agents",
             Self::ViewWork => "view Work",
             Self::PinWork => "change Work",
             Self::MergePullRequest => "merge this pull request",
             Self::ViewCandidates => "view candidates",
             Self::ChangeCandidates => "change candidates",
+            Self::ChangeStewardQueue => "change the steward queue",
             Self::ControlBrowser => "control agents' browser pages",
             Self::RemoveAgentNames => "remove the agent's name",
+            Self::MoveChat => "continue this chat on another account",
             Self::ViewCommands => "view saved commands",
             Self::ChangeCommands => "change saved commands",
             Self::RunCommands => "run saved commands",
@@ -236,13 +239,10 @@ fn curated(error: &ControlError) -> Option<&str> {
             code,
             message,
             retryable,
-        } => {
-            let refused = crate::control::remote_display(*code, message, *retryable) == *message;
-            (refused
-                || *code == ProtocolErrorCode::StoreBusy
-                || message.starts_with(UPDATE_IN_PROGRESS))
-            .then_some(message.as_str())
-        }
+        } => (crate::control::written_for_a_person(*code, message, *retryable)
+            || *code == ProtocolErrorCode::StoreBusy
+            || message.starts_with(UPDATE_IN_PROGRESS))
+        .then_some(message.as_str()),
         ControlError::DeviceAccess(reason) => Some(reason),
         _ => None,
     }
@@ -479,10 +479,10 @@ mod tests {
         assert_eq!(failure.message, "Couldn't change automations.");
         assert!(failure.details.as_deref().unwrap().contains(store));
         assert_eq!(failure.to_string(), "Couldn't change automations.");
-        let text = message(error(), Activity::ViewAgents, false);
+        let text = message(error(), Activity::ViewCandidates, false);
         assert_eq!(
             crate::design::failure_parts(&text),
-            ("Couldn't view agents.", Some(store))
+            ("Couldn't view candidates.", Some(store))
         );
     }
 
@@ -491,7 +491,7 @@ mod tests {
     /// arrives the same way, but a one-message surface still shows them.
     #[test]
     fn guidance_the_daemon_wrote_stays_visible_beneath_the_sentence() {
-        let guidance = "Confirm unattended execution before enabling this automation";
+        let guidance = crate::automations::CONFIRM_ENABLING;
         let text = message(
             ControlError::Remote {
                 code: ProtocolErrorCode::InvalidRequest,

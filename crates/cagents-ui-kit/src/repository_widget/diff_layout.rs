@@ -6,7 +6,7 @@
 //! and what the view mounts; anchors that outlive a layout are kept in model
 //! rows so that expanding a fold, or rebuilding the model, cannot move them.
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use super::FoldExpansion;
 use crate::diff_view::{DiffMode, DiffModel};
@@ -17,6 +17,8 @@ pub(super) struct RowOffsets {
     line_height: f32,
     leading: f32,
     annotations: std::collections::BTreeMap<usize, f32>,
+    /// The lines a wrapped row takes beyond its first.
+    wrapped: std::collections::BTreeMap<usize, u16>,
     offsets: Vec<f64>,
 }
 
@@ -44,6 +46,7 @@ impl RowOffsets {
             line_height,
             leading: 0.0,
             annotations: Default::default(),
+            wrapped: Default::default(),
             offsets: Vec::new(),
         }
     }
@@ -75,6 +78,18 @@ impl RowOffsets {
             return self.line_height;
         }
         (self.position(row + 1) - self.position(row)) as f32
+    }
+
+    /// How many lines the code of display row `row` takes.
+    pub fn lines(&self, row: usize) -> u16 {
+        self.wrapped
+            .get(&row)
+            .map_or(1, |extra| extra.saturating_add(1))
+    }
+
+    /// The height of row `row`'s code, without the annotation under it.
+    pub fn code_height(&self, row: usize) -> f32 {
+        self.line_height * f32::from(self.lines(row))
     }
 
     pub fn total_height(&self) -> f32 {
@@ -159,27 +174,74 @@ impl RowOffsets {
         if self.leading == leading && self.annotations == extra {
             return false;
         }
-        let offsets = if extra.is_empty() {
-            Vec::new()
-        } else {
-            let mut offsets = Vec::with_capacity(self.rows + 1);
-            let mut sum = f64::from(leading);
-            offsets.push(sum);
-            let mut extra = extra.iter().peekable();
-            for row in 0..self.rows {
-                sum += f64::from(self.line_height);
-                if extra.peek().is_some_and(|(index, _)| **index == row) {
-                    sum += f64::from(*extra.next().expect("measured row").1);
-                }
-                offsets.push(sum);
-            }
-            offsets
-        };
         self.leading = leading;
         self.annotations = extra;
-        self.offsets = offsets;
+        self.place();
         true
     }
+
+    /// Replaces the lines rows take beyond their first.
+    fn wrap(&mut self, wrapped: std::collections::BTreeMap<usize, u16>) {
+        self.wrapped = wrapped;
+        self.place();
+    }
+
+    fn place(&mut self) {
+        self.offsets.clear();
+        if self.annotations.is_empty() && self.wrapped.is_empty() {
+            return;
+        }
+        self.offsets.reserve(self.rows + 1);
+        let line_height = f64::from(self.line_height);
+        let mut sum = f64::from(self.leading);
+        self.offsets.push(sum);
+        let mut annotations = self.annotations.iter().peekable();
+        let mut wrapped = self.wrapped.iter().peekable();
+        for row in 0..self.rows {
+            sum += line_height;
+            if let Some((_, extra)) = wrapped.next_if(|(index, _)| **index == row) {
+                sum += line_height * f64::from(*extra);
+            }
+            if let Some((_, extra)) = annotations.next_if(|(index, _)| **index == row) {
+                sum += f64::from(*extra);
+            }
+            self.offsets.push(sum);
+        }
+    }
+}
+
+/// What a comparison's wrapping was measured for. Text drawn for another key
+/// can break elsewhere.
+#[derive(Debug, Clone)]
+pub(super) struct WrapKey {
+    pub model: Arc<DiffModel>,
+    pub mode: DiffMode,
+    pub width: f32,
+    pub size: f32,
+    pub font: cosmic::iced::Font,
+    pub dark: bool,
+}
+
+impl PartialEq for WrapKey {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.model, &other.model)
+            && self.mode == other.mode
+            && self.width == other.width
+            && self.size == other.size
+            && self.font == other.font
+            && self.dark == other.dark
+    }
+}
+
+/// Where a layout's lines wrap: the width the code is drawn at, and the model
+/// rows that take more than one line there, with how many more.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Wrapped {
+    pub width: f32,
+    pub rows: Vec<(usize, u16)>,
+    /// `None` for rows carried over from an earlier comparison, until they
+    /// are measured themselves.
+    pub key: Option<WrapKey>,
 }
 
 pub(super) use crate::diff_view::{FOLD_CONTEXT, FOLD_MIN_HIDDEN};
@@ -216,6 +278,108 @@ impl FoldReveals {
 
     fn get(&self, fold: usize) -> [usize; 2] {
         self.0.get(fold).copied().unwrap_or_default()
+    }
+
+    /// These reveals of `from` for the same lines of `to`, a later comparison
+    /// of the same file. An edit splits, joins and shortens the unchanged
+    /// runs, so lines are followed by their number in the side both compare:
+    /// the base of a working diff, or the file itself once it is committed.
+    /// Without such a side, only runs of the same lengths are the same runs;
+    /// otherwise the reveals would open the wrong lines, and this is `None`.
+    fn follow(&self, from: &DiffModel, to: &DiffModel) -> Option<Self> {
+        let runs = |model: &DiffModel| model.unchanged_runs(DiffMode::Inline).to_vec();
+        let (from_runs, to_runs) = (runs(from), runs(to));
+        let old_side = from.before == to.before;
+        if !old_side && from.after != to.after {
+            let same = from_runs
+                .iter()
+                .map(ExactSizeIterator::len)
+                .eq(to_runs.iter().map(ExactSizeIterator::len));
+            return same.then(|| self.clone());
+        }
+        // The source lines of a run's rows, which are consecutive.
+        let lines = |model: &DiffModel, run: &Range<usize>| {
+            let row = model.inline_rows.get(run.start)?;
+            let first = if old_side { row.old_line } else { row.new_line }? as usize;
+            Some(first..first + run.len())
+        };
+        let shown = self.shown(from.row_count(DiffMode::Inline), &from_runs);
+        let shown: Vec<Range<usize>> = shown
+            .into_iter()
+            .filter_map(|(fold, rows)| {
+                let first = lines(from, &from_runs[fold])?.start;
+                let start = first + rows.start - from_runs[fold].start;
+                Some(start..start + rows.len())
+            })
+            .collect();
+        let mut reveals = Self::default();
+        let rows = to.row_count(DiffMode::Inline);
+        // Both lists are in file order, so one pass goes over them together.
+        let mut passed = 0;
+        for (fold, run) in to_runs.iter().enumerate() {
+            // Shown beside a change without being revealed.
+            let above = if run.start == 0 { 0 } else { FOLD_CONTEXT };
+            let below = if run.end >= rows { 0 } else { FOLD_CONTEXT };
+            let Some(run) = lines(to, run) else {
+                continue;
+            };
+            passed += shown[passed..]
+                .iter()
+                .take_while(|shown| shown.end <= run.start)
+                .count();
+            for shown in shown[passed..]
+                .iter()
+                .take_while(|shown| shown.start < run.end)
+            {
+                let (start, end) = (shown.start.max(run.start), shown.end.min(run.end));
+                let (before, after) = (start - run.start, run.end - end);
+                if before == 0 && after == 0 {
+                    reveals.expand(fold, FoldExpansion::All);
+                } else if before.min(after) > end - start {
+                    // Undoing a change can leave them deep inside a run, which
+                    // opens only from its ends: too much would open with them.
+                } else if before <= after {
+                    reveals.widen(fold, true, (end - run.start).saturating_sub(above));
+                } else {
+                    reveals.widen(fold, false, (run.end - start).saturating_sub(below));
+                }
+            }
+        }
+        Some(reveals)
+    }
+
+    /// The rows these reveals show of each run they open, by fold.
+    fn shown(&self, rows: usize, runs: &[Range<usize>]) -> Vec<(usize, Range<usize>)> {
+        let folded = FoldedRows::new(rows, runs, self);
+        let mut shown = Vec::new();
+        for (fold, run) in runs.iter().enumerate() {
+            let [top, bottom] = self.get(fold);
+            if top == 0 && bottom == 0 {
+                continue;
+            }
+            let Ok(hidden) = folded
+                .hidden
+                .binary_search_by_key(&fold, |hidden| hidden.fold)
+            else {
+                shown.push((fold, run.clone()));
+                continue;
+            };
+            let hidden = &folded.hidden[hidden];
+            if top > 0 {
+                shown.push((fold, run.start..hidden.rows.start));
+            }
+            if bottom > 0 {
+                shown.push((fold, hidden.rows.end..run.end));
+            }
+        }
+        shown
+    }
+
+    /// Reveals at least `rows` rows of fold `fold` from its top, or from its
+    /// bottom.
+    fn widen(&mut self, fold: usize, from_top: bool, rows: usize) {
+        let revealed = self.get(fold)[usize::from(!from_top)];
+        self.reveal(fold, from_top, rows.saturating_sub(revealed));
     }
 }
 
@@ -371,6 +535,7 @@ pub(super) struct DiffLayout {
     reveals: FoldReveals,
     folded: [FoldedRows; 2],
     offsets: [RowOffsets; 2],
+    wrapped: [Option<Wrapped>; 2],
     row_height: f32,
 }
 
@@ -393,8 +558,71 @@ impl DiffLayout {
             reveals,
             folded,
             offsets,
+            wrapped: [None, None],
             row_height,
         }
+    }
+
+    /// Where long lines wrap in `mode`, once that was measured.
+    pub fn wrapped(&self, mode: DiffMode) -> Option<&Wrapped> {
+        self.wrapped[layout_index(mode)].as_ref()
+    }
+
+    /// Lays `mode` out with `wrapped`, or one line to a row without it.
+    pub fn set_wrapped(&mut self, mode: DiffMode, wrapped: Option<Wrapped>) {
+        self.wrapped[layout_index(mode)] = wrapped;
+        self.place_wrapped(layout_index(mode));
+    }
+
+    /// Keeps the wrapping of the lines `previous` also has, so a comparison
+    /// read again doesn't unwrap until it is measured.
+    pub fn carry_wrapping(&mut self, model: &DiffModel, previous: (&DiffModel, &DiffLayout)) {
+        let (previous_model, previous) = previous;
+        for mode in [DiffMode::Inline, DiffMode::Split] {
+            let Some(wrapped) = previous.wrapped(mode) else {
+                continue;
+            };
+            let lines: std::collections::HashMap<_, _> = wrapped
+                .rows
+                .iter()
+                .map(|(row, extra)| (previous_model.row_texts(mode, *row), *extra))
+                .collect();
+            // Every row is asked about at each edit; most are too short to be
+            // one that wraps.
+            let longest =
+                |texts: &[Option<&str>; 2]| texts.iter().flatten().map(|text| text.len()).max();
+            let shortest = lines.keys().filter_map(longest).min();
+            let rows = shortest.map_or_else(Vec::new, |shortest| {
+                (0..model.row_count(mode))
+                    .filter_map(|row| {
+                        let texts = model.row_texts(mode, row);
+                        let extra = (longest(&texts)? >= shortest).then(|| lines.get(&texts))??;
+                        Some((row, *extra))
+                    })
+                    .collect()
+            });
+            self.set_wrapped(
+                mode,
+                Some(Wrapped {
+                    width: wrapped.width,
+                    rows,
+                    key: None,
+                }),
+            );
+        }
+    }
+
+    fn place_wrapped(&mut self, index: usize) {
+        let folded = &self.folded[index];
+        let rows = self.wrapped[index]
+            .iter()
+            .flat_map(|wrapped| &wrapped.rows)
+            .filter_map(|(row, extra)| {
+                let display = folded.display(*row);
+                matches!(folded.row(display), DisplayRow::Code(_)).then_some((display, *extra))
+            })
+            .collect();
+        self.offsets[index].wrap(rows);
     }
 
     fn fold(model: Option<&DiffModel>, mode: DiffMode, reveals: &FoldReveals) -> FoldedRows {
@@ -408,29 +636,24 @@ impl DiffLayout {
     }
 
     /// Carries `previous`'s reveals into this freshly built layout when the
-    /// model was rebuilt in place with the same unchanged runs - a working
-    /// diff rebuilt after an edit, including one that only changed lines
-    /// inside existing changes - so what the reader unfolded stays unfolded.
-    /// A reload through `request_diff` passes through `DiffState::Loading`
-    /// and starts folded again. Runs of other lengths are different runs,
-    /// and their reveals would open the wrong lines.
+    /// model was rebuilt in place, as a working diff is after an edit, so the
+    /// lines the reader unfolded stay unfolded. A reload through
+    /// `request_diff` passes through `DiffState::Loading` and starts folded
+    /// again.
     pub fn carry_reveals(&mut self, model: &DiffModel, previous: (&DiffModel, &DiffLayout)) {
         let (previous_model, previous) = previous;
-        let lengths = |model: &DiffModel| {
-            model
-                .unchanged_runs(DiffMode::Inline)
-                .iter()
-                .map(ExactSizeIterator::len)
-                .collect::<Vec<_>>()
-        };
-        if previous.reveals == FoldReveals::default() || lengths(model) != lengths(previous_model) {
+        if previous.reveals == FoldReveals::default() {
             return;
         }
-        self.reveals = previous.reveals.clone();
+        let Some(reveals) = previous.reveals.follow(previous_model, model) else {
+            return;
+        };
+        self.reveals = reveals;
         for mode in [DiffMode::Inline, DiffMode::Split] {
             let folded = Self::fold(Some(model), mode, &self.reveals);
             self.offsets[layout_index(mode)] = RowOffsets::uniform(folded.len(), self.row_height);
             self.folded[layout_index(mode)] = folded;
+            self.place_wrapped(layout_index(mode));
         }
     }
 
@@ -450,6 +673,9 @@ impl DiffLayout {
             let leading = offsets.leading_height();
             *offsets = RowOffsets::uniform(folded.len(), height);
             offsets.annotate(leading, &annotations);
+        }
+        for index in 0..self.offsets.len() {
+            self.place_wrapped(index);
         }
     }
 
@@ -525,6 +751,7 @@ impl DiffLayout {
             offsets.annotate(leading, &annotations);
             self.folded[index] = folded;
             self.offsets[index] = offsets;
+            self.place_wrapped(index);
         }
         changed
     }
@@ -569,6 +796,100 @@ mod tests {
         layout.set_folding(&model, false);
         layout.set_folding(&model, true);
         assert_eq!(layout.folded(DiffMode::Inline).len(), expanded_rows);
+    }
+
+    /// What the reader unfolded, by the lines of the base, after `edit` of a
+    /// comparison with changes at lines 50 and 150 of 200 in which `opened`
+    /// was unfolded, and after the same edit once more.
+    fn shown_after(
+        opened: impl Fn(&DiffModel, &mut DiffLayout),
+        edit: impl Fn(&str) -> String,
+    ) -> Vec<u32> {
+        let before: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+        let after = before
+            .replace("line 50\n", "changed\n")
+            .replace("line 150\n", "changed\n");
+        let model = crate::diff_view::build_diff(&before, &after);
+        let mut layout = DiffLayout::new(Some(&model), 20.0);
+        opened(&model, &mut layout);
+        let edited = crate::diff_view::build_diff(&before, &edit(&after));
+        let shown = |layout: &DiffLayout| -> Vec<u32> {
+            let folded = layout.folded(DiffMode::Inline);
+            (0..folded.len())
+                .filter_map(|display| match folded.row(display) {
+                    DisplayRow::Code(row) => edited.inline_rows[row].old_line,
+                    DisplayRow::Fold { .. } => None,
+                })
+                .collect()
+        };
+        let mut next = DiffLayout::new(Some(&edited), 20.0);
+        next.carry_reveals(&edited, (&model, &layout));
+        let mut again = DiffLayout::new(Some(&edited), 20.0);
+        again.carry_reveals(&edited, (&edited, &next));
+        assert_eq!(shown(&again), shown(&next));
+        shown(&next)
+    }
+
+    #[test]
+    fn unfolded_lines_stay_unfolded_when_the_file_is_edited() {
+        let line_100 = |model: &DiffModel, layout: &mut DiffLayout| {
+            // Row 100 is line 100: line 50 takes two rows.
+            assert!(layout.reveal_row(model, DiffMode::Inline, 100));
+        };
+        // Above, in another run.
+        let shown = shown_after(line_100, |after| format!("first\n{after}"));
+        assert!(shown.contains(&100) && !shown.contains(&130), "{shown:?}");
+        // Beside it, in the same run, which splits.
+        let shown = shown_after(line_100, |after| after.replace("line 97\n", "new\n"));
+        assert!(shown.contains(&100) && !shown.contains(&130), "{shown:?}");
+        // The change above it is undone, which joins its run to the first.
+        let undo = |after: &str| after.replacen("changed\n", "line 50\n", 1);
+        let shown = shown_after(line_100, undo);
+        assert!(shown.contains(&100) && !shown.contains(&40), "{shown:?}");
+        // A few lines left far from both ends don't open all up to them.
+        let shown = shown_after(
+            |model, layout| assert!(layout.expand(model, 1, FoldExpansion::Down)),
+            undo,
+        );
+        assert!(!shown.contains(&60) && !shown.contains(&100), "{shown:?}");
+        // A run unfolded whole stays so, and the others stay folded.
+        let shown = shown_after(
+            |model, layout| assert!(layout.expand(model, 1, FoldExpansion::All)),
+            |after| format!("first\n{after}"),
+        );
+        assert!((51..150).all(|line| shown.contains(&line)));
+        assert!(!shown.contains(&20) && !shown.contains(&180));
+    }
+
+    #[test]
+    fn unfolded_lines_are_followed_in_the_file_when_its_base_changes() {
+        let file: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+        let base = file.replace("line 50\n", "").replace("line 150\n", "");
+        let opened = crate::diff_view::build_diff(&base, &file);
+        let mut layout = DiffLayout::new(Some(&opened), 20.0);
+        assert!(layout.expand(&opened, 1, FoldExpansion::All));
+        let open = |model: &DiffModel| {
+            let mut next = DiffLayout::new(Some(model), 20.0);
+            next.carry_reveals(model, (&opened, &layout));
+            [20, 100, 180].map(|line| {
+                let folded = next.folded(DiffMode::Inline);
+                let row = model
+                    .inline_rows
+                    .iter()
+                    .position(|row| row.new_line == Some(line))
+                    .unwrap();
+                folded.row(folded.display(row)) == DisplayRow::Code(row)
+            })
+        };
+        // The addition at line 150 was committed.
+        let committed = crate::diff_view::build_diff(&file.replace("line 50\n", ""), &file);
+        assert_eq!(open(&committed), [false, true, false]);
+        // Neither side is the same: nothing says which lines they were.
+        let other = crate::diff_view::build_diff(
+            &file.replace("line 10\n", ""),
+            &file.replace("line 199\n", "other\n"),
+        );
+        assert_eq!(open(&other), [false; 3]);
     }
 
     /// Changes at rows 40..42 and 70 of a 100-row model.

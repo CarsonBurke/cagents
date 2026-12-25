@@ -10,6 +10,7 @@ mod ignored_worktree_files;
 #[path = "../tests/support/isolated_git.rs"]
 mod isolated_git;
 mod managed_worktrees;
+mod missing_worktree;
 pub use ignored_worktree_files::{default_disposable_ignored_directories, ignored_beyond};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -28,17 +29,21 @@ use parse::{
     read_worktree_side, remote_records, repo_path_field, snapshot_digest,
 };
 pub use parse::{
-    GITLINK_MODE, IndexEntry, NumstatRecord, TreeEntry, line_change_counts, merge_numstat,
-    nul_terminated_lines, parse_ahead_behind_counts, parse_history, parse_index_entries,
-    parse_name_status, parse_numstat, parse_path_list, parse_refs, parse_remote_config,
-    parse_status, parse_tagged_index_paths, parse_tree_entries, parse_working_files,
-    parse_worktree_list, physical_worktree,
+    GITLINK_MODE, IndexEntry, IndexTag, NumstatRecord, TreeEntry, line_change_counts,
+    merge_numstat, nul_terminated_lines, parse_ahead_behind_counts, parse_history,
+    parse_index_entries, parse_name_status, parse_numstat, parse_path_list, parse_refs,
+    parse_remote_config, parse_status, parse_tagged_index_paths, parse_tree_entries,
+    parse_working_files, parse_worktree_list, physical_worktree,
 };
 #[cfg(test)]
 use parse::{
     HISTORY_FIELDS, change_kind_from_code, parse_conflict_kind, parse_timezone_offset,
     untracked_line_count,
 };
+mod remedy;
+pub use remedy::git_remedy;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub use remedy::{bring_over_command, force_push_command, upstream_log_command};
 mod service;
 pub use service::GitQuery;
 mod worktree_journal;
@@ -48,25 +53,26 @@ pub use operation_store::{
 #[cfg(all(test, feature = "ui"))]
 use worktree_journal::worktree_lease;
 pub use worktree_journal::{
-    RemovedWorktree, WorktreeOperationReport, WorktreeOperationState, WorktreeProgressEvent,
-    WorktreeProgressStage, release_deleted_worktree_creations,
+    RemovedWorktree, WorktreeOperationReport, WorktreeOperationState, WorktreeProgress,
+    WorktreeProgressEvent, WorktreeProgressStage, release_deleted_worktree_creations,
 };
 use worktree_journal::{
     WorktreeJournal, canonical_future_path, canonical_managed_directory,
-    destination_within_managed_root, journal_identity,
+    destination_within_managed_root, inherited_worktree_lease, journal_identity,
 };
 #[cfg(feature = "ui")]
-use worktree_journal::{
-    inherited_worktree_lease, lease_file_identity, lock_worktree_lease, open_worktree_lease,
-};
+use worktree_journal::{lease_file_identity, lock_worktree_lease, open_worktree_lease};
 mod private_index;
 pub use private_index::{IndexCopy, PrivateIndexes};
 #[cfg(feature = "ui")]
 mod stale_worktree_lock;
 #[cfg(feature = "ui")]
 pub use stale_worktree_lock::WorktreeLockStatus;
+mod stashed_work;
 mod worktree_setup_intent;
 pub use worktree_setup_intent::{WorktreeSetupIntent, WorktreeSetupPlan};
+mod worktree_preview;
+pub use worktree_preview::{LocalCopy, WorktreeOutcome, WorktreeRefs, WorktreeStart};
 
 use std::{
     borrow::Cow,
@@ -82,13 +88,16 @@ use std::{
 };
 
 mod complete_inventory;
+mod created_base;
 mod default_branch;
+pub use default_branch::is_ref_of_branch;
 mod discard_checkout;
 pub use discard_checkout::DiscardCheckout;
 #[cfg(feature = "host")]
 pub use discard_checkout::check_checkout_location;
+mod base_refresh;
 mod push_preview;
-pub use push_preview::{PushPreview, RemoteBranch};
+pub use push_preview::{PushPreview, RemoteBranch, submodules_unpushed};
 mod mention_files;
 pub use mention_files::{
     MAX_MENTION_FILES_BYTES, MENTION_FILES_ARGUMENTS, MentionFilesDigest, MentionFilesRead,
@@ -101,10 +110,10 @@ mod request;
 mod review;
 pub use crate::git_lock::GitFileLock;
 pub use request::{
-    Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, UNREADABLE_REQUEST,
-    predates_request,
+    Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, Stash,
+    UNREADABLE_REQUEST, predates_request,
 };
-pub use review::{PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
+pub use review::{PictureBytes, PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
 mod pr_checkout;
 mod pr_creation;
 #[cfg(any(test, feature = "test-support"))]
@@ -126,6 +135,8 @@ use crate::model::{OperationId, WorktreeId};
 #[cfg(all(test, feature = "ui"))]
 use crate::persistence::StateStore;
 pub use cagents_repository::git::{RemoteRecord, ValidatedBranchName, ValidationError};
+#[doc(hidden)]
+pub use cagents_repository::git_read;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -767,6 +778,9 @@ pub struct BranchComparison {
 /// The most commits a [`WorkRange`] lists.
 pub const WORK_RANGE_COMMITS: usize = 100;
 
+/// The most commits counted of a [`WorkRange`] that has more than it lists.
+const WORK_RANGE_COUNTED: usize = 10_000;
+
 /// What one commit adds to another, read by
 /// [`RepositoryService::work_range`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -779,6 +793,9 @@ pub struct WorkRange {
     pub commits: Vec<CommitSummary>,
     /// There are more commits than `commits` lists.
     pub more_commits: bool,
+    /// How many more, unless there are too many to count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier_commits: Option<u32>,
 }
 
 /// The endpoints of a pull request to fetch from `remote`, as the forge
@@ -932,6 +949,9 @@ pub struct StatusSnapshot {
     /// This read deliberately skipped untracked files; zero is not authoritative.
     #[serde(default)]
     pub untracked_omitted: bool,
+    /// They were asked for, and there are too many to list.
+    #[serde(default)]
+    pub untracked_overflow: bool,
     pub head: HeadState,
     pub tracking: TrackingState,
     pub dirty: DirtyState,
@@ -965,7 +985,14 @@ impl StatusSnapshot {
 /// without recursively walking their descendants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileTreeEntry {
+    /// For a run of folders that [`build_change_tree`] put on one row, the
+    /// outermost: it has a row however far the run reaches as changes come and
+    /// go.
     pub path: RepoPath,
+    /// The innermost folder of that run, or `path` again.
+    pub innermost: RepoPath,
+    /// What the row says: its own name, or the run of folders it stands for.
+    pub label: String,
     /// Number of ancestors, for indentation in a flat virtualized list.
     pub depth: usize,
     pub directory: bool,
@@ -983,6 +1010,21 @@ pub fn build_file_tree(paths: &[RepoPath]) -> Vec<FileTreeEntry> {
     build_file_tree_with_directories(paths, &[])
 }
 
+/// The tree of a list of changes: [`build_file_tree`], but a folder that holds
+/// nothing except one other folder shares that folder's row. A change deep in
+/// a repository then takes one folder row rather than one for every level.
+pub fn build_change_tree(paths: &[RepoPath]) -> Vec<FileTreeEntry> {
+    let mut rows = Vec::with_capacity(paths.len());
+    emit_file_tree(
+        &file_tree(paths, &[]),
+        &mut Vec::new(),
+        0,
+        FolderRuns::Joined,
+        &mut rows,
+    );
+    rows
+}
+
 /// Same tree as [`build_file_tree`], plus directory-only leaves that have no
 /// files listed yet. Used by shallow folder listings so collapsed trees can
 /// show a folder before its children have been read.
@@ -990,6 +1032,18 @@ pub fn build_file_tree_with_directories(
     files: &[RepoPath],
     directories: &[RepoPath],
 ) -> Vec<FileTreeEntry> {
+    let mut rows = Vec::with_capacity(files.len() + directories.len());
+    emit_file_tree(
+        &file_tree(files, directories),
+        &mut Vec::new(),
+        0,
+        FolderRuns::Separate,
+        &mut rows,
+    );
+    rows
+}
+
+fn file_tree(files: &[RepoPath], directories: &[RepoPath]) -> FileTreeNode {
     let mut root = FileTreeNode::default();
     for path in files {
         let mut node = &mut root;
@@ -1007,9 +1061,7 @@ pub fn build_file_tree_with_directories(
             node = node.children.entry(component.to_vec()).or_default();
         }
     }
-    let mut rows = Vec::with_capacity(files.len() + directories.len());
-    emit_file_tree(&root, &mut Vec::new(), 0, &mut rows);
-    rows
+    root
 }
 
 /// How a file browser orders names: ASCII letters without regard to case, and
@@ -1052,36 +1104,63 @@ pub fn natural_name_order(left: &[u8], right: &[u8]) -> std::cmp::Ordering {
     }
 }
 
+/// Whether folders that hold only one another each take a row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FolderRuns {
+    Separate,
+    Joined,
+}
+
 fn emit_file_tree(
     node: &FileTreeNode,
     prefix: &mut Vec<u8>,
     depth: usize,
+    runs: FolderRuns,
     rows: &mut Vec<FileTreeEntry>,
 ) {
     let mut children: Vec<_> = node.children.iter().collect();
     children.sort_unstable_by(|(left, _), (right, _)| natural_name_order(left, right));
     for directory in [true, false] {
-        for &(name, child) in children
-            .iter()
-            .filter(|(_, child)| if directory { !child.file } else { child.file })
-        {
+        // A file replaced by a folder of its name, both in one list of
+        // changes, is both: a row for the file and a folder for the rest.
+        for &(name, mut child) in children.iter().filter(|(_, child)| {
+            if directory {
+                !child.file || !child.children.is_empty()
+            } else {
+                child.file
+            }
+        }) {
             let restore = prefix.len();
             if !prefix.is_empty() {
                 prefix.push(b'/');
             }
+            let start = prefix.len();
             prefix.extend_from_slice(name);
             // Every component came from an already validated `RepoPath`, so a
             // rejection here is impossible; skipping rather than panicking
             // keeps a future validation change from taking the tree down.
-            if let Ok(path) = RepoPath::from_bytes(prefix) {
+            let path = RepoPath::from_bytes(prefix);
+            if directory && runs == FolderRuns::Joined {
+                while child.children.len() == 1
+                    && let Some((name, only)) = child.children.first_key_value()
+                    && !only.file
+                {
+                    prefix.push(b'/');
+                    prefix.extend_from_slice(name);
+                    child = only;
+                }
+            }
+            if let (Ok(path), Ok(innermost)) = (path, RepoPath::from_bytes(prefix)) {
                 rows.push(FileTreeEntry {
                     path,
+                    innermost,
+                    label: String::from_utf8_lossy(&prefix[start..]).into_owned(),
                     depth,
                     directory,
                 });
             }
             if directory {
-                emit_file_tree(child, prefix, depth + 1, rows);
+                emit_file_tree(child, prefix, depth + 1, runs, rows);
             }
             prefix.truncate(restore);
         }
@@ -1153,7 +1232,7 @@ pub struct RemoteHead {
 }
 
 /// Everything one `for-each-ref` walk yields.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RefListing {
     pub local: Vec<LocalRefRecord>,
     pub remote: Vec<RemoteRefRecord>,
@@ -1268,6 +1347,17 @@ pub struct IndexPaths {
     pub gitlinks: bool,
 }
 
+/// Commits an upstream has that its branch never had, against the copies the
+/// branch has of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamOthers {
+    /// Those without a copy, oldest first.
+    pub missing: Vec<Oid>,
+    /// Whether any other counts as copied only because a commit of the branch
+    /// says so, as `git cherry-pick -x` writes. Its changes may differ.
+    pub noted: bool,
+}
+
 /// Everything the source-control surfaces need about one worktree in one shot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepositorySnapshot {
@@ -1287,6 +1377,15 @@ pub struct RepositorySnapshot {
     /// brings them back.
     #[serde(default)]
     pub upstream_replaced: u64,
+    /// The commits the upstream has beside those. `None` where that wasn't
+    /// read, or where they are not a few plain commits to bring over one by
+    /// one.
+    #[serde(default)]
+    pub upstream_others: Option<UpstreamOthers>,
+    /// What the checked-out branch was started from, where that says more
+    /// about its changes than the default branch does.
+    #[serde(default)]
+    pub created_base: Option<ValidatedRefName>,
 }
 
 impl RepositorySnapshot {
@@ -1300,29 +1399,48 @@ impl RepositorySnapshot {
             .map(|head| &head.target)
     }
 
-    /// The branch comparison base to open with, or `None` when nothing
-    /// resolves.
+    /// The branch comparison base to open with: what the branch was started
+    /// from, or [`Self::default_branch_base`].
+    #[must_use]
+    pub fn comparison_base(&self) -> Option<&ValidatedRefName> {
+        self.created_base
+            .as_ref()
+            .or_else(|| self.default_branch_base())
+    }
+
+    /// The default branch to compare with, or `None` when nothing resolves.
     ///
     /// The upstream's symbolic remote HEAD is tried first, then
     /// `refs/remotes/origin/HEAD`. A name is never guessed: without a
     /// resolvable symbolic HEAD the caller must show the ref selector.
     #[must_use]
     pub fn default_branch_base(&self) -> Option<&ValidatedRefName> {
-        let upstream_remote = self
+        let upstream = self
             .local_refs
             .iter()
             .find(|record| record.head)
-            .and_then(|record| record.upstream.as_ref())
-            .and_then(|upstream| {
-                self.remote_refs
-                    .iter()
-                    .find(|record| record.name == *upstream)
-                    .map(|record| record.remote.as_str())
-            });
-        upstream_remote
-            .and_then(|remote| self.remote_head(remote))
-            .or_else(|| self.remote_head("origin"))
+            .and_then(|record| record.upstream.as_ref());
+        default_base(upstream, &self.remote_refs, &self.remote_heads)
     }
+}
+
+/// [`RepositorySnapshot::default_branch_base`] for a branch whose upstream is
+/// `upstream`.
+fn default_base<'a>(
+    upstream: Option<&ValidatedRefName>,
+    remote_refs: &[RemoteRefRecord],
+    remote_heads: &'a [RemoteHead],
+) -> Option<&'a ValidatedRefName> {
+    let head_of = |remote: &str| {
+        remote_heads
+            .iter()
+            .find(|head| head.remote == remote)
+            .map(|head| &head.target)
+    };
+    upstream
+        .and_then(|upstream| remote_refs.iter().find(|record| record.name == *upstream))
+        .and_then(|record| head_of(&record.remote))
+        .or_else(|| head_of("origin"))
 }
 
 /// A multi-step Git operation that stopped part-way and is waiting for the
@@ -1563,9 +1681,25 @@ pub enum DiffBasis {
         head: Oid,
         merge_base: Oid,
     },
+    /// What a pull request changed in a file between the head it was viewed
+    /// at and the current one. It names the pull request for the chrome only;
+    /// Git is asked for it as [`Self::CommitToParent`], see [`Self::to_read`].
+    PullRequestSince { number: u64, head: Oid, viewed: Oid },
 }
 
 impl DiffBasis {
+    /// The comparison to ask Git, or a device's older cagents, for.
+    #[must_use]
+    pub fn to_read(&self) -> Self {
+        match self {
+            Self::PullRequestSince { head, viewed, .. } => Self::CommitToParent {
+                oid: head.clone(),
+                parent: Some(viewed.clone()),
+            },
+            basis => basis.clone(),
+        }
+    }
+
     /// Whether the comparison names immutable objects, so a working-tree
     /// mutation or a background refresh can neither change nor invalidate it.
     pub fn is_immutable(&self) -> bool {
@@ -1573,7 +1707,8 @@ impl DiffBasis {
             Self::IndexToWorktree | Self::HeadToIndex => false,
             Self::MergeBaseToHead { .. }
             | Self::CommitToParent { .. }
-            | Self::PullRequest { .. } => true,
+            | Self::PullRequest { .. }
+            | Self::PullRequestSince { .. } => true,
         }
     }
 }
@@ -1599,6 +1734,9 @@ pub enum DiffSide {
     Text {
         text: String,
         bytes: u64,
+        /// Its mode lets it be run.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        executable: bool,
     },
     Binary {
         bytes: u64,
@@ -1750,6 +1888,21 @@ pub struct DiscardRequest {
     /// The user's explicit confirmation. Discard destroys work that exists
     /// nowhere else, so the service refuses to run without it.
     pub confirmed: bool,
+}
+
+/// What a person saw checked out, and what it was in the middle of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShownCheckout {
+    pub head: HeadState,
+    pub operation: Option<OperationKind>,
+}
+
+/// Where a stopped rebase, cherry-pick or revert was as a person saw it. Each
+/// step it commits moves `HEAD`; one a rebase drops only moves its count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShownStep {
+    pub head: Option<String>,
+    pub progress: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2103,6 +2256,10 @@ pub enum PushOutcome {
         remote_ref: RemoteSideRef,
         /// The local commit that is now on the remote.
         oid: Oid,
+        /// What didn't work around the push, which itself did: the branch
+        /// was to follow the remote's, and Git couldn't record that.
+        #[serde(default)]
+        warnings: Vec<MutationFailure>,
     },
     NotPushed {
         failure: MutationFailure,
@@ -2151,6 +2308,12 @@ pub struct MutationLocks(Registry);
 /// The service is constructed per call, so the registry lives for the process.
 static PULL_REQUEST_FETCH_LOCKS: LazyLock<MutationLocks> = LazyLock::new(MutationLocks::new);
 
+/// Fetches of tracking branches running in this process. Two of one
+/// repository would update the same ones, and Git fails the one that comes
+/// second.
+#[doc(hidden)]
+pub static REMOTE_FETCHES: LazyLock<MutationLocks> = LazyLock::new(MutationLocks::new);
+
 impl MutationLocks {
     pub fn new() -> Self {
         Self::default()
@@ -2179,11 +2342,34 @@ impl MutationLocks {
         common_dir: &Path,
         cancellation: &CancellationToken,
     ) -> Option<MutationGuard> {
-        /// How soon a waiter notices that it was cancelled.
-        const RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
+        self.lock_until(common_dir, None, cancellation)
+    }
+
+    /// [`Self::lock_unless_cancelled`], waiting no longer than `limit`.
+    pub fn lock_within(
+        &self,
+        common_dir: &Path,
+        limit: Duration,
+        cancellation: &CancellationToken,
+    ) -> Option<MutationGuard> {
+        self.lock_until(common_dir, Some(Instant::now() + limit), cancellation)
+    }
+
+    fn lock_until(
+        &self,
+        common_dir: &Path,
+        deadline: Option<Instant>,
+        cancellation: &CancellationToken,
+    ) -> Option<MutationGuard> {
+        /// How soon a waiter notices that it was cancelled, or is late.
+        const RECHECK: Duration = Duration::from_millis(50);
+        let given_up = || {
+            cancellation.is_cancelled()
+                || deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        };
         let waiter = self.waiter(common_dir);
         let mut held = waiter.entry.lock();
-        while *held && !cancellation.is_cancelled() {
+        while *held && !given_up() {
             held = waiter
                 .entry
                 .released
@@ -2426,7 +2612,7 @@ fn missing_registration(worktree: &WorktreeRecord, destination: &Path) -> bool {
 }
 
 /// User intent, resolved without creating directories or changing Git refs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeInput {
     pub repository: PathBuf,
     pub input: String,
@@ -2437,13 +2623,15 @@ pub struct WorktreeInput {
     pub operation_id: OperationId,
 }
 
-/// The branch a worktree request names: the input itself, or the branch a
-/// Linear issue URL implies. Pure, so a form can check it as the user types;
-/// what the repository already holds is settled by `resolve_worktree_request`.
+/// The branch a worktree request names: the input itself, with hyphens for
+/// the spaces Git refuses, or the branch a Linear issue URL implies. Pure, so
+/// a form can check it as the user types; what the repository already holds is
+/// settled by `resolve_worktree_request`.
 pub fn worktree_branch_input(input: &str) -> Result<String, ValidationError> {
     let input = input.trim();
     if !input.contains("://") {
-        return ValidatedBranchName::parse(input).map(String::from);
+        let name = input.split_whitespace().collect::<Vec<_>>().join("-");
+        return ValidatedBranchName::parse(&name).map(String::from);
     }
     let url = url::Url::parse(input)
         .map_err(|_| ValidationError::InvalidBranch("Enter a branch or Linear issue URL".into()))?;
@@ -2650,6 +2838,12 @@ pub struct RepositoryService<E = SystemProcessExecutor> {
     indexes: Option<Arc<PrivateIndexes>>,
     /// See [`RepositoryService::waits_for_hooks`].
     waits_for_hooks: bool,
+    /// See [`RepositoryService::with_shell_tools`]. Asked for each command, as
+    /// the shell may answer after a long-lived service was made.
+    tool_path: fn() -> Option<OsString>,
+    /// Whether a directory given to a read may itself be the repository's Git
+    /// directory; see [`RepositoryService::discover_file_worktree_root`].
+    accepts_git_directories: bool,
 }
 
 /// The ten NUL-separated fields [`parse_history`] expects, in order.
@@ -2660,6 +2854,7 @@ fn log_arguments() -> Vec<OsString> {
     vec![
         OsString::from("log"),
         OsString::from("--no-color"),
+        OsString::from(git_read::NO_SIGNATURES),
         OsString::from("-z"),
         format!("--format={HISTORY_FORMAT}").into(),
         OsString::from("--date=raw"),
@@ -2688,7 +2883,15 @@ pub fn git_failure(command: &CommandSpec, output: ProcessOutput) -> ProcessFailu
         .require_success(&command.program)
         .expect_err("a command that did not succeed is a failure");
     log_git_failure(command, &failure);
-    failure
+    // An older Git's own words are its usage, which names no remedy.
+    match crate::git_requirement::explains(&failure.program, failure.exit_code) {
+        Some(message) => ProcessFailure {
+            kind: ProcessFailureKind::Refused,
+            message,
+            ..failure
+        },
+        None => failure,
+    }
 }
 
 /// Records one failed Git invocation.
@@ -2742,11 +2945,21 @@ fn argv_summary(command: &CommandSpec) -> String {
 /// `git diff`: a refresh loop that spins Git processes for as long as the
 /// window is open.
 /// The comparison itself is unaffected, because a diff reads content rather
-/// than trusting the stat cache.
+/// than trusting the stat cache. Only `--name-only`, `--name-status` and
+/// `--raw` don't: against the working tree they also name files that were
+/// written again with the same content.
+///
+/// [`git_read`] says what the rest is for.
 #[doc(hidden)]
 pub fn read_options(command: CommandSpec) -> CommandSpec {
     command
-        .args(["--no-optional-locks", "-c", "diff.autoRefreshIndex=false"])
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "diff.autoRefreshIndex=false",
+            "-c",
+            git_read::NO_FOUND_BARE_REPOSITORY,
+        ])
         .env("GIT_OPTIONAL_LOCKS", "0")
 }
 

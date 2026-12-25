@@ -64,6 +64,8 @@ import dev.cagents.mobile.protocol.DetailPage
 import dev.cagents.mobile.protocol.MAX_DOWNLOAD_IMAGE_BYTES
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.util.Base64
@@ -372,11 +374,18 @@ private fun copyable(page: DetailPage): String? = when (page.kind) {
     else -> null
 }
 
-private suspend fun loadTranscriptImage(vm: MainViewModel, request: Call.ReadDetail): Bitmap =
-    withContext(Dispatchers.IO) {
+private suspend fun loadTranscriptImage(vm: MainViewModel, request: Call.ReadDetail): Bitmap {
+    val encoded = transcriptImage(vm, request)
+    return withContext(Dispatchers.IO) { boundedBitmap(encoded, 2048) } ?: error("This image can’t be displayed.")
+}
+
+/** The file of an image in a transcript, read a page at a time. The computer holds one between pages, so each waits for the one before. */
+internal suspend fun transcriptImage(vm: MainViewModel, request: Call.ReadDetail): ByteArray = withContext(Dispatchers.IO) {
+    vm.readingImage.withLock {
         val bytes = ByteArrayOutputStream()
         var cursor: String? = null
         do {
+            ensureActive()
             val page = vm.readDetail(request.copy(cursor = cursor))
             // 192 KiB of binary data per server page, independently encoded.
             require(page.base64.isNotEmpty() && page.base64.length <= 256 * 1024) {
@@ -390,6 +399,6 @@ private suspend fun loadTranscriptImage(vm: MainViewModel, request: Call.ReadDet
             cursor = page.next
         } while (cursor != null)
 
-        val encoded = bytes.toByteArray()
-        boundedBitmap(encoded, 2048) ?: error("This image can’t be displayed.")
+        bytes.toByteArray()
     }
+}

@@ -160,6 +160,14 @@ private fun StateBanner(connection: ConnectionState, lastHeard: TimeMark?, onRet
     }
 }
 
+/** Says that the phone has no network, which is so for every computer. */
+@Composable
+internal fun OfflineBanner(offline: Boolean, onRetry: () -> Unit) {
+    AnimatedVisibility(visible = offline, enter = expandVertically(), exit = shrinkVertically()) {
+        Banner(Icons.Outlined.CloudOff, "This phone is offline. What shows may be out of date.", actions = listOf("Connect" to onRetry))
+    }
+}
+
 /** Whether the banner was up as of the last composition, read as the next one decides. */
 private class VisibleBefore(var value: Boolean = false)
 

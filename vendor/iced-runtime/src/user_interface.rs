@@ -32,15 +32,13 @@ pub struct UserInterface<'a, Message, Theme, Renderer> {
     root: Element<'a, Message, Theme, Renderer>,
     base: layout::Node,
     state: widget::Tree,
-    overlay: Option<Overlay>,
+    // How the pointer interacts with the overlay on show, if there is one. Its
+    // layout is not kept: what the widgets raise can change with any event or
+    // with time, and a layout only fits the overlay it was made for.
+    overlay: Option<mouse::Interaction>,
     bounds: Size,
     cursor: Option<mouse::Cursor>,
     is_drawn: bool,
-}
-
-struct Overlay {
-    layout: layout::Node,
-    interaction: mouse::Interaction,
 }
 
 // A cached/lazy widget can skip child diffing even though the runtime extracted
@@ -390,10 +388,7 @@ where
                         (cursor, mouse::Interaction::None)
                     };
 
-                self.overlay = Some(Overlay {
-                    layout,
-                    interaction,
-                });
+                self.overlay = Some(interaction);
 
                 (base_cursor, event_statuses, interaction)
             } else {
@@ -465,10 +460,7 @@ where
                             renderer,
                         );
 
-                        self.overlay = Some(Overlay {
-                            layout,
-                            interaction,
-                        });
+                        self.overlay = Some(interaction);
                     }
                 });
 
@@ -594,11 +586,7 @@ where
         self.is_drawn = true;
 
         let base_cursor = match &self.overlay {
-            None
-            | Some(Overlay {
-                interaction: mouse::Interaction::None,
-                ..
-            }) => cursor,
+            None | Some(mouse::Interaction::None) => cursor,
             _ => mouse::Cursor::Unavailable,
         };
 
@@ -612,22 +600,16 @@ where
             &viewport,
         );
 
-        let Self {
-            overlay,
-            root,
-            base,
-            ..
-        } = self;
-
-        let Some(Overlay { layout, .. }) = overlay.as_ref() else {
+        if self.overlay.is_none() {
             return;
-        };
+        }
 
-        let overlay = root
+        let overlay = self
+            .root
             .as_widget_mut()
             .overlay(
                 &mut self.state,
-                Layout::new(base),
+                Layout::new(&self.base),
                 renderer,
                 &viewport,
                 Vector::ZERO,
@@ -635,7 +617,9 @@ where
             .map(overlay::Nested::new);
 
         if let Some(mut overlay) = overlay {
-            overlay.draw(renderer, theme, style, Layout::new(layout), cursor);
+            // The overlay may not be the one the last update laid out.
+            let layout = overlay.layout(renderer, self.bounds);
+            overlay.draw(renderer, theme, style, Layout::new(&layout), cursor);
         }
     }
 
@@ -668,18 +652,10 @@ where
             )
             .map(overlay::Nested::new)
         {
-            if self.overlay.is_none() {
-                self.overlay = Some(Overlay {
-                    layout: overlay.layout(renderer, self.bounds),
-                    interaction: mouse::Interaction::None,
-                });
-            }
+            let _ = self.overlay.get_or_insert(mouse::Interaction::None);
 
-            overlay.operate(
-                Layout::new(&self.overlay.as_ref().unwrap().layout),
-                renderer,
-                operation,
-            );
+            let layout = overlay.layout(renderer, self.bounds);
+            overlay.operate(Layout::new(&layout), renderer, operation);
         }
     }
 

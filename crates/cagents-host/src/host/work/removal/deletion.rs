@@ -8,15 +8,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{CancellationToken, ContentError, GIT_REMOVE_TIMEOUT, analysis, branch};
+use super::{CancellationToken, ContentError, analysis, branch};
 use crate::{
     host::{
         client::{close_worktree_sessions, worktree_sessions},
         state::{ClientId, SharedHost},
-        worktree_removal::Reservation,
+        worktree_removal::{Reservation, ensure_left},
     },
     repository::{RepositoryService, WorktreeRecord, refuse_nested_worktrees},
-    worktree_cleanup::{FencedTarget, WORKTREE_CHANGED, remove_confirmed, running_windows},
+    worktree_cleanup::{
+        FencedTarget, WORKTREE_CHANGED, WRITTEN_MEANWHILE, remove_confirmed, running_windows,
+        survey,
+    },
     worktree_content::{self, Verdict},
     worktree_deletion::{Confirmed, Content, Deleted, Reply, Review, Session},
 };
@@ -144,7 +147,7 @@ fn refuse_losing_record(
     cancellation: &CancellationToken,
 ) -> Result<(), String> {
     use crate::process::ProcessExecutor;
-    let command = branch::git_command(repository)
+    let command = branch::git_read_command(repository)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .output_limits(64 * 1024, 64 * 1024);
     let output = crate::process::SystemProcessExecutor
@@ -154,7 +157,10 @@ fn refuse_losing_record(
     let common = Path::new(std::ffi::OsStr::from_bytes(output.stdout.trim_ascii_end()));
     let admin = crate::workspace_model::registered_linked_worktree(common, path)
         .ok_or("Git's record of this worktree could not be read. Nothing was deleted.")?;
-    match analysis::record_loss(&admin, cancellation).map_err(|error| error.to_string())? {
+    match service()
+        .recorded_work(&admin, cancellation)
+        .map_err(|error| error.to_string())?
+    {
         None => Ok(()),
         Some(work) => Err(format!(
             "This worktree's folder is gone, but Git still keeps {work} for it. If the folder \
@@ -168,7 +174,7 @@ fn refuse_losing_record(
 fn unpushed(repository: &Path, head: &str, cancellation: &CancellationToken) -> Option<u32> {
     use crate::process::ProcessExecutor;
     let read = |arguments: &[&str]| {
-        let command = branch::git_command(repository)
+        let command = branch::git_read_command(repository)
             .args(arguments)
             .output_limits(64 * 1024, 64 * 1024);
         crate::process::SystemProcessExecutor
@@ -380,10 +386,12 @@ pub(in crate::host) fn delete(
     let mut content_changed = false;
     let mut head = None;
     let mut landed = false;
+    let mut checked = Err(CONTENT_CHANGING.into());
     let removed = remove_confirmed(
         target,
         || {
             reservation.read_undisturbed_beside(&windows, || {
+                checked = Ok(survey(&folder)?);
                 let inspection = analysis::inspect_again(&request, snapshot.as_ref(), cancellation)
                     .map_err(|error| error.to_string())?;
                 if inspection.token.as_deref() != Some(confirmed.token.as_str()) {
@@ -409,13 +417,14 @@ pub(in crate::host) fn delete(
                 landed = inspection.verdict == Verdict::Landed;
                 head = inspection.head;
                 Ok(())
-            })
+            })?;
+            checked
         },
-        GIT_REMOVE_TIMEOUT,
+        |aside| ensure_left(aside, &windows),
     );
     let worktree = match removed {
         Ok(worktree) => worktree,
-        Err(_) if content_changed => {
+        Err(error) if content_changed || error == WRITTEN_MEANWHILE => {
             let reason = if sessions.is_empty() {
                 CONTENT_CHANGED
             } else {
@@ -457,14 +466,7 @@ pub(in crate::host) fn delete(
         && let Some(branch) = short_branch(&record)
     {
         let result = if landed {
-            branch::delete_branch_checked_at(
-                repository,
-                branch,
-                true,
-                head.as_deref(),
-                cancellation,
-            )
-            .map_err(|failure| failure.to_string())
+            branch::delete_landed(repository, branch, head.as_deref(), cancellation)
         } else {
             Err("its commits haven't landed".into())
         };

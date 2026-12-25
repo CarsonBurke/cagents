@@ -16,7 +16,7 @@ use crate::workspace_model::views::{Change, Scope};
 use crate::workspace_model::{
     ModelEdit, NavigationItem, canonical_channel_checkout, checkout_branch, main_checkout_location,
 };
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::path::{Path, PathBuf};
 
 /// The checkout a strip's panes move to: `None` for the project's main
@@ -203,6 +203,59 @@ fn adopt(transaction: &Transaction<'_>, scope: &Scope, home: &Home) -> Result<Ad
     Ok(adopted)
 }
 
+impl Registry {
+    /// The channel [`checkout_channel`] gives work in a checkout, if there is
+    /// one already. Both paths are canonical.
+    pub(in crate::host) fn checkout_channel(
+        &self,
+        repository: &Path,
+        checkout: Option<&Path>,
+    ) -> Result<Option<ChannelId>, String> {
+        existing_checkout_channel(&self.db, repository_key(repository)?, checkout)
+    }
+
+    /// The worktrees of an open project whose strips hold panes or open agents.
+    pub(in crate::host) fn strip_paths(&self, repository: &Path) -> Result<Vec<PathBuf>, String> {
+        Ok(strips(&self.db)?
+            .into_iter()
+            .filter(|(owner, _)| owner == repository)
+            .map(|(_, path)| path)
+            .collect())
+    }
+}
+
+/// The checkout of the channel a strip's panes move to, as [`Home`] says.
+pub(in crate::host) fn strip_checkout(repository: &Path, path: &Path) -> Option<PathBuf> {
+    home(repository, path).map(|(checkout, _)| checkout)
+}
+
+/// See [`checkout_channel`], which chooses this one when there is one.
+fn existing_checkout_channel(
+    db: &Connection,
+    key: &str,
+    checkout: Option<&Path>,
+) -> Result<Option<ChannelId>, String> {
+    let existing: Option<String> = match checkout {
+        Some(checkout) => db.query_row(
+            "SELECT id FROM channels WHERE repository = ?1 AND checkout = ?2
+             ORDER BY ordinal, id LIMIT 1",
+            params![key, checkout_key(checkout)?],
+            |row| row.get(0),
+        ),
+        None => db.query_row(
+            "SELECT id FROM channels
+              WHERE repository = ?1 AND checkout IS NULL AND internal = 0
+                AND title = '' AND agent_title IS NULL
+             ORDER BY ordinal, id LIMIT 1",
+            params![key],
+            |row| row.get(0),
+        ),
+    }
+    .optional()
+    .map_err(|error| error.to_string())?;
+    existing.map(|id| super::parse_channel_id(&id)).transpose()
+}
+
 /// The channel work in a checkout goes to, and whether it was made now.
 ///
 /// A linked worktree's is its oldest channel recording that checkout, or
@@ -211,8 +264,8 @@ fn adopt(transaction: &Transaction<'_>, scope: &Scope, home: &Home) -> Result<Ad
 /// new unnamed one, which its conversation names as it does one made with New
 /// channel: it gets a channel of its own rather than joining whichever named
 /// conversation happens to be oldest. Windows adopting panes only they held
-/// choose the same way (`Cagents::adopt_strip_cards`), so the repair and they
-/// never split one checkout's panes across two channels.
+/// ask for the same choice (`Cagents::adopt_strip_cards`), so the repair and
+/// they never split one checkout's panes across two channels.
 pub(super) fn checkout_channel(
     transaction: &Transaction<'_>,
     repository: &Path,
@@ -224,26 +277,8 @@ pub(super) fn checkout_channel(
         crate::workspace_model::channel_title(title).unwrap_or_else(|| title.to_owned())
     });
     let checkout = checkout.map(|(checkout, _)| checkout);
-    let existing: Option<String> = match checkout {
-        Some(checkout) => transaction.query_row(
-            "SELECT id FROM channels WHERE repository = ?1 AND checkout = ?2
-             ORDER BY ordinal, id LIMIT 1",
-            params![key, checkout_key(checkout)?],
-            |row| row.get(0),
-        ),
-        None => transaction.query_row(
-            "SELECT id FROM channels
-              WHERE repository = ?1 AND checkout IS NULL AND internal = 0
-                AND title = '' AND agent_title IS NULL
-             ORDER BY ordinal, id LIMIT 1",
-            params![key],
-            |row| row.get(0),
-        ),
-    }
-    .optional()
-    .map_err(|error| error.to_string())?;
-    if let Some(id) = existing {
-        return Ok((super::parse_channel_id(&id)?, false));
+    if let Some(id) = existing_checkout_channel(transaction, key, checkout)? {
+        return Ok((id, false));
     }
     let id = ChannelId::new();
     let ordinal = take_ordinal(transaction, "next_channel_ordinal")?;

@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 const LISTINGS: usize = 4;
 /// How long a listing is kept after it was last read.
 const IDLE: Duration = Duration::from_secs(300);
+/// How long one request may go on starting checks of saved histories. The
+/// client gives up after five seconds, and loses every answer with it.
+const CHECKING: Duration = Duration::from_secs(3);
 
 struct Kept {
     id: String,
@@ -61,9 +64,7 @@ pub fn execute<Admitted>(
 ) -> Result<String, String> {
     let request: Request = serde_json::from_str(request).map_err(|error| {
         tracing::warn!(%error, "a conversation history request could not be read");
-        "This computer asked for conversations in a way the device doesn't understand. Update \
-         cagents on both, then open Resume again."
-            .to_owned()
+        wire::UNKNOWN.to_owned()
     })?;
     let _admitted = admit(match &request {
         Request::Agent { account, .. } => Some(account),
@@ -107,12 +108,7 @@ pub fn execute<Admitted>(
         )),
         Request::Advanced { mut checks } => {
             checks.truncate(wire::MAX_CHECKS);
-            Reply::Advanced(
-                checks
-                    .iter()
-                    .map(|(launch, point)| point.advanced_on_disk(launch))
-                    .collect(),
-            )
+            Reply::Advanced(advanced(&checks, CHECKING))
         }
         Request::DraftPermission { launch, remembered } => {
             use crate::chat::draft_permission::{chosen_or_stricter, draft};
@@ -127,8 +123,15 @@ pub fn execute<Admitted>(
                 None => Reply::DraftPermission(draft(&launch.recipe, launch.provider)),
             }
         }
+        Request::DraftModel { launch } => Reply::DraftModel(crate::chat::draft_model::configured(
+            &launch.recipe,
+            launch.provider,
+        )),
         Request::TranscriptMissing { path } => {
             Reply::TranscriptMissing(crate::transcript_missing(&path))
+        }
+        Request::Messages { query } => {
+            Reply::Messages(crate::messages::installation(&query, store.as_deref())?)
         }
         Request::Search(search) => Reply::Search(crate::search::installation(search, store)?),
     };
@@ -296,6 +299,31 @@ fn agent(
         held,
         missing,
     })
+}
+
+/// Whether each conversation moved on past its turn, in order. The shortest
+/// histories are read first, so a very long one costs only its own answer;
+/// one not reached in `time` stays on offer.
+fn advanced(
+    checks: &[(crate::chat::Launch, crate::update::in_flight::ResumePoint)],
+    time: Duration,
+) -> Vec<bool> {
+    let started = Instant::now();
+    let mut shortest_first: Vec<_> = (0..checks.len()).collect();
+    shortest_first.sort_by_cached_key(|&index| {
+        crate::agent::native_history_path(&checks[index].0)
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map_or(0, |file| file.len())
+    });
+    let mut answers = vec![false; checks.len()];
+    for index in shortest_first {
+        if started.elapsed() >= time {
+            break;
+        }
+        let (launch, point) = &checks[index];
+        answers[index] = point.advanced_on_disk(launch);
+    }
+    answers
 }
 
 #[cfg(test)]

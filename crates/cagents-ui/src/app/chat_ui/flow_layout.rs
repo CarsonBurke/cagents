@@ -1642,6 +1642,45 @@ impl Prepared {
         }
         None
     }
+
+    /// The bounds of `spans`, the text at `bytes`, on each visual line they
+    /// are on, from the top. Only those lines are read.
+    pub(super) fn link_lines(
+        &self,
+        spans: std::ops::Range<usize>,
+        bytes: std::ops::Range<usize>,
+    ) -> Vec<iced::Rectangle> {
+        // A space a line broke at may be on no line, so look inwards from
+        // both ends.
+        let first = bytes
+            .clone()
+            .find_map(|byte| self.snapshot.source_visual_lines(byte).min());
+        let last = bytes
+            .rev()
+            .find_map(|byte| self.snapshot.source_visual_lines(byte).max());
+        let (Some(first), Some(last)) = (first, last) else {
+            return Vec::new();
+        };
+        (first..=last)
+            .filter_map(|row| {
+                let mut left = f32::INFINITY;
+                let mut right = f32::NEG_INFINITY;
+                for (_, glyph) in self.snapshot.glyphs(row)? {
+                    if spans.contains(&glyph.metadata) {
+                        left = left.min(glyph.x.min(glyph.x + glyph.w));
+                        right = right.max(glyph.x.max(glyph.x + glyph.w));
+                    }
+                }
+                if !left.is_finite() {
+                    return None;
+                }
+                Some(iced::Rectangle::new(
+                    iced::Point::new(left, self.snapshot.line_top(row)?),
+                    iced::Size::new((right - left).max(1.0), self.snapshot.line_height(row)?),
+                ))
+            })
+            .collect()
+    }
     pub(super) fn byte_bounds(&self, byte: usize, length: usize) -> Option<iced::Rectangle> {
         let query = if byte == length {
             // Physical code rows retain their original source ending. Native
@@ -1765,7 +1804,7 @@ pub(super) fn paint(
     spans: &[Span<'static, markdown::Uri>],
     inlines: Option<&markdown::Inlines>,
     room: f32,
-    matches: &[std::ops::Range<usize>],
+    matches: &super::selectable_prose::Matches<'_>,
     selection: std::ops::Range<usize>,
     size: iced::Pixels,
     position: iced::Point,
@@ -1794,18 +1833,20 @@ pub(super) fn paint(
         }
     });
     let formulas = super::selectable_prose::formula_bytes(spans, inlines);
-    for (ranges, color) in [
-        (matches, design::accent_wash(theme)),
-        (
-            std::slice::from_ref(&selection),
-            design::selection_wash(theme),
-        ),
-    ] {
+    let found = matches
+        .apart()
+        .map(|(ranges, current)| (ranges, crate::text_selection::find_mark(theme, current)));
+    let selected = (
+        std::slice::from_ref(&selection),
+        (design::selection_wash(theme), iced::Border::default()),
+    );
+    for (ranges, (color, border)) in found.into_iter().chain([selected]) {
         let ranges = super::selectable_prose::whole_formulas(ranges, &formulas);
         visit_range_bounds(projection, &ranges, |bounds| {
             renderer.fill_quad(
                 iced::advanced::renderer::Quad {
                     bounds: bounds + translation,
+                    border,
                     ..Default::default()
                 },
                 color,
@@ -2443,7 +2484,10 @@ fn projected_selection_and_find_keep_native_ligature_caret_regions() {
                 &prepared.spans,
                 None,
                 f32::INFINITY,
-                if find { &ranges } else { &[] },
+                &selectable_prose::Matches {
+                    ranges: if find { &ranges } else { &[] },
+                    current: 0..0,
+                },
                 if find { 0..0 } else { start..end },
                 iced::Pixels(32.0),
                 iced::Point::ORIGIN,
@@ -2453,7 +2497,7 @@ fn projected_selection_and_find_keep_native_ligature_caret_regions() {
             );
             let pixels = renderer.screenshot(iced::Size::new(400, 100), 1.0, iced::Color::WHITE);
             let color = if find {
-                design::accent_wash(&cosmic::theme::active())
+                design::find_match_wash(&cosmic::theme::active())
             } else {
                 design::selection_wash(&cosmic::theme::active())
             }
@@ -2518,7 +2562,10 @@ fn projected_decorations_stay_above_selection_and_find() {
                 &prepared.spans,
                 None,
                 f32::INFINITY,
-                if mode == 2 { &ranges } else { &[] },
+                &selectable_prose::Matches {
+                    ranges: if mode == 2 { &ranges } else { &[] },
+                    current: 0..0,
+                },
                 if mode == 1 {
                     0..prepared.plain.len()
                 } else {
@@ -2585,7 +2632,7 @@ fn projected_lines_land_on_the_same_device_pixels_at_any_first_row() {
             &prepared.spans,
             None,
             f32::INFINITY,
-            &[],
+            &selectable_prose::Matches::default(),
             0..0,
             iced::Pixels(14.0),
             iced::Point::ORIGIN,

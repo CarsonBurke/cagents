@@ -14,7 +14,11 @@ use sctk::reexports::calloop::{LoopHandle, PostAction, RegistrationToken};
 use crate::mime::MimeType;
 use crate::state::set_non_blocking;
 
+/// How long a transfer may take to start, and then go without sending anything.
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a transfer that keeps sending may take. An image its owner encodes
+/// as it sends it can take a while.
+pub(crate) const MAX_TRANSFER_TIME: Duration = Duration::from_secs(30);
 pub(crate) const MAX_READ_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PENDING_READS: usize = 4;
 
@@ -72,6 +76,8 @@ pub(crate) fn timed_out() -> Error {
 
 struct Completion {
     reply: RefCell<Option<ReadReply>>,
+    /// When the transfer fails unless more arrives first.
+    deadline: Cell<Instant>,
     timer: Cell<Option<RegistrationToken>>,
 }
 
@@ -88,7 +94,8 @@ pub(crate) fn register<Data: 'static>(
     handle: &LoopHandle<'static, Data>,
     pipe: ReadPipe,
     mut mime: MimeType,
-    deadline: Instant,
+    idle: Duration,
+    longest: Duration,
     max_bytes: usize,
     reply: ReadReply,
 ) {
@@ -97,8 +104,14 @@ pub(crate) fn register<Data: 'static>(
         return;
     }
 
-    let completion =
-        Rc::new(Completion { reply: RefCell::new(Some(reply)), timer: Cell::new(None) });
+    let started = Instant::now();
+    let end = started + longest;
+    let deadline = (started + idle).min(end);
+    let completion = Rc::new(Completion {
+        reply: RefCell::new(Some(reply)),
+        deadline: Cell::new(deadline),
+        timer: Cell::new(None),
+    });
     let pipe_completion = completion.clone();
     let pipe_handle = handle.downgrade();
     let mut buffer = ReadBuffer { contents: Vec::new(), max_bytes };
@@ -106,8 +119,14 @@ pub(crate) fn register<Data: 'static>(
         // ReadPipe is level-triggered. A single chunk per dispatch gives the other
         // sources a turn even when the selection owner keeps writing.
         let file = unsafe { file.get_mut() };
-        match buffer.read(file, deadline) {
-            Poll::Pending => PostAction::Continue,
+        let received = buffer.contents.len();
+        match buffer.read(file, pipe_completion.deadline.get()) {
+            Poll::Pending => {
+                if buffer.contents.len() > received {
+                    pipe_completion.deadline.set((Instant::now() + idle).min(end));
+                }
+                PostAction::Continue
+            },
             Poll::Ready(result) => {
                 if let (Some(handle), Some(timer)) =
                     (pipe_handle.upgrade(), pipe_completion.timer.get())
@@ -130,6 +149,11 @@ pub(crate) fn register<Data: 'static>(
     let timer_completion = completion.clone();
     let timer_handle = handle.downgrade();
     let timer = handle.insert_source(Timer::from_deadline(deadline), move |_, _, _| {
+        // More arrived since the timer was set.
+        let deadline = timer_completion.deadline.get();
+        if Instant::now() < deadline {
+            return TimeoutAction::ToInstant(deadline);
+        }
         if let Some(handle) = timer_handle.upgrade() {
             handle.remove(pipe_token);
         }
@@ -219,6 +243,25 @@ mod tests {
     }
 
     #[test]
+    fn a_transfer_lasts_as_long_as_it_keeps_sending_up_to_a_limit() {
+        let idle = Duration::from_millis(400);
+        let mut fixture = Fixture::new();
+        let (mut writer, reply) = fixture.start(32, idle);
+        let (mut endless, stopped) = fixture.start_for(32, idle, Duration::from_millis(700));
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(1000) {
+            writer.write_all(b"a").unwrap();
+            // Refused once its time is over.
+            let _ = endless.write_all(b"a");
+            fixture.event_loop.dispatch(Duration::from_millis(100), &mut ()).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(stopped.try_recv().unwrap().unwrap_err().kind(), ErrorKind::TimedOut);
+        drop(writer);
+        assert!(!fixture.wait(&reply).unwrap().0.is_empty());
+    }
+
+    #[test]
     fn transfer_at_the_size_limit_succeeds() {
         let mut fixture = Fixture::new();
         let (mut writer, reply) = fixture.start(4, READ_TIMEOUT);
@@ -264,7 +307,16 @@ mod tests {
             Self { event_loop: EventLoop::try_new().unwrap(), pending: Arc::default() }
         }
 
-        fn start(&self, max_bytes: usize, timeout: Duration) -> (UnixStream, Receiver<ReadResult>) {
+        fn start(&self, max_bytes: usize, idle: Duration) -> (UnixStream, Receiver<ReadResult>) {
+            self.start_for(max_bytes, idle, MAX_TRANSFER_TIME)
+        }
+
+        fn start_for(
+            &self,
+            max_bytes: usize,
+            idle: Duration,
+            longest: Duration,
+        ) -> (UnixStream, Receiver<ReadResult>) {
             let (reader, writer) = UnixStream::pair().unwrap();
             let (sender, receiver) = mpsc::channel();
             if let Some(reply) = ReadReply::new(&self.pending, move |result| {
@@ -274,7 +326,8 @@ mod tests {
                     &self.event_loop.handle(),
                     ReadPipe::from(OwnedFd::from(reader)),
                     MimeType::from(Cow::Borrowed("text/plain")),
-                    Instant::now() + timeout,
+                    idle,
+                    longest,
                     max_bytes,
                     reply,
                 );

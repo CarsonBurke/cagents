@@ -1247,6 +1247,7 @@ fn visible_automation_settlement_closes_a_detached_codex_owner() {
                     visibility: None,
                     session_mode: SessionMode::Fresh,
                     reuse_minutes: None,
+                    account_chosen: false,
                     precheck: None,
                 },
                 1,

@@ -2,7 +2,8 @@
 use crate::{daemon::holder_registry::Process, pinned_process::PinnedProcess};
 use std::{
     io,
-    process::Child,
+    os::unix::process::ExitStatusExt,
+    process::{Child, ExitStatus},
     time::{Duration, Instant},
 };
 
@@ -120,10 +121,13 @@ pub struct OwnedChildren {
     /// More of the provider's own processes, such as a server its launcher
     /// started, which end with it even when its detached work is spared.
     provider: Pinned,
-    /// A server its launcher left to this process, and whether reaping found
-    /// it killed by `SIGKILL` before teardown decided anything.
+    /// A server its launcher left to this process, and how it ended when it
+    /// was reaped before teardown decided anything.
     server: Option<Process>,
-    server_killed: std::cell::Cell<bool>,
+    server_exit: std::cell::Cell<Option<ExitStatus>>,
+    /// Whether the root was seen to end while its server ran on, and so was
+    /// only the server's launcher.
+    launcher_left: std::cell::Cell<bool>,
 }
 
 impl OwnedChildren {
@@ -138,7 +142,8 @@ impl OwnedChildren {
             detached: DetachedWork::Stop,
             provider: Pinned::default(),
             server: None,
-            server_killed: Default::default(),
+            server_exit: Default::default(),
+            launcher_left: Default::default(),
         }
     }
 
@@ -182,8 +187,8 @@ impl OwnedChildren {
     }
 
     /// Names the server the provider's launcher started. If it becomes this
-    /// process's child and is killed, the kill is remembered when it is
-    /// reaped, as its status is gone afterwards.
+    /// process's child, how it ended is remembered when it is reaped, as its
+    /// status is gone afterwards.
     pub fn watch_server(&mut self, server: Process) {
         self.server = Some(server);
     }
@@ -212,7 +217,7 @@ impl OwnedChildren {
         if !provider.is_empty() {
             self.provider = Pinned::pin(provider)?;
         }
-        self.detached = if self.server_killed.get() || self.killed() {
+        self.detached = if self.server_exit.get().is_some_and(force_stopped) || self.killed() {
             DetachedWork::Stop
         } else {
             detached
@@ -254,7 +259,27 @@ impl OwnedChildren {
         };
         std::iter::once(child.id() as i32)
             .chain(self.provider.pids.iter().copied())
-            .any(killed_unreaped)
+            .any(|pid| unreaped_exit(pid).is_some_and(force_stopped))
+    }
+
+    /// How the provider ended, once it has and until teardown reaps it: its
+    /// server's own exit where that was reaped here, or else the root's. A
+    /// launcher that waits for its server ends the way the server did. The
+    /// end of one that left its server running says nothing about it.
+    pub fn provider_exit(&self) -> Option<ExitStatus> {
+        if let Some(status) = self.server_exit.get() {
+            return Some(status);
+        }
+        let root = self.child.as_ref()?.id() as i32;
+        let status = unreaped_exit(root)?;
+        if self
+            .server
+            .as_ref()
+            .is_some_and(|server| server.pid != root && !server.exited())
+        {
+            self.launcher_left.set(true);
+        }
+        (!self.launcher_left.get()).then_some(status)
     }
 
     pub fn id(&self) -> i32 {
@@ -276,16 +301,7 @@ impl OwnedChildren {
         let Some(child) = &self.child else {
             return true;
         };
-        let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        unsafe {
-            libc::waitid(
-                libc::P_PID,
-                child.id(),
-                &mut status,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            ) == 0
-                && status.si_pid() != 0
-        }
+        unreaped_exit(child.id() as i32).is_some()
     }
 
     /// Reap adopted tools without consuming the provider leader's exit status.
@@ -304,11 +320,13 @@ impl OwnedChildren {
             {
                 continue;
             }
-            // Its status is about to be consumed: remember a killed server.
-            if self.server.as_ref().is_some_and(|server| {
-                server.pid == pid && killed_unreaped(pid) && server.is_current()
-            }) {
-                self.server_killed.set(true);
+            // Its status is about to be consumed: remember how a server ended.
+            if let Some(server) = &self.server
+                && server.pid == pid
+                && let Some(status) = unreaped_exit(pid)
+                && server.is_current()
+            {
+                self.server_exit.set(Some(status));
             }
             loop {
                 // This dedicated owner is the only reaper. Live children are
@@ -480,23 +498,37 @@ impl OwnedChildren {
     }
 }
 
-/// Whether `pid`, an unreaped child of this process, exited by `SIGKILL`.
-/// WNOWAIT leaves its status for the reap; any other process fails with
-/// ECHILD.
-fn killed_unreaped(pid: i32) -> bool {
+fn force_stopped(status: ExitStatus) -> bool {
+    status.signal() == Some(libc::SIGKILL)
+}
+
+/// How `pid`, an unreaped child of this process, ended, if it has. WNOWAIT
+/// leaves its status for the reap; any other process fails with ECHILD.
+fn unreaped_exit(pid: i32) -> Option<ExitStatus> {
     let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // SAFETY: the buffer is live and writable.
-    unsafe {
-        libc::waitid(
+    let (observed, value) = unsafe {
+        if libc::waitid(
             libc::P_PID,
             pid as libc::id_t,
             &mut status,
             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        ) == 0
-            && status.si_pid() != 0
-            && status.si_code == libc::CLD_KILLED
-            && status.si_status() == libc::SIGKILL
+        ) != 0
+        {
+            return None;
+        }
+        (status.si_pid(), status.si_status())
+    };
+    if observed == 0 {
+        return None;
     }
+    // The encoding `wait` answers with, which `ExitStatus` holds.
+    let raw = match status.si_code {
+        libc::CLD_KILLED => value,
+        libc::CLD_DUMPED => value | 0x80,
+        _ => (value & 0xff) << 8,
+    };
+    Some(ExitStatus::from_raw(raw))
 }
 
 #[cfg(target_os = "linux")]
@@ -755,6 +787,52 @@ mod tests {
         children.decide_detached(DetachedWork::Spare, &[]).unwrap();
         assert!(children.terminate(Duration::from_secs(10)).unwrap());
         assert!(!exists(work.detached) && !exists(work.running) && !exists(work.left));
+    }
+
+    /// A launcher that leaves its server running says nothing about how the
+    /// server ends, which reaping the server does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_providers_exit_is_its_servers_rather_than_a_launchers_that_left() {
+        if crate::retained_fixture::run_isolated() {
+            return;
+        }
+        subreaper();
+        let until = |met: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !met() {
+                assert!(Instant::now() < deadline, "the process did not end");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let server = orphan(root.path(), "server");
+        let launcher = Command::new("/bin/sh")
+            .args(["-c", "exit 4"])
+            .spawn()
+            .unwrap();
+        let mut children = OwnedChildren::new(launcher);
+        children.watch_server(Process::read(server).unwrap());
+        until(&mut || children.exited());
+        assert_eq!(children.provider_exit(), None, "only the launcher ended");
+        unsafe { libc::kill(server, libc::SIGTERM) };
+        until(&mut || {
+            children.reap_exited_descendants().unwrap();
+            !exists(server)
+        });
+        let status = children.provider_exit().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+        assert!(children.terminate(Duration::from_secs(10)).unwrap());
+
+        // One with no other server is the provider itself.
+        let provider = Command::new("/bin/sh")
+            .args(["-c", "exit 4"])
+            .spawn()
+            .unwrap();
+        let mut children = OwnedChildren::new(provider);
+        until(&mut || children.exited());
+        assert_eq!(children.provider_exit().unwrap().code(), Some(4));
+        assert!(children.terminate(Duration::from_secs(10)).unwrap());
     }
 
     #[cfg(target_os = "linux")]

@@ -175,30 +175,29 @@ fn coverage(scanner: &mut Scanner, handle: &Handle, id: ProjectId, expected: boo
 }
 
 #[test]
-fn registration_catches_edits_since_the_initial_scan_in_metadata_only_worktrees() {
+fn the_first_registration_rereads_only_worktrees_that_may_have_moved_since_the_scan() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("repository");
-    let linked = directory.path().join("linked");
     std::fs::create_dir(&root).unwrap();
     git(&root, &["init", "-q", "-b", "main"]);
     git(&root, &["config", "user.name", "Watch fixture"]);
     git(&root, &["config", "user.email", "watch@example.invalid"]);
     std::fs::write(root.join("README"), "tracked\n").unwrap();
     git(&root, &["add", "README"]);
+    // A submodule keeps a checkout counted as unwatched although its files
+    // are, because nothing watches inside the submodule.
+    let submodule = format!("160000,{},submodule", "1".repeat(40));
+    git(&root, &["update-index", "--add", "--cacheinfo", &submodule]);
+    std::fs::create_dir(root.join("submodule")).unwrap();
     git(&root, &["commit", "-qm", "fixture"]);
-    git(
-        &root,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "linked",
-            linked.to_str().unwrap(),
-        ],
-    );
-    let linked = linked.canonicalize().unwrap();
-    let repository = root.canonicalize().unwrap().join(".git");
+    let [idle, staged, committed] = ["idle", "staged", "committed"].map(|name| {
+        let path = directory.path().join(name);
+        let arguments = ["worktree", "add", "-q", "-b", name];
+        git(&root, &[&arguments[..], &[path.to_str().unwrap()]].concat());
+        path.canonicalize().unwrap()
+    });
+    let root = root.canonicalize().unwrap();
+    let repository = root.join(".git");
     let handle = fixture_handle();
     let project = handle.shared().track(&repository, "fixture", 0, None).id;
     let mut scanner = Scanner {
@@ -207,50 +206,62 @@ fn registration_catches_edits_since_the_initial_scan_in_metadata_only_worktrees(
     };
     let later = now_unix_ms() + crate::work::ACTIVE_WINDOW_MS + 1;
     complete_scan_at(&mut scanner, &handle, later);
-    let read_linked = || {
+    let read = |path: &Path| {
         handle.shared().projects[&repository]
             .local
             .as_ref()
             .unwrap()
             .worktrees
             .iter()
-            .find(|worktree| worktree.path == linked)
+            .find(|worktree| worktree.path == path)
             .unwrap()
             .clone()
     };
-    let before = read_linked();
-    assert_eq!(before.dirty.as_ref().unwrap().paths, 0);
-    assert_eq!(
-        handle.shared().projects[&repository]
-            .local
-            .as_ref()
-            .unwrap()
-            .plan
-            .as_ref()
-            .unwrap()
-            .worktrees
+    let paths = [&root, &idle, &staged, &committed];
+    let before = paths.map(|path| read(path));
+    assert!(
+        before
             .iter()
-            .find(|worktree| worktree.id == before.id)
-            .unwrap()
-            .interest(),
-        git_watch::Interest::Metadata
+            .all(|worktree| worktree.dirty.as_ref().unwrap().paths == 0)
     );
 
-    // This changes neither the index nor HEAD, and this checkout has no
-    // content watches to report the edit.
-    std::fs::write(linked.join("README"), "edited before registration\n").unwrap();
+    // The board asks for the files of the project's own checkout only.
+    for path in [&root, &idle, &staged] {
+        std::fs::write(path.join("README"), "edited before registration\n").unwrap();
+    }
+    git(&staged, &["add", "README"]);
+    git(
+        &committed,
+        &["commit", "-q", "--allow-empty", "-m", "moved"],
+    );
     scanner.configure(&handle);
-    coverage(&mut scanner, &handle, project, true);
-    handle
-        .shared()
-        .projects
-        .get_mut(&repository)
-        .unwrap()
-        .last_scan = Some(Instant::now() - SCAN_SPACING);
-    complete_scan_at(&mut scanner, &handle, later);
-    let after = read_linked();
-    assert_eq!(after.dirty.as_ref().unwrap().paths, 1);
-    assert!(after.status_read_at > before.status_read_at);
+    coverage(&mut scanner, &handle, project, false);
+    assert_eq!(
+        handle.shared().projects[&repository].unwatched,
+        Some(before.iter().map(|worktree| worktree.id).collect())
+    );
+    let rescan = |scanner: &mut Scanner| {
+        handle
+            .shared()
+            .projects
+            .get_mut(&repository)
+            .unwrap()
+            .last_scan = Some(Instant::now() - SCAN_SPACING);
+        complete_scan_at(scanner, &handle, later);
+    };
+    rescan(&mut scanner);
+    let after = paths.map(|path| read(path));
+    let dirty = |worktree: &scan::Worktree| worktree.dirty.as_ref().unwrap().paths;
+    assert_eq!(after.each_ref().map(dirty), [1, 0, 1, 0]);
+    let read_again: Vec<_> = std::iter::zip(&before, &after)
+        .map(|(before, after)| after.status_read_at > before.status_read_at)
+        .collect();
+    assert_eq!(read_again, [true, false, true, true]);
+
+    // The board reads what it can't have seen once someone looks at it.
+    assert!(handle.shared().read_stale(Instant::now() + SHOWN_STALE));
+    rescan(&mut scanner);
+    assert_eq!(dirty(&read(&idle)), 1);
 }
 
 #[test]

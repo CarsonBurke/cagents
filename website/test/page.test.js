@@ -322,6 +322,11 @@ test("download links fall back to guides until the files are released", () => {
   // Open Anyway applies only to the downloaded disk image.
   assert.doesNotMatch(page, /Open Anyway/);
   assert.match(released, /Open Anyway/);
+  // The steps a browser's download needs are beside the button that starts it.
+  const note = (html, platform) => html.match(new RegExp(`<p data-for="${platform}">([\\s\\S]*?)</p>`))[1];
+  assert.match(note(released, "linux"), /allow it to run as a program[\s\S]*href="\/download\/#linux"/);
+  assert.equal(note(page, "linux"), "", "the guide it links to instead has its own steps");
+  assert.match(note(released, "mac"), /^For Apple Silicon[\s\S]*href="\/download\/#macos"/);
 });
 
 test("no page markets a platform cagents doesn't release", () => {

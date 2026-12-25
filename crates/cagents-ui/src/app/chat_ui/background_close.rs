@@ -1438,6 +1438,9 @@ impl Cagents {
                 .insert(closing.card, closing.session.clone());
         }
         self.persist();
+        if !still_runs {
+            self.finish_worktree_close_after_stop(closing.card);
+        }
         if self.window_exit.exit.is_some() {
             // Nothing reopens on the way out. A refusal heard now is saved,
             // and reported when the window next opens.
@@ -1496,7 +1499,7 @@ impl Cagents {
                 } else if self.reopen_awaits_stop(card) {
                     tasks.push(self.fail_reopening(
                         card,
-                        "The shared workspace changed. Review this chat before reopening it.",
+                        "Your projects changed meanwhile. Review this chat before reopening it.",
                     ));
                 }
             }
@@ -1730,6 +1733,25 @@ impl Cagents {
                 .background_closes
                 .values()
                 .any(|closing| closing.card == card && matches(&closing.session))
+    }
+
+    /// Whether the conversation the closed pane `card` showed has yet to stop:
+    /// its stop is under way, or was refused and can be asked for again.
+    pub(in crate::app) fn chat_close_yet_to_stop(
+        &self,
+        card: CardId,
+        session: &chat::Session,
+    ) -> bool {
+        let matches = |closed: &chat::Session| {
+            !closed.is_unstarted() && returned_pane_source_matches(closed, session)
+        };
+        self.chat_ui
+            .background_closes
+            .values()
+            .any(|closing| closing.card == card && matches(&closing.session))
+            || self.durable.stopping_chats.iter().any(|stopping| {
+                stopping.card == card && !stopping.stopped && matches(&stopping.session)
+            })
     }
 
     /// Gives up the reopen held in `card`, which is closing.
@@ -2800,7 +2822,7 @@ impl ReceiptReader {
         let outcome = daemon
             .client
             .read_chat_close(receipt)
-            .map_err(ControlError::reason)?;
+            .map_err(|error| error.reason())?;
         if matches!(outcome, ChatCloseOutcome::Pending) {
             *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(daemon);
         }

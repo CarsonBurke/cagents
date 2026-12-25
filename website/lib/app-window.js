@@ -57,8 +57,8 @@ export const PROVIDERS = {
     name: "Codex",
     models: [["GPT-6.1 Sol", "Frontier model for coding"], ["GPT-6.1 Sol mini", "Smaller and faster"]],
     modes: [
-      ["Read only", "Read files without changing the workspace"],
-      ["Workspace write", "Allow changes inside the workspace"],
+      ["Read only", "Read files without changing them"],
+      ["Workspace write", "Allow changes inside the chat's folder"],
       ["Full access", "No sandbox; ask only when the agent requests approval"],
     ],
   },

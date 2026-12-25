@@ -502,7 +502,17 @@ fn restore_reserved(
     let (recovery, exited) = chat::native_holder::inspect_sources(&record, proof, &requested)
         .map_err(SetupError::Unavailable)?;
     if exited {
-        return Err("The retained native server exited; explicitly resume the conversation to start another server".into());
+        // Only a window shows the whole report. What the daemon itself asks
+        // for, as client 0, it logs and keeps with the update's evidence.
+        let report = if client == 0 {
+            chat::native_holder::exit_status_report
+        } else {
+            chat::native_holder::exit_report
+        };
+        return Err(SetupError::Invalid(report(
+            &record,
+            recovery.server_process.as_ref(),
+        )));
     }
     if !recovery.recognizes(source) {
         return Err("Native holder does not recognize this exact issued descriptor".into());
@@ -1028,8 +1038,11 @@ fn publish_reopened_owner(
         });
     if claims {
         drop(state);
-        let mut writer = registry.lock().unwrap_or_else(|p| p.into_inner());
-        match (agent, writer.agent_for_session(id)?) {
+        let bound = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_for_session(id)?;
+        match (agent, bound) {
             (Some(expected), Some(bound))
                 if bound.id == expected
                     && bound
@@ -1037,14 +1050,13 @@ fn publish_reopened_owner(
                         .as_ref()
                         .is_some_and(|bound| bound.same_process(&successor)) =>
             {
-                writer.claim_chat_interaction(&bound)?;
+                super::super::agent_execution::claim_from_owner(host, registry, &bound)?;
             }
             (None, None) => {}
             _ => {
                 return Err("The native agent changed before restoring interactive control".into());
             }
         }
-        drop(writer);
         state = host.lock().unwrap_or_else(|p| p.into_inner());
     }
     // Inspecting an absent claim and removing deferred admission is atomic

@@ -5,7 +5,10 @@ import dev.cagents.mobile.client.Checkout
 import dev.cagents.mobile.client.CheckoutChoice
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.ControllerConfig
+import dev.cagents.mobile.client.LastStart
+import dev.cagents.mobile.client.ModePick
 import dev.cagents.mobile.client.ModelPick
+import dev.cagents.mobile.client.OutgoingFile
 import dev.cagents.mobile.client.RemoteController
 import dev.cagents.mobile.client.ResolvedStart
 import dev.cagents.mobile.client.StartChoices
@@ -20,17 +23,20 @@ import dev.cagents.mobile.client.automaticAccountDetail
 import dev.cagents.mobile.client.automaticAccountLabel
 import dev.cagents.mobile.client.automaticAccountProblem
 import dev.cagents.mobile.client.branchProblem
-import dev.cagents.mobile.client.channelTitleInput
+import dev.cagents.mobile.client.changes
 import dev.cagents.mobile.client.defaultReasoningLabel
 import dev.cagents.mobile.client.describe
 import dev.cagents.mobile.client.fixedTo
+import dev.cagents.mobile.client.modelLabel
 import dev.cagents.mobile.client.modelRow
 import dev.cagents.mobile.client.modelRows
 import dev.cagents.mobile.client.promptProblem
 import dev.cagents.mobile.client.reasoningLabel
 import dev.cagents.mobile.client.standing
+import dev.cagents.mobile.client.worktreeBranch
 import dev.cagents.mobile.protocol.Allowance
 import dev.cagents.mobile.protocol.Feature
+import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.PermissionMode
 import dev.cagents.mobile.protocol.StartAccount
@@ -52,6 +58,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 
 private const val PROJECT = "/home/person/shop/.git"
@@ -393,6 +400,185 @@ class StartWorkTest {
         again.await().getOrThrow()
     }
 
+    private class Log(override val name: String, private val bytes: ByteArray) : OutgoingFile {
+        override val id = "id of $name"
+        override val size get() = bytes.size.toLong()
+        override val sha256 = "0".repeat(64)
+        override suspend fun read(offset: Long, count: Int) = bytes.copyOfRange(offset.toInt(), offset.toInt() + count)
+    }
+
+    private val serves = arrayOf("start_work", "attach_files", "resume_uploads", "start_attachments")
+    private val screenshot = ImageAttachment("screen.png", "c2NyZWVu")
+    private val log = Log("build.log", ByteArray(10))
+    private val withFiles = StartRequest(
+        StartPlace.NewChannel(PROJECT, "", Checkout.Main), Surface.Chat, "claude", null, "Why does it fail?",
+        images = listOf(screenshot), files = listOf(log),
+    )
+
+    private suspend fun FakeConnection.takesTheLog(held: Int = 0) {
+        val resume = expect("file.resume")
+        assertEquals(log.id, resume.param("upload"))
+        send("""{"type":"ok","id":${resume.id},"received":$held}""")
+        if (held < log.size) ok(expect("file.stage"))
+    }
+
+    private suspend fun FakeConnection.makesTheChannel() {
+        val channel = expect("channel.create")
+        send("""{"type":"ok","id":${channel.id},"channel":"${channel.param("channel")}"}""")
+    }
+
+    @Test
+    fun filesGoBeforeAnythingIsMadeAndWithTheAgent() = runTest {
+        val (controller, connection) = connected(*serves)
+        val starter = WorkStarter(controller, newId)
+        val told = mutableListOf<Float?>()
+        starter.onFiles = { told += it }
+        val start = async { starter.start(withFiles) }
+        connection.takesTheLog()
+        connection.makesTheChannel()
+        val session = connection.expect("session.start_attached")
+        assertEquals("Why does it fail?", session.param("prompt"))
+        val params = session["params"] as JsonObject
+        assertEquals(listOf(log.id), params["files"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals(1, params["images"]!!.jsonArray.size)
+        connection.send("""{"type":"ok","id":${session.id},"agent":"a1"}""")
+        assertEquals("a1", start.await().agent)
+        assertEquals(listOf(0f, 1f, null), told)
+        assertTrue(starter.memory.sent("Why does it fail?", listOf(screenshot), listOf(log)))
+        assertFalse(starter.memory.sent("Why does it fail?"))
+        assertEquals(0, controller.uploads.value)
+    }
+
+    @Test
+    fun photosAloneNeedNoUpload() = runTest {
+        val (controller, connection) = connected(*serves)
+        val start = async { WorkStarter(controller, newId).start(withFiles.copy(place = StartPlace.InChannel("c1"), files = emptyList())) }
+        val session = connection.expect("session.start_attached")
+        assertNull((session["params"] as JsonObject)["files"])
+        connection.send("""{"type":"ok","id":${session.id},"agent":"a1"}""")
+        start.await()
+    }
+
+    @Test
+    fun aStartWhoseAnswerWasLostIsAskedAboutBeforeItsFilesGoAgain() = runTest {
+        val (controller, connection) = connected(*serves)
+        val starter = WorkStarter(controller, newId)
+        var start = async { runCatching { starter.start(withFiles) } }
+        connection.takesTheLog()
+        connection.makesTheChannel()
+        val first = connection.expect("session.start_attached")
+        connection.error(first, "outcome_unknown", "The computer may or may not have started it")
+        assertTrue((start.await().exceptionOrNull() as StartFailed).uncertain)
+        connection.ok(connection.expect("file.discard"))
+        assertTrue(starter.memory.lacksPrompt("Why does it fail?"))
+        assertFalse(starter.memory.lacksPrompt("Why does it fail?", listOf(screenshot), listOf(log)))
+
+        // Another life of the app, which has only what was kept.
+        val kept = StartMemory.decode(starter.memory.encode())!!
+        start = async { runCatching { WorkStarter(controller, newId, kept).start(withFiles) } }
+        val again = connection.expect("session.start_attached")
+        assertEquals(first["params"], again["params"])
+        // None was started, and what it left is gone: the files go again, then the same start.
+        connection.error(again, "not_found", "The files are no longer there")
+        connection.takesTheLog()
+        val last = connection.expect("session.start_attached")
+        assertEquals(first["params"], last["params"])
+        connection.send("""{"type":"ok","id":${last.id},"agent":"a1"}""")
+        assertEquals("a1", start.await().getOrThrow().agent)
+    }
+
+    @Test
+    fun stoppingWhileFilesGoMakesNothingAndFixesNothing() = runTest {
+        val (controller, connection) = connected(*serves)
+        val starter = WorkStarter(controller, newId)
+        val start = async { starter.start(withFiles) }
+        connection.expect("file.resume")
+        start.cancel()
+        assertEquals("file.discard", connection.nextRequest().op)
+        assertFalse(starter.memory.placeFixed)
+        assertFalse(starter.memory.agentFixed)
+        assertEquals(0, controller.uploads.value)
+    }
+
+    @Test
+    fun aRefusedFileMakesNothing() = runTest {
+        val (controller, connection) = connected(*serves)
+        val starter = WorkStarter(controller, newId)
+        val start = async { runCatching { starter.start(withFiles) } }
+        connection.error(connection.expect("file.resume"), "unavailable", "The computer's disk is full.")
+        val failed = start.await().exceptionOrNull() as StartFailed
+        assertEquals(StartStep.Files, failed.step)
+        assertEquals("Couldn't send the files. The computer's disk is full.", failed.describe("desk"))
+        assertFalse(starter.memory.placeFixed)
+        assertFalse(starter.memory.agentFixed)
+    }
+
+    @Test
+    fun aFileGoneFromThePhoneFreesTheStart() = runTest {
+        val (controller, connection) = connected(*serves)
+        val starter = WorkStarter(controller, newId)
+        val gone = object : OutgoingFile by log {
+            override suspend fun read(offset: Long, count: Int): ByteArray = error("build.log is no longer on this phone.")
+        }
+        val start = async { runCatching { starter.start(withFiles.copy(files = listOf(gone))) } }
+        val resume = connection.expect("file.resume")
+        connection.send("""{"type":"ok","id":${resume.id},"received":0}""")
+        assertEquals("build.log is no longer on this phone.", start.await().exceptionOrNull()?.message)
+        assertFalse(starter.memory.placeFixed)
+        assertFalse(starter.memory.agentFixed)
+    }
+
+    @Test
+    fun filesCarryOnOverTheNextConnectionBeforeTheAgentStarts() = runTest {
+        val (controller, connection) = connected(*serves)
+        val start = async { WorkStarter(controller, newId).start(withFiles.copy(place = StartPlace.InChannel("c1"))) }
+        val resume = connection.expect("file.resume")
+        connection.send("""{"type":"ok","id":${resume.id},"received":0}""")
+        connection.expect("file.stage")
+        connection.hangUp()
+        val next = bridge.acceptWelcomed(*serves)
+        next.takesTheLog(held = 10)
+        val session = next.expect("session.start_attached")
+        next.send("""{"type":"ok","id":${session.id},"agent":"a1"}""")
+        assertEquals("a1", start.await().agent)
+    }
+
+    @Test
+    fun filesLostWhileTheChannelWasMadeGoOnceMore() = runTest {
+        val (controller, connection) = connected(*serves)
+        val starter = WorkStarter(controller, newId)
+        val start = async { runCatching { starter.start(withFiles) } }
+        connection.takesTheLog()
+        connection.makesTheChannel()
+        val first = connection.expect("session.start_attached")
+        connection.error(first, "not_found", "The files are no longer there")
+        // Not dropped in between, which could take away what goes now.
+        val resume = connection.nextRequest()
+        assertEquals("file.resume", resume.op)
+        connection.send("""{"type":"ok","id":${resume.id},"received":0}""")
+        connection.ok(connection.expect("file.stage"))
+        // The channel is there already, and the agent is the same one.
+        val again = connection.expect("session.start_attached")
+        assertEquals(first["params"], again["params"])
+        // Not again and again: this may be about something else.
+        connection.error(again, "not_found", "The channel is no longer there")
+        connection.ok(connection.expect("file.discard"))
+        val failed = start.await().exceptionOrNull() as StartFailed
+        assertEquals(StartStep.Agent, failed.step)
+        assertFalse(failed.uncertain)
+    }
+
+    @Test
+    fun onlyAChatTakesPhotosAndFilesWithOrWithoutWords() {
+        val options = WorkOptions(listOf(StartProvider("claude", surfaces = listOf(Surface.Chat, Surface.Terminal))))
+        fun request(kind: Surface, text: String, images: List<ImageAttachment> = listOf(screenshot)) =
+            StartChoices().resolve(options).copy(kind = kind).request(PROJECT, "c1", "", "", text, images, listOf(log))
+        assertEquals("Fix it.", request(Surface.Chat, "Fix it.")?.prompt)
+        assertEquals("screen.png, build.log", request(Surface.Chat, "  ")?.prompt)
+        assertNull(request(Surface.Terminal, "Fix it."))
+        assertNull(request(Surface.Chat, "a".repeat(64 * 1024 + 1)))
+    }
+
     @Test
     fun aRefusalPutsBackWhatTheMemorySaidBeforeTheRequest() = runTest {
         val (controller, connection) = connected("start_work")
@@ -559,36 +745,154 @@ class StartWorkTest {
     @Test
     fun theComputersDefaultsFillInWhatThePersonLeaves() {
         val resolved = StartChoices().resolve(options)
-        assertEquals(listOf(terminalOnly, claude), resolved.providers)
-        assertEquals(listOf(Surface.Chat, Surface.Terminal), resolved.kinds)
+        // One that starts only in a terminal has no chat to offer.
+        assertEquals(listOf(claude), resolved.providers)
         assertEquals(Surface.Chat, resolved.kind)
         assertEquals(claude, resolved.provider)
         assertEquals("acceptEdits", resolved.permissionMode?.id)
         assertEquals(CheckoutChoice.Main, resolved.checkout)
 
-        // Without a default, the first that starts as the kind.
-        val terminal = StartChoices(kind = Surface.Terminal).resolve(options.copy(defaultProvider = null))
-        assertEquals(terminalOnly, terminal.provider)
-        assertNull(terminal.permissionMode)
+        // Without a default, the first that starts a chat.
+        assertEquals(codex, StartChoices().resolve(twoAgents.copy(defaultProvider = null)).provider)
+    }
+
+    private val codex = StartProvider(
+        "codex", "Codex", listOf(Surface.Chat, Surface.Terminal), listOf(PermissionMode("readOnly"), PermissionMode("yolo")),
+        models = listOf(ModelChoice("gpt-5.5", "GPT-5.5", listOf("low", "high"), "low"), ModelChoice("gpt-5.5-mini", "GPT-5.5 mini")),
+        defaultModel = "gpt-5.5",
+    )
+    private val twoAgents get() = WorkOptions(listOf(codex, twoAccounts, terminalOnly), defaultProvider = "claude")
+
+    @Test
+    fun choosingAModelDecidesTheAgent() {
+        val start = StartChoices(permissionMode = ModePick("manual"), account = "claude/work", checkout = CheckoutChoice.New)
+        val groups = StartChoices().modelGroups(twoAgents)
+        assertEquals(listOf("Codex", "Claude Code"), groups.map { it.provider.label })
+        assertEquals(listOf("Default (GPT-5.5)", "GPT-5.5 mini"), groups[0].rows.map { it.label })
+        assertEquals(listOf(null, "Haiku 5"), groups.map { it.selectedRow?.label })
+
+        val mini = start.modelGroups(twoAgents)[0].let { it.choose(it.rows[1]) }
+        // Permissions and account are one agent's own; the worktree is the chat's.
+        assertEquals(StartChoices("codex", checkout = CheckoutChoice.New, model = ModelPick("gpt-5.5-mini", null)), mini)
+        val request = assertNotNull(mini.copy(checkout = CheckoutChoice.Main).resolve(twoAgents).request(PROJECT, null, "", "", "Fix it."))
+        assertEquals(Triple("codex", "gpt-5.5-mini", Surface.Chat), Triple(request.provider, request.model, request.surface))
+
+        // Another model of the same agent keeps the rest.
+        val haiku = StartChoices(permissionMode = ModePick("manual")).modelGroups(twoAgents)[1].let { group -> group.choose(group.rows.first { it.id == "haiku" }) }
+        assertEquals(StartChoices("claude", ModePick("manual"), model = ModelPick("haiku", "low")), haiku)
     }
 
     @Test
-    fun kindAndProviderFollowEachOther() {
-        val codex = StartChoices().withProvider(terminalOnly, options)
-        assertEquals(Surface.Terminal, codex.kind)
-        assertEquals(terminalOnly, codex.resolve(options).provider)
-        // Chat again: Codex can't, so the default takes over.
-        val chat = codex.withKind(Surface.Chat, options)
-        assertNull(chat.provider)
-        assertEquals(claude, chat.resolve(options).provider)
-        // A provider that can keeps its place.
-        val claudeTerminal = StartChoices(provider = "claude").withKind(Surface.Terminal, options)
-        assertEquals(claude, claudeTerminal.resolve(options).provider)
+    fun anOlderComputerOffersEachAgentOnItsDefault() {
+        val older = WorkOptions(listOf(claude, StartProvider("codex", "Codex", listOf(Surface.Chat))), defaultProvider = "claude")
+        val groups = StartChoices().modelGroups(older)
+        assertEquals(listOf("Default model", "Default model"), groups.map { it.shown.modelLabel })
+        assertEquals(listOf(true, false), groups.map { it.selected })
+        val shown = groups[1].choices.resolve(older)
+        assertEquals("Codex", shown.provider?.label)
+        val request = assertNotNull(shown.request(PROJECT, null, "", "", "Fix it."))
+        assertEquals(listOf("codex", null, null), listOf(request.provider, request.model, request.reasoning))
+    }
+
+    @Test
+    fun whatWasUsedLastIsTheStart() {
+        val asked = AgentChoice(Surface.Chat, "codex", "yolo", "gpt-5.5", "high")
+        val last = LastStart.decode(LastStart().then(AgentChoice(Surface.Chat, "claude", "manual", "opus", "high"), twoAgents).then(asked, twoAgents).encode())
+        val shown = StartChoices().resolve(twoAgents, last)
+        assertEquals("GPT-5.5 · High", shown.modelLabel)
+        assertEquals(listOf("codex", "gpt-5.5", "high"), listOf(shown.provider?.id, shown.model, shown.reasoning))
+        // Each agent keeps its own.
+        val claude = StartChoices().modelGroups(twoAgents, last).first { it.provider.id == "claude" }.shown
+        assertEquals(listOf("opus", "high"), listOf(claude.model, claude.reasoning))
+    }
+
+    @Test
+    fun permissionsAreTheComputersEachTime() {
+        val usual = StartChoices().resolve(twoAgents)
+        val last = LastStart().then(AgentChoice(Surface.Chat, "claude", "yolo", "opus", "high"), twoAgents)
+            .then(AgentChoice(Surface.Chat, "codex", "yolo", "gpt-5.5", "high"), twoAgents)
+        StartChoices().modelGroups(twoAgents, last).forEach { group ->
+            assertEquals(StartChoices(provider = group.provider.id).resolve(twoAgents).permissionMode, group.shown.permissionMode)
+        }
+        assertEquals(emptyList(), StartChoices().resolve(twoAgents, last).changes(twoAgents))
+        assertEquals(usual.permissionMode, StartChoices(provider = usual.provider?.id).resolve(twoAgents, last).permissionMode)
+    }
+
+    @Test
+    fun whatWasUsedLastGivesWayToTheComputer() {
+        // Gone since: the computer's own.
+        val gone = LastStart().then(AgentChoice(Surface.Chat, "claude", null, "gone", "high"), choosable)
+        val shown = StartChoices().resolve(choosable, gone)
+        assertEquals("haiku" to "low", shown.model to shown.reasoning)
+        assertEquals(LastStart(), LastStart.decode("{"))
+
+        // Another default made on the computer since comes first.
+        val opus = LastStart().then(AgentChoice(Surface.Chat, "claude", null, "opus", "high"), choosable)
+        assertEquals("opus", StartChoices().resolve(choosable, opus).model)
+        val changed = choosable.copy(providers = choosable.providers.map { if (it.id == "claude") it.copy(reasoning = null) else it })
+        assertEquals("haiku" to null, StartChoices().resolve(changed, opus).run { model to reasoning })
+        val codex = LastStart().then(AgentChoice(Surface.Chat, "codex", null, null, null), twoAgents.copy(defaultProvider = "claude"))
+        assertEquals("codex", StartChoices().resolve(twoAgents.copy(defaultProvider = "claude"), codex).provider?.id)
+    }
+
+    @Test
+    fun whatTheComputerWouldStartIsNotKept() {
+        // Such as a start made before the computer had listed its models.
+        val unlisted = twoAgents.copy(defaultProvider = "claude", providers = listOf(claude))
+        assertEquals(LastStart(), LastStart().then(AgentChoice(Surface.Chat, "claude", "acceptEdits", null, null), unlisted))
+        // Going back to the computer's own forgets the choice before it.
+        val picked = LastStart().then(AgentChoice(Surface.Chat, "claude", null, "opus", null), unlisted)
+        assertEquals(setOf("claude"), picked.models.keys)
+        assertEquals(LastStart(), picked.then(AgentChoice(Surface.Chat, "claude", null, null, null), unlisted))
+    }
+
+    @Test
+    fun aWorktreesBranchSaysWhatItIsFor() {
+        assertEquals("fix-the-invoice-totals-a1b2", worktreeBranch("Fix the invoice totals.", "a1b2"))
+        assertEquals("dont-round-the-totals-please-a1b2", worktreeBranch("Don\u2019t round the totals, please: they add up", "a1b2"))
+        // No keys or numbers, which would be pushed with it.
+        assertEquals("use-a1b2", worktreeBranch("Use sk_live_abc123 4111", "a1b2"))
+        assertEquals("chat-a1b2", worktreeBranch("\u00fcberpr\u00fcfen", "a1b2"))
+        assertNull(branchProblem(worktreeBranch("x".repeat(12).plus(" ").repeat(9), "a1b2")))
+    }
+
+    @Test
+    fun anUntouchedStartNamesTheModelClaudesSettingsChoose() {
+        fun options(defaultModel: String?) = WorkOptions(
+            listOf(claude.copy(models = twoAccounts.models, defaultModel = defaultModel)), defaultProvider = "claude",
+        )
+        fun shown(defaultModel: String?) = StartChoices().resolve(options(defaultModel))
+        // Named, and still not sent as a choice.
+        assertEquals("Haiku 5" to null, shown("haiku").let { modelLabel(it) to it.model })
+        assertEquals("Default (Opus 5.5)", modelLabel(shown("default")))
+        // The default stays a choice beside it.
+        val rows = shown("haiku").offer.modelRows(null)
+        assertEquals(listOf("default" to "Default (Opus 5.5)", "haiku" to "Haiku 5"), rows.map { it.id to it.label })
+        val default = StartChoices().withModel(rows.first(), shown("haiku")).resolve(options("haiku"))
+        assertEquals("Default (Opus 5.5)" to "default", modelLabel(default) to default.model)
+        // One the list doesn't have isn't passed off as the default.
+        assertEquals("Set in Claude's settings" to null, shown(null).let { modelLabel(it) to it.model })
+    }
+
+    @Test
+    fun anEffortAloneLeavesTheModelToClaudesSettings() {
+        val models = twoAccounts.models.map { it.copy(reasoning = listOf("low", "high")) }
+        fun chosen(defaultModel: String?): Pair<String?, String?> {
+            val options = WorkOptions(listOf(claude.copy(models = models, defaultModel = defaultModel)), defaultProvider = "claude")
+            val own = StartChoices().resolve(options)
+            return StartChoices().withReasoning("high", own).resolve(options).let { it.model to it.reasoning }
+        }
+        // One the settings name, listed or not.
+        assertEquals(null to "high", chosen("haiku"))
+        assertEquals(null to "high", chosen(null))
+        assertEquals("default" to "high", chosen("default"))
+        // One the default already names, which the list then leaves out.
+        assertEquals(null to "high", chosen("opus"))
     }
 
     @Test
     fun choicesTheComputerNoLongerOffersFallBack() {
-        val stale = StartChoices(permissionMode = "yolo", checkout = CheckoutChoice.Worktree("gone"))
+        val stale = StartChoices(permissionMode = ModePick("yolo"), checkout = CheckoutChoice.Worktree("gone"))
         val resolved = stale.resolve(options)
         assertEquals("acceptEdits", resolved.permissionMode?.id)
         assertEquals(CheckoutChoice.Main, resolved.checkout)
@@ -611,7 +915,7 @@ class StartWorkTest {
     )
     private val choosable = WorkOptions(listOf(twoAccounts, terminalOnly), defaultProvider = "claude")
 
-    /** The model and effort [shown] starts with, as the sheet's row reads. */
+    /** The model and effort [shown] starts with. */
     private fun modelLabel(shown: ResolvedStart) =
         listOfNotNull(shown.modelRow.label, shown.reasoning?.let(::reasoningLabel)).joinToString(" · ")
 
@@ -627,11 +931,27 @@ class StartWorkTest {
         // The provider's default is a choice of its own, over what the computer remembers.
         val default = StartChoices().withModel(shown.offer.modelRows(shown.model).first(), shown).resolve(choosable)
         assertEquals("Default (Opus 5.5) · Low", modelLabel(default))
+        assertEquals("Opus 5.5 · Low", default.modelLabel)
         assertEquals("Default (High)", default.modelRow.defaultReasoningLabel)
         val request = assertNotNull(default.request(PROJECT, "c1", "", "", "Fix it."))
         assertEquals("default" to "low", request.model to request.reasoning)
         // A model gone since falls back to the computer's.
         assertEquals("haiku", StartChoices(model = ModelPick("gone", "high")).resolve(choosable).model)
+    }
+
+    @Test
+    fun onlyWhatDiffersAndDoesNotShowIsNamed() {
+        fun changes(choices: StartChoices) = choices.resolve(choosable).changes(choosable)
+        assertEquals(emptyList(), changes(StartChoices()))
+        // The model shows by itself.
+        val shown = StartChoices().resolve(choosable)
+        assertEquals(emptyList(), changes(StartChoices().withModel(shown.offer.modelRow("opus"), shown)))
+        assertEquals(listOf("Ask before edits"), changes(StartChoices(permissionMode = ModePick("manual"))))
+        // Choosing what it would be anyway changes nothing.
+        assertEquals(emptyList(), changes(StartChoices(permissionMode = ModePick("acceptEdits"), account = "claude/system")))
+        assertEquals(listOf("Work"), changes(StartChoices(account = "claude/work")))
+        val new = StartChoices(checkout = CheckoutChoice.New).resolve(options)
+        assertEquals(listOf("New worktree"), new.changes(options))
     }
 
     @Test
@@ -647,11 +967,42 @@ class StartWorkTest {
         // Each goes with its own choice, even of what stood in.
         val model = StartChoices().withModel(shown.offer.modelRow("opus"), shown)
         assertEquals(listOf("No Codex.", "No bypass."), model.resolve(replaced).replaced)
-        val mode = model.copy(permissionMode = "acceptEdits")
+        val mode = model.copy(permissionMode = ModePick("acceptEdits"))
         assertEquals(listOf("No Codex."), mode.resolve(replaced).replaced)
         assertEquals(emptyList(), mode.copy(provider = "claude").resolve(replaced).replaced)
         // A choice the computer no longer offers is none.
-        assertEquals(shown.replaced, StartChoices(permissionMode = "gone", model = ModelPick("gone", null)).resolve(replaced).replaced)
+        assertEquals(shown.replaced, StartChoices(permissionMode = ModePick("gone"), model = ModelPick("gone", null)).resolve(replaced).replaced)
+    }
+
+    @Test
+    fun aChoiceThatIsGoneIsNeverSwappedInSilence() {
+        val before = WorkOptions(listOf(claude.copy(models = listOf(opus))), defaultProvider = "claude")
+        val chosen = StartChoices(model = ModelPick("opus", null))
+        assertEquals(emptyList(), chosen.resolve(before).replaced)
+        val renewed = WorkOptions(listOf(claude.copy(models = emptyList())), defaultProvider = "claude")
+        assertEquals(listOf("The model you chose isn't offered here now."), chosen.resolve(renewed).replaced)
+        assertEquals(
+            listOf("The permissions you chose aren't offered here now.", "The account you chose isn't offered here now."),
+            StartChoices(permissionMode = ModePick("gone"), account = "gone").resolve(before).replaced,
+        )
+        // Not even for the one used last, where the computer's own words are of another.
+        val sonnet = ModelChoice("sonnet", "Sonnet 5.6")
+        val said = WorkOptions(listOf(claude.copy(models = listOf(opus, sonnet), modelReplaced = "No haiku.")), defaultProvider = "claude")
+        val last = LastStart().then(AgentChoice(Surface.Chat, "claude", null, "sonnet", null), said)
+        val swapped = StartChoices(model = ModelPick("gone", null)).resolve(said, last)
+        assertEquals("sonnet", swapped.model)
+        assertEquals(listOf("The model you chose isn't offered here now."), swapped.replaced)
+        // The default is what starts, whatever an account without a list calls it.
+        val default = StartChoices(model = ModelPick("default", null)).resolve(said, last)
+        assertNull(default.model)
+        assertEquals(emptyList(), default.replaced)
+        val gone = StartChoices("codex", ModePick("gone"), account = "gone", model = ModelPick(null, null))
+        val shown = gone.resolve(before)
+        assertEquals(listOf("The agent you chose isn't offered here now."), shown.replaced)
+        // Choosing again settles it.
+        val again = gone.withModel(shown.offer.modelRow("opus"), shown)
+        assertEquals(StartChoices(provider = "claude", model = ModelPick("opus", null)), again)
+        assertEquals(emptyList(), again.resolve(before).replaced)
     }
 
     @Test
@@ -660,7 +1011,7 @@ class StartWorkTest {
         val shown = StartChoices().resolve(freer)
         assertTrue(shown.mustChoosePermissions)
         assertNull(shown.request(PROJECT, "c1", "", "", "Fix it."))
-        val chosen = StartChoices(permissionMode = "acceptEdits").resolve(freer)
+        val chosen = StartChoices(permissionMode = ModePick("acceptEdits")).resolve(freer)
         assertFalse(chosen.mustChoosePermissions)
         assertEquals("acceptEdits", chosen.request(PROJECT, "c1", "", "", "Fix it.")?.permissionMode)
     }
@@ -697,7 +1048,7 @@ class StartWorkTest {
         val shown = StartChoices().resolve(choosable)
         assertEquals("claude/system", shown.account?.id)
         assertEquals("claude/system", shown.request(PROJECT, "c1", "", "", "Fix it.")?.account)
-        val work = StartChoices(account = "claude/work", permissionMode = "acceptEdits", model = ModelPick("haiku", "low")).resolve(choosable)
+        val work = StartChoices(account = "claude/work", permissionMode = ModePick("acceptEdits"), model = ModelPick("haiku", "low")).resolve(choosable)
         assertEquals("Default (Opus 5.5)", modelLabel(work))
         assertNull(work.permissionMode)
         assertEquals("claude/work", work.request(PROJECT, "c1", "", "", "Fix it.")?.account)
@@ -707,8 +1058,8 @@ class StartWorkTest {
         assertNull(switching.request(PROJECT, "c1", "", "", "Fix it.")?.account)
         assertEquals("Automatic", switching.automaticAccountLabel)
         // Another provider starts from its own defaults.
-        val codex = StartChoices(account = "claude/work", permissionMode = "manual", model = ModelPick(null, "low")).withProvider(terminalOnly, choosable)
-        assertEquals(StartChoices(Surface.Terminal, "codex"), codex)
+        val other = StartChoices(account = "claude/work", permissionMode = ModePick("manual"), model = ModelPick(null, "low")).withProvider(codex, shown)
+        assertEquals(StartChoices("codex"), other)
     }
 
     @Test
@@ -718,18 +1069,18 @@ class StartWorkTest {
             WorkOptions(listOf(twoAccounts.copy(id = provider, accounts = listOf(personal, work), defaultAccount = null, preferredAccount = personal.id))),
         )
         val shown = starting(personal, work)
-        assertEquals("Automatic (Personal)", shown.automaticAccountLabel)
+        assertEquals("Default (Personal)", shown.automaticAccountLabel)
         assertEquals("Moves to another account if Personal runs out", shown.automaticAccountDetail)
         // Naming it would keep the agent there.
         assertNull(shown.request(PROJECT, "c1", "", "", "Fix it.")?.account)
         assertNull(shown.automaticAccountProblem)
         // One that may have started may have done so on another.
-        assertEquals("Automatic", shown.fixedTo(AgentChoice(Surface.Chat, "claude")).automaticAccountLabel)
+        assertEquals("Default", shown.fixedTo(AgentChoice(Surface.Chat, "claude")).automaticAccountLabel)
         assertEquals("Stays on the account it starts on", starting(personal, work, "antigravity").automaticAccountDetail)
         // Another is promised only where the computer knows one to have usage left.
         val spare = work.copy(allowance = Allowance("Weekly", 40))
         val out = personal.copy(limited = true)
-        assertEquals("Automatic", starting(out, spare).automaticAccountLabel)
+        assertEquals("Default", starting(out, spare).automaticAccountLabel)
         assertEquals("Personal has run out, so another account starts it", starting(out, spare).automaticAccountProblem)
         assertEquals("Personal is signed out, so another account starts it", starting(personal.copy(signedOut = true), spare).automaticAccountDetail)
         val stuck = "Personal has run out, and no other account is known to have usage left"
@@ -785,17 +1136,6 @@ class StartWorkTest {
         assertNull(branchProblem("release-1.2_rc"))
         assertEquals("A branch name can't start or end with a space.", branchProblem("fix "))
         listOf("-x", "fix totals", "fix/ümlaut", "a".repeat(81), "..").forEach { assertTrue(branchProblem(it) != null, it) }
-        assertEquals("One line", channelTitleInput("One\nline"))
-        assertEquals(200, channelTitleInput("x".repeat(300)).length)
-        // The bidirectional marks the computer refuses, which could make a name read otherwise.
-        assertEquals("Totals fix", channelTitleInput("\u202ETotals\u200F fix\u2066\u2069\u061C"))
-        // And the invisible spaces and line breaks it refuses; joiners stay, which emoji need.
-        assertEquals("Pay pal \u200D", channelTitleInput("Pay\u2028pal\u200B\u2060\uFEFF \u200D"))
-        assertEquals("Softhyphen", channelTitleInput("Soft\u00ADhyphen\u3164\uDB40\uDC41"))
-        // Format characters beyond the first plane go too, as the computer refuses them; emoji stay.
-        assertEquals("Beam\uD83D\uDE00", channelTitleInput("Be\uD834\uDD73am\uD804\uDCBD\uD83D\uDE00"))
-        // The limit never splits an emoji in two.
-        assertEquals(199, channelTitleInput("x".repeat(199) + "\uD83D\uDE00").length)
         assertNull(promptProblem("Fix it."))
         assertTrue(promptProblem("é".repeat(128 * 1024 + 1)) != null)
         // Within the size, but six bytes each once escaped for the request's line.

@@ -619,6 +619,9 @@ impl Claude {
                     // Classification needs the whole input, so the fragments
                     // had accumulated as a plain tool call. Compare with the
                     // projection the view last saw while the call streamed.
+                    if parent.is_empty() {
+                        self.shell_place.saw(&item.id, name, &parsed, &self.cwd);
+                    }
                     let content = tool_content(name, &parsed, &self.cwd);
                     // An assistant carrier usually writes the complete input
                     // before the stop. Without one, seal the appended chunks

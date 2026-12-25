@@ -40,6 +40,8 @@ const PROJECTS_WAIT: Duration = Duration::from_secs(15);
 /// How long a window has to save a chat it was handed, within the time its
 /// source waits for one that is claimed.
 const SAVE_WAIT: Duration = Duration::from_secs(8);
+/// Why a chat with attachments can't go to another device.
+pub(super) const FILES_STAY_HERE: &str = "Attached files stay on this device. Remove them, then choose the device again; your message is kept.";
 
 /// Leaves `to`, which replaces the draft `from` in the same folder, waiting
 /// for a project if `from` does.
@@ -67,6 +69,17 @@ impl Placing {
         self.offered
             .as_ref()
             .is_some_and(|cancelled| cancelled.load(Ordering::Relaxed))
+    }
+}
+
+impl Runtime {
+    /// Whether its draft has attachments that another device's window can't
+    /// be given: attached, still loading, or not received by this window's
+    /// device.
+    fn holds_files_here(&self) -> bool {
+        !self.attachments.is_empty()
+            || self.attachment_inserts.count() != 0
+            || self.attachment_inserts.owes_device()
     }
 }
 
@@ -123,6 +136,8 @@ pub(super) enum ScopeChoice {
 pub(super) struct ScopeRow {
     pub(super) choice: ScopeChoice,
     pub(super) label: String,
+    /// A project's own picture, where it has one.
+    pub(super) avatar: Option<widget::image::Handle>,
     pub(super) detail: Option<String>,
     pub(super) selected: bool,
     /// A project that can't be read takes no new chat.
@@ -134,7 +149,11 @@ pub(super) struct ScopeRow {
 pub(super) struct NewChatScope {
     /// `None` until one is chosen, where the project it was for isn't here.
     pub(super) project: Option<String>,
-    pub(super) device: String,
+    /// `None` where there is nothing to choose: over the window, and while
+    /// this computer is the only one and the status bar can connect others.
+    pub(super) device: Option<String>,
+    /// Whether the choices also offer a folder or a device not listed yet.
+    pub(super) adds: bool,
     pub(super) local: bool,
     /// The open choice's rows; empty while neither is open.
     pub(super) rows: Vec<ScopeRow>,
@@ -238,9 +257,23 @@ impl Cagents {
             )
         });
         let device = current_device();
+        // Over the window it is only written: the project is all it asks.
+        let in_box = self.quick_chat.card(runtime.target.card).is_some();
+        // Naming the only computer there is says nothing. It stays where the
+        // status bar's device menu isn't there to connect another from, and
+        // while its choice is open, which reads the devices again.
+        let names_device = !in_box
+            && (device != "local"
+                || self.device_ui.devices.len() > 1
+                || !self.settings.show_status_bar
+                || runtime
+                    .scope_picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.kind == ScopeKind::Device));
         Some(NewChatScope {
             project,
-            device: device_ui::device_label(device).to_owned(),
+            device: names_device.then(|| device_ui::device_label(device).to_owned()),
+            adds: !in_box,
             local: device == "local",
             rows: runtime
                 .scope_picker
@@ -266,6 +299,7 @@ impl Cagents {
                         ScopeRow {
                             choice: ScopeChoice::Project(project.id),
                             label: project.name.clone(),
+                            avatar: project.avatar.clone(),
                             detail: Some(if available {
                                 crate::ui_controls::display_path(&checkout).into_owned()
                             } else {
@@ -284,6 +318,7 @@ impl Cagents {
                 .map(|name| ScopeRow {
                     choice: ScopeChoice::Device(name.clone()),
                     label: device_ui::device_label(name).to_owned(),
+                    avatar: None,
                     detail: self.device_ui.host(name).map(str::to_owned),
                     selected: name == current_device(),
                     available: true,
@@ -292,7 +327,7 @@ impl Cagents {
         }
     }
 
-    fn project_takes_chats(&self, project: &SidebarProject) -> bool {
+    pub(super) fn project_takes_chats(&self, project: &SidebarProject) -> bool {
         project.unreachable.is_none() && !self.project_ui.removing.contains_key(&project.repository)
     }
 
@@ -313,7 +348,12 @@ impl Cagents {
                     .filter(|(_, row)| row.available)
                     .map(|(index, _)| scope_row_control(card, index)),
             )
-            .chain(std::iter::once(card_control_id(card, SCOPE_ADD_CONTROL)))
+            .chain(
+                self.quick_chat
+                    .card(card)
+                    .is_none()
+                    .then(|| card_control_id(card, SCOPE_ADD_CONTROL)),
+            )
             .collect()
     }
 
@@ -435,12 +475,14 @@ impl Cagents {
         runtime.draft_choice_refusal(what)
     }
 
-    /// Closes the choice and returns the keyboard to the composer.
+    /// Closes the choice and returns the keyboard to the composer, where the
+    /// key that chose, pressed twice, starts no chat.
     fn finish_scope_choice(&mut self, target: Target) -> Task<Message> {
         if let Some(runtime) = self.chat_runtime_mut(target) {
             runtime.close_scope_picker();
             runtime.picker_keyboard = false;
             runtime.picker_opener = None;
+            runtime.rest_composer_keys();
         }
         iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
             .map(cosmic::Action::App)
@@ -470,6 +512,9 @@ impl Cagents {
         if self.workspace_write_held() {
             self.say_in_chat(target.card, WAITING_FOR_WORKSPACE);
             return focus;
+        }
+        if let Some(moved) = self.move_quick_chat(target, project) {
+            return Task::batch([focus, moved]);
         }
         let Some(checkout) = self
             .sidebar_model
@@ -533,7 +578,14 @@ impl Cagents {
     /// The draft in `target` as a new one in `directory`. It keeps its
     /// provider, model, permissions and an account chosen for it. One that
     /// nobody chose an account for takes the one its new folder starts on.
-    fn redraft_in(&self, target: Target, directory: PathBuf) -> Result<chat::Session, String> {
+    pub(super) fn redraft_in(
+        &self,
+        target: Target,
+        directory: PathBuf,
+    ) -> Result<chat::Session, String> {
+        if let Some(reason) = self.missing_checkout_reason(&directory) {
+            return Err(reason.into());
+        }
         let source = &self
             .chat_runtime(target)
             .ok_or("This draft changed. Choose the project again.")?
@@ -580,13 +632,23 @@ impl Cagents {
         ephemeral: bool,
     ) -> Task<Message> {
         self.stash_unsent_chat(source);
+        let mut mode = None;
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&source) {
+            mode = Some(runtime.picked_mode());
             runtime.replace_draft(text_editor::Content::new());
             runtime.replace_attachments(Vec::new());
+            runtime.attachment_inserts.unsent = None;
         }
         let title = self.chrome_ui.user_titles.get(&source).cloned();
-        let opened =
-            self.insert_chat_card_with_lifetime(session, None, ephemeral, Some(source), title);
+        let (card, opened) =
+            self.insert_chat_card_as(session, None, ephemeral, Some(source), title, None, false);
+        if let Some(CardRuntime::Chat(moved)) = self.cards.get_mut(&card)
+            && let Some(mode) = mode
+        {
+            moved.carry_picked_mode(mode);
+        }
+        // The key that chose the project, pressed twice, doesn't start it.
+        self.rest_composer_of(card);
         let closed = self.let_moved_chat_go(source);
         self.persist();
         Task::batch([closed, opened])
@@ -651,11 +713,9 @@ impl Cagents {
         if let Some(note) = self.scope_change_refusal(target, ScopeKind::Device) {
             return Some(note);
         }
-        // An attached file is on this window's device.
-        (!self.chat_runtime(target)?.attachments.is_empty()).then(|| {
-            "Attached files stay on this device. Remove them, then choose the device again; your message is kept."
-                .into()
-        })
+        self.chat_runtime(target)?
+            .holds_files_here()
+            .then(|| FILES_STAY_HERE.into())
     }
 
     /// Puts the new chat in `target` on `device`: in that device's window,
@@ -708,6 +768,7 @@ impl Cagents {
             None => return Task::none(),
         }
         runtime.drop_attempt_note();
+        runtime.rest_composer_keys();
         iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
             .map(cosmic::Action::App)
     }
@@ -766,17 +827,12 @@ impl Cagents {
         else {
             return Task::none();
         };
-        if let Some(note) = self
-            .chat_runtime(target)
-            .filter(|runtime| {
-                !runtime.attachments.is_empty() || runtime.attachment_inserts.count() != 0
-            })
-            .map(|_| "Attached files stay on this device. Remove them, then choose the device again; your message is kept.")
+        if let Some(runtime) = self
+            .chat_runtime_mut(target)
+            .filter(|runtime| runtime.holds_files_here())
         {
-            if let Some(runtime) = self.chat_runtime_mut(target) {
-                runtime.placing = None;
-            }
-            self.say_in_chat(target.card, note);
+            runtime.placing = None;
+            self.say_in_chat(target.card, FILES_STAY_HERE);
             return Task::none();
         }
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -844,9 +900,7 @@ impl Cagents {
         // its text or a file still loading, and the other window has only what
         // it was sent.
         let unchanged = self.chat_runtime(target).is_some_and(|runtime| {
-            runtime.attachments.is_empty()
-                && runtime.attachment_inserts.count() == 0
-                && self.portable_chat(runtime) == *sent
+            !runtime.holds_files_here() && self.portable_chat(runtime) == *sent
         });
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
@@ -889,7 +943,7 @@ impl Cagents {
 
     /// Closes `card`, whose chat is now somewhere else, whether or not its
     /// channel is still the one on screen.
-    fn let_moved_chat_go(&mut self, card: CardId) -> Task<Message> {
+    pub(super) fn let_moved_chat_go(&mut self, card: CardId) -> Task<Message> {
         if self.workspace.order().any(|shown| shown == card) {
             self.close_card_unasked(card)
         } else {
@@ -969,7 +1023,7 @@ impl Cagents {
         let answer = iced::Task::future(async move {
             let answered = tokio::task::spawn_blocking(move || {
                 saved
-                    .ok_or("workspace storage is unavailable")?
+                    .ok_or("this window has nowhere to save")?
                     .map_err(|refusal| refusal.to_string())?
                     .recv_timeout(SAVE_WAIT)
                     .map_err(|error| error.to_string())?
@@ -1056,6 +1110,10 @@ impl Cagents {
                 })
         })?;
         let checkout = worktree_ui::project_main_checkout(self.sidebar_model.project(project)?);
+        if let Some(reason) = self.missing_checkout_reason(&checkout) {
+            tracing::warn!(reason, "could not draft a received chat");
+            return None;
+        }
         let provider = Some(chat.provider)
             .filter(|provider| self.chat_provider_available(*provider))
             .or_else(|| self.default_chat_provider())?;

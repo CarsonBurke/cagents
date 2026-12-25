@@ -362,8 +362,12 @@ impl<Message> Widget<Message, Theme, Renderer> for PaneToolbar<'_, Message> {
                 .iter()
                 .zip(layout.children())
                 .zip(&tree.children)
-                .map(|((child, layout), state)| {
-                    child.as_widget().a11y_nodes(layout, state, cursor)
+                .map(|((child, child_layout), state)| {
+                    child.as_widget().a11y_nodes(
+                        child_layout.with_virtual_offset(layout.virtual_offset()),
+                        state,
+                        cursor,
+                    )
                 }),
         )
     }

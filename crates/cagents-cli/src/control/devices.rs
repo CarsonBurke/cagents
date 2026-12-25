@@ -67,10 +67,10 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
                 command: "device.link",
                 data: json!({ "device": name, "host": device.host, "agents_allowed": allow_agents }),
                 human: if allow_agents {
-                    format!("Linked {name}. Sessions on this computer may use it.")
+                    format!("Linked {name}. Agents on this computer may use it.")
                 } else {
                     format!(
-                        "Linked {name}. No session here may use it yet; allow it with `cagents device allow-agents {name}`."
+                        "Linked {name}. No agent here may use it yet; allow it with `cagents device allow-agents {name}`."
                     )
                 },
             })
@@ -101,7 +101,7 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
             let human = match &forgotten {
                 Ok(()) => format!("Unlinked {name}."),
                 Err(error) => format!(
-                    "Unlinked {name} here. {name} could not be reached to forget this computer ({}); it can no longer act for sessions here either way.",
+                    "Unlinked {name} here. {name} could not be reached to forget this computer ({}); it can no longer act for agents here either way.",
                     error.message
                 ),
             };
@@ -153,11 +153,28 @@ fn check_update(name: &str) -> Result<CommandOutput, AppError> {
     let (check, note) = cagents::device::provision::check(&device)
         .map_err(|error| AppError::new("device", error))?;
     let ours = cagents::terminal_ipc::PROTOCOL_VERSION;
+    let (older, blocked) = match &check {
+        Check::Older { version, blocked } => (Some(version.clone()), blocked.clone()),
+        _ => (None, None),
+    };
     let (state, protocol, human) = match check {
         Check::Compatible => (
             "compatible",
             None,
             format!("{name} can already be used from this computer (protocol {ours})."),
+        ),
+        Check::Older { version, blocked } => (
+            "older",
+            None,
+            format!(
+                "{name} can already be used from this computer, but runs an older release ({version}){}",
+                blocked.map_or_else(
+                    || format!(
+                        "; `cagents device update {name}` installs this computer's version there."
+                    ),
+                    |blocked| format!(". It can't be updated from here: {blocked}"),
+                )
+            ),
         ),
         Check::Update { protocol } => (
             "update",
@@ -198,6 +215,8 @@ fn check_update(name: &str) -> Result<CommandOutput, AppError> {
             "state": state,
             "protocol": protocol,
             "expected": ours,
+            "version": older,
+            "blocked": blocked,
             "note": note,
         }),
         human: match &note {
@@ -315,10 +334,10 @@ fn set_allowed(
         },
         data: json!({ "device": name, "agents_allowed": allowed }),
         human: if allowed {
-            format!("Sessions on this computer may now use {name}.")
+            format!("Agents on this computer may now use {name}.")
         } else {
             format!(
-                "Sessions on this computer may no longer use {name}. Agents they started there keep running."
+                "Agents on this computer may no longer use {name}. Agents they started there keep running."
             )
         },
     })

@@ -122,6 +122,8 @@ fn exercise(refuse: bool) {
                 )),
                 presence: Mutex::default(),
                 snapshot: Mutex::default(),
+                presenters: Mutex::default(),
+                device_notices: Mutex::default(),
                 restored: std::sync::atomic::AtomicBool::new(true),
                 wake,
             });
@@ -157,9 +159,13 @@ fn exercise(refuse: bool) {
                 acknowledged: false,
                 window: None,
             };
-            send(&portal, &notice, activation.receives_actions())
-                .await
-                .unwrap();
+            send(
+                &portal,
+                &super::super::Toast::of(&notice),
+                activation.receives_actions(),
+            )
+            .await
+            .unwrap();
             let group = batching::desktop_id(&notice.event.target);
             {
                 let actual = calls.lock().unwrap();

@@ -1,5 +1,12 @@
 use super::*;
 
+fn transfer_row(children: Vec<Element<'_, Message>>) -> Element<'_, Message> {
+    widget::row::with_children(children)
+        .spacing(step::GAP_S)
+        .align_y(Alignment::Center)
+        .into()
+}
+
 impl Runtime {
     /// The page of history this conversation is waiting on, if any.
     pub(super) fn paging(&self) -> Option<Page> {
@@ -30,7 +37,6 @@ impl Runtime {
                     severity,
                     crate::app::notice_body("Could not load earlier history"),
                     Some(retry.into()),
-                    false,
                 ))
                 .max_width(super::super::layout::READING_COLUMN),
             )
@@ -50,7 +56,7 @@ impl Runtime {
     /// cannot take the pane from the conversation it is about.
     ///
     /// The plan is the lead's, so a subagent's transcript doesn't show it;
-    /// [`pinned_plan`] says for how long it is shown.
+    /// [`chat::Snapshot::pinned_plan`] says for how long it is shown.
     pub(super) fn plan_view(&self) -> Option<Element<'_, Message>> {
         let working = self.plan_shown()?;
         Some(plan_card(&self.snapshot.plan, working))
@@ -62,7 +68,7 @@ impl Runtime {
         if self.selected_subagent.is_some() {
             return None;
         }
-        pinned_plan(&self.snapshot, self.plan_turn)
+        self.snapshot.pinned_plan(self.plan_turn)
     }
 
     /// The submit modes the send controls expose, in the order the keyboard
@@ -226,6 +232,7 @@ impl Runtime {
                     "Press {again} again to cancel the turn and stop {at_stake} background {subagents}"
                 ))
                 .size(design::TEXT_CAPTION)
+                .live(Live::Polite)
                 .class(cosmic::theme::Text::Custom(design::destructive_text)),
             )
             .padding(iced::Padding::from([space::XS, COMPOSER_PADDING]))
@@ -369,7 +376,10 @@ impl Runtime {
                 self.attachments
                     .iter()
                     .enumerate()
-                    .filter(|(_, attachment)| self.inline_occurrences(attachment).is_none())
+                    .filter(|(_, attachment)| {
+                        self.inline_occurrences(attachment).is_none()
+                            && !(self.pictures_above && is_image_attachment(attachment))
+                    })
                     .map(|(index, attachment)| {
                         self.attachment_tile(target, index, attachment, transitioning)
                     }),
@@ -386,13 +396,186 @@ impl Runtime {
             .into();
         let lines = self.composer.open_quote().map(|(index, quote)| {
             let id = card_control_id(target.card, &format!("chat-quote-lines-{index}"));
-            quoted_lines(id, quote)
+            quoted_lines(id, target, quote, None)
         });
         Some(
             widget::column::with_children(std::iter::once(tiles).chain(lines).collect::<Vec<_>>())
                 .spacing(step::GAP_S)
                 .padding([step::GAP_XS, step::GAP_M])
                 .into(),
+        )
+    }
+
+    /// The most rows of pictures shown at once above the message in a box
+    /// `height` tall, past which they scroll.
+    fn picture_rows(height: f32) -> f32 {
+        if height < BOX_WITH_TWO_PICTURE_ROWS {
+            1.0
+        } else {
+            2.0
+        }
+    }
+
+    /// The tallest the text grows in the new-chat box, `height` tall at most,
+    /// so that the box keeps its pictures and controls inside the window.
+    pub(super) fn boxed_text_ceiling(&self, height: f32) -> f32 {
+        let pictures = if self.shows_pictures() {
+            Self::picture_rows(height) * (PICTURE_HEIGHT + step::GAP_S)
+        } else {
+            0.0
+        };
+        (height - BOX_CONTROLS - pictures).max(COMPOSER_LINE_HEIGHT + 2.0 * COMPOSER_INSET_Y)
+    }
+
+    fn shows_pictures(&self) -> bool {
+        self.pictures_above
+            && (self.attachment_inserts.image_saves() != 0
+                || self.attachments.iter().any(is_image_attachment))
+    }
+
+    /// Whether all that is loading has its place among the pictures, so no
+    /// caption says it too.
+    pub(super) fn loads_pictures_only(&self) -> bool {
+        self.pictures_above
+            && self.attachment_inserts.image_saves() == self.attachment_inserts.count()
+            && self.attachment_inserts.transfers.percent().is_none()
+    }
+
+    /// Where the composer says how its loading attachments are getting on,
+    /// with a way to stop sending them to a device; and, once a device didn't
+    /// receive some, why, with a way to send them again or let them go. One
+    /// can fail while others are still on their way.
+    pub(super) fn attachment_transfer_row(&self, target: Target) -> Option<Element<'_, Message>> {
+        let rows: Vec<_> = self
+            .attachment_loading_row(target)
+            .into_iter()
+            .chain(self.unsent_attachments_row(target))
+            .collect();
+        (!rows.is_empty()).then(|| {
+            widget::column::with_children(rows)
+                .spacing(step::GAP_XS)
+                .into()
+        })
+    }
+
+    fn attachment_loading_row(&self, target: Target) -> Option<Element<'_, Message>> {
+        let caption = self.attachment_loading_caption()?;
+        if self.loads_pictures_only() {
+            return None;
+        }
+        // Its percentage changes too often to be read out each time.
+        let caption = design::caption(caption)
+            .class(cosmic::theme::Text::Custom(design::muted_text))
+            .wrapping(iced::widget::text::Wrapping::Word);
+        // What is saved here is done before a button could be pressed.
+        if self.attachment_inserts.transfers.percent().is_none() {
+            return Some(caption.into());
+        }
+        Some(transfer_row(vec![
+            caption.width(Length::Fill).into(),
+            crate::ui_controls::button::quiet("Cancel")
+                .compact()
+                .on_press(action(Action::CancelAttachmentTransfers(target)))
+                .into(),
+        ]))
+    }
+
+    fn unsent_attachments_row(&self, target: Target) -> Option<Element<'_, Message>> {
+        let unsent = self.attachment_inserts.unsent.as_ref()?;
+        // Sending them again sends the message that waited for them too.
+        let again = if unsent.send.is_some() {
+            "Send again"
+        } else {
+            "Retry"
+        };
+        Some(transfer_row(vec![
+            crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
+            design::caption(unsent.caption())
+                .live(Live::Polite)
+                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .width(Length::Fill)
+                .into(),
+            crate::ui_controls::button::secondary(again)
+                .compact()
+                .on_press(action(Action::RetryUnsentAttachments(target)))
+                .into(),
+            crate::ui_controls::button::quiet("Discard")
+                .compact()
+                .on_press(action(Action::DiscardUnsentAttachments(target)))
+                .into(),
+        ]))
+    }
+
+    /// The draft's images side by side, large enough to be recognized before
+    /// they are sent, with room for those still being read. Those that don't
+    /// fit beside each other wrap, and scroll once they are many.
+    pub(super) fn pictures_above(
+        &self,
+        target: Target,
+        transitioning: bool,
+        height: f32,
+    ) -> Option<Element<'_, Message>> {
+        if !self.shows_pictures() {
+            return None;
+        }
+        let fixed = self.composer_read_only(transitioning);
+        let history = |redo| {
+            (!fixed)
+                .then(|| self.composer_history(target, redo))
+                .flatten()
+        };
+        let pictures = self
+            .attachments
+            .iter()
+            .enumerate()
+            .filter(|(_, attachment)| is_image_attachment(attachment))
+            .zip(1..)
+            .map(|((index, attachment), number)| {
+                let removal =
+                    |how| (!fixed).then(|| action(Action::RemoveAttachment(target, index, how)));
+                let label = format!("Image {number}");
+                let name = match attachment_source(attachment)
+                    .filter(|source| *source != attachment_title(attachment))
+                {
+                    Some(source) => format!("{label}, {source}"),
+                    None => label,
+                };
+                attachment_tile::tile(
+                    attachment_tile_id(target.card, index),
+                    picture_face(self.thumbnails.handle(&attachment.path)),
+                    attachment_close(removal(Removal::Pointer)),
+                    name,
+                    removal(Removal::Key),
+                )
+                .close_shown()
+                .on_open((!transitioning).then(|| action(Action::OpenAttachment(target, index))))
+                .on_history(history(false), history(true))
+                .into()
+            });
+        let loading = (0..self.attachment_inserts.image_saves()).map(|_| picture_face(None));
+        let row = widget::row::with_children(pictures.chain(loading).collect::<Vec<_>>())
+            .spacing(step::GAP_S)
+            .wrap()
+            .vertical_spacing(step::GAP_S);
+        // Room for a focused picture's ring, which stands outside it.
+        const RING_ROOM: f32 = 2.0;
+        let row = widget::container(row).padding(design::with_vertical_rail([RING_ROOM; 2].into()));
+        let rows = Self::picture_rows(height);
+        Some(
+            widget::container(crate::interaction::overflow_fade_y(
+                widget::scrollable(row)
+                    .id(pictures_id(target.card))
+                    // The newest comes last, and is the one to recognize.
+                    .anchor_bottom()
+                    .height(Length::Shrink),
+                design::raised,
+            ))
+            .max_height(
+                step::GAP_XS + rows * PICTURE_HEIGHT + (rows - 1.0) * step::GAP_S + 2.0 * RING_ROOM,
+            )
+            .padding(iced::Padding::from([0.0, step::GAP_M]).top(step::GAP_XS))
+            .into(),
         )
     }
 
@@ -636,7 +819,10 @@ impl Runtime {
             } else {
                 self.composer_menu_view(transitioning, waiting_for_workspace)
             };
-            widget::container(content).width(COMPOSER_MENU_WIDTH).into()
+            widget::container(content)
+                .id(card_control_id(target.card, COMPOSER_MENU))
+                .width(COMPOSER_MENU_WIDTH)
+                .into()
         });
         Some((anchor.into(), popup))
     }
@@ -855,10 +1041,10 @@ impl Runtime {
                 .find(|offer| offer.provider == self.session.launch.provider);
             let default_effort = own
                 .and_then(|offer| offer.catalog)
-                .and_then(|catalog| catalog.default_effort(self.chosen_model().id));
+                .and_then(|catalog| catalog.default_effort(self.shown_model().id));
             let label = footer_model_label(
                 snapshot,
-                self.chosen_model(),
+                self.shown_model(),
                 draft,
                 self.session.launch.provider,
                 fit,
@@ -888,7 +1074,7 @@ impl Runtime {
             let must_choose = self.must_choose_permission_mode();
             // A Codex draft whose launch pairs a policy and sandbox that no
             // offered mode names still runs in that pair.
-            let label = modes
+            let mode = modes
                 .iter()
                 .map(String::as_str)
                 .find(|mode| Some(*mode) == chosen)
@@ -897,15 +1083,19 @@ impl Runtime {
                         provider == Provider::Codex && chat::permission_mode::is_codex_pair(mode)
                     })
                 })
-                .map_or(
-                    if must_choose {
-                        "Choose permissions"
-                    } else {
-                        "Permissions"
-                    },
-                    |mode| chat::permission_mode::label(provider, mode),
-                );
-            if transitioning || self.permission_change_waits_for_turn() {
+                .map(|mode| chat::permission_mode::label(provider, mode));
+            let label: Cow<'a, str> = match mode {
+                Some(mode) => mode.to_owned().into(),
+                None if must_choose => "Choose permissions".into(),
+                None if chosen.is_none() => chat::permission_mode::own(provider).into(),
+                None => "Permissions".into(),
+            };
+            let name = if must_choose {
+                "Choose permissions".to_owned()
+            } else {
+                format!("Choose permissions, now {label}")
+            };
+            if transitioning {
                 controls.push(footer_cell(design::caption(label)));
             } else {
                 let open = self.permission_picker;
@@ -924,7 +1114,7 @@ impl Runtime {
                         step::GAP_XS,
                     ),
                 )
-                .name("Choose permissions")
+                .name(name)
                 .id(card_control_id(
                     target.card,
                     super::super::PERMISSION_PICKER_CONTROL,
@@ -1065,14 +1255,14 @@ impl Runtime {
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center),
         )
-        .name(match (fit == FooterFit::Wide, gauge) {
-            (true, None) => Cow::Borrowed("Choose an account"),
-            (true, Some(gauge)) => Cow::Owned(format!("Choose an account, {}", gauge.label)),
-            (false, None) => Cow::Owned(format!("Choose an account, now {}", accounts.current)),
-            (false, Some(gauge)) => Cow::Owned(format!(
+        // The control's name replaces the caption inside it for a screen
+        // reader, so it says the account at every width.
+        .name(match gauge {
+            None => format!("Choose an account, now {}", accounts.current),
+            Some(gauge) => format!(
                 "Choose an account, now {}, {}",
                 accounts.current, gauge.label
-            )),
+            ),
         })
         .id(card_control_id(
             target.card,
@@ -1302,17 +1492,16 @@ impl Runtime {
             "Choose a model",
         );
         // The tightest footer shows the provider's icon alone, and says the
-        // model on hover and to assistive technology.
+        // model on hover.
         let named = fit != FooterFit::Tight;
         let limit = fit.label_limit();
-        let (mut tooltip, name) = if !named || label.chars().count() > limit {
-            (
-                tip.row(crate::interaction::TipRow::new("Model", label.to_string())),
-                Cow::Owned(format!("Choose a model, now {label}")),
-            )
+        let mut tooltip = if !named || label.chars().count() > limit {
+            tip.row(crate::interaction::TipRow::new("Model", label.to_string()))
         } else {
-            (tip, Cow::Borrowed("Choose a model"))
+            tip
         };
+        // As the account picker's, the name says the choice at every width.
+        let name = format!("Choose a model, now {label}");
         if !self.is_draft()
             && let Some(choice) = staged_model_choice(&self.snapshot, self.chosen_model())
         {
@@ -1408,10 +1597,10 @@ impl Runtime {
             draft,
             (
                 provider,
-                self.chosen_model()
+                self.shown_model()
                     .model(&self.snapshot)
                     .map(|model| model.id.as_str())
-                    .or(self.chosen_model().id),
+                    .or(self.shown_model().id),
             ),
             query,
             browsing,
@@ -1433,7 +1622,7 @@ impl Runtime {
         let own = searching || browsing == provider;
         if own
             && self.snapshot.capabilities.reasoning_selection
-            && let Some(model) = self.chosen_model().model(&self.snapshot)
+            && let Some(model) = self.effort_model()
             && !model.reasoning.is_empty()
         {
             let default_effort = reasoning_default(&self.snapshot, model, catalog);
@@ -1446,11 +1635,11 @@ impl Runtime {
                 self.target,
                 model,
                 default_effort,
-                self.chosen_model().reasoning,
+                self.shown_model().reasoning,
             ));
         }
         if own && let Some(mode) = &self.snapshot.fast_mode {
-            let parked = self.silently_parked();
+            let parked = self.can_send_after_idle_resume();
             let available = !self.disconnected
                 && (!self.provider_stopped() || parked)
                 && self.queued.is_none()

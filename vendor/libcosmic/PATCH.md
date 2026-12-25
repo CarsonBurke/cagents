@@ -56,8 +56,9 @@ wrapper whose `Focusable::is_focus_stop` is false (see
 `vendor/iced-core/README.cagents.md`), so traversal passes it over. It is still
 reported, because the app locates buttons such as a selected tab through focus
 operations. A button disabled while focused keeps its focus, and Tab moves on
-from it. Where its style rings focus with an outline, it also keeps that
-ring: the disabled style takes the outline of the focused active one, so the
+from it. Where its style rings focus with an outline, or with a border only a
+focused button has, it also keeps that
+ring: the disabled style takes it from the focused active one, so the
 keyboard isn't left where it can't be seen. A release clears the pressed state
 of a button disabled since its press.
 
@@ -213,6 +214,13 @@ response arrives, and a single-file or folder dialog that returns no selection
 reads as cancelled rather than panicking in `url()`. The `async-std` feature,
 which upstream removes, maps to ashpd's renamed `async-io` runtime.
 
+# The open dialog starts in the directory it is given
+
+`open::Dialog::directory` reached only the `rfd` backend; the portal's request
+now carries it as `current_folder`, which ashpd 0.13 exposes. Without it GTK's
+chooser opens on "Recent", which is empty for someone new and never lists
+folders.
+
 # A dismissed file dialog is a cancel
 
 The portal answers a file dialog with response code 1 when the person presses
@@ -247,6 +255,20 @@ keep the arrow.
 `interaction::context_menu::tests::only_rows_that_do_something_show_the_pointer`
 in `crates/cagents-ui-kit` covers it.
 
+# Applications can read an open context menu
+
+A context menu is an overlay, which iced's accessibility tree never reads, and
+its rows are shared widgets with no names of their own (cagents #9687).
+`menu_items` now names each row it makes and `Tree::named` names a custom one;
+`ContextMenu::open_menus` lists the menus open now with their rows' names,
+states and bounds. cagents' menu surface makes its accessibility nodes from it.
+`ContextMenu::activation` is the message a row sends, for the surface to publish
+when a screen reader chooses that row's node.
+
+`interaction::context_menu::tests::an_open_menu_reads_as_a_menu_of_its_items`
+and `a_reader_chooses_an_item_of_an_open_menu` in `crates/cagents-ui-kit` cover
+it.
+
 # Applications hear that Tab moved the focus
 
 `keyboard_nav::Action::FocusNext` and `FocusPrevious` moved the focus with
@@ -256,3 +278,79 @@ visible part of a list with the list left where it was (cagents #2652).
 none by default. cagents and ceditor return
 `cagents_ui_kit::interaction::reveal_focused`, which scrolls every list around
 the focused control to it.
+
+# Command edits by the line on macOS
+
+`text_input` knew Option for words on macOS and nothing for Command, so
+Cmd+Left and Cmd+Right moved by one character and Cmd+Backspace deleted one.
+Command and a sideways arrow now go to the ends of the text, and Command with
+Backspace or Delete deletes up to them, as iced's own `text_input` does.
+
+# A button with no content layout raises no overlay
+
+`Button::overlay` unwrapped its content's layout, although `Button::draw`
+already returns when there is none. A layout made for another widget now costs
+the overlay for that frame instead of the application. The known cause is
+fixed in `vendor/iced-runtime/README.cagents.md`, "An overlay is drawn with its
+own layout".
+
+# Translations are embedded in debug builds too
+
+`rust-embed` puts a crate's files in a release build, but in a debug build only
+the absolute path of their directory, to read them from when the program runs.
+That path is part of the crate's hash, so where a build generates code, each
+slot's libcosmic differed from every other's and the unit store
+(`docs/development.md`, "Compiled units shared between slots") could share
+neither it nor any crate built on it, which is every UI crate. A program also
+panicked on its first libcosmic text once the directory it was built in was
+gone. Debug builds now embed the translations as release builds do, with
+`debug-embed`. `deterministic-timestamps` leaves out the files' modification
+times, which differ between checkouts and which nothing reads. `build.rs`
+watches the directory, as rustc reports only the files it embedded. Builds for
+macOS still name the checkout, through the bundled icons.
+
+# A hidden field's menu copies nothing
+
+`text_input` refused Ctrl+C and Ctrl+X while its value was hidden, but its
+context menu still offered Copy and Cut, which put the value itself on the
+clipboard. `TextInput::selected_text` now answers `None` for a hidden field, and
+the Wayland popup asks it too instead of reading the selection itself, so
+neither menu offers them. A field showing its value copies as before.
+
+`ui_controls::editable::tests::a_hidden_fields_menu_has_nothing_to_copy` in
+`crates/cagents-ui-kit` covers it.
+
+# Text is not dragged out of a text input
+
+On Linux a press inside `text_input`'s selection prepared a drag. Moving 20 px
+deleted the selected text and told the application so before any target had
+taken it, and a drag that was cancelled, refused or dropped outside never put it
+back. Pressing in a field that opens with everything selected, to select part of
+it, emptied the field; that press was not remembered either, so a double click
+there placed the caret instead of selecting the word. The drag source is gone,
+with the options, drag icon and state that served only it: a press inside a
+selection starts a new one, as it already did on other platforms. Selected text
+can no longer be dragged from a field into another application; copying it and
+the primary selection still carry it there.
+
+A field still takes dropped text. The drop went only to `on_paste`, so a field
+with `on_input` alone showed the text until its next rebuild and lost it. It now
+goes the way a paste does. A field accepts a copy rather than a move, since the
+source of a move deletes its text, and a field that cannot be edited is no
+destination.
+
+`a_drag_inside_selected_text_selects_part_of_it_and_removes_nothing`,
+`a_double_click_in_selected_text_takes_the_word_under_it` and
+`text_dropped_on_a_field_reaches_the_application_as_a_copy` in
+`crates/cagents-ui-kit/src/ui_controls/editable.rs` cover it.
+
+# Shift+Delete cuts from a text input once
+
+Shift+Delete cut the selection from a copy of the value and then went on to
+Delete, which removed one character from the whole value and won. Ctrl+X with
+nothing selected removed the character after the caret. Both now cut the
+selection and stop, or do nothing without one. A hidden field still refuses to
+cut, and Shift+Delete still deletes there.
+
+`shift_delete_and_ctrl_x_cut_the_selection_once_and_nothing_without_one` in
+`crates/cagents-ui-kit/src/ui_controls/editable.rs` covers it.

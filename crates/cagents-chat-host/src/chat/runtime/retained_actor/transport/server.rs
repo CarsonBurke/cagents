@@ -133,8 +133,10 @@ impl Server {
             .as_ref()
             .is_some_and(|recognizer| recognizer.has_delivery_lookup());
         let environment = crate::terminal_ipc::ChatExecutionEnvironment(spec.environment.clone());
-        let initial = spec_and_adapter.1.initialize()?;
-        let mut initial = initial;
+        let mut initial = spec_and_adapter.1.initialize()?;
+        initial
+            .events
+            .extend(startup.opening.map(chat::Event::Item));
         let mut store = super::super::super::preflight(spec, &mut initial)?;
         let journal = Arc::new(Mutex::new(Journal::open(store.retained_directory()?)?));
         let changed = Arc::new(std::sync::atomic::AtomicU64::new(1));
@@ -387,6 +389,7 @@ impl Server {
         let turn_generation = state.turn_generation;
         let scheduled_turn = state.scheduled_turn;
         let parent_turn = super::super::super::active_parent_turn(&state).is_some();
+        let ended_turn = state.ended_turn;
         let exited = state.exited;
         let session_id = state.session_id.clone();
         let title = state.title.clone();
@@ -396,7 +399,7 @@ impl Server {
         let busy = state.busy;
         let waiting = state.waiting;
         let usage = state.usage.clone();
-        let requests = state.requests.clone();
+        let requests = state.open_requests().to_vec();
         let request_readings = state.request_readings.clone();
         let active_model = state.active_model.clone();
         let active_model_revision = state.active_model_revision;
@@ -489,7 +492,10 @@ impl Server {
             close,
             attention_turn: journal.attention_turn(),
             installed: self.installed,
-            owns_work: owns_work || failure.is_some(),
+            // `failure` also names what ended the last turn, such as a usage
+            // limit, which leaves nothing to own. The actor counts the
+            // failures that do.
+            owns_work: owns_work || continuity_loss.is_some(),
             completed,
             provider_parked: self.actor.0.provider_parked.load(Ordering::Acquire),
             idle,
@@ -512,6 +518,8 @@ impl Server {
             stops_schedule,
             scheduled_turn: Some(scheduled_turn),
             parent_turn: Some(parent_turn),
+            stops_one_turn: true,
+            ended_turn,
             work_hold: Some(work_hold),
             account_reports,
             side_answers,
@@ -529,6 +537,7 @@ impl Server {
             waiting_attention: journal.waiting_attention,
             legacy_waiting_settled: false,
             helper_lost: false,
+            attachment_lost: false,
             changed,
         })
     }
@@ -1090,6 +1099,11 @@ impl Server {
                             including_subagents,
                             by_owner,
                         },
+                        None,
+                        None,
+                    ),
+                    InputPayload::InterruptTurn { generation } => (
+                        super::super::super::ActorCommand::InterruptTurn { generation },
                         None,
                         None,
                     ),

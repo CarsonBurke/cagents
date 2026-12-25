@@ -81,6 +81,8 @@ class InlineRunsTest {
         assertEquals(listOf<Pair<String, String?>>("src/a.rs" to "/home/me/src/a.rs"), links("In [`src/a.rs`](/home/me/src/a.rs)"))
         assertEquals(emptyList(), links("`https://x.dev` and a[0] (b)"))
         assertEquals("See the docs.", inlineRuns("See [the docs](https://x).").joinToString("") { it.text })
+        // A picture that isn't drawn is its name, without its mark.
+        assertEquals("See Before, wow!the docs.", inlineRuns("See ![Before](/shots/a.png), wow![the docs](https://x).").joinToString("") { it.text })
     }
 
     @Test

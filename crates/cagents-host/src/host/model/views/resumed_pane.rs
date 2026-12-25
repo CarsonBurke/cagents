@@ -242,7 +242,7 @@ pub(super) fn for_transfer(
 /// conversation, provider and directory, started under a complete proof.
 /// In-place recovery can keep its proof. A restored terminal must belong
 /// to the new attachment and its daemon.
-pub(super) fn shows_resumed(stopped: &Session, started: &Session) -> bool {
+pub(in crate::host) fn shows_resumed(stopped: &Session, started: &Session) -> bool {
     let conversation = |session: &Session| {
         session
             .launch

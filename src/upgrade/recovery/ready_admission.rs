@@ -443,7 +443,10 @@ pub(super) fn select_ready_state_predecessor(
             return Ok((source.clone(), Some(pid)));
         }
     }
-    Err("Another daemon has used the saved work since this update stopped its source".into())
+    Err(
+        "Another background service has used the saved work since this update stopped its source"
+            .into(),
+    )
 }
 
 #[cfg(target_os = "macos")]

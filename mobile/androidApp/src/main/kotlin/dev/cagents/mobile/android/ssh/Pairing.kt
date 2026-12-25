@@ -6,6 +6,7 @@ import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.pairing.PairOutcome
 import dev.cagents.mobile.pairing.PairingCode
 import dev.cagents.mobile.pairing.PairingExchange
+import dev.cagents.mobile.protocol.IntroducedComputer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -16,7 +17,8 @@ import java.io.IOException
  * Pairs this phone with the computer that showed a [PairingCode]: connects
  * with the code's one-time key, trusting only the host key the code names,
  * asks the computer to authorize the phone's own key, and on success makes
- * that computer the one the app connects to.
+ * that computer the one the app connects to. The computers it introduces
+ * are added beside it.
  */
 class Pairing(
     private val phoneKey: () -> PhoneKey,
@@ -79,6 +81,16 @@ class Pairing(
             hostKeys.pin(it.current!!.hostKeyIds, code.hostKey, HostKeyStore.ED25519)
         }
     }
+
+    /** Adds those the phone doesn't know of the computers [told] of by the one called [key]. */
+    fun introduced(key: String, told: List<IntroducedComputer>) = update { computers ->
+        computers.introducedBy(key, told).also { now ->
+            // Before anything can connect to them.
+            for (new in now.all - computers.all.toSet()) {
+                hostKeys.pin(new.hostKeyIds, new.hostKeys.getValue(HostKeyStore.ED25519), HostKeyStore.ED25519)
+            }
+        }
+    }
 }
 
 /**
@@ -96,8 +108,46 @@ internal fun Computers.pairedWith(code: PairingCode): Computers {
         name = known?.name?.ifBlank { null } ?: code.name,
         hostKeys = mapOf(HostKeyStore.ED25519 to code.hostKey),
         paired = true,
+        byCode = true,
     )
     return saving(paired, known)
+}
+
+/** The most computers the phone keeps that others told it of. */
+private const val MAX_INTRODUCED = 32
+
+/**
+ * These and the computers [told] of by the one called [key], if it was paired
+ * by its own code. One the phone knows stays as it is, and one the person
+ * removed stays away.
+ */
+internal fun Computers.introducedBy(key: String, told: List<IntroducedComputer>): Computers {
+    if (byKey(key)?.byCode != true) return this
+    return told.fold(this) { computers, one ->
+        if (one.hostKey in computers.removed || computers.all.any(one::mayBe)) return@fold computers
+        // However many different ones it tells of over time.
+        if (computers.all.count { it.paired && !it.byCode } >= MAX_INTRODUCED) return@fold computers
+        val new = ConnectionSettings(
+            hosts = one.hosts,
+            port = one.port,
+            user = one.user,
+            name = one.name.filterNot(Char::isISOControl),
+            hostKeys = mapOf(HostKeyStore.ED25519 to one.hostKey),
+            paired = true,
+        )
+        computers.saving(new, show = false)
+    }
+}
+
+/**
+ * Whether this is [computer], by its host key, whatever the account. One set
+ * up by hand whose Ed25519 key the phone hasn't seen is taken for it at the
+ * same port and address: it is better left out than there twice.
+ */
+private fun IntroducedComputer.mayBe(computer: ConnectionSettings): Boolean {
+    computer.hostKeys[HostKeyStore.ED25519]?.let { return it == hostKey }
+    val addresses = computer.hosts.map { it.trim().lowercase() }.toSet()
+    return computer.port == port && hosts.any { it.trim().lowercase() in addresses }
 }
 
 /**

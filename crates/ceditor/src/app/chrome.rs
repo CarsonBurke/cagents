@@ -12,7 +12,10 @@ const NATURAL_TAB_WIDTH: f32 = 184.0;
 /// or under the pointer, giving that room to its title the rest of the
 /// time, as the cagents window's tabs do; a middle click closes any tab.
 const CLOSABLE_TAB_WIDTH: f32 = 136.0;
+/// The scrolling row of tabs.
 const TABS_ID: &str = "ceditor.tabs";
+/// The whole strip: the tabs and the new tab control pinned after them.
+const TAB_STRIP_ID: &str = "ceditor.tab-strip";
 const APPLICATION_NAME: &str = "ceditor";
 /// Between the parts of the window title, as the cagents window has it.
 const TITLE_SEPARATOR: &str = " — ";
@@ -38,7 +41,9 @@ pub(super) struct WindowChrome {
     /// Where the strip is scrolled to. The scrollable only takes absolute
     /// offsets, so revealing a tab by the least movement needs to know it.
     offset: f32,
-    /// How wide the header last laid the strip out, which the tabs share.
+    /// How wide the header last laid the strip out, for revealing a tab and
+    /// for holding the tabs' width under the pointer. The tabs themselves are
+    /// sized as the strip is laid out, which this trails by a frame.
     strip_width: Option<f32>,
     /// The width the tabs shared when the pointer came over the strip: a
     /// close keeps it, so the next tab's close control comes to rest under
@@ -60,6 +65,12 @@ struct TabLabel {
     /// The full path of what the tab holds, or its title for a note that
     /// has no file of the user's yet.
     tip: String,
+}
+
+/// The room the tabs share in a strip `strip` wide: all of it but the new
+/// tab control after them.
+fn tab_room_in(strip: f32) -> f32 {
+    (strip - design::PRIMARY_CONTROL_SIZE).max(0.0)
 }
 
 impl Editor {
@@ -141,15 +152,17 @@ impl Editor {
             .is_some_and(|hold| hold.holds(self.tab_room(), self.tabs.iter().map(|tab| &tab.id)))
     }
 
-    /// The room the tabs share: the strip, less the new tab control after
-    /// them. Until the header has laid the strip out, it is reckoned from
-    /// the window and the header's other controls.
-    fn tab_room(&self) -> f32 {
-        let strip = self
-            .chrome
+    /// How wide the strip was last laid out. Until the header has laid it
+    /// out, that is reckoned from the window and the header's other controls.
+    fn last_strip_width(&self) -> f32 {
+        self.chrome
             .strip_width
-            .unwrap_or(self.window_size.width - 10.0 * design::PRIMARY_CONTROL_SIZE);
-        (strip - design::PRIMARY_CONTROL_SIZE).max(0.0)
+            .unwrap_or(self.window_size.width - 10.0 * design::PRIMARY_CONTROL_SIZE)
+    }
+
+    /// The room the tabs share as the strip was last laid out.
+    fn tab_room(&self) -> f32 {
+        tab_room_in(self.last_strip_width())
     }
 
     /// The width every tab would take now: the natural width while they
@@ -162,12 +175,18 @@ impl Editor {
     /// The width the tabs are drawn at: [`Self::live_tab_width`], unless the
     /// pointer holds the width they had.
     pub(super) fn tab_width(&self) -> f32 {
+        self.tab_width_in(self.last_strip_width())
+    }
+
+    /// [`Self::tab_width`] in a strip `strip` wide.
+    fn tab_width_in(&self, strip: f32) -> f32 {
+        let room = tab_room_in(strip);
         let shown: Vec<CardId> = self.tabs.iter().map(|tab| tab.id).collect();
         strip::tab_width(
             self.chrome.hold.get(),
-            self.live_tab_width(),
+            strip::shared_tab_width(shown.len(), NATURAL_TAB_WIDTH, room),
             &shown,
-            self.tab_room(),
+            room,
         )
     }
 
@@ -177,16 +196,14 @@ impl Editor {
         let Some(index) = self.tabs.iter().position(|tab| Some(tab.id) == self.active) else {
             return Task::none();
         };
-        let room = self.tab_room();
-        if room <= 0.0 {
+        if self.tab_room() <= 0.0 {
             return Task::none();
         }
         let Some(offset) = strip::reveal_offset(
             index,
             self.tabs.len(),
             self.tab_width(),
-            design::PRIMARY_CONTROL_SIZE,
-            room + design::PRIMARY_CONTROL_SIZE,
+            self.last_strip_width(),
             self.chrome.offset,
         ) else {
             return Task::none();
@@ -297,21 +314,27 @@ impl Editor {
     }
 
     pub(super) fn tab_strip(&self) -> Element<'_, Message> {
-        let tab_width = self.tab_width();
-        let mut tab_row: Vec<Element<'_, Message>> = self
+        strip::laid_out(
+            widget::Id::new(TAB_STRIP_ID),
+            strip::Hover {
+                held: self.chrome.hold.is_held(),
+                on_hover: Box::new(|over| Message::TabStrip(TabStripEvent::Hover(over))),
+            },
+            |width| Message::TabStrip(TabStripEvent::Measured(width)),
+            |width| self.tabs_in(width),
+        )
+    }
+
+    /// The tabs, and the new tab control after them, of a strip `strip` wide.
+    fn tabs_in(&self, strip: f32) -> Element<'_, Message> {
+        let tab_width = self.tab_width_in(strip);
+        let tab_row: Vec<Element<'_, Message>> = self
             .tabs
             .iter()
             .zip(self.tab_labels())
             .map(|(tab, label)| self.tab_view(tab, label, tab_width))
             .collect();
-        tab_row.push(
-            icon_button(Icon::Plus, "New note")
-                .chord(self.shortcuts.chord(EditorShortcut::NewTab))
-                .on_press_maybe((!self.modal_open()).then_some(Message::NewTab))
-                .id(widget::Id::new("ceditor.tabs.new"))
-                .into(),
-        );
-        let tabs = strip::reorderable(
+        strip::reorderable(
             widget::Id::new(TABS_ID),
             tab_row,
             design::PRIMARY_CONTROL_SIZE,
@@ -326,15 +349,12 @@ impl Editor {
                 select: Box::new(Message::Select),
                 dropped: Box::new(|card, before| Message::ReorderTab { card, before }),
             },
-            Some(strip::Hover {
-                held: self.chrome.hold.is_held(),
-                on_hover: Box::new(|over| Message::TabStrip(TabStripEvent::Hover(over))),
-            }),
-        );
-        // Reported on the first layout and whenever the strip's size changes.
-        iced::widget::sensor(tabs)
-            .on_resize(|size: iced::Size| Message::TabStrip(TabStripEvent::Measured(size.width)))
-            .into()
+            icon_button(Icon::Plus, "New note")
+                .chord(self.shortcuts.chord(EditorShortcut::NewTab))
+                .on_press_maybe((!self.modal_open()).then_some(Message::NewTab))
+                .id(widget::Id::new("ceditor.tabs.new"))
+                .into(),
+        )
     }
 
     fn tab_view<'a>(&'a self, tab: &'a Tab, label: TabLabel, width: f32) -> Element<'a, Message> {

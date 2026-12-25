@@ -51,6 +51,20 @@ impl Measured {
     }
 }
 
+/// How long until the first of `sizes` that Git was given up on may be tried
+/// again. One whose time has come waits for its turn already, or for a board
+/// that shows it.
+pub(super) fn retried_in(sizes: &Sizes) -> Option<Duration> {
+    sizes
+        .values()
+        .filter_map(|measured| match measured {
+            Measured::Unfinished(at) => RETRY.checked_sub(at.elapsed()),
+            Measured::Size(_) | Measured::Impossible => None,
+        })
+        .filter(|left| !left.is_zero())
+        .min()
+}
+
 /// The commits of a card without a size.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Unmeasured {
@@ -292,10 +306,14 @@ mod tests {
         assert_eq!(heads(&asked), ["new", "old"]);
         assert!(asked.iter().all(|commits| commits.base == "base"));
 
-        // What took too long is tried again after a while.
+        // What took too long is tried again after a while, and the board is
+        // looked at again then though nothing else changed.
+        let left = retried_in(&sizes).unwrap();
+        assert!(left <= RETRY && left > RETRY / 2, "{left:?}");
         let mut later = sizes;
         let given_up = Measured::Unfinished(Instant::now().checked_sub(RETRY).unwrap());
         later.insert(local.own.of("unfinished").unwrap().span.clone(), given_up);
+        assert_eq!(retried_in(&later), None);
         let asked = unmeasured(&board, &views, &later);
         assert_eq!(heads(&asked), ["new", "unfinished", "old"]);
     }

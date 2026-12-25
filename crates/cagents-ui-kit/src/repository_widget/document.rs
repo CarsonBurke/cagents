@@ -1,4 +1,5 @@
 use super::*;
+use crate::editor_history::Excerpt;
 
 impl EditorDocument {
     /// Whether the buffer is written as prose, Markdown or plain text, which
@@ -33,6 +34,9 @@ impl EditorDocument {
         // a while after, so joining it here takes no load.
         let markdown_grammar =
             (language != LanguageSource::Name).then(crate::diff_view::syntax_lease);
+        let file_basis = Basis::read(disk_hash);
+        let mut history = History::default();
+        history.set_basis(file_basis.clone());
         Self {
             path,
             source,
@@ -68,17 +72,25 @@ impl EditorDocument {
             active_save: None,
             conflict: false,
             disk_version: None,
-            reload_undo: None,
+            disk_problem: None,
+            file_basis,
+            unsaved_copy: Default::default(),
+            left_link: false,
+            write_protection: WriteProtection::default(),
+            executable: 0,
             error: None,
             error_from_document_watch: false,
             durability_warning: None,
             cleanup_recovery: None,
-            history: History::default(),
+            history,
             #[cfg(any(test, feature = "test-support"))]
             history_time: None,
             editorconfig: crate::editor_indent::EditorConfig::default(),
             detected_indentation: None,
             indentation_read: false,
+            auto_close: false,
+            closers: Default::default(),
+            matched_brackets: Default::default(),
         }
     }
 
@@ -86,6 +98,7 @@ impl EditorDocument {
         self.conflict = true;
         // Whatever was read before no longer describes the file.
         self.disk_version = None;
+        self.disk_problem = None;
         // An observation must not replace a newer Save failure.
         if self.error.is_none() || self.error_from_document_watch {
             self.error = Some(error);
@@ -93,7 +106,23 @@ impl EditorDocument {
         }
     }
 
+    /// Records that the file cannot be read as this buffer's text any more,
+    /// which keeps the buffer until it can or the reader saves it.
+    pub(super) fn note_disk_problem(&mut self, problem: DiskProblem) {
+        self.note_document_watch_error(problem.detail(self));
+        self.disk_problem = Some(problem);
+    }
+
+    /// Whether the buffer's file may be gone, so that saving creates it.
+    pub(super) fn deleted_on_disk(&self) -> bool {
+        matches!(
+            self.disk_problem,
+            Some(DiskProblem::Deleted | DiskProblem::Relinked { opens: false })
+        )
+    }
+
     pub(super) fn clear_document_watch_error(&mut self) {
+        self.disk_problem = None;
         if self.error_from_document_watch {
             self.conflict = false;
             self.error = None;
@@ -105,9 +134,13 @@ impl EditorDocument {
         if !self
             .disk_version
             .as_ref()
-            .is_some_and(|version| version.undone)
+            .is_some_and(DiskVersion::is_baseline)
         {
             self.disk_version = None;
+        }
+        // The file being back settles nothing about edits of an older one.
+        if let Some(origin) = self.older_than_file() {
+            self.ask_about(origin);
         }
     }
 
@@ -157,9 +190,23 @@ impl EditorDocument {
     pub(super) fn apply(&mut self, action: text_editor::Action) -> Applied {
         match action {
             text_editor::Action::Edit(edit) => {
-                if let Some(applied) = self.apply_indentation(&edit) {
+                self.settle_closers();
+                if let Some(applied) = self
+                    .apply_paired(&edit)
+                    .or_else(|| self.apply_indentation(&edit))
+                {
                     return applied;
                 }
+                let edit = match edit {
+                    text_editor::Edit::Paste(text) => {
+                        let line = ordered(self.content.selected_cursor()).0.line;
+                        text_editor::Edit::Paste(match self.with_buffer_endings(line, &text) {
+                            Cow::Borrowed(_) => text,
+                            Cow::Owned(text) => Arc::new(text),
+                        })
+                    }
+                    edit => edit,
+                };
                 let kind = edit_kind(&edit, self.content.cursor());
                 let trailing_cr = trailing_carriage_return(&self.content).is_some();
                 let Some(recorded) = self.content.perform_edit(edit) else {
@@ -266,6 +313,34 @@ impl EditorDocument {
         }
     }
 
+    /// `text`, about to be put in at `line`, with its line breaks written the
+    /// way the lines around `line` end: a file written with CRLF stays one,
+    /// whatever wrote the text. Where no line around ends in LF or CRLF,
+    /// `text` is taken as it is.
+    pub(super) fn with_buffer_endings<'t>(&self, line: usize, text: &'t str) -> Cow<'t, str> {
+        use text_editor::LineEnding;
+        if !text.contains('\n') {
+            return Cow::Borrowed(text);
+        }
+        // The last line has no ending of its own, so the one above it speaks
+        // for it.
+        let last = self.content.line_count().saturating_sub(1);
+        let ending = |index| {
+            self.content
+                .with_line(index, |_, ending| ending)
+                .filter(|ending| {
+                    index < last && matches!(ending, LineEnding::Lf | LineEnding::CrLf)
+                })
+        };
+        let ending = ending(line).or_else(|| line.checked_sub(1).and_then(ending));
+        let has_crlf = text.contains("\r\n");
+        match ending {
+            Some(LineEnding::CrLf) => Cow::Owned(text.replace("\r\n", "\n").replace('\n', "\r\n")),
+            Some(_) if has_crlf => Cow::Owned(text.replace("\r\n", "\n")),
+            _ => Cow::Borrowed(text),
+        }
+    }
+
     /// Replaces `start..end` with `text` and measures the change for the
     /// history and the language server.
     pub(super) fn replace_measured(
@@ -282,6 +357,26 @@ impl EditorDocument {
             protocol_edit(&self.content, &change)
         };
         Some((change, protocol))
+    }
+
+    /// Puts `text` in place of `start..end` with its own line breaks, whatever
+    /// the lines around it end in, as one undo step.
+    pub(super) fn restore(
+        &mut self,
+        start: text_editor::Position,
+        end: text_editor::Position,
+        text: &str,
+    ) -> Applied {
+        self.settle_closers();
+        let before = self.content.selected_cursor();
+        let Some((change, protocol)) = self.replace_measured(start, end, text) else {
+            return Applied::Unchanged;
+        };
+        let now = self.now();
+        self.history
+            .record(change, EditKind::Other, before, self.content.cursor(), now);
+        self.text_changed();
+        Applied::Changed(protocol)
     }
 
     /// Records one typed change that left the caret at `caret`.
@@ -479,7 +574,8 @@ impl EditorDocument {
             line: start.line,
             column: plan.keep,
         };
-        let measured = self.replace_measured(from, end, &plan.inserted)?;
+        let inserted = self.with_buffer_endings(start.line, &plan.inserted);
+        let measured = self.replace_measured(from, end, &inserted)?;
         let caret = text_editor::Position {
             line: start.line + 1,
             column: plan.caret - 1,
@@ -576,12 +672,198 @@ impl EditorDocument {
     }
 
     pub(super) fn refresh_dirty(&mut self) {
-        self.dirty = self.history.revision() != self.saved_history_revision;
-        if self.dirty && self.content.text_snapshot().same_text(&self.saved_snapshot) {
-            // Signature inequality is constant-time on ordinary edits. Only
-            // a possible return to the saved bytes pays for exact equality.
+        // Signature inequality is constant-time on ordinary edits. Only a
+        // possible return to the saved bytes pays for exact equality.
+        self.dirty = self.history.revision() != self.saved_history_revision
+            && !self.content.text_snapshot().same_text(&self.saved_snapshot);
+        if !self.dirty {
+            self.hold_saved_text();
+        }
+        self.settle_unsaved_copy();
+    }
+
+    /// The buffer holds the saved text, however it came to.
+    fn hold_saved_text(&mut self) {
+        // Adopting a revision ends the typing step, which a save landing
+        // under it must not.
+        if self.history.revision() != self.saved_history_revision {
             self.history.adopt_revision(self.saved_history_revision);
-            self.dirty = false;
+        }
+        self.dirty = false;
+        // Edits from here are made from the file, even if this text was
+        // arrived at by editing older text.
+        if self.made_from_older().is_some() {
+            self.history.set_basis(self.file_basis.clone());
+        }
+        self.settle_question();
+    }
+
+    /// Withdraws a question about the buffer's text and the file as last
+    /// read, once the one is no longer older than the other.
+    fn settle_question(&mut self) {
+        if self
+            .disk_version
+            .as_ref()
+            .is_some_and(|version| version.is_baseline() && version.disk_hash == self.disk_hash)
+        {
+            if self.disk_problem.is_some() {
+                // The file still can't be read, which is said on its own.
+                self.disk_version = None;
+            } else {
+                self.resolve_disk_state();
+            }
+        }
+    }
+
+    /// Gives up the copy of the unsaved text once there is none.
+    fn settle_unsaved_copy(&mut self) {
+        if !self.dirty {
+            self.unsaved_copy.clear();
+        }
+    }
+
+    /// The version the buffer's text was made from, if the file has moved on
+    /// from it and the reader has not chosen the text.
+    fn made_from_older(&self) -> Option<&Basis> {
+        self.history
+            .basis()
+            .map(Arc::as_ref)
+            .filter(|basis| basis.is_older_than(&self.file_basis))
+    }
+
+    /// How the buffer came to hold unsaved text older than the file, which
+    /// is not saved over it before the reader chooses to.
+    pub(super) fn older_than_file(&self) -> Option<DiskVersionOrigin> {
+        let basis = self.made_from_older().filter(|_| self.dirty)?;
+        Some(if basis.is_recovered() {
+            DiskVersionOrigin::Recovered
+        } else {
+            DiskVersionOrigin::Undone
+        })
+    }
+
+    /// Whether the reader is only asked about text a window that is gone left
+    /// behind: the file is still the one that text was made from.
+    pub(super) fn recovered_over_its_own_file(&self) -> bool {
+        self.disk_version
+            .as_ref()
+            .is_some_and(|version| version.origin == DiskVersionOrigin::Recovered)
+            && self.older_than_file().is_none()
+            && !self.save_was_refused_for_newer()
+    }
+
+    /// Whether the last save found the file changed. What it holds now may
+    /// not have been read yet.
+    pub(super) fn save_was_refused_for_newer(&self) -> bool {
+        matches!(
+            self.error.as_deref(),
+            Some(SAVE_CONFLICT | DEVICE_SAVE_CONFLICT)
+        )
+    }
+
+    /// The version of the file the buffer's edits were made to, as far as
+    /// the reader has not chosen them over a newer one.
+    pub(super) fn edited_version(&self) -> blake3::Hash {
+        self.made_from_older().map_or(self.disk_hash, Basis::disk)
+    }
+
+    /// The file was read, or its last read is now taken account of, and has
+    /// the hash `disk_hash`.
+    fn file_read(&mut self, disk_hash: blake3::Hash) {
+        if self.disk_hash != disk_hash {
+            self.disk_hash = disk_hash;
+            self.file_basis = Basis::read(disk_hash);
+        }
+    }
+
+    /// Asks the reader to choose while the buffer is older than the file,
+    /// unless they are being asked already.
+    pub(super) fn ask_if_older(&mut self) {
+        if !self.conflict
+            && let Some(origin) = self.older_than_file()
+        {
+            self.ask_about(origin);
+        }
+    }
+
+    /// Asks the reader to choose between the buffer and the file as last
+    /// read, which differ because of `origin`.
+    fn ask_about(&mut self, origin: DiskVersionOrigin) {
+        self.conflict = true;
+        self.disk_version = Some(DiskVersion {
+            text: self.saved_text.clone(),
+            disk_hash: self.disk_hash,
+            device_revision: self.device_revision,
+            origin,
+        });
+    }
+
+    /// Puts text a window that is gone never saved over the file just read,
+    /// as edits the reader decides about. Reported like
+    /// [`EditorDocument::step_history`].
+    pub(super) fn recover_unsaved(
+        &mut self,
+        recovered: crate::editor::unsaved::Recovered,
+    ) -> Vec<Option<LspTextEdit>> {
+        let edits = self.carry_text_made_from(&recovered.text, recovered.base, true);
+        self.unsaved_copy = crate::editor::unsaved::UnsavedCopy::recovered(recovered);
+        self.settle_unsaved_copy();
+        if self.dirty {
+            self.ask_about(DiskVersionOrigin::Recovered);
+        }
+        edits
+    }
+
+    /// Puts text this file held unsaved before it was reopened over it,
+    /// asking about it if the file has changed since. Reported like
+    /// [`EditorDocument::step_history`].
+    pub(super) fn carry_unsaved(&mut self, unsaved: &UnsavedText) -> Vec<Option<LspTextEdit>> {
+        let edits = self.carry_text_made_from(&unsaved.text, unsaved.base, unsaved.recovered);
+        self.ask_if_older();
+        edits
+    }
+
+    /// Puts `text`, made from the version `base` of the file just read, over
+    /// a clean buffer.
+    fn carry_text_made_from(
+        &mut self,
+        text: &str,
+        base: blake3::Hash,
+        recovered: bool,
+    ) -> Vec<Option<LspTextEdit>> {
+        if base == self.disk_hash {
+            return self.carry_text(text);
+        }
+        let made_from = if recovered {
+            Basis::recovered(base)
+        } else {
+            Basis::read(base)
+        };
+        // The file was read after the version the text was made from.
+        self.file_basis = Basis::read(self.disk_hash);
+        self.history.set_basis(self.file_basis.clone());
+        let edits = self.carry_text(text);
+        if self.dirty {
+            self.history.set_basis(made_from);
+        }
+        edits
+    }
+
+    /// Puts `text` over a clean buffer as one step the user can undo.
+    pub(super) fn carry_text(&mut self, text: &str) -> Vec<Option<LspTextEdit>> {
+        self.closers = Default::default();
+        match self
+            .replace_changed_lines(text)
+            .or_else(|| self.replace_text_in_place(text, |_, _, cursor, scroll| (cursor, scroll)))
+        {
+            Some(edits) => {
+                self.text_changed();
+                edits
+            }
+            None => {
+                self.replace_text(text);
+                vec![None]
+            }
         }
     }
 
@@ -591,6 +873,8 @@ impl EditorDocument {
     /// Each entry describes one replacement in the order it was applied; an
     /// entry is `None` where the replacement had no protocol range.
     pub(super) fn step_history(&mut self, redo: bool) -> Option<Vec<Option<LspTextEdit>>> {
+        self.closers = Default::default();
+        let was_older = self.older_than_file().is_some();
         let mut buffer = ProtocolTracked {
             content: &mut self.content,
             edits: Vec::new(),
@@ -611,28 +895,11 @@ impl EditorDocument {
         if !edits.is_empty() {
             self.text_changed();
         }
-        if !redo
-            && !self.conflict
-            && self.reload_undo == Some((self.history.revision(), self.disk_hash))
-        {
-            // The file still holds what the reload took; the buffer is back
-            // to what it replaced. Ask, as for a change under unsaved edits.
-            self.reload_undo = None;
-            self.conflict = true;
-            self.disk_version = Some(DiskVersion {
-                text: self.saved_text.clone(),
-                disk_hash: self.disk_hash,
-                device_revision: self.device_revision,
-                undone: true,
-            });
-        } else if !self.dirty
-            && self
-                .disk_version
-                .as_ref()
-                .is_some_and(|version| version.undone && version.disk_hash == self.disk_hash)
-        {
-            // Redone: the buffer holds the file's text again.
-            self.resolve_disk_state();
+        if self.older_than_file().is_some() {
+            self.ask_if_older();
+        } else if was_older {
+            // The buffer holds edits of the file again.
+            self.settle_question();
         }
         Some(edits)
     }
@@ -641,14 +908,18 @@ impl EditorDocument {
     /// one step the user can undo.
     ///
     /// Reported like [`EditorDocument::step_history`]. A buffer whose lines
-    /// cannot be addressed the way the history needs is rebuilt instead,
-    /// which cannot be undone and forgets the history.
+    /// cannot be addressed the way the history needs is rebuilt instead.
     pub(super) fn discard_edits(&mut self) -> Vec<Option<LspTextEdit>> {
         let edits = self.replace_with_saved_text();
-        self.history.adopt_revision(self.saved_history_revision);
-        self.dirty = false;
+        self.hold_saved_text();
+        self.settle_unsaved_copy();
         debug_assert!(self.active_save.is_none());
+        let problem = self.disk_problem.take();
         self.resolve_disk_state();
+        // Going back to the saved text brings no file back.
+        if let Some(problem) = problem {
+            self.note_disk_problem(problem);
+        }
         edits
     }
 
@@ -664,20 +935,19 @@ impl EditorDocument {
         text: String,
         disk_hash: blake3::Hash,
     ) -> Vec<Option<LspTextEdit>> {
+        self.closers = Default::default();
         self.saved_text = text;
-        self.disk_hash = disk_hash;
-        let replaced = self.history.revision();
+        self.file_read(disk_hash);
         let edits = self.replace_with_saved_text();
         // The file's own lines may now show another indentation.
         self.forget_indentation();
         self.saved_snapshot = self.content.text_snapshot();
         self.saved_history_revision = self.history.revision();
         self.dirty = false;
+        self.settle_unsaved_copy();
         self.durability_warning = None;
         self.resolve_disk_state();
-        // Only a recorded step can be undone back to the replaced text; a
-        // buffer that already held the file's text recorded none.
-        self.reload_undo = (self.history.revision() != replaced).then_some((replaced, disk_hash));
+        self.history.set_basis(self.file_basis.clone());
         edits
     }
 
@@ -695,13 +965,58 @@ impl EditorDocument {
             .retain(|(held, _)| Some(*held) == current);
     }
 
+    /// Whether the file, now at `revision` with the hash `disk_hash`, holds
+    /// a save of this buffer whose answer was lost.
+    ///
+    /// Such a save lands on the version it was held to and on no other. The
+    /// same text at a version after one read since, or after one a later
+    /// save was held to, was put back by someone else.
+    fn holds_unanswered_save(
+        &self,
+        disk_hash: blake3::Hash,
+        revision: Option<crate::fs_safety::FileRevision>,
+    ) -> bool {
+        let saves = &self.device_unconfirmed;
+        saves.iter().enumerate().any(|(at, (held, text))| {
+            *text == disk_hash
+                && Some(*held) != revision
+                && self
+                    .disk_version
+                    .as_ref()
+                    .is_none_or(|seen| seen.device_revision == Some(*held))
+                && saves[at + 1..]
+                    .iter()
+                    .all(|(later, _)| later == held || Some(*later) == revision)
+        })
+    }
+
+    /// Makes `text`, which the file holds and the buffer may not, what the
+    /// buffer is compared and saved against.
+    fn compare_against(
+        &mut self,
+        text: String,
+        device_revision: Option<crate::fs_safety::FileRevision>,
+    ) {
+        // The snapshot is what tells a later return to these exact bytes,
+        // typed or undone, that the buffer is clean.
+        self.saved_snapshot =
+            text_editor::Content::<cosmic::Renderer>::with_text(&text).text_snapshot();
+        self.saved_text = text;
+        self.device_revision = device_revision;
+        self.settle_unconfirmed(device_revision);
+        // No state in the history is known to hold these bytes, so none may
+        // claim to be saved until it is shown to match.
+        self.saved_history_revision = self.history.reserve_revision();
+    }
+
     /// Records that the file on disk now holds `text`, which the buffer has
     /// not taken, because it holds unsaved edits or a disk problem the
     /// reader has to see.
     ///
     /// A buffer that already reads exactly `text` is simply in step with the
     /// file again, such as after an agent wrote the same edit, and needs no
-    /// choice.
+    /// choice. Nor does a save of its own whose answer was lost: that is
+    /// saved now, and what was typed since is unsaved as after any save.
     pub(super) fn observe_disk(
         &mut self,
         text: String,
@@ -713,13 +1028,25 @@ impl EditorDocument {
             && content_matches(&self.content, &text)
         {
             self.saved_text = text;
-            self.disk_hash = disk_hash;
+            self.file_read(disk_hash);
             self.device_revision = device_revision;
             self.settle_unconfirmed(device_revision);
             self.saved_snapshot = self.content.text_snapshot();
             self.saved_history_revision = self.history.revision();
             self.dirty = false;
+            self.history.set_basis(self.file_basis.clone());
+            self.settle_unsaved_copy();
             self.resolve_disk_state();
+            return;
+        }
+        if self.holds_unanswered_save(disk_hash, device_revision) {
+            self.disk_hash = disk_hash;
+            self.compare_against(text, device_revision);
+            self.refresh_dirty();
+            self.resolve_disk_state();
+            // Stepped back past the save since: older text again, which must
+            // not be saved over the file unasked.
+            self.ask_if_older();
             return;
         }
         self.note_document_watch_error(
@@ -730,7 +1057,7 @@ impl EditorDocument {
             text,
             disk_hash,
             device_revision,
-            undone: false,
+            origin: DiskVersionOrigin::Changed,
         });
     }
 
@@ -752,17 +1079,12 @@ impl EditorDocument {
             return false;
         };
         // Measured once, on the reader's choice, rather than for every disk
-        // change: the snapshot is what tells a later return to these exact
-        // bytes, typed or undone, that the buffer is clean.
-        self.saved_snapshot =
-            text_editor::Content::<cosmic::Renderer>::with_text(&text).text_snapshot();
-        self.saved_text = text;
-        self.disk_hash = disk_hash;
-        self.device_revision = device_revision;
-        self.settle_unconfirmed(device_revision);
-        // No state in the history holds the disk's bytes, so none may claim
-        // to be saved until it is shown to match.
-        self.saved_history_revision = self.history.reserve_revision();
+        // change.
+        self.compare_against(text, device_revision);
+        self.file_read(disk_hash);
+        if let Some(basis) = self.history.basis() {
+            basis.choose_over(&self.file_basis);
+        }
         self.refresh_dirty();
         self.resolve_disk_state();
         true
@@ -775,7 +1097,7 @@ impl EditorDocument {
         self.error = None;
         self.error_from_document_watch = false;
         self.disk_version = None;
-        self.reload_undo = None;
+        self.disk_problem = None;
     }
 
     /// Replaces the buffer with [`EditorDocument::saved_text`] as one undo
@@ -786,7 +1108,7 @@ impl EditorDocument {
     /// place inside the replaced text keeps its line and column, which is
     /// where an edit in place leaves the same text. A buffer whose lines
     /// cannot be addressed the way the history needs is rebuilt instead,
-    /// which cannot be undone and forgets the history.
+    /// which is one undo step as well.
     pub(super) fn replace_with_saved_text(&mut self) -> Vec<Option<LspTextEdit>> {
         let text = std::mem::take(&mut self.saved_text);
         let edits = self
@@ -801,7 +1123,7 @@ impl EditorDocument {
                 })
             })
             .unwrap_or_else(|| {
-                self.rebuild(&text);
+                self.rebuild(&text, self.whole_text());
                 vec![None]
             });
         self.saved_text = text;
@@ -817,12 +1139,11 @@ impl EditorDocument {
     ///
     /// Answers `None`, with the buffer untouched, where lines cannot be
     /// matched one to one: a bare carriage return splits a native line
-    /// where a line diff does not, and very many separate changes are
-    /// cheaper as the one change [`Self::replace_text_in_place`] measures.
+    /// where a line diff does not.
     pub(super) fn replace_changed_lines(&mut self, text: &str) -> Option<Vec<Option<LspTextEdit>>> {
-        use imara_diff::{Algorithm, Diff, InternedInput};
-        /// Beyond this many separate changes the text was rewritten rather
-        /// than edited, and one replacement places the caret as well.
+        use imara_diff::{Algorithm, Diff, Hunk, InternedInput};
+        /// Beyond this many separate changes, neighbours are made as one: the
+        /// caret then moves by the lines added above its group.
         const MAX_HUNKS: usize = 1024;
         let current = self.content.text();
         if current == text {
@@ -844,7 +1165,7 @@ impl EditorDocument {
                 .chain(text.match_indices('\n').map(|(at, _)| at + 1))
                 .collect::<Vec<_>>()
         };
-        let (old_starts, new_starts) = (line_starts(&current), line_starts(text));
+        let (mut old_starts, new_starts) = (line_starts(&current), line_starts(text));
         if self.content.line_count() != old_starts.len() {
             return None;
         }
@@ -882,9 +1203,19 @@ impl EditorDocument {
         let mut diff = Diff::compute(Algorithm::Histogram, &input);
         diff.postprocess_lines(&input);
         let hunks = diff.hunks().collect::<Vec<_>>();
-        if hunks.is_empty() || hunks.len() > MAX_HUNKS {
+        if hunks.is_empty() {
             return None;
         }
+        let hunks = hunks
+            .chunks(hunks.len().div_ceil(MAX_HUNKS))
+            .map(|group| {
+                let (first, last) = (&group[0], &group[group.len() - 1]);
+                Hunk {
+                    before: first.before.start..last.before.end,
+                    after: first.after.start..last.after.end,
+                }
+            })
+            .collect::<Vec<_>>();
         // The byte a diff line starts at; the last line has no line after it.
         let offset = |starts: &[usize], text: &str, line: u32| {
             starts.get(line as usize).copied().unwrap_or(text.len())
@@ -968,9 +1299,13 @@ impl EditorDocument {
             changes.push(change);
         }
         if !content_matches(&self.content, text) {
-            // The lines did not split the way they were measured; nothing
-            // recorded can undo that, so start the buffer afresh.
-            self.rebuild(text);
+            // The lines did not split the way they were measured, so start
+            // the buffer afresh, with the text it held as the step before.
+            old_starts.remove(0);
+            self.rebuild(
+                text,
+                (Excerpt::from_native_text(current, &old_starts), before),
+            );
             return Some(vec![None]);
         }
         self.content.set_cursor(after);
@@ -997,8 +1332,7 @@ impl EditorDocument {
     ///
     /// Answers `None`, with the buffer untouched, when it cannot address
     /// that span. A buffer whose lines turn out to disagree with the split
-    /// the change was measured on is rebuilt instead, which cannot be undone
-    /// and forgets the history.
+    /// the change was measured on is rebuilt instead, as one undo step too.
     pub(super) fn replace_text_in_place(
         &mut self,
         text: &str,
@@ -1011,7 +1345,10 @@ impl EditorDocument {
     ) -> Option<Vec<Option<LspTextEdit>>> {
         let scroll = self.content.scroll_position();
         let cursor = self.content.cursor();
-        let Some(change) = self.content.replacement_to_text(text) else {
+        let (before, _) = self.whole_text();
+        let Some(change) =
+            crate::editor_history::replacement(&before, &Excerpt::document(text), usize::MAX)
+        else {
             // The buffer already holds the text: nothing changed, so nothing
             // derived from it needs renewing.
             return Some(Vec::new());
@@ -1034,7 +1371,7 @@ impl EditorDocument {
         // that split is rebuilt rather than trusted.
         let rebuilt = !content_matches(&self.content, text);
         if rebuilt {
-            self.rebuild(text);
+            self.rebuild(text, (before, cursor));
             edits = vec![None];
         }
         let (after, scroll) = place(&self.content, &change, cursor, scroll);
@@ -1049,16 +1386,33 @@ impl EditorDocument {
         Some(edits)
     }
 
-    /// Rebuilds the buffer from `text`, keeping the view, which cannot be
-    /// undone and forgets the history whose positions addressed the old one.
-    pub(super) fn rebuild(&mut self, text: &str) {
-        tracing::warn!(
-            "replaced the editor buffer by rebuilding it; the replacement cannot be undone"
-        );
+    /// The buffer's native lines and caret, which [`Self::rebuild`] records
+    /// as what Undo returns to.
+    pub(super) fn whole_text(&self) -> (Excerpt, text_editor::Cursor) {
+        let last = self.content.line_count().saturating_sub(1);
+        (self.content.excerpt(0, last), self.content.cursor())
+    }
+
+    /// Rebuilds the buffer from `text`, keeping the view, as one undo step
+    /// from `before`, the lines and caret it held.
+    ///
+    /// The step is measured between the native lines of both buffers rather
+    /// than on `text` split again, which is what the caller's own measure
+    /// disagreed with.
+    pub(super) fn rebuild(&mut self, text: &str, (before, cursor): (Excerpt, text_editor::Cursor)) {
+        tracing::warn!("replaced the editor buffer by rebuilding it");
         let scroll = self.content.scroll_position();
         self.content = text_editor::Content::with_text(text);
         self.content.restore_scroll_position(scroll);
-        self.history.clear();
+        let (after, _) = self.whole_text();
+        self.history.record_group(
+            crate::editor_history::replacement(&before, &after, usize::MAX)
+                .into_iter()
+                .collect(),
+            cursor,
+            self.content.cursor(),
+            Instant::now(),
+        );
         self.revision = self.revision.wrapping_add(1).max(1);
         self.content_invalidated();
     }
@@ -1092,7 +1446,7 @@ impl EditorDocument {
         self.content_invalidated();
         self.dirty = text != self.saved_text;
         if !self.dirty {
-            self.history.adopt_revision(self.saved_history_revision);
+            self.hold_saved_text();
         }
         self.revision = self.revision.wrapping_add(1).max(1);
     }

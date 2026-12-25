@@ -52,6 +52,9 @@ pub(in crate::host) struct ChatStream {
     // A failed terminal spawn must keep the closed actor's execution context
     // retryable and must not disappear through recovery or daemon upgrade.
     pub(in crate::host) returning_terminal: bool,
+    /// The terminal such a chat still waits for: one that started, but
+    /// couldn't be shown in the chat's place.
+    pub(in crate::host) returning_to: Option<crate::model::TerminalId>,
 }
 
 impl ChatStream {
@@ -71,6 +74,7 @@ impl ChatStream {
             subscribers,
             observations,
             returning_terminal: false,
+            returning_to: None,
         }
     }
 
@@ -853,6 +857,17 @@ impl SharedChatPresentation {
                     .handle
                     .provider_running()
                     .then(|| (id, guard.session.launch.clone(), guard.handle.clone()))
+            })
+            .collect()
+    }
+
+    /// The chats whose helper process died while this daemon kept running.
+    pub(in crate::host) fn lost_helpers(&self) -> Vec<TerminalId> {
+        self.snapshot_streams()
+            .into_iter()
+            .filter_map(|(id, stream)| {
+                let guard = stream.lock();
+                (guard.handle.lost_helper() && !guard.handle.is_close_only()).then_some(id)
             })
             .collect()
     }

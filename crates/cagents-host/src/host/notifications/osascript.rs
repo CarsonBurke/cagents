@@ -19,9 +19,9 @@ use std::{convert::Infallible, path::Path, sync::Weak, time::Duration};
 
 use uuid::Uuid;
 
-use super::Shared;
+use super::{Shared, Toast};
 use crate::{
-    notifications::{Notice, TestOutcome},
+    notifications::TestOutcome,
     process::{CommandSpec, ProcessExecutor, ProcessFailureKind, SystemProcessExecutor},
     repository::CancellationToken,
 };
@@ -74,12 +74,10 @@ pub(super) async fn connect(
 
 pub(super) async fn send(
     _poster: &Poster,
-    notice: &Notice,
+    toast: &Toast,
     _application_action: bool,
 ) -> Result<(), String> {
-    // Content reaching this point has already passed broker privacy policy.
-    let message = crate::notifications::presentation::message(&notice.event, true);
-    post(message.title, message.body)
+    post(toast.message.title.clone(), toast.message.body.clone())
         .await
         .map_err(|failure| format!("Desktop notifications unavailable: {failure}"))
 }

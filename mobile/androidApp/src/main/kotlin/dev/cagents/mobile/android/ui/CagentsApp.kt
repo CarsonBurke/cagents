@@ -24,10 +24,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.contentDescription
@@ -45,16 +45,15 @@ import androidx.navigation3.ui.NavDisplay
 import dev.cagents.mobile.android.lock.AppLock
 import dev.cagents.mobile.android.lock.LockGate
 import dev.cagents.mobile.client.placeOf
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.time.Duration.Companion.seconds
 
 /**
- * The app: its destinations, each with what is open from it. Projects and
- * Work show one computer at a time, and Attention every one, so whatever
- * opens names its computer.
+ * The app: its destinations, each with what is open from it. Every one shows
+ * all of the person's computers together, so whatever opens names its computer.
  */
 @OptIn(ExperimentalMaterial3AdaptiveApi::class)
 @Composable
@@ -62,18 +61,21 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
     val computers by app.computers.collectAsStateWithLifecycle()
     val current by app.current.collectAsStateWithLifecycle()
     val setUp = current != null
-    val several = computers.size > 1
     val navigator = rememberNavigator(if (setUp) Destination.Projects else Destination.Settings)
     val snackbar = remember { SnackbarHostState() }
     val attention by app.attention.collectAsStateWithLifecycle()
+    val repeated by app.repeated.collectAsStateWithLifecycle()
 
     val uris by rememberUpdatedState(LocalUriHandler.current)
     LaunchedEffect(app) {
         // A new message replaces the one showing rather than queueing behind it.
         app.messages.collectLatest { message ->
             val link = message.link?.takeIf(::isWebAddress)
-            val chosen = snackbar.showSnackbar(message.text, actionLabel = link?.let { "Open" }, duration = if (link == null) SnackbarDuration.Short else SnackbarDuration.Long)
-            if (link != null && chosen == SnackbarResult.ActionPerformed && !uris.opened(link)) snackbar.showSnackbar(NO_BROWSER)
+            val action = if (message.undo != null) "Undo" else link?.let { "Open" }
+            val chosen = snackbar.showSnackbar(message.text, actionLabel = action, duration = if (action == null) SnackbarDuration.Short else SnackbarDuration.Long)
+            if (chosen != SnackbarResult.ActionPerformed) return@collectLatest
+            val undo = message.undo
+            if (undo != null) undo() else if (link != null && !uris.opened(link)) snackbar.showSnackbar(NO_BROWSER)
         }
     }
 
@@ -101,23 +103,27 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
 
     // A session the app's own notification asked for: its channel, on its
     // tab, beside the list showing, so Back returns there. Settings has no
-    // list to show it beside, so it opens from Projects. One on a computer
-    // Projects doesn't show opens from Attention, which lists every one's.
+    // list to show it beside, so it opens from Projects.
     val requested by app.requestedConversation.collectAsStateWithLifecycle()
     LaunchedEffect(requested) {
         val asked = requested ?: return@LaunchedEffect
+        val session = asked.session
+        if (session == null) {
+            navigator.show(Destination.Attention)
+            // Its list, not what was last open beside it.
+            navigator.select(Destination.Attention)
+            app.conversationOpened(asked)
+            return@LaunchedEffect
+        }
         // Opened from the notification, the app waits a moment for the
         // computer's list to name the session.
         app.byId(asked.computer)?.let { vm ->
-            withTimeoutOrNull(PLACE_WAIT) { vm.agents.filterNotNull().first { it.tree.placeOf(asked.session) != null } }
+            withTimeoutOrNull(PLACE_WAIT) { vm.agents.filterNotNull().first { it.tree.placeOf(session) != null } }
         }
         // It may have been removed from the phone meanwhile.
         app.byId(asked.computer)?.let { vm ->
-            when {
-                app.current.value !== vm -> navigator.show(Destination.Attention)
-                navigator.destination == Destination.Settings -> navigator.select(Destination.Projects)
-            }
-            openSession(vm, asked.session)
+            if (navigator.destination == Destination.Settings) navigator.select(Destination.Projects)
+            openSession(vm, session)
         }
         app.conversationOpened(asked)
     }
@@ -127,8 +133,7 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
     LaunchedEffect(shared, setUp) { if (shared != null && !setUp) app.sharedTooEarly() }
     var newChat by rememberSaveable(stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
 
-    // What is open beside a list belongs to the computer the list shows.
-    LaunchedEffect(current?.id, computers) { navigator.keepTo(current?.id, computers.mapTo(HashSet()) { it.id }) }
+    LaunchedEffect(computers) { navigator.keepTo(computers.mapTo(HashSet()) { it.id }) }
 
     val adaptive = currentWindowAdaptiveInfoV2()
     val suite = NavigationSuiteScaffoldDefaults.calculateFromAdaptiveInfo(adaptive)
@@ -149,6 +154,12 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
         if (navigator.top != UsageRoute(computer)) navigator.push(UsageRoute(computer))
     }
 
+    /** Opens [place], one of those [listed], with the others beside it. */
+    fun readWork(place: WorkPlace, listed: List<WorkPlace>) {
+        app.read(navigator.destination, listed)
+        navigator.openWork(place.computer, place.item, listed = true)
+    }
+
     /** What to know or change of [computer]; the list of them is a step back. */
     fun openComputer(computer: String) {
         navigator.show(Destination.Settings)
@@ -160,36 +171,29 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
         navigator.show(Destination.Settings)
         if (navigator.top !is PairingRoute) navigator.push(PairingRoute())
     }
-    var choosing by rememberSaveable { mutableStateOf(false) }
-    // With one computer there is nothing to choose.
-    val choose = { choosing = true }.takeIf { several }
+    /** A chat just started on [computer], in the channel at [place]. */
+    val openStarted: (String, String) -> Unit = { computer, place ->
+        app.usedLast(computer)
+        navigator.openChannel(computer, place)
+    }
     val listDetail = rememberListDetailSceneStrategy<NavKey>()
     val provider = entryProvider {
         entry<ProjectsRoute>(
             metadata = ListDetailSceneStrategy.listPane(Destination.Projects) { ChoosePlaceholder("Choose a channel, chat or terminal to open it here.") },
         ) {
-            val vm = current ?: return@entry
             PaneSides(ListDetailPaneScaffoldRole.List) {
-                // Each computer's list starts at its own top, with a search of its own.
-                key(vm.id) {
-                    ProjectsScreen(
-                        app = app,
-                        vm = vm,
-                        snackbar = snackbar,
-                        selected = (navigator.stacks.getValue(Destination.Projects).last() as? ChannelRoute)?.place,
-                        onOpen = { place, tab -> navigator.openChannel(vm.id, place, tab) },
-                        onOpenSession = { openSession(vm, it) },
-                        onOpenStarted = { computer, place ->
-                            app.show(computer)
-                            navigator.openChannel(computer, place)
-                        },
-                        searchAsked = searchAsked,
-                        onSearching = { searchAsked = false },
-                        onHistory = { if (navigator.top !is HistoryRoute) navigator.push(HistoryRoute(vm.id)) },
-                        onSettings = { openComputer(vm.id) },
-                        onChooseComputer = choose,
-                    )
-                }
+                ProjectsScreen(
+                    app = app,
+                    snackbar = snackbar,
+                    selected = navigator.stacks.getValue(Destination.Projects).last() as? ChannelRoute,
+                    onOpen = navigator::openChannel,
+                    onOpenSession = ::openSession,
+                    onOpenStarted = openStarted,
+                    searchAsked = searchAsked,
+                    onSearching = { searchAsked = false },
+                    onHistory = { if (navigator.top !is HistoryRoute) navigator.push(HistoryRoute) },
+                    onComputer = ::openComputer,
+                )
             }
         }
         entry<AttentionRoute>(
@@ -203,7 +207,7 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
                         ((top as? ChannelRoute)?.marked ?: (top as? ConversationRoute)?.session)?.let { Selected((top as ComputerKey).computer, it) }
                     },
                     onOpen = ::openSession,
-                    onOpenStarted = { computer, place -> navigator.openChannel(computer, place) },
+                    onRead = ::readWork,
                     onComputer = ::openComputer,
                 )
             }
@@ -211,45 +215,33 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
         entry<WorkRoute>(
             metadata = ListDetailSceneStrategy.listPane(Destination.Work) { ChoosePlaceholder("Choose a branch or pull request to read it here.") },
         ) {
-            val vm = current ?: return@entry
             PaneSides(ListDetailPaneScaffoldRole.List) {
-                key(vm.id) {
-                    WorkScreen(
-                        vm = vm,
-                        snackbar = snackbar,
-                        selected = navigator.stacks.getValue(Destination.Work).let { stack ->
-                            // An agent opened from an item's page leaves the item marked.
-                            stack.asReversed().firstNotNullOfOrNull { (it as? WorkItemRoute)?.item }
-                                ?: stack.last().let { (it as? ChannelRoute)?.marked ?: (it as? ConversationRoute)?.session }
-                        },
-                        onOpenWork = { navigator.openWork(vm.id, it) },
-                        onOpen = { openSession(vm, it) },
-                        onSettings = { openComputer(vm.id) },
-                        onChooseComputer = choose,
-                    )
-                }
+                WorkScreen(
+                    app = app,
+                    snackbar = snackbar,
+                    // An agent opened from an item's page leaves the item marked.
+                    selected = navigator.stacks.getValue(Destination.Work).firstNotNullOfOrNull { it as? WorkItemRoute },
+                    onOpenWork = ::readWork,
+                    onOpenSession = ::openSession,
+                    onComputer = ::openComputer,
+                )
             }
         }
-        entry<HistoryRoute>(
-            clazzContentKey = { "history/${it.computer}" },
-            metadata = { ListDetailSceneStrategy.detailPane(Destination.Projects) },
-        ) { route ->
-            val vm = app.byId(route.computer) ?: return@entry
+        entry<HistoryRoute>(metadata = ListDetailSceneStrategy.detailPane(Destination.Projects)) {
             val besideList = LocalListDetailSceneScope.current
                 ?.scaffoldTransitionScope?.scaffoldStateTransition?.targetState
                 ?.get(ListDetailPaneScaffoldRole.List) == PaneAdaptedValue.Expanded
             PaneSides(ListDetailPaneScaffoldRole.Detail) {
                 HistoryScreen(
-                    vm = vm,
+                    app = app,
                     snackbar = snackbar,
                     onBack = if (besideList) null else navigator::back,
-                    onOpen = { openSession(vm, it) },
-                    onChooseComputer = choose,
+                    onOpen = ::openSession,
                     onSearch = {
                         if (!besideList) navigator.back()
                         searchAsked = true
                     },
-                    onSettings = { openComputer(vm.id) },
+                    onComputer = ::openComputer,
                 )
             }
         }
@@ -298,24 +290,41 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
             }
         }
         entry<WorkItemRoute>(
-            clazzContentKey = { "work/${it.from}/${it.computer}/${it.item}" },
+            // Those of a list are pages of one screen.
+            clazzContentKey = { if (it.listed) "work/${it.from}" else "work/${it.from}/${it.computer}/${it.item}" },
             metadata = { ListDetailSceneStrategy.detailPane(it.from) },
         ) { route ->
-            val vm = app.byId(route.computer) ?: return@entry
             val besideList = LocalListDetailSceneScope.current
                 ?.scaffoldTransitionScope?.scaffoldStateTransition?.targetState
                 ?.get(ListDetailPaneScaffoldRole.List) == PaneAdaptedValue.Expanded
             // Opened over a conversation, it needs a way back to it even beside the list.
             val overAnother = navigator.stacks.getValue(route.from).indexOf(route) > 1
+            val reading by app.reading.collectAsStateWithLifecycle()
+            val alone = remember(route.place) { listOf(route.place) }
+            val list = remember(reading, computers) { reading[route.from]?.filter { on -> computers.any { it.id == on.computer } } }
             PaneSides(ListDetailPaneScaffoldRole.Detail) {
-                WorkItemScreen(
-                    vm = vm,
-                    id = route.item,
-                    snackbar = snackbar,
-                    onBack = if (besideList && !overAnother) null else navigator::back,
-                    onOpenSession = { openSession(vm, it) },
-                    onSettings = { openComputer(vm.id) },
-                )
+                WorkPages(
+                    // The list it was opened from is forgotten with the app's process.
+                    list?.takeIf { route.listed && route.place in it } ?: alone,
+                    route.place,
+                    onShown = { if (route.listed) navigator.showWork(route.from, it) },
+                ) { page ->
+                    val vm = app.byId(page.place.computer) ?: return@WorkPages
+                    WorkItemScreen(
+                        vm = vm,
+                        id = page.place.item,
+                        snackbar = snackbar,
+                        onBack = if (besideList && !overAnother) null else navigator::back,
+                        onOpenSession = { openSession(vm, it) },
+                        onSettings = { openComputer(vm.id) },
+                        shown = page.shown,
+                        onNext = page.onNext,
+                        more = page.more,
+                        position = page.position,
+                        onUsage = { openUsage(vm.id) },
+                        onStart = { project, about -> newChat = NewWorkTarget.of(project, computer = vm.id, about = about) },
+                    )
+                }
             }
         }
         entry<SettingsRoute> {
@@ -394,81 +403,70 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
     // while the lock hides it.
     val returnFocus = remember { ReturnFocus() }
     ForgetUnclaimedReturnFocus(returnFocus)
-    LockGate(lock) {
-        DisposableEffect(escape, navigator) {
-            escape.handler = { navigator.escape(returnFocus, setUp = app.current.value != null) }
-            onDispose { escape.handler = null }
-        }
-        // One at a time, whichever computer needs it.
-        if (navigator.showsHostKeyDialogs) HostKeyDialogs(computers, onPairAgain = pair)
-        if (setUp && top !is PairingRoute) UnsentMessageDialog(computers, onOpen = ::openSession)
-        shared?.takeIf { setUp && top !is PairingRoute }?.let { given ->
-            key(given) { ShareSheet(app, given, onNewChat = { newChat = it }) }
-        }
-        newChat?.let { target ->
-            NewChatSheet(
-                app, target,
-                onChange = { newChat = it },
-                onStarted = { computer, place ->
-                    app.show(computer)
-                    navigator.show(Destination.Projects)
-                    navigator.openChannel(computer, place)
-                },
-                onDismiss = { newChat = null },
-            )
-        }
-        if (choosing && several) {
-            ComputerSwitcher(
-                app,
-                onChoose = {
-                    choosing = false
-                    app.show(it)
-                },
-                onPair = {
-                    choosing = false
-                    pair()
-                },
-                onDismiss = { choosing = false },
-            )
-        }
-        NavigationSuiteScaffold(
-            layoutType = layout,
-            navigationSuiteItems = {
-                Destination.entries.forEach { destination ->
-                    val selected = navigator.destination == destination
-                    item(
-                        selected = selected,
-                        onClick = { navigator.select(destination) },
-                        icon = {
-                            if (destination == Destination.Attention && attention.unseen) {
-                                BadgedBox(badge = {
-                                    if (attention.count > 0) Badge { Text(if (attention.count > 99) "99+" else attention.count.toString()) } else Badge()
-                                }) {
+    CompositionLocalProvider(
+        LocalRepeatedProjects provides repeated,
+    ) {
+        LockGate(lock) {
+            DisposableEffect(escape, navigator) {
+                escape.handler = { navigator.escape(returnFocus, setUp = app.current.value != null) }
+                onDispose { escape.handler = null }
+            }
+            // One at a time, whichever computer needs it.
+            if (navigator.showsHostKeyDialogs) HostKeyDialogs(computers, onPairAgain = pair)
+            if (setUp && top !is PairingRoute) UnsentMessageDialog(computers, onOpen = ::openSession)
+            shared?.takeIf { setUp && top !is PairingRoute }?.let { given ->
+                key(given) { ShareSheet(app, given, onNewChat = { newChat = it }) }
+            }
+            newChat?.let { target ->
+                NewChatSheet(
+                    app, target,
+                    onChange = { newChat = it },
+                    onStarted = { computer, place ->
+                        navigator.show(Destination.Projects)
+                        openStarted(computer, place)
+                    },
+                    onDismiss = { newChat = null },
+                )
+            }
+            NavigationSuiteScaffold(
+                layoutType = layout,
+                navigationSuiteItems = {
+                    Destination.entries.forEach { destination ->
+                        val selected = navigator.destination == destination
+                        item(
+                            selected = selected,
+                            onClick = { navigator.select(destination) },
+                            icon = {
+                                if (destination == Destination.Attention && attention.unseen) {
+                                    BadgedBox(badge = {
+                                        if (attention.count > 0) Badge { Text(if (attention.count > 99) "99+" else attention.count.toString()) } else Badge()
+                                    }) {
+                                        Icon(destinationIcon(destination, selected), contentDescription = null)
+                                    }
+                                } else {
                                     Icon(destinationIcon(destination, selected), contentDescription = null)
                                 }
+                            },
+                            label = { Text(destination.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            modifier = if (destination == Destination.Attention) {
+                                Modifier.semantics { contentDescription = attentionDescription(attention.count, attention.unseen) }
                             } else {
-                                Icon(destinationIcon(destination, selected), contentDescription = null)
-                            }
-                        },
-                        label = { Text(destination.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        modifier = if (destination == Destination.Attention) {
-                            Modifier.semantics { contentDescription = attentionDescription(attention.count, attention.unseen) }
-                        } else {
-                            Modifier
-                        },
+                                Modifier
+                            },
+                        )
+                    }
+                },
+            ) {
+                // Until a computer is set up there is nowhere else to go, so back
+                // from setup leaves the app.
+                val shown = if (setUp) navigator.shown else listOf(Destination.Settings)
+                CompositionLocalProvider(LocalReturnFocus provides returnFocus) {
+                    NavDisplay(
+                        entries = shown.flatMap { entries.getValue(it) },
+                        sceneStrategies = listOf(listDetail),
+                        onBack = navigator::back,
                     )
                 }
-            },
-        ) {
-            // Until a computer is set up there is nowhere else to go, so back
-            // from setup leaves the app.
-            val shown = if (setUp) navigator.shown else listOf(Destination.Settings)
-            CompositionLocalProvider(LocalReturnFocus provides returnFocus) {
-                NavDisplay(
-                    entries = shown.flatMap { entries.getValue(it) },
-                    sceneStrategies = listOf(listDetail),
-                    onBack = navigator::back,
-                )
             }
         }
     }

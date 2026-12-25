@@ -2110,6 +2110,42 @@ fn indexed_roots_match_component_matching_for_nested_and_relative_paths() {
     }
 }
 
+/// A lookup that hashes only its own ancestors finds what matching against
+/// every known and listed root finds.
+#[test]
+fn a_single_lookup_finds_the_nearest_known_or_listed_root() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.known_worktree_roots = KnownWorktreeRoots::from_iter(
+        ["/repo", "/repo/nested", "/gone/deep/checkout"].map(PathBuf::from),
+    );
+    let row = |path: &str| SidebarWorktree::from_durable(WorktreeId::new(), path.into(), None);
+    *app.sidebar_model.projects = vec![SidebarProject::new(
+        ProjectId::new(),
+        RepositoryId::new(),
+        "repo".into(),
+        "/repo/.git".into(),
+        vec![row("/repo/nested/listed"), row("/gone/deep")],
+        vec![],
+    )];
+    for (directory, root) in [
+        ("/repo/src", Some("/repo")),
+        ("/repo/nested/src", Some("/repo/nested")),
+        ("/repo/nested/listed/src", Some("/repo/nested/listed")),
+        ("/gone/deep/src", Some("/gone/deep")),
+        ("/gone/deep/checkout/src", Some("/gone/deep/checkout")),
+        ("/repo-fix/src", None),
+    ] {
+        let directory = Path::new(directory);
+        let root = root.map(Path::new);
+        assert_eq!(app.nearest_worktree_root(directory), root, "{directory:?}");
+        assert_eq!(
+            app.lazy_worktree_roots().resolve(directory),
+            root,
+            "{directory:?}"
+        );
+    }
+}
+
 #[test]
 fn scope_switches_preserve_durable_cards_and_global_browser_descriptors() {
     let mut a = terminal("/repo/src");
@@ -2311,6 +2347,59 @@ fn a_device_window_keeps_its_view_when_a_terminal_opens_elsewhere() {
     assert!(crate::device::is_remote());
     let mut app = super::super::tests::context_inspector_test_app(false);
     open_a_terminal_elsewhere(&mut app, "/device/repo", "/device/elsewhere");
+}
+
+/// A shell opened in another project's directory joins the view it was opened
+/// from, and closes with that view's project, so its tab says where it works.
+#[test]
+fn a_terminal_opened_in_another_project_is_marked_with_where_it_works() {
+    let works_in = |elsewhere: &str| {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        *app.sidebar_model.projects = [
+            ("repo", vec![("/repo", "main"), ("/repo-fix", "fix")]),
+            ("api", vec![("/api", "trunk")]),
+        ]
+        .into_iter()
+        .map(|(name, checkouts)| {
+            SidebarProject::new(
+                ProjectId::new(),
+                RepositoryId::new(),
+                name.into(),
+                checkouts[0].0.into(),
+                checkouts
+                    .into_iter()
+                    .map(|(path, branch)| {
+                        SidebarWorktree::new(
+                            crate::model::WorktreeId::new(),
+                            path.into(),
+                            Some(branch.into()),
+                            false,
+                            false,
+                            None,
+                            None,
+                            None,
+                        )
+                    })
+                    .collect(),
+                Vec::new(),
+            )
+        })
+        .collect();
+        let (first, shell) = open_a_terminal_elsewhere(&mut app, "/repo", elsewhere);
+        app.refresh_worktree_paths();
+        drop(app.sync_chrome());
+        assert_eq!(app.card_chrome[&first].works_in, None);
+        app.card_chrome[&shell].works_in.clone()
+    };
+    assert_eq!(
+        works_in("/api/src").as_deref(),
+        Some("Works in api · trunk")
+    );
+    assert_eq!(
+        works_in("/elsewhere").as_deref(),
+        Some("Works in /elsewhere")
+    );
+    assert_eq!(works_in("/repo-fix"), None, "the same project's checkout");
 }
 
 /// Workspace home keeps a new terminal no worktree claims beside the
@@ -2913,6 +3002,7 @@ async fn repository_loaded_for_unchanged_roots_performs_no_canonicalize_calls() 
                 worktree_root: Some(root.clone()),
                 is_bare: false,
             }),
+            primary: None,
             worktrees,
             canonical_paths,
             github: GitHubAvailability::NotAssociated,

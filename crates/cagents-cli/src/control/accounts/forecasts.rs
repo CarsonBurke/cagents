@@ -212,7 +212,7 @@ fn rates(text: &mut String, report: &Report, names: &BTreeMap<String, String>) {
     for rate in &report.rates {
         let _ = writeln!(
             text,
-            "  {}, {}: {} (assumed before measuring: {}), from {:.1} conversation-hours; other use {} per hour",
+            "  {}, {}: {} (assumed before measuring: {}), from {:.1} chat-hours; other use {} per hour",
             name(names, &rate.account),
             rate.label,
             percent(rate.learned_per_hour),

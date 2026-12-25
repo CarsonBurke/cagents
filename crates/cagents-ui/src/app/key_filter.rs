@@ -13,7 +13,9 @@
 //! that a widget captured, and the release of any key but a modifier.
 //! Everything else still arrives: chords with Ctrl, Alt or Super, Escape,
 //! Enter, Tab, the function keys, modifier changes and every press no widget
-//! took. A plain key still arrives while something in the window answers
+//! took. So does a captured Space that pressed the focused control, after
+//! which the keyboard may need a new place: see [`Cagents::keep_keyboard`].
+//! A plain key still arrives while something in the window answers
 //! such keys whoever captured them, which [`Cagents::key_interest`] states
 //! and the end of every `update` publishes for the subscription to read: a
 //! dialog, a popup, the palette or a rename, the workspace switcher, a
@@ -87,7 +89,10 @@ pub(super) fn admit(event: &keyboard::Event, captured: bool) -> bool {
     let checking = projection_oracle::enabled();
     #[cfg(not(any(test, feature = "development")))]
     let checking = false;
+    // Asked first, so that an answer never waits for a later Space.
+    let pressed = captured && is_space_press(event) && crate::interaction::take_space_press();
     let admitted = checking
+        || pressed
         || IN_FLIGHT.load(Ordering::Acquire) > 0
         || forwards(
             event,
@@ -148,7 +153,8 @@ fn typing_key(key: &keyboard::Key) -> bool {
     }
 }
 
-fn modifier_key(key: &keyboard::Key) -> bool {
+/// A key that changes what others do and types nothing itself.
+pub(super) fn modifier_key(key: &keyboard::Key) -> bool {
     use keyboard::key::Named;
     matches!(
         key,
@@ -176,9 +182,10 @@ impl Cagents {
         // automation's approval, the image viewer, form dialogs, close
         // questions), the palette and shortcut recording, a rename and a
         // chrome popup all answer keys their fields captured, and some
-        // answer releases.
+        // answer releases. The message box over the window answers a typing
+        // key only when its composer didn't take it.
         #[allow(unused_mut)]
-        let mut holds = self.workspace_inputs_blocked()
+        let mut holds = self.inputs_blocked_over_quick_chat()
             || self.chrome_ui.workspace_preview.is_some()
             || self.chat_picker_owns_keyboard();
         #[cfg(target_os = "linux")]
@@ -186,6 +193,7 @@ impl Cagents {
             holds |= self.browser_menu_open() || self.window_overlay_holds_surface();
         }
         let chooses_pane = !holds
+            && !self.quick_chat.is_shown()
             && self.input_focus.hover_focus.is_some_and(|hover| {
                 !hover.keyboard_outside && self.workspace.focused() == Some(hover.card)
             });

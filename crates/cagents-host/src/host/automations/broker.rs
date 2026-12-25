@@ -2,7 +2,7 @@
 //! observations. Provider execution stays in the shared execution service.
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, Weak},
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -18,13 +18,13 @@ use super::{
         reclaim_retirement_staging,
     },
     schedule::Compiled,
-    service,
+    service, sign_in_notices,
 };
 use crate::{
-    automations::{Firing, FiringState, SessionMode, Trigger},
+    automations::{Automation, Firing, FiringState, SessionMode, StartProblem, Trigger},
     host::{
-        agent_execution,
-        model::{AutomationsChanged, Claimed, SlotRetry},
+        agent_execution::{self, continuation::Routed},
+        model::{AccountRoute, AutomationsChanged, Claimed, SlotRetry},
         state::{HostLock, SharedHost},
     },
 };
@@ -83,10 +83,14 @@ struct Inner {
     attention: Mutex<AttentionTransfer>,
     // The independent no-run lifecycle transfer owns its original receipt.
     notifications: Mutex<notifications::Transfer>,
+    sign_in_notices: Mutex<sign_in_notices::Transfer>,
     // When each firing waiting for an agent slot next asks for it on the
     // timer. The firing is the durable part: a daemon that restarts finds it
     // and starts afresh.
     slots: Mutex<BTreeMap<Uuid, SlotBackoff>>,
+    // The runs that could not start, with nothing sent, by run. As with
+    // `slots`, a daemon that restarts finds the runs and starts afresh.
+    unsent: Mutex<BTreeMap<crate::model::RunId, Unsent>>,
     // The idle agents whose provider couldn't be stopped when they outlived
     // their reuse time, already reported, so each is reported once.
     unretired: Mutex<BTreeSet<crate::model::AgentId>>,
@@ -121,6 +125,40 @@ impl SlotBackoff {
         Self::FIRST
             .saturating_mul(1 << refusals.saturating_sub(1).min(16))
             .min(Self::LONGEST)
+    }
+}
+
+/// When a run that could not start is tried again. Nothing of it was sent, so
+/// trying again repeats nothing.
+#[derive(Clone, Copy)]
+struct Unsent {
+    failures: usize,
+    retry: Instant,
+    /// Handed to its agent. Found unsent after that, it failed once more.
+    starting: bool,
+}
+
+impl Unsent {
+    /// What stops an agent from starting mostly passes within a minute; what
+    /// hasn't after these needs a person, who then sees the run fail once.
+    const DELAYS: [Duration; 4] = [
+        Duration::from_secs(15),
+        Duration::from_secs(60),
+        Duration::from_secs(5 * 60),
+        Duration::from_secs(15 * 60),
+    ];
+    /// How soon to ask again for a conversation that has other work.
+    const BUSY: Duration = Duration::from_secs(60);
+
+    /// The run failed to start, or outlived the daemon that would have
+    /// started it. `None` once it has been tried often enough.
+    fn failed(previous: Option<Self>, now: Instant) -> Option<Self> {
+        let failures = previous.map_or(0, |unsent| unsent.failures);
+        Some(Self {
+            failures: failures + 1,
+            retry: now + *Self::DELAYS.get(failures)?,
+            starting: false,
+        })
     }
 }
 
@@ -206,7 +244,9 @@ impl Broker {
             cleanup: Mutex::new(Some(cleanup)),
             attention: Mutex::default(),
             notifications: Mutex::default(),
+            sign_in_notices: Mutex::default(),
             slots: Mutex::default(),
+            unsent: Mutex::default(),
             unretired: Mutex::default(),
         }));
         let owner = handle.clone();
@@ -243,6 +283,22 @@ impl Drop for Broker {
     }
 }
 
+/// Starts an accepted run: in `directory`, the automation's own as it was just
+/// confirmed to be, unless the run is about work in another one, which is
+/// opened and checked as for any agent.
+fn dispatch_run(
+    host: &SharedHost,
+    definition: &crate::automations::Definition,
+    accepted: crate::agent_execution::Accepted,
+    directory: Arc<std::fs::File>,
+) -> Result<(), String> {
+    if accepted.agent.spec.target.directory == definition.agent.target.directory {
+        agent_execution::dispatch_accepted_in_directory(host, accepted, directory)
+    } else {
+        agent_execution::dispatch_accepted(host, accepted)
+    }
+}
+
 impl Handle {
     pub(super) fn wake(&self) {
         self.0.wake.notify();
@@ -255,7 +311,7 @@ impl Handle {
             let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
             let automation = registry.automation(id)?;
             let detail = registry.automation_run_detail(firing)?;
-            if automation.active_firing != Some(firing) || detail.firing.automation != id {
+            if !automation.holds(firing) || detail.firing.automation != id {
                 return Err("This firing no longer owns the automation".into());
             }
             detail
@@ -319,6 +375,9 @@ impl Handle {
                 crate::automations::When::PullRequestMerged { .. } => {
                     "This automation runs when a worktree's pull request merges, not by hand"
                 }
+                crate::automations::When::StewardQueue { .. } => {
+                    "This automation runs when something is in the steward queue, not by hand"
+                }
                 crate::automations::When::Schedule(_) => unreachable!(),
             }
             .into());
@@ -326,14 +385,17 @@ impl Handle {
         service::validate_target(&host, &automation.definition, &identity)?;
         agent_execution::selected_account(&automation.definition.agent)?;
         self.retire_expired_reuse(&host, Some(id));
+        let routed = self.route(&host, id, None);
         let (claim, launching) = self.claim_manual(
             id,
             revision,
             request,
             automation.next,
             confirmed,
+            &routed.route,
             service::now()?,
         )?;
+        routed.accepted(claim.accepted.as_ref());
         let firing = claim.firing.clone();
         let result = self.launch(&host, claim);
         drop(launching);
@@ -364,12 +426,13 @@ impl Handle {
         // The scheduler closes an agent that outlived its reuse time when it
         // wakes; a prompt can arrive first, as after the computer sleeps.
         self.retire_expired_reuse(&host, Some(id));
+        let routed = self.route(&host, id, None);
         let claim = self
             .0
             .registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .claim_automation(
+            .claim_automation_routed(
                 id,
                 execution_revision,
                 None,
@@ -380,8 +443,10 @@ impl Handle {
                 None,
                 false,
                 Some(input),
+                &routed.route,
                 service::now()?,
             )?;
+        routed.accepted(claim.accepted.as_ref());
         let firing = claim.firing.id;
         let result = self.launch(&host, claim);
         self.wake();
@@ -402,26 +467,62 @@ impl Handle {
         execution_revision: u64,
         merge: &crate::automations::merges::Merge,
     ) -> Result<(), String> {
+        let trigger = merge.trigger(Uuid::new_v4());
+        self.fire_on_event(id, execution_revision, trigger, &merge.input(), None)
+    }
+
+    /// Starts a run of `id`, an automation that works through the steward
+    /// queue, about the item waiting there as `attempt`. The caller, the
+    /// thread above, holds shared control admission.
+    pub(super) fn fire_on_steward(
+        &self,
+        id: Uuid,
+        execution_revision: u64,
+        attempt: Uuid,
+        work: &crate::candidates::steward::Work,
+    ) -> Result<(), String> {
+        let trigger = Trigger::StewardQueue {
+            attempt,
+            work: work.label(),
+            pull_request: work.pull_request.clone(),
+            mode: work.mode,
+        };
+        let input = serde_json::to_string(work).map_err(|error| error.to_string())?;
+        self.fire_on_event(id, execution_revision, trigger, &input, Some(&work.project))
+    }
+
+    /// `project` is where the run works, if not in the automation's own.
+    fn fire_on_event(
+        &self,
+        id: Uuid,
+        execution_revision: u64,
+        trigger: Trigger,
+        input: &str,
+        project: Option<&Path>,
+    ) -> Result<(), String> {
         let host = self.0.host.upgrade().ok_or("The daemon is stopping")?;
         if agent_execution::mailbox::defers_for_update(&host) {
             return Err(agent_execution::NEW_WORK_HELD.into());
         }
         self.retire_expired_reuse(&host, Some(id));
+        let routed = self.route(&host, id, project);
         let claim = self
             .0
             .registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .claim_automation(
+            .claim_automation_routed(
                 id,
                 execution_revision,
                 None,
-                merge.trigger(Uuid::new_v4()),
+                trigger,
                 None,
                 false,
-                Some(&merge.input()),
+                Some(input),
+                &routed.route,
                 service::now()?,
             )?;
+        routed.accepted(claim.accepted.as_ref());
         let result = self.launch(&host, claim);
         self.wake();
         result
@@ -463,11 +564,63 @@ impl Handle {
                 Duration::from_millis(due.saturating_sub(now).max(50)).min(Duration::from_secs(60))
             }),
             done.settling.then_some(Duration::from_secs(1)),
-            (!done.failed.is_empty()).then_some(OWNED_WORK_RECHECK),
+            (done.held || !done.failed.is_empty()).then_some(OWNED_WORK_RECHECK),
         ]
         .into_iter()
         .flatten()
         .min()
+    }
+
+    /// The account a new agent of automation `id` starts on, or why it can't
+    /// start: its directory and account are checked before a firing is
+    /// accepted, so one refused leaves no agent or channel behind. Reads both,
+    /// so no registry lock is held. What else can't be read is left to the
+    /// launch, which says what is wrong with it. A run that works in another
+    /// `project` than the automation's own takes the account chosen for that.
+    fn route(&self, host: &SharedHost, id: Uuid, project: Option<&Path>) -> Routed {
+        let automation = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .automation_for_start(id);
+        automation
+            .and_then(|(mut automation, identity)| {
+                let definition = &mut automation.definition;
+                if let Err((why, problem)) = service::target_to_start(host, definition, &identity)
+                    .and_then(|_| {
+                        agent_execution::selected_account(&definition.agent)
+                            .map_err(|why| (why, StartProblem::Account))
+                    })
+                {
+                    return Ok(Routed::to(AccountRoute::Refused(why, problem)));
+                }
+                if let Some(project) = project {
+                    definition.agent.target.repository = project.to_owned();
+                }
+                agent_execution::continuation::route(host, definition)
+            })
+            .unwrap_or_else(|error| {
+                tracing::debug!(%id, %error, "cannot tell whether an automation's account can take its work");
+                Routed::to(AccountRoute::Saved)
+            })
+    }
+
+    /// [`Self::route`] for a run already claimed.
+    fn route_firing(&self, host: &SharedHost, firing: &Firing) -> Routed {
+        let project = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .steward_project(firing);
+        match project {
+            Ok(project) => self.route(host, firing.automation, project.as_deref()),
+            Err(error) => {
+                tracing::debug!(firing = %firing.id, %error, "cannot tell which project's account a run takes");
+                Routed::to(AccountRoute::Saved)
+            }
+        }
     }
 
     fn claim_manual(
@@ -477,10 +630,11 @@ impl Handle {
         request: Uuid,
         next: Option<crate::automations::Occurrence>,
         confirmed: bool,
+        route: &AccountRoute,
         now: u64,
     ) -> Result<(Claimed, Option<PendingLaunch<'_>>), String> {
         let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
-        let claim = registry.claim_automation(
+        let claim = registry.claim_automation_routed(
             id,
             revision,
             None,
@@ -488,6 +642,7 @@ impl Handle {
             next,
             confirmed,
             None,
+            route,
             now,
         )?;
         // Publish before releasing the registry census lock. A tick that sees
@@ -519,7 +674,7 @@ impl Handle {
         if let Err(error) = crate::host::client::ensure_control_open(host) {
             let now = service::now()?;
             let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
-            registry.fail_automation_start(claim.firing.id, error.message, now, false)?;
+            registry.fail_automation_start(claim.firing.id, error.message, now, None)?;
             if claim.definition.precheck.is_some() {
                 // This branch precedes any Worker::launch attempt or proof file.
                 registry.confirm_unlaunched_automation_precheck(
@@ -535,19 +690,22 @@ impl Handle {
         let (directory, identity) = match claim
             .definition
             .startable()
+            .map_err(|error| (error, StartProblem::Permission))
             .and_then(|()| {
-                service::validate_target(host, &claim.definition, &claim.target_identity)
+                service::target_to_start(host, &claim.definition, &claim.target_identity)
             })
             .and_then(|directory| {
-                agent_execution::selected_account(&claim.definition.agent).map(|_| directory)
+                agent_execution::selected_account(&claim.definition.agent)
+                    .map(|_| directory)
+                    .map_err(|error| (error, StartProblem::Account))
             }) {
             Ok(directory) => directory,
-            Err(error) => {
+            Err((error, problem)) => {
                 let now = service::now()?;
                 let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
                 // One answering prompts tries again later instead: the cause
                 // may pass, and off it would leave every later prompt waiting.
-                let pause = !claim.definition.when.answers_prompts();
+                let pause = (!claim.definition.when.answers_prompts()).then_some(problem);
                 registry.fail_automation_start(claim.firing.id, error, now, pause)?;
                 if claim.definition.precheck.is_some() {
                     // Target/account refusal happened before Worker::launch.
@@ -561,7 +719,7 @@ impl Handle {
             }
         };
         if let Some(accepted) = claim.accepted {
-            let result = agent_execution::dispatch_accepted_in_directory(host, accepted, directory);
+            let result = dispatch_run(host, &claim.definition, accepted, directory);
             if result.is_err() {
                 self.settle_dispatch(
                     claim.firing.id,
@@ -606,7 +764,7 @@ impl Handle {
                             claim.firing.id,
                             format!("Cannot start the precheck: {error}"),
                             service::now()?,
-                            false,
+                            None,
                         )?;
                         if nothing_created {
                             match registry.confirm_unlaunched_automation_precheck(
@@ -691,6 +849,106 @@ impl Handle {
         }
     }
 
+    /// Starts what `automation`, whose time has come, is due, or records what
+    /// it missed.
+    fn start_due(
+        &self,
+        host: &SharedHost,
+        automation: &Automation,
+        now: u64,
+        checking: &mut bool,
+        slot_delay: &mut Option<Duration>,
+    ) -> Result<(), String> {
+        let Some(previous) = &automation.next else {
+            return Ok(());
+        };
+        let Some(schedule) = automation.definition.when.schedule() else {
+            return Ok(());
+        };
+        let plan = match Compiled::new(schedule).and_then(|schedule| schedule.due(previous, now)) {
+            Ok(plan) => plan,
+            // Its schedule can't be worked out, as when a system update took
+            // its time zone away. It never comes right by itself.
+            Err(error) => {
+                return self
+                    .0
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .pause_unschedulable_automation(
+                        automation.id,
+                        automation.execution_revision,
+                        previous,
+                        error,
+                        now,
+                    );
+            }
+        };
+        if let Some(occurrence) = plan.fire {
+            let expected = if plan.missed && occurrence.due_ms > previous.due_ms {
+                self.0
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .skip_automation_deadlines(
+                        automation.id,
+                        automation.execution_revision,
+                        previous,
+                        occurrence.clone(),
+                        now,
+                    )?;
+                &occurrence
+            } else {
+                previous
+            };
+            let routed = self.route(host, automation.id, None);
+            let claim = {
+                let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+                // One started just before it may have taken the last slot.
+                if registry.awaits_precheck_slot(automation.id, now)? {
+                    return Ok(());
+                }
+                registry.claim_automation_routed(
+                    automation.id,
+                    automation.execution_revision,
+                    Some(expected),
+                    Trigger::Scheduled {
+                        occurrence: occurrence.clone(),
+                    },
+                    Some(plan.next),
+                    false,
+                    None,
+                    &routed.route,
+                    now,
+                )?
+            };
+            routed.accepted(claim.accepted.as_ref());
+            *checking |= claim.created
+                && claim.firing.state == FiringState::Prechecking
+                && claim.definition.precheck.is_some();
+            if claim.created && claim.firing.awaits_start() {
+                // Refused just now: the next wake starts its timer.
+                *slot_delay = Some(
+                    slot_delay.map_or(SlotBackoff::FIRST, |delay| delay.min(SlotBackoff::FIRST)),
+                );
+            }
+            self.launch(host, claim)?;
+        } else {
+            self.0
+                .registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .skip_automation_deadlines(
+                    automation.id,
+                    automation.execution_revision,
+                    previous,
+                    plan.next,
+                    now,
+                )?;
+        }
+        Ok(())
+    }
+
     fn history_retry_remaining(&self) -> Option<Duration> {
         let mut state = self.0.wake.state.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
@@ -725,22 +983,50 @@ impl Handle {
         })
     }
 
+    /// Shows a background run that waits for the person, unless it already
+    /// is. The observation that it waits does so at once, but a run that
+    /// waited before this daemon adopted it sends none, and a failed one
+    /// isn't repeated, so each wake that finds the run waiting asks again.
+    fn show_waiting_run(&self, host: &SharedHost, run: crate::model::RunId) {
+        let shown = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .show_waiting_automation_run(run);
+        match shown {
+            Ok(true) => agent_execution::announce(host, &self.0.registry),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, %run, "cannot show the automation run that waits for an answer");
+            }
+        }
+    }
+
     fn advance_notifications(&self, host: &SharedHost) -> Option<Duration> {
         let notifications = host.services().notifications();
         let notifications = notifications?;
-        match self
+        let lifecycle = self
             .0
             .notifications
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .advance(&self.0.registry, &notifications, notification_event::build)
-        {
-            Ok(delay) => delay,
-            Err(error) => {
-                tracing::warn!(%error, "automation attention transfer is temporarily unavailable");
-                Some(notifications::RETRY)
-            }
-        }
+            .advance(&self.0.registry, &notifications, notification_event::build);
+        let sign_ins = self
+            .0
+            .sign_in_notices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .advance(&self.0.registry, &notifications);
+        [lifecycle, sign_ins]
+            .into_iter()
+            .filter_map(|advanced| {
+                advanced.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "automation attention transfer is temporarily unavailable");
+                    Some(notifications::RETRY)
+                })
+            })
+            .min()
     }
 
     fn tick_under_control(&self, host: &SharedHost) -> Result<Option<Duration>, String> {
@@ -825,8 +1111,14 @@ impl Handle {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .reconcile_automation_run(run, now)?;
-                if let Some(firing) = reconciled.filter(|firing| firing.release_pending) {
-                    checking |= self.release_run(host, &firing, now)?;
+                match reconciled {
+                    Some(firing) if firing.release_pending => {
+                        checking |= self.release_run(host, &firing, now)?;
+                    }
+                    Some(firing) if firing.state == FiringState::Waiting => {
+                        self.show_waiting_run(host, run);
+                    }
+                    _ => {}
                 }
             } else if matches!(
                 firing.state,
@@ -847,6 +1139,7 @@ impl Handle {
         // Before this wake's claims, so a freed slot goes to the firing that
         // has waited for it rather than to a later occurrence.
         let mut slot_delay = self.retry_slots(host, now)?;
+        let unsent_delay = self.retry_unsent(host, now)?;
         // Four jobs per wake keeps a burst of slow filesystem validation from
         // starving completion/cleanup handling. Remaining due rows wake again.
         let due = self
@@ -855,77 +1148,23 @@ impl Handle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .due_automations(now, 4)?;
+        // One that can't start leaves the others their turn.
+        let mut failed = None;
         for automation in due {
-            let Some(previous) = &automation.next else {
-                continue;
-            };
-            let Some(schedule) = automation.definition.when.schedule() else {
-                continue;
-            };
-            let plan = Compiled::new(schedule)?.due(previous, now)?;
-            if let Some(occurrence) = plan.fire {
-                let expected = if plan.missed && occurrence.due_ms > previous.due_ms {
-                    self.0
-                        .registry
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .skip_automation_deadlines(
-                            automation.id,
-                            automation.execution_revision,
-                            previous,
-                            occurrence.clone(),
-                            now,
-                        )?;
-                    &occurrence
-                } else {
-                    previous
-                };
-                let claim = self
-                    .0
-                    .registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .claim_automation(
-                        automation.id,
-                        automation.execution_revision,
-                        Some(expected),
-                        Trigger::Scheduled {
-                            occurrence: occurrence.clone(),
-                        },
-                        Some(plan.next),
-                        false,
-                        None,
-                        now,
-                    )?;
-                checking |= claim.created
-                    && claim.firing.state == FiringState::Prechecking
-                    && claim.definition.precheck.is_some();
-                if claim.created && claim.firing.awaits_agent_slot() {
-                    // Refused just now: the next wake starts its timer.
-                    slot_delay = Some(
-                        slot_delay
-                            .map_or(SlotBackoff::FIRST, |delay| delay.min(SlotBackoff::FIRST)),
-                    );
-                }
-                self.launch(host, claim)?;
-            } else {
-                self.0
-                    .registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .skip_automation_deadlines(
-                        automation.id,
-                        automation.execution_revision,
-                        previous,
-                        plan.next,
-                        now,
-                    )?;
+            if let Err(error) =
+                self.start_due(host, &automation, now, &mut checking, &mut slot_delay)
+            {
+                tracing::warn!(%error, automation = %automation.id, "a due automation could not start");
+                failed.get_or_insert(error);
             }
+        }
+        if let Some(error) = failed {
+            return Err(error);
         }
         let (automation_deadline, history_deadline) = {
             let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
             (
-                registry.next_automation_deadline()?,
+                registry.next_automation_deadline(now)?,
                 registry.next_removed_automation_history_deadline(),
             )
         };
@@ -965,6 +1204,7 @@ impl Handle {
             history_delay,
             owned_delay,
             slot_delay,
+            unsent_delay,
             reuse_delay,
         ]
         .into_iter()
@@ -997,7 +1237,7 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner())
             .active_automation_firings()?
             .into_iter()
-            .filter(|firing| firing.awaits_agent_slot())
+            .filter(|firing| firing.awaits_start())
             .collect();
         // Only this thread schedules retries, so its map is not held over
         // the registry or a launch.
@@ -1048,21 +1288,199 @@ impl Handle {
         check_capacity: bool,
         now: u64,
     ) -> Result<bool, String> {
-        let retry = {
-            let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
-            if !timed && !registry.automation_slot_retry_due(firing.id, check_capacity)? {
-                return Ok(true);
-            }
-            registry.retry_automation_slot(firing.id, now)?
-        };
+        if !timed
+            && !self
+                .0
+                .registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .automation_slot_retry_due(firing.id, check_capacity)?
+        {
+            return Ok(true);
+        }
+        let routed = self.route_firing(host, firing);
+        let retry = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retry_automation_start(firing.id, &routed.route, now)?;
         match retry {
             SlotRetry::Started(accepted) => {
+                routed.accepted(Some(&accepted));
                 self.dispatch(host, firing, *accepted, now)?;
                 Ok(false)
             }
             SlotRetry::Waiting => Ok(true),
             SlotRetry::Settled => Ok(false),
         }
+    }
+
+    /// Sends the runs that could not start before, or that the last daemon
+    /// left unsent, once their time comes. Returns how long until the next.
+    fn retry_unsent(&self, host: &SharedHost, now: u64) -> Result<Option<Duration>, String> {
+        let previous =
+            std::mem::take(&mut *self.0.unsent.lock().unwrap_or_else(|p| p.into_inner()));
+        let accepted: Vec<_> = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active_automation_firings()?
+            .into_iter()
+            .filter(|firing| firing.state == FiringState::Accepted)
+            .collect();
+        let mut waiting = BTreeMap::new();
+        for firing in accepted {
+            let Some(run) = firing.run else {
+                continue;
+            };
+            let seen = previous.get(&run).copied();
+            let unsent = self
+                .0
+                .registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .unsent_automation_run(&firing);
+            match unsent.and_then(|unsent| match unsent {
+                Some(unsent) => self.retry_run(host, &firing, unsent, seen, now),
+                // On its way: it is remembered in case it comes back.
+                None => Ok(seen.filter(|seen| seen.starting)),
+            }) {
+                Ok(next) => waiting.extend(next.map(|next| (run, next))),
+                Err(error) => {
+                    tracing::warn!(%run, %error, "cannot try an automation's run again yet");
+                    let next = seen.unwrap_or(Unsent {
+                        failures: 1,
+                        retry: Instant::now(),
+                        starting: false,
+                    });
+                    let retry = Instant::now() + Unsent::BUSY;
+                    waiting.insert(run, Unsent { retry, ..next });
+                }
+            }
+        }
+        let instant = Instant::now();
+        let next = waiting
+            .values()
+            .filter(|unsent| !unsent.starting)
+            .map(|unsent| unsent.retry.saturating_duration_since(instant))
+            .min();
+        *self.0.unsent.lock().unwrap_or_else(|p| p.into_inner()) = waiting;
+        Ok(next)
+    }
+
+    /// Tries `unsent` once its time comes, and gives up on one tried often
+    /// enough. Returns what is known of it then, if it may need trying again.
+    fn retry_run(
+        &self,
+        host: &SharedHost,
+        firing: &Firing,
+        unsent: crate::host::model::UnsentRun,
+        seen: Option<Unsent>,
+        now: u64,
+    ) -> Result<Option<Unsent>, String> {
+        if !unsent.current {
+            // Dispatching it cancels it: its automation no longer starts it.
+            return agent_execution::dispatch_accepted(host, unsent.accepted).map(|()| None);
+        }
+        let instant = Instant::now();
+        let next = match seen {
+            Some(seen) if !seen.starting => Some(seen),
+            seen => Unsent::failed(seen, instant),
+        };
+        let Some(next) = next else {
+            let why = firing.retry_cause().unwrap_or("It could not start.");
+            agent_execution::give_up_unsent(
+                host,
+                &unsent.accepted.run,
+                format!(
+                    "Gave up after {} tries; nothing was sent. The last one failed: {why}",
+                    Unsent::DELAYS.len() + 1
+                ),
+            )?;
+            return Ok(None);
+        };
+        if next.retry > instant {
+            return Ok(Some(next));
+        }
+        let (automation, identity) = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .automation_for_start(firing.automation)?;
+        if let Err((error, problem)) =
+            service::target_to_start(host, &automation.definition, &identity)
+        {
+            self.0
+                .registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .fail_automation_start(firing.id, error, now, Some(problem))?;
+            return Ok(None);
+        }
+        let mut accepted = unsent.accepted;
+        if let Some(moved) = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .rehome_automation_run(accepted.run.id)?
+        {
+            accepted.agent = moved;
+        }
+        let accepted = self.on_account_with_room(host, firing, accepted)?;
+        Ok(Some(match agent_execution::start(host, &accepted) {
+            Ok(crate::agent_execution::Start::Queued { .. }) => {
+                self.0
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .unsent_firing_says(firing.id, agent_execution::CONVERSATION_BUSY)?;
+                Unsent {
+                    retry: instant + Unsent::BUSY,
+                    ..next
+                }
+            }
+            // What went wrong is with the run, which is found unsent or
+            // ended at the next look.
+            Ok(crate::agent_execution::Start::Sent { .. }) | Err(_) => Unsent {
+                starting: true,
+                ..next
+            },
+        }))
+    }
+
+    /// `unsent` as it is to be tried again: what kept it from starting may be
+    /// its account, so it goes where a new run of its automation would, unless
+    /// its agent did something already. With no account free it starts where it
+    /// is, and waits there as any run its account stops.
+    fn on_account_with_room(
+        &self,
+        host: &SharedHost,
+        firing: &Firing,
+        unsent: crate::agent_execution::Accepted,
+    ) -> Result<crate::agent_execution::Accepted, String> {
+        let routed = self.route_firing(host, firing);
+        let AccountRoute::On(on) = &routed.route else {
+            return Ok(unsent);
+        };
+        if unsent.agent.spec.account.as_ref() == Some(&on.account)
+            || !agent_execution::has_no_process(host, &unsent.agent)?
+        {
+            return Ok(unsent);
+        }
+        let moved = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unsent_run_starts_on(firing.id, &unsent, on)?;
+        let accepted = moved.unwrap_or(unsent);
+        // The reservation ends here where the run stays.
+        routed.accepted(Some(&accepted));
+        Ok(accepted)
     }
 
     /// Launches a run accepted some time after its firing was claimed, once
@@ -1080,15 +1498,15 @@ impl Handle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .automation_for_start(firing.automation)?;
-        match service::validate_target(host, &automation.definition, &identity) {
+        match service::target_to_start(host, &automation.definition, &identity) {
             Ok((directory, _)) => self.settle_dispatch(
                 firing.id,
-                agent_execution::dispatch_accepted_in_directory(host, accepted, directory),
+                dispatch_run(host, &automation.definition, accepted, directory),
                 now,
             ),
-            Err(error) => {
+            Err((error, problem)) => {
                 // As in `launch`, one answering prompts tries again later.
-                let pause = !automation.definition.when.answers_prompts();
+                let pause = (!automation.definition.when.answers_prompts()).then_some(problem);
                 self.0
                     .registry
                     .lock()
@@ -1111,7 +1529,7 @@ impl Handle {
                 .registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .fail_automation_start(firing, error.clone(), now, false)
+                .fail_automation_start(firing, error.clone(), now, None)
                 .or(Err(error))
         })
     }
@@ -1146,13 +1564,26 @@ impl Handle {
         };
         // One answering prompts only reads, so a run of it that lost its
         // provider leaves nothing to look into. Its agent is closed, and the
-        // next prompt starts a new conversation.
-        let replaces = detail.definition.when.answers_prompts()
-            && match run.state {
-                crate::agent_execution::State::Interrupted => true,
-                crate::agent_execution::State::Failed => release == AutomationRelease::Reuse,
-                _ => false,
-            };
+        // next prompt starts a new conversation. One of the steward queue is
+        // closed too: its item says that it needs the person.
+        let when = &detail.definition.when;
+        let replaces = match run.state {
+            crate::agent_execution::State::Interrupted => when.outlives_interruption(),
+            crate::agent_execution::State::Failed => {
+                when.answers_prompts() && release == AutomationRelease::Reuse
+            }
+            _ => false,
+        };
+        // Read while its chat still runs: closing it ends these with it.
+        let mut left_running = if release == AutomationRelease::Fresh && !agent.closed {
+            let handle = agent.session.as_ref().and_then(|session| {
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                Some(state.chats.get(&session.id())?.handle())
+            });
+            handle.map_or_else(Vec::new, |handle| handle.background_commands())
+        } else {
+            Vec::new()
+        };
         // Explicit user close is valid cleanup evidence even when the earlier
         // provider outcome was interrupted. It must never authorize a resend.
         let disposition = if agent.closed {
@@ -1173,6 +1604,19 @@ impl Handle {
             agent_execution::reconcile_agent_run_under_control(host, &run, release)
         };
         let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+        let closed = matches!(
+            disposition,
+            Ok(agent_execution::Reconciliation::Closed | agent_execution::Reconciliation::Idle)
+        );
+        if closed {
+            left_running.extend(host.execution().none_left_at_work(run.id));
+        }
+        if closed
+            && !left_running.is_empty()
+            && let Err(error) = registry.automation_left_running(firing.id, &left_running, now)
+        {
+            tracing::warn!(run = %run.id, %error, "what a run left running could not be noted");
+        }
         let result = match disposition {
             // User work in the former run pane may still be running on the
             // same provider. The exact firing's result releases the schedule.
@@ -1192,7 +1636,9 @@ impl Handle {
                 registry.finish_automation_release(firing.id, &current, now)
             }
             Ok(agent_execution::Reconciliation::AwaitingConsoleOutput) => return Ok(true),
-            Ok(agent_execution::Reconciliation::Busy) => {
+            Ok(
+                agent_execution::Reconciliation::Busy | agent_execution::Reconciliation::LeftAtWork,
+            ) => {
                 // No cleanup receipt yet. Keep both the exact owner and the
                 // existing schedule; later deadlines skip overlap normally.
                 // Retry on the ordinary scheduler cadence without replaying
@@ -1202,8 +1648,7 @@ impl Handle {
             Ok(agent_execution::Reconciliation::UserOwned) => {
                 registry.block_automation_release(
                     firing.id,
-                    "Interactive work now owns this agent. Close it before scheduling more runs."
-                        .into(),
+                    "You took over this chat. End it, then enable the automation again.".into(),
                     now,
                 )?;
                 return Ok(false);
@@ -1230,7 +1675,7 @@ impl Handle {
             Err(error) => {
                 registry.block_automation_release(
                     firing.id,
-                    format!("The run ended, but its session could not be released: {error}"),
+                    format!("The run ended, but its chat could not be closed. End the chat, then enable the automation again. {error}"),
                     now,
                 )?;
                 Ok(false)
@@ -1268,13 +1713,15 @@ impl Handle {
                 return Ok(true);
             }
             Ok(Status::Complete(outcome)) => {
-                let accepted = self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).finish_automation_precheck(firing.id, outcome, now)?;
+                let routed = self.route_firing(host, firing);
+                let accepted = self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).finish_automation_precheck_routed(firing.id, outcome, &routed.route, now)?;
+                routed.accepted(accepted.as_ref());
                 if let Some(accepted) = accepted {
                     self.dispatch(host, firing, accepted, now)?;
                 }
             }
             Ok(Status::CleanupUnconfirmed) | Err(_) if firing.state == FiringState::Interrupted => {}
-            Ok(Status::CleanupUnconfirmed) => self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).interrupt_automation_precheck(firing.id, "The precheck owner ended without a cleanup receipt; its effects and descendants are uncertain".into(), now)?,
+            Ok(Status::CleanupUnconfirmed) => self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).interrupt_automation_precheck(firing.id, "cagents can't tell whether its first command has ended. Restarting the computer clears this".into(), now)?,
             Err(error) => self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).interrupt_automation_precheck(firing.id, format!("Cannot verify precheck cleanup: {error}"), now)?,
         }
         Ok(false)
@@ -1663,6 +2110,9 @@ impl AttentionTransfer {
         })
     }
 }
+
+#[cfg(test)]
+mod account_tests;
 
 #[cfg(test)]
 mod attention_tests;

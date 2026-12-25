@@ -95,11 +95,28 @@ pub struct StateInUse {
     foreign_host: Option<String>,
     unreadable: bool,
     storage_unavailable: bool,
+    disk_full: bool,
 }
 
 impl StateInUse {
     pub(super) fn can_try_another_slot(&self) -> bool {
         !self.storage_unavailable
+    }
+
+    /// Whether another daemon or window has the data, rather than nobody
+    /// being able to say who does.
+    pub fn served_elsewhere(&self) -> bool {
+        !self.unreadable
+    }
+
+    /// As it is refused while process `pid` has the data.
+    #[cfg(feature = "ui")]
+    pub fn by_process(claimant: Claimant, pid: u32) -> Self {
+        Self {
+            pid: Some(pid),
+            unreadable: false,
+            ..unreadable(claimant)
+        }
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -117,6 +134,9 @@ impl std::fmt::Display for StateInUse {
             Claimant::Daemon | Claimant::Maintenance => "this cagents data",
             Claimant::Window => "this cagents window's saved layout",
         };
+        if self.disk_full {
+            return formatter.write_str(crate::terminal_ipc::DISK_FULL);
+        }
         if self.unreadable {
             return write!(
                 formatter,
@@ -146,8 +166,8 @@ impl std::fmt::Display for StateInUse {
             Claimant::Daemon => {
                 write!(
                     formatter,
-                    "Another cagents daemon{process} is already using this cagents data{runtime}. \
-                     Two daemons on the same data overwrite each other's chats, so cagents did \
+                    "Another cagents background service{process} is already using this cagents data{runtime}. \
+                     Two background services on the same data overwrite each other's chats, so cagents did \
                      not start another one here."
                 )?;
                 // The runtime directory is the session's XDG_RUNTIME_DIR
@@ -158,7 +178,7 @@ impl std::fmt::Display for StateInUse {
                     Some(session) => write!(
                         formatter,
                         " Use cagents in the session that started it (XDG_RUNTIME_DIR={}), or \
-                         stop that daemon there to use cagents here.",
+                         stop that background service there to use cagents here.",
                         session.display()
                     )?,
                     None => write!(formatter, " Stop {holder} to use cagents here.")?,
@@ -171,12 +191,12 @@ impl std::fmt::Display for StateInUse {
             }
             Claimant::Maintenance => write!(
                 formatter,
-                "Another cagents daemon{process} is using this cagents data{runtime}, so its \
+                "Another cagents background service{process} is using this cagents data{runtime}, so its \
                  saved data can't be changed now. Stop {holder} first."
             ),
             Claimant::Window => write!(
                 formatter,
-                "This cagents window is already open in another session{process}{runtime}. Two \
+                "This cagents window is already open in another login session{process}{runtime}. Two \
                  copies of one window overwrite each other's saved layout, so this one did not \
                  open. Use the open window, or close it first."
             ),
@@ -344,7 +364,7 @@ pub(crate) fn require_idle_for_installation() -> io::Result<()> {
             Ok(_) => (),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 let message = if daemon {
-                    "the cagents daemon is running and using saved work; stop it before installing or removing cagents"
+                    "the cagents background service is running and using saved work; stop it before installing or removing cagents"
                 } else {
                     "a cagents window is using saved work; close it before installing or removing cagents"
                 };
@@ -399,7 +419,7 @@ pub(crate) fn claim_window_state_in(
 pub(super) fn prepare_claim_directory(path: &Path, claimant: Claimant) -> io::Result<()> {
     crate::secure_file::prepare_private_directory(path).map_err(|error| {
         tracing::debug!(directory = %path.display(), %error, "could not verify the saved-data claim directory");
-        storage_unavailable(claimant)
+        storage_unavailable(claimant, &error)
     })
 }
 
@@ -427,9 +447,14 @@ fn unreadable(claimant: Claimant) -> StateInUse {
     reason
 }
 
-fn storage_unavailable(claimant: Claimant) -> io::Error {
+fn storage_unavailable(claimant: Claimant, cause: &io::Error) -> io::Error {
     let mut reason = unreadable(claimant);
     reason.storage_unavailable = true;
+    // Nobody else has the data then: this claim couldn't be written.
+    reason.disk_full = matches!(
+        cause.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    );
     io::Error::other(reason)
 }
 
@@ -528,7 +553,7 @@ fn acquire(
     patience: Duration,
 ) -> io::Result<StateClaim> {
     acquire_with(path, &ours, claimant, patience, true, |file, _, _| {
-        write(file, &ours).map_err(|_| storage_unavailable(claimant))
+        write(file, &ours).map_err(|error| storage_unavailable(claimant, &error))
     })
 }
 
@@ -564,7 +589,7 @@ fn acquire_with(
                     }
                     Err(error) => {
                         tracing::debug!(claim = %path.display(), %error, "could not publish the saved-data claim");
-                        return Err(storage_unavailable(claimant));
+                        return Err(storage_unavailable(claimant, &error));
                     }
                 }
             }
@@ -674,6 +699,7 @@ fn refusal(claimant: Claimant, record: Option<&Record>, foreign: bool) -> StateI
         }),
         unreadable: false,
         storage_unavailable: false,
+        disk_full: false,
     }
 }
 
@@ -708,6 +734,20 @@ fn taken_within(guard: &Path, within: Duration) -> bool {
 /// A missing name can be released, including when its runtime directory ended.
 fn guard_held(path: &Path) -> bool {
     private_lock_is_held(path).unwrap_or(true)
+}
+
+/// The runtime directory of the last window to hold `claim`, or `None` when
+/// the claim doesn't say. A window that waits to open holds no claim, only a
+/// lock there. Fails for a window of another computer that shares this data,
+/// whose locks can't be seen from here.
+pub(crate) fn last_runtime(claim: &File) -> io::Result<Option<PathBuf>> {
+    let Ok(record) = read(claim) else {
+        return Ok(None);
+    };
+    if record.hostname.is_some() && record.hostname != crate::mobile::host_name() {
+        return Err(io::Error::other("another computer had this window open"));
+    }
+    Ok(Some(record.runtime))
 }
 
 fn read(file: &File) -> io::Result<Record> {
@@ -1116,6 +1156,20 @@ mod tests {
         ] {
             assert!(failure.to_string().contains("unreadable"), "{failure}");
         }
+    }
+
+    #[test]
+    fn a_claim_a_full_disk_refused_says_so_and_names_nobody() {
+        let full = io::Error::from_raw_os_error(libc::ENOSPC);
+        for claimant in [Claimant::Daemon, Claimant::Window] {
+            let refusal = refusal_of(Err(storage_unavailable(claimant, &full)));
+            assert_eq!(refusal.to_string(), crate::terminal_ipc::DISK_FULL);
+            assert!(!refusal.served_elsewhere() && !refusal.can_try_another_slot());
+            let other = io::Error::from(io::ErrorKind::PermissionDenied);
+            let refusal = refusal_of(Err(storage_unavailable(claimant, &other)));
+            assert!(refusal.to_string().contains("unreadable"), "{refusal}");
+        }
+        assert!(refusal(Claimant::Window, None, false).served_elsewhere());
     }
 
     #[test]

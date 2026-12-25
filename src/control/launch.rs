@@ -171,7 +171,20 @@ pub fn spawn_ui_process(command: &mut Command) -> io::Result<Option<String>> {
         .as_mut()
         .ok_or_else(|| io::Error::other("cagents-ui handshake pipe was not created"))
         .and_then(|stdout| read_ui_launch_handshake(stdout, timeout));
-    finish_ui_launch(child, result, stdout)
+    let result = finish_ui_launch(child, result, stdout);
+    // The loader reports a missing library only on the program's stderr.
+    #[cfg(target_os = "linux")]
+    if let Err(error) = &result
+        && error.kind() == io::ErrorKind::UnexpectedEof
+    {
+        let missing = missing_libraries(Path::new(command.get_program()));
+        if !missing.is_empty() {
+            let message = missing_libraries_message(&missing);
+            tell_desktop(&message);
+            return Err(io::Error::other(message));
+        }
+    }
+    result
 }
 
 pub(crate) fn ui_launch_timeout(device_window: bool) -> io::Result<Duration> {
@@ -239,6 +252,83 @@ fn finish_ui_launch(
         let _ = child.wait();
     });
     result
+}
+
+/// The shared libraries `program` needs and this computer doesn't have, as
+/// the loader finds them. It lists them without running the program.
+#[cfg(target_os = "linux")]
+fn missing_libraries(program: &Path) -> Vec<String> {
+    Command::new(program)
+        .env("LD_TRACE_LOADED_OBJECTS", "1")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|output| absent_libraries(&String::from_utf8_lossy(&output.stdout)))
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn absent_libraries(listing: &str) -> Vec<String> {
+    let mut names: Vec<String> = listing
+        .lines()
+        .filter_map(|line| line.trim().strip_suffix("=> not found"))
+        .map(|name| name.trim().to_owned())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+#[cfg(target_os = "linux")]
+fn missing_libraries_message(missing: &[String]) -> String {
+    let (noun, pronoun) = if missing.len() == 1 {
+        ("a library", "it")
+    } else {
+        ("libraries", "them")
+    };
+    format!(
+        "this computer is missing {noun} cagents needs: {}. Install {pronoun} with your system's \
+         package manager, then open cagents again",
+        missing.join(", ")
+    )
+}
+
+/// Shows why no window opened to someone who used the application menu, where
+/// nothing printed is seen. The window itself can't: it never ran.
+#[cfg(target_os = "linux")]
+fn tell_desktop(message: &str) {
+    use std::io::IsTerminal as _;
+    if io::stderr().is_terminal()
+        || ["WAYLAND_DISPLAY", "DISPLAY"]
+            .iter()
+            .all(|name| std::env::var_os(name).is_none_or(|value| value.is_empty()))
+    {
+        return;
+    }
+    let tools: [(&str, &[&str]); 3] = [
+        (
+            "zenity",
+            &["--error", "--no-markup", "--title=cagents", "--text"],
+        ),
+        ("kdialog", &["--title", "cagents", "--error"]),
+        (
+            "notify-send",
+            &["--app-name=cagents", "cagents didn't open"],
+        ),
+    ];
+    for (tool, arguments) in tools {
+        let shown = Command::new(tool)
+            .args(arguments)
+            .arg(message)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn();
+        if shown.is_ok() {
+            return;
+        }
+    }
 }
 
 pub(crate) fn ui_recovery_deadline(started: Instant, deadline: Instant, items: u64) -> Instant {
@@ -611,6 +701,22 @@ mod tests {
             marker.is_file(),
             "the late final receipt must retain a reader"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_libraries_are_named_with_what_to_do() {
+        let missing = absent_libraries(
+            "\tlinux-vdso.so.1 (0x00007ffd)\n\tlibxkbcommon.so.0 => not found\n\tlibc.so.6 => \
+             /lib64/libc.so.6 (0x00007f)\n",
+        );
+        assert_eq!(missing, ["libxkbcommon.so.0"]);
+        assert_eq!(
+            missing_libraries_message(&missing),
+            "this computer is missing a library cagents needs: libxkbcommon.so.0. Install it with \
+             your system's package manager, then open cagents again"
+        );
+        assert!(missing_libraries(&std::env::current_exe().unwrap()).is_empty());
     }
 
     #[test]

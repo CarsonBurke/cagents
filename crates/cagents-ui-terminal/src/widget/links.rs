@@ -8,6 +8,9 @@ const MAX_TOKEN_CELLS: usize = 4096;
 pub(super) struct Link {
     pub url: url::Url,
     pub spans: Vec<(usize, u16, u16)>,
+    /// The program gave the address apart from the text it printed (OSC 8), so
+    /// the text need not say where the link leads.
+    pub labelled: bool,
 }
 
 /// Cache a hit (including misses) across drawing, pointer feedback and clicks.
@@ -245,7 +248,11 @@ fn from_positions(
             spans.push((row, column, end));
         }
     }
-    Some(Link { url, spans })
+    Some(Link {
+        url,
+        spans,
+        labelled: false,
+    })
 }
 
 fn quoted_position_suffix(rows: &[Arc<RowSnapshot>], quote: Position) -> Vec<Position> {
@@ -302,6 +309,7 @@ pub(super) fn at(snapshot: &RenderSnapshot, row: usize, column: u16, cwd: &Path)
         return Some(Link {
             url: safe_url(&span.uri)?,
             spans: vec![(row, span.start, span.end)],
+            labelled: true,
         });
     }
     let hovered = (row, usize::from(column));

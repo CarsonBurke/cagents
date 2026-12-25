@@ -3,7 +3,7 @@ use crate::account::{
     Account, AccountId,
     handoff::Inventory,
     home::Homes,
-    registry::{ArchiveState, LIST_PATIENCE, Registry, Store, patiently},
+    registry::{LIST_PATIENCE, Registry, Store, patiently},
 };
 
 fn source(registry: &Registry, homes: &Homes, id: &AccountId) -> Result<Account, LifecycleError> {
@@ -18,9 +18,7 @@ fn source(registry: &Registry, homes: &Homes, id: &AccountId) -> Result<Account,
     if account.provider == crate::agent::Provider::Antigravity {
         return Err("Use account remove to forget an Antigravity account and keep its files. Cagents cannot sign it out or move its conversation history.".into());
     }
-    if !Account::PROVIDERS.contains(&account.provider)
-        || !matches!(account.home, crate::account::AccountHome::Managed { .. })
-    {
+    if !account.can_archive() {
         return Err("Only a managed Claude or Codex account can be archived".into());
     }
     Ok(account)
@@ -97,13 +95,12 @@ pub fn archive(
     let moved = if let Some(target) = target {
         let original = inventory(&source)?;
         let destination = inventory(&target)?;
-        let retrying_sign_out = registry.archive_state(key) == Some(ArchiveState::SignOutPending);
-        let staged = original.stage_to(&destination, retrying_sign_out)?;
+        let staged = original.stage_to(&destination)?;
         let count = staged.len();
         reservation.verify()?;
         staged.into_iter()
             .try_for_each(|transcript| transcript.commit(destination.home()))
-            .and_then(|()| original.verify_published(&destination, retrying_sign_out))
+            .and_then(|()| original.verify_published(&destination))
             .map_err(|error| format!(
                 "{error}. All source transcripts were kept. Some copies may already be on the target."
             ))?;

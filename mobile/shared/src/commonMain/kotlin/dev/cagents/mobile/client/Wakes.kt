@@ -45,20 +45,26 @@ enum class WakeKind {
  * The wakes received and checked. Each wake counts in [received];
  * [neededAt] is the count at the latest wake saying an agent needs the
  * person, and [checkedThrough] the count when the last check began, so
- * any wake past it is still to check. [lastCheckAt] is when that check
- * began, in milliseconds since the epoch.
+ * any wake past it is still to check. [triedThrough] is the same for the
+ * last check that failed: the wakes up to it are only to be tried again.
+ * [lastCheckAt] is when the last check of either kind began, in
+ * milliseconds since the epoch.
  */
 data class WakeLedger(
     val received: Long = 0,
     val neededAt: Long = 0,
     val checkedThrough: Long = 0,
     val lastCheckAt: Long? = null,
+    val triedThrough: Long = 0,
 ) {
     /** Whether a wake arrived that no check has covered. */
     val pending: Boolean get() = received > checkedThrough
 
-    /** Whether one of those said an agent needs the person. */
-    val needsYou: Boolean get() = neededAt > checkedThrough
+    /** Whether one of those is yet to be tried. */
+    val untried: Boolean get() = received > maxOf(checkedThrough, triedThrough)
+
+    /** Whether one yet to be tried said an agent needs the person. */
+    val needsYou: Boolean get() = neededAt > maxOf(checkedThrough, triedThrough)
 
     fun woken(kind: WakeKind): WakeLedger = (received + 1).let { count ->
         copy(received = count, neededAt = if (kind == WakeKind.Needed) count else neededAt)
@@ -67,6 +73,8 @@ data class WakeLedger(
     fun checking(now: Long): WakeLedger = copy(lastCheckAt = now)
 
     fun checked(through: Long): WakeLedger = copy(checkedThrough = maxOf(checkedThrough, through))
+
+    fun tried(through: Long): WakeLedger = copy(triedThrough = maxOf(triedThrough, through))
 
     /**
      * How long to wait before the next check, keeping [gap] after the last
@@ -192,19 +200,24 @@ suspend fun <T : Any> onOwnConnection(
  * from a network that can't reach the computer, it checks as it would in
  * the background, so the wake isn't lost.
  *
- * When a check fails after a wake that said an agent needs the person:
+ * When a check fails:
  * - if the app's own connection is live by then, [showLive] shows what it
  *   holds, unless the app is open and shows it already;
- * - otherwise [showUnknown] says an agent needs them without saying which,
- *   given whether the app is open.
+ * - otherwise it returns [Outcome.Failed], to be tried again by a check that
+ *   is [retrying]. After a wake that said an agent needs the person,
+ *   [showUnknown] first says so, once, without saying which, given whether
+ *   the app is open.
+ *
+ * A failure that only the person can mend, such as a computer that no
+ * longer takes the phone's key, isn't tried again.
  */
 class WakeCheck(
     private val ledger: WakeLedgerStore,
     private val look: suspend () -> Glance,
     private val show: suspend (Glance) -> Unit,
     private val showUnknown: (inApp: Boolean) -> Unit,
-    /** Shows what the app's own live connection holds, as [show] does what a check found. */
-    private val showLive: () -> Unit,
+    /** Shows what the app's own live connection holds, as [show] does what a check found; false when it has closed since. */
+    private val showLive: () -> Boolean,
     private val inForeground: () -> Boolean,
     /** Whether the app's own connection is live, so what it shows is current. */
     private val live: () -> Boolean,
@@ -212,19 +225,25 @@ class WakeCheck(
     private val sleep: suspend (Duration) -> Unit = { delay(it) },
     private val gap: Duration = GAP,
     private val maxChecks: Int = 3,
+    /** Whether this tries again what a check before it failed to, leaving newer wakes to the check each has of its own. */
+    private val retrying: Boolean = false,
 ) {
     sealed interface Outcome {
         data object Done : Outcome
 
         /** Wakes remain to check; run again after [delay]. */
         data class Later(val delay: Duration) : Outcome
+
+        /** The computer couldn't be asked; try again in a while. */
+        data object Failed : Outcome
     }
 
     suspend fun run(): Outcome {
         var checks = 0
         while (true) {
             val current = ledger.update { it }
-            if (!current.pending) return Outcome.Done
+            val due = if (retrying) current.pending && !current.untried else current.untried
+            if (!due) return Outcome.Done
             if (inForeground() && live()) {
                 ledger.update { it.checked(current.received) }
                 return Outcome.Done
@@ -243,12 +262,14 @@ class WakeCheck(
                 show(look())
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
-                if (current.needsYou) {
-                    val open = inForeground()
-                    when {
-                        !live() -> showUnknown(open)
-                        !open -> showLive()
+            } catch (e: Exception) {
+                val open = inForeground()
+                val shown = live() && (open || showLive())
+                if (!shown) {
+                    if (current.needsYou) showUnknown(open)
+                    if (e !is ConnectFailure || e.retry) {
+                        ledger.update { it.tried(current.received) }
+                        return Outcome.Failed
                     }
                 }
             }

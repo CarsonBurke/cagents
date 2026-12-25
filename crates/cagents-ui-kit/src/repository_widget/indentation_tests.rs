@@ -238,24 +238,11 @@ fn enter_keeps_the_indentation_and_opens_a_level_after_a_bracket() {
     edit(&mut spaced, Edit::Enter);
     assert_eq!(spaced.content.text(), "fn a() {\n    \n}\n");
 
-    // A line's carriage-return ending stays with it.
+    // A file written with CRLF stays one.
     let mut crlf = document_named("a.rs", "fn a() {\r\n}\r\n");
     place(&mut crlf, at(0, 8), None);
     edit(&mut crlf, Edit::Enter);
-    let mut native = text_editor::Content::<cosmic::Renderer>::with_text("fn a() {\r\n}\r\n");
-    native.set_cursor(Cursor {
-        position: at(0, 8),
-        selection: None,
-    });
-    native.perform(Action::Edit(Edit::Enter));
-    let native = native.text();
-    let break_end = native.find('\n').expect("a line break") + 1;
-    assert_eq!(
-        crlf.content.text(),
-        format!("{}    {}", &native[..break_end], &native[break_end..]),
-        "the break is the one native Enter makes"
-    );
-    assert!(crlf.content.text().ends_with("}\r\n"));
+    assert_eq!(crlf.content.text(), "fn a() {\r\n    \r\n}\r\n");
 
     // Enter within the indentation moves the line down as it is.
     let mut within = document_named("a.rs", "    x\n");
@@ -273,6 +260,41 @@ fn enter_keeps_the_indentation_and_opens_a_level_after_a_bracket() {
     place(&mut python, at(0, 8), None);
     edit(&mut python, Edit::Enter);
     assert_eq!(python.content.text(), "def a():\n    \n    pass\n");
+}
+
+#[test]
+fn new_lines_take_the_endings_the_file_is_written_with() {
+    let paste = |text: &str| Edit::Paste(std::sync::Arc::new(text.to_owned()));
+
+    let mut crlf = document_named("a.txt", "one\r\ntwo\r\n");
+    place(&mut crlf, at(0, 3), None);
+    edit(&mut crlf, paste("\na\nb"));
+    assert_eq!(crlf.content.text(), "one\r\na\r\nb\r\ntwo\r\n");
+    // Text already written that way is not doubled.
+    edit(&mut crlf, paste("\r\nc"));
+    assert_eq!(crlf.content.text(), "one\r\na\r\nb\r\nc\r\ntwo\r\n");
+    // The last line has no ending; the one above it answers.
+    place(&mut crlf, at(5, 0), None);
+    edit(&mut crlf, Edit::Enter);
+    edit(&mut crlf, paste("d\n"));
+    assert!(
+        crlf.content.text().ends_with("two\r\n\r\nd\r\n"),
+        "{:?}",
+        crlf.content.text()
+    );
+    while crlf.step_history(false).is_some() {}
+    assert_eq!(crlf.content.text(), "one\r\ntwo\r\n");
+
+    let mut lf = document_named("a.txt", "one\ntwo\n");
+    place(&mut lf, at(0, 3), None);
+    edit(&mut lf, paste("\r\na"));
+    assert_eq!(lf.content.text(), "one\na\ntwo\n");
+
+    // One line says nothing, so what was pasted stands.
+    let mut single = document_named("a.txt", "one");
+    place(&mut single, at(0, 3), None);
+    edit(&mut single, paste("\r\ntwo"));
+    assert_eq!(single.content.text(), "one\r\ntwo");
 }
 
 fn document_named(name: &str, text: &str) -> EditorDocument {
@@ -564,6 +586,139 @@ fn key_press(named: keyboard::key::Named, modifiers: keyboard::Modifiers) -> cos
         text: None,
         repeat: false,
     })
+}
+
+/// A word deletion takes what is selected, or the word beside the caret, and
+/// at either end of the file nothing.
+#[test]
+fn word_deletions_in_the_file_editor_take_the_selection_or_one_word() {
+    use cosmic::iced::advanced::{clipboard, widget::operation::focusable};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Size, mouse};
+    use keyboard::key::Named;
+
+    const TEXT: &str = "one two three\n";
+    const LESS_TWO: &str = "one  three\n";
+    let word = if cfg!(target_os = "macos") {
+        keyboard::Modifiers::ALT
+    } else {
+        keyboard::Modifiers::CTRL
+    };
+    let card = CardId::new();
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let both = [Named::Backspace, Named::Delete];
+    for (keys, caret, anchor, double_clicked, expected) in [
+        (&both[..], at(1, 0), Some(at(0, 0)), false, ""),
+        (&both[..], at(0, 7), Some(at(0, 4)), false, LESS_TWO),
+        (&both[..], at(0, 4), Some(at(0, 7)), false, LESS_TWO),
+        (&both[..], at(0, 5), None, true, LESS_TWO),
+        (&both[..1], at(0, 7), None, false, LESS_TWO),
+        (&both[1..], at(0, 4), None, false, LESS_TWO),
+        (&both[..1], at(0, 0), None, false, TEXT),
+        (&both[1..], at(1, 0), None, false, TEXT),
+        // An empty line's double click selects nothing.
+        (&both[..1], at(1, 0), None, true, "one two three"),
+    ] {
+        for key in keys {
+            let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "a.txt", TEXT);
+            let DocumentState::Editable(document) = &mut runtime.document else {
+                panic!("the fixture opens an editable buffer");
+            };
+            place(document, caret, anchor);
+            if double_clicked {
+                document.apply(Action::SelectWord);
+            }
+            let mut published = Vec::new();
+            {
+                let mut ui = UserInterface::build(
+                    editor_between_controls(card, &runtime, TabFocus::default()),
+                    Size::new(600.0, 400.0),
+                    Cache::new(),
+                    &mut renderer,
+                );
+                ui.operate(
+                    &renderer,
+                    &mut focusable::focus::<()>(editor_focus_id(card)),
+                );
+                let _ = ui.update(
+                    &[key_press(*key, word)],
+                    mouse::Cursor::Unavailable,
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut published,
+                );
+            }
+            for action in published {
+                drop(runtime.update(action));
+            }
+            assert_eq!(
+                runtime.editor_text().as_deref(),
+                Some(expected),
+                "{key:?} at {caret:?}, selected from {anchor:?}"
+            );
+        }
+    }
+}
+
+/// The first Ctrl+Shift+arrow after a double or triple click moves the edge
+/// that click showed, not the caret hidden inside it.
+#[test]
+fn a_double_clicked_word_extends_from_its_edge_in_the_file_editor() {
+    use cosmic::iced::advanced::{clipboard, widget::operation::focusable};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Size, mouse};
+    use keyboard::key::Named;
+
+    let word = if cfg!(target_os = "macos") {
+        keyboard::Modifiers::ALT
+    } else {
+        keyboard::Modifiers::CTRL
+    };
+    let card = CardId::new();
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    for (click, key, expected) in [
+        (Action::SelectWord, Named::ArrowRight, "two three"),
+        (Action::SelectWord, Named::ArrowLeft, "one two"),
+        (Action::SelectLine, Named::ArrowRight, "one two three\n"),
+    ] {
+        let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "a.txt", "one two three\n");
+        let DocumentState::Editable(document) = &mut runtime.document else {
+            panic!("the fixture opens an editable buffer");
+        };
+        place(document, at(0, 5), None);
+        document.apply(click);
+        let mut published = Vec::new();
+        {
+            let mut ui = UserInterface::build(
+                editor_between_controls(card, &runtime, TabFocus::default()),
+                Size::new(600.0, 400.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            ui.operate(
+                &renderer,
+                &mut focusable::focus::<()>(editor_focus_id(card)),
+            );
+            let _ = ui.update(
+                &[key_press(key, word | keyboard::Modifiers::SHIFT)],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut published,
+            );
+        }
+        for action in published {
+            drop(runtime.update(action));
+        }
+        let DocumentState::Editable(document) = &runtime.document else {
+            panic!("the buffer stays editable");
+        };
+        assert_eq!(
+            document.content.selection().as_deref(),
+            Some(expected),
+            "{key:?}"
+        );
+    }
 }
 
 /// Escape gives up the keyboard without losing the editor's place in the

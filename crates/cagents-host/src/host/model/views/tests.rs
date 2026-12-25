@@ -1809,7 +1809,7 @@ fn authenticated_adoption_refreshes_canonical_panes_and_stale_transfer_still_ref
             .bind_agent(accepted.agent.id, None, source.clone())
             .unwrap();
         if console {
-            r.bind_agent_console(original.id, &source, terminal.clone(), false)
+            r.bind_agent_console(original.id, &source, terminal.clone())
                 .unwrap();
         }
         let presentation = |session: &HostedSession| match session {
@@ -2087,7 +2087,7 @@ fn transfer_commits_agent_placement_with_pane_ownership_and_preserves_the_live_s
         let original = r.bind_agent(accepted.agent.id, None, live.clone()).unwrap();
         let console = if let HostedSession::Chat(session) = &live {
             let terminal = session.terminal.as_deref().cloned().unwrap();
-            r.bind_agent_console(original.id, &live, terminal.clone(), false)
+            r.bind_agent_console(original.id, &live, terminal.clone())
                 .unwrap();
             Some(Pane {
                 kind: CardKind::Terminal(terminal),
@@ -2958,4 +2958,103 @@ fn adopt_authenticated_terminal_pane_accepts_metadata_and_preserves_learned_obse
     assert_eq!(replaced.continuity, replacement.continuity);
     assert_eq!(replaced.resume_hint, None);
     assert_eq!(replaced.transcript_path, None);
+}
+
+/// A pane switched between chat and terminal goes on with its conversation,
+/// so the channel keeps the name that conversation gave it. A chat that
+/// joins a plain shell, or stands left of a terminal's agent, names the
+/// channel afresh; one right of that agent does not.
+#[test]
+fn a_pane_switched_between_chat_and_terminal_keeps_its_channels_name() {
+    use crate::model::ChannelTitleSource::{Prompt, Provider};
+    let (mut registry, _directory, _, _) = setup();
+    let channel = ChannelId::new();
+    registry
+        .apply(&ModelEdit::CreateChannel {
+            id: channel,
+            repository: "/repo".into(),
+            title: "Accepted task".into(),
+            title_source: Prompt,
+            checkout: None,
+        })
+        .unwrap();
+    let chat = live_chat_pane(Some("first-thread"));
+    let mut terminal = live_source_pane();
+    terminal.id = chat.id;
+    terminal.scope.clone_from(&chat.scope);
+    let view = |revision: u64, panes: Vec<Pane>| View {
+        revision,
+        panes,
+        ..View::empty(channel)
+    };
+    seed(&mut registry, channel, vec![chat.clone()]);
+    registry
+        .apply(&ModelEdit::SuggestChannelTitle {
+            id: channel,
+            title: "Fix the parser".into(),
+            source: Provider,
+        })
+        .unwrap();
+    let title = |registry: &Registry| {
+        let model = registry.model().unwrap();
+        model.channel(channel).unwrap().title.clone()
+    };
+    let mut switch = |from: Vec<Pane>, to: Vec<Pane>| {
+        let transaction = registry.db.transaction().unwrap();
+        transaction
+            .execute(
+                "UPDATE channels SET title = 'Fix the parser', title_source = ?2 WHERE id = ?1",
+                rusqlite::params![channel.to_string(), Provider as i64],
+            )
+            .unwrap();
+        write_from(
+            &transaction,
+            &view(1, from),
+            &view(1, to),
+            &mut Recorder::default(),
+        )
+        .unwrap();
+        transaction.commit().unwrap();
+        title(&registry)
+    };
+    assert_eq!(
+        switch(vec![chat.clone()], vec![terminal.clone()]),
+        "Fix the parser"
+    );
+    assert_eq!(
+        switch(vec![terminal.clone()], vec![chat.clone()]),
+        "Fix the parser"
+    );
+    assert_eq!(
+        switch(vec![chat.clone()], vec![terminal.clone()]),
+        "Fix the parser"
+    );
+    // Wherever the pane stands among the channel's terminals.
+    let shell = live_source_pane();
+    assert_eq!(
+        switch(
+            vec![shell.clone(), chat.clone()],
+            vec![shell.clone(), terminal.clone()]
+        ),
+        "Fix the parser"
+    );
+    assert_eq!(
+        switch(vec![shell.clone(), terminal.clone()], vec![shell, chat]),
+        "Fix the parser"
+    );
+    let joining = live_chat_pane(Some("other-thread"));
+    let mut agent = live_source_pane();
+    let CardKind::Terminal(session) = &mut agent.kind else {
+        unreachable!()
+    };
+    session.resume_hint = Some("{}".into());
+    assert_eq!(
+        switch(vec![agent.clone()], vec![agent.clone(), joining.clone()]),
+        "Fix the parser"
+    );
+    assert_eq!(
+        switch(vec![agent.clone()], vec![joining.clone(), agent]),
+        ""
+    );
+    assert_eq!(switch(vec![terminal.clone()], vec![terminal, joining]), "");
 }

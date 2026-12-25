@@ -63,7 +63,11 @@ struct CallBody {
     diffs_left_out: usize,
     /// How many parts of its content have nothing this can show as text.
     unread: usize,
+    /// Whether its changes do something to line breaks that no patch shows.
+    line_breaks_unseen: bool,
     locations: Vec<String>,
+    /// How many more files the call names than `locations` has.
+    locations_left_out: usize,
     /// Raw JSON strings for `rawInput` and `rawOutput` (`None` when `Null`) so
     /// bodies serialize through the non-self-describing `postcard` spill cache.
     input_json: Option<String>,
@@ -208,6 +212,10 @@ impl Calls {
         }
         if let Some(name) = update["name"].as_str() {
             call.name = name.to_owned();
+        } else if call.name.is_empty() && call.title == "Run ask_question" {
+            // Such a title is all that says which tool it is until the name
+            // comes, and it says nothing to a reader.
+            call.name = "ask_question".to_owned();
         }
         if let Some(kind) = update["kind"].as_str() {
             call.kind = kind.to_owned();
@@ -235,15 +243,21 @@ impl Calls {
             body.diffs = (!diffs.is_empty()).then_some(diffs);
             body.diffs_left_out = left_out;
             body.unread = unread;
+            body.line_breaks_unseen = content.iter().any(|block| {
+                block["type"] == "diff"
+                    && change_description::unseen_line_breaks(
+                        block["oldText"].as_str().unwrap_or_default(),
+                        block["newText"].as_str().unwrap_or_default(),
+                    )
+            });
             body_changed = true;
         }
         if let Some(locations) = update["locations"].as_array() {
-            body.locations = locations
+            let mut paths = locations
                 .iter()
-                .filter_map(|location| location["path"].as_str())
-                .take(MAX_DIFFS)
-                .map(str::to_owned)
-                .collect();
+                .filter_map(|location| location["path"].as_str());
+            body.locations = paths.by_ref().take(MAX_DIFFS).map(str::to_owned).collect();
+            body.locations_left_out = paths.count();
             body_changed = true;
         }
         if !update["rawInput"].is_null() {
@@ -468,7 +482,9 @@ impl Calls {
             return subject;
         };
         let input = body.input_value();
-        let command = (call.kind == "execute")
+        // An input that is only a command runs it, whatever kind of call the
+        // agent says it is.
+        let command = (call.kind == "execute" || only_command(&input))
             .then(|| asked_command(&input))
             .flatten();
         let mut said = Vec::new();
@@ -477,7 +493,9 @@ impl Calls {
             && command.as_ref().map(|(line, _)| line.as_str()) != Some(call.title.trim_matches('`'))
         {
             said.push(call.title.as_str());
-        } else if command.is_none() {
+        }
+        // A tool that isn't a shell may do anything with a command.
+        if !call.name.is_empty() && (command.is_none() || !chat::runs_commands(&call.name)) {
             subject.detail("Tool", call.name.as_str());
         }
         if let Some(output) = body.output.as_deref().map(str::trim)
@@ -495,6 +513,11 @@ impl Calls {
                 "{} more of its changes can\u{2019}t be shown here.",
                 body.diffs_left_out
             ));
+        } else if body.locations_left_out > 0 {
+            unsaid.push(format!(
+                "{} more of the files it names can\u{2019}t be shown here.",
+                body.locations_left_out
+            ));
         }
         if body.unread > 0 {
             unsaid.push(format!(
@@ -502,9 +525,11 @@ impl Calls {
             ));
         }
         let mut rest = input.clone();
-        if let (Some((_, keys)), Some(rest)) = (&command, rest.as_object_mut()) {
-            for key in *keys {
-                rest.remove(*key);
+        if let Some((_, keys)) = &command {
+            match rest.as_object_mut() {
+                Some(rest) => rest.retain(|key, _| !keys.contains(&key.as_str())),
+                // The input is the command itself.
+                None => rest = Value::Null,
             }
         }
         if let Some(diffs) = &body.diffs {
@@ -513,6 +538,11 @@ impl Calls {
             subject
                 .notes
                 .extend(change_description::may_replace(diffs).map(str::to_owned));
+            if body.line_breaks_unseen {
+                subject
+                    .notes
+                    .push(change_description::LINE_BREAKS_UNSEEN.into());
+            }
             // A command may come with the changes it is expected to make.
             subject.literal = command.map(|(line, _)| line).unwrap_or_default();
             subject.detail(
@@ -543,7 +573,10 @@ impl Calls {
                 })
                 .and_then(|key| rest.as_object_mut()?.remove(key))
                 .and_then(|folder| folder.as_str().map(str::to_owned));
-            subject.detail("Folder", folder.as_deref().unwrap_or("Not stated"));
+            subject.detail(
+                chat::subject::FOLDER,
+                folder.as_deref().unwrap_or("Not stated"),
+            );
             subject.detail(
                 "Also names",
                 other_places(&body.locations, |place| {
@@ -692,7 +725,7 @@ impl Call {
     }
 
     fn is_question(&self) -> bool {
-        self.name == "ask_question" || self.title == "Run ask_question"
+        self.name == "ask_question"
     }
 
     fn content(&self, body: &CallBody) -> ItemContent {
@@ -927,20 +960,38 @@ fn asked_command(input: &Value) -> Option<(String, &'static [&'static str])> {
         .or_else(|| command_line(input))
 }
 
-/// The command in `command`, a line or a list of words, with the words of
-/// `args` after it, and which of the two the line states. A word a shell
-/// would read as more than itself is quoted. `None` when either holds
-/// something other than words: a command shown without part of it would look
-/// like another one.
+/// Whether an input holds a command and nothing else.
+fn only_command(input: &Value) -> bool {
+    input.as_object().is_some_and(|input| {
+        input.len() == 1
+            && input
+                .keys()
+                .all(|key| matches!(key.as_str(), "command" | "cmd" | "CommandLine"))
+    })
+}
+
+/// The command in `command` or `cmd`, a line or a list of words, with the
+/// words of `args` after it, and which arguments the line states; or the
+/// input itself when it is a line or a list of words. A word a shell would
+/// read as more than itself is quoted. `None` when any holds something other
+/// than words: a command shown without part of it would look like another
+/// one.
 fn command_line(input: &Value) -> Option<(String, &'static [&'static str])> {
-    const WORDS: &[&str] = &["command", "args"];
+    const COMMAND: &[&str] = &["command", "args"];
+    const CMD: &[&str] = &["cmd", "args"];
+    const NONE: &[&str] = &[];
     fn words(argv: &[Value]) -> Option<String> {
         argv.iter()
-            .map(|word| word.as_str().map(crate::pull_request_signals::shell_quote))
+            .map(|word| word.as_str().map(crate::process::shell_quote))
             .collect::<Option<Vec<_>>>()
             .map(|words| words.join(" "))
     }
-    let mut line = match &input["command"] {
+    let (command, keys) = match input {
+        Value::Object(input) if input.contains_key("command") => (&input["command"], COMMAND),
+        Value::Object(input) => (input.get("cmd")?, CMD),
+        input => (input, NONE),
+    };
+    let mut line = match command {
         Value::String(command) => command.clone(),
         Value::Array(argv) => words(argv)?,
         _ => return None,
@@ -958,7 +1009,7 @@ fn command_line(input: &Value) -> Option<(String, &'static [&'static str])> {
         line.push(' ');
         line.push_str(&arguments);
     }
-    Some((line, WORDS))
+    Some((line, keys))
 }
 
 /// A call's arguments as lines to read, or nothing when it has none.

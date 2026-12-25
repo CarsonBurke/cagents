@@ -104,8 +104,14 @@ impl RoutingEntry {
     }
 
     /// Whether the account offers `model`; see [`CatalogObservation::offers`].
-    pub(super) fn offers(&self, model: &str, now: u64) -> Option<bool> {
+    pub fn offers(&self, model: &str, now: u64) -> Option<bool> {
         self.catalog.as_ref()?.offers(model, now)
+    }
+
+    /// Who was signed in when it was read, where that said.
+    #[cfg(feature = "host")]
+    pub fn identity(&self) -> Option<&super::Identity> {
+        self.entry.identity.as_ref()
     }
 
     pub(super) fn antigravity_quota(
@@ -1263,8 +1269,17 @@ impl Cache {
         )
     }
 
+    /// How many subagents each account's work ran, as of `now`, Unix
+    /// milliseconds. Reads the workload file without the lock.
+    pub fn delegation(&self, now: u64) -> workload::Delegation {
+        let mut workload = workload::read(&workload::path(&self.directory));
+        workload.hide_future(now);
+        workload.delegation()
+    }
+
     /// Path of the workload file, whose replacement says when
-    /// [`Cache::consumption`] may have something new.
+    /// [`Cache::consumption`] and [`Cache::delegation`] may have something
+    /// new.
     pub fn workload_path(&self) -> PathBuf {
         workload::path(&self.directory)
     }
@@ -1302,6 +1317,29 @@ impl Cache {
         let mut forecasts = super::forecasts::read(&super::forecasts::path(&self.directory));
         forecasts.record(decisions, now);
         super::forecasts::write(&self.directory, &mut forecasts)
+    }
+
+    /// Keeps `limits`, which conversations ran into, for a daemon that starts
+    /// later; see [`super::reported_limits`].
+    #[cfg(feature = "host")]
+    pub fn keep_reported_limits(
+        &self,
+        limits: super::reported_limits::ReportedLimits,
+    ) -> io::Result<()> {
+        crate::secure_file::prepare_private_directory(&self.directory)?;
+        let _lock = self.lock(libc::LOCK_EX)?;
+        let now = crate::chat::now_ms()
+            .ok_or_else(|| io::Error::other("The system clock is before the Unix epoch"))?;
+        limits.keep(&self.directory, now)
+    }
+
+    /// The limits that conversations of earlier daemons ran into.
+    #[cfg(feature = "host")]
+    pub fn reported_limits(&self) -> super::reported_limits::ReportedLimits {
+        super::reported_limits::ReportedLimits::kept(
+            &self.directory,
+            crate::chat::now_ms().unwrap_or_default(),
+        )
     }
 
     /// Path of the usage history file, whose modification time says when

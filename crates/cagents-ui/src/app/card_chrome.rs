@@ -1,5 +1,6 @@
 //! Card presence/residency, chrome/title projection, failure recovery, and terminal teardown for [`Cagents`].
 
+use super::terminal_ui::ProgramExit;
 use super::*;
 use cosmic::app::Task;
 
@@ -7,6 +8,7 @@ impl Cagents {
     pub(super) fn card_state(&self, id: CardId) -> Option<&CardState> {
         self.card_index(id)
             .and_then(|index| self.durable.cards.get(index))
+            .or_else(|| self.quick_chat.card(id))
     }
 
     pub(super) fn card_index(&self, id: CardId) -> Option<usize> {
@@ -16,7 +18,9 @@ impl Cagents {
     /// Copy-on-write access; callers must confirm a change is needed first, as
     /// this clones the workspace while the writer thread holds the last snapshot.
     pub(super) fn card_state_mut(&mut self, id: CardId) -> Option<&mut CardState> {
-        let index = self.card_index(id)?;
+        let Some(index) = self.card_index(id) else {
+            return self.quick_chat.card_mut(id);
+        };
         Arc::make_mut(&mut self.durable).cards.get_mut(index)
     }
 
@@ -109,6 +113,75 @@ impl Cagents {
             .filter(|session| terminal_ended(session))
     }
 
+    /// Whether something the terminal's program started still runs after it.
+    pub(super) fn program_left_something_running(&self, id: CardId) -> bool {
+        self.terminal_ui
+            .left_running
+            .get(&id)
+            .is_some_and(|worker| self.terminal_runs_worker(id, *worker))
+    }
+
+    fn terminal_runs_worker(&self, id: CardId, worker: Option<uuid::Uuid>) -> bool {
+        matches!(
+            self.cards.get(&id),
+            Some(CardRuntime::Terminal(handle)) if handle.execution_instance() == worker
+        )
+    }
+
+    /// Records that a terminal's program ended, and looks a moment later at
+    /// whether the terminal has: an ordinary end completes it meanwhile.
+    pub(super) fn terminal_program_exited(
+        &mut self,
+        id: CardId,
+        worker: Option<uuid::Uuid>,
+    ) -> Task<Message> {
+        self.terminal_ui.program_exits.insert(
+            id,
+            ProgramExit {
+                worker,
+                left: false,
+            },
+        );
+        terminal_end_ui::look_after_exit(id, worker)
+    }
+
+    /// Records that a terminal's program left the terminal to something it
+    /// started, unless the terminal has ended or been replaced since.
+    pub(super) fn terminal_outlived_program(&mut self, id: CardId, worker: Option<uuid::Uuid>) {
+        if let Some(exit) = self.terminal_ui.program_exits.get_mut(&id)
+            && exit.worker == worker
+        {
+            exit.left = true;
+        }
+    }
+
+    /// Whether something the terminal's program started still runs, or still
+    /// uses the terminal, after it.
+    pub(super) fn program_left_terminal(&self, id: CardId) -> bool {
+        self.program_left_something_running(id)
+            || self
+                .terminal_ui
+                .program_exits
+                .get(&id)
+                .is_some_and(|exit| exit.left && self.terminal_runs_worker(id, exit.worker))
+    }
+
+    /// A terminal whose program finished while something it started still runs.
+    /// Its end is recorded, and a restart offered, once that has ended too. The
+    /// end of a program that failed is recorded at once.
+    pub(super) fn terminal_left_running(&self, id: CardId) -> Option<&TerminalSession> {
+        self.settled_terminal(id)
+            .filter(|session| !terminal_ended(session))
+            .filter(|_| self.program_left_terminal(id))
+    }
+
+    /// Whether a program is there to take what is typed or pasted.
+    pub(super) fn terminal_takes_input(&self, id: CardId) -> bool {
+        self.ended_terminal(id).is_none()
+            && !self.program_left_something_running(id)
+            && !self.terminal_close_pending(id)
+    }
+
     /// Renames a card to the title its own runtime reported, and answers whether
     /// the durable state changed.
     ///
@@ -134,15 +207,13 @@ impl Cagents {
         // A named card keeps its own title current beneath the name, which
         // clearing the name shows.
         if self.given_pane_name(id).is_none() {
-            let presentation = if self
+            let presentation = self
                 .card_state(id)
-                .is_some_and(|card| matches!(card.kind, CardKind::Browser(_)))
-            {
-                browser_host::TITLE
-            } else {
-                &title
-            };
-            let _ = self.workspace.rename_card(id, presentation.to_owned());
+                .map_or(title.as_str(), |card| {
+                    browser_host::presentation_title(&card.kind, &title)
+                })
+                .to_owned();
+            let _ = self.workspace.rename_card(id, presentation);
         }
         if self
             .card_state(id)
@@ -192,7 +263,6 @@ impl Cagents {
             projection_stage!("worktree_panes", self.refresh_sidebar_worktree_panes());
         projection_stage!("worktrees_pane", self.refresh_worktrees_pane());
         projection_stage!("candidates_pane", self.refresh_candidates_pane());
-        projection_stage!("agents_pane", self.sync_agents_panes());
         // Ahead of the rebind, which pins what the inspector drawing source
         // control chose: a pane that has just arrived, closed or taken focus
         // must not show the last binding for a frame.
@@ -257,22 +327,7 @@ impl Cagents {
         {
             self.sync_terminal_ordinals();
         }
-        // Which terminal tabs show their numbers, before any is dressed.
         let held_closed = self.closed_cards_on_the_strip();
-        let terminal_titles = {
-            let roots = self.indexed_worktree_roots();
-            let channeled = worktree_ui::channeled_cards(&self.durable);
-            self.durable
-                .cards
-                .iter()
-                .filter_map(|card| {
-                    self.terminal_tab_title(card, &held_closed, &roots, &channeled)
-                        .map(|title| (card.id, title))
-                })
-                .collect()
-        };
-        self.chrome_ui.terminal_titles = terminal_titles;
-        self.find_ambiguous_terminals();
         // The first titled channel holding each card, as `card_display_title`
         // finds it, in one pass rather than one channel scan per chat.
         // And the first channel holding it at all, for where it works.
@@ -286,23 +341,30 @@ impl Cagents {
                 }
             }
         }
-        let chat_names = {
-            let roots = self.indexed_worktree_roots();
-            self.durable
-                .cards
-                .iter()
-                .filter_map(|card| {
-                    let name = self.chat_name_beside_others(
-                        card,
-                        titled_channels.get(&card.id).copied(),
-                        home_channels.get(&card.id).copied(),
-                        &held_closed,
-                        &roots,
-                    )?;
-                    Some((card.id, name))
-                })
-                .collect()
+        // Which tabs show their numbers, before any is dressed.
+        let (terminal_titles, chat_names) = {
+            let roots = self.lazy_worktree_roots();
+            let channeled = worktree_ui::channeled_cards(&self.durable);
+            let mut titles = HashMap::new();
+            let mut names = HashMap::new();
+            for card in &self.durable.cards {
+                if let Some(title) = self.terminal_tab_title(card, &held_closed, &roots, &channeled)
+                {
+                    titles.insert(card.id, title);
+                } else if let Some(name) = self.chat_name_beside_others(
+                    card,
+                    titled_channels.get(&card.id).copied(),
+                    home_channels.get(&card.id).copied(),
+                    &held_closed,
+                    &roots,
+                ) {
+                    names.insert(card.id, name);
+                }
+            }
+            (titles, names)
         };
+        self.chrome_ui.terminal_titles = terminal_titles;
+        self.chrome_ui.find_ambiguous_terminals();
         self.chrome_ui.chat_names.replace(chat_names);
         let positions = &self.card_indices.positions;
         let renumbered = self
@@ -465,12 +527,23 @@ impl Cagents {
             None
         };
         let caption_source = self.card_caption_source(card);
-        let works_in = home.and_then(|home| self.pane_works_elsewhere(card, home));
+        let works_in = self.pane_works_elsewhere(card, home);
+        #[cfg(target_os = "linux")]
+        let page = self.page_title(card);
+        #[cfg(not(target_os = "linux"))]
+        let page = None;
         let chrome = if self.card_chrome.get(&card.id).is_none_or(|chrome| {
-            !chrome.describes(type_label, &title, &caption_source, works_in.as_deref())
+            !chrome.describes(
+                type_label,
+                &title,
+                page,
+                &caption_source,
+                works_in.as_deref(),
+            )
         }) {
             let caption = caption_source.caption();
             let mut chrome = CardChrome::new(card.id, type_label, &title, &caption)
+                .with_page_title(page)
                 .with_caption_source(caption_source.into_owned())
                 .with_works_in(works_in);
             if let CardKind::Terminal(session) = &card.kind
@@ -547,7 +620,7 @@ impl Cagents {
         // ambiguous or plain again, which only the full pass renumbers.
         let mut retitled = false;
         let (titles, names) = {
-            let roots = self.indexed_worktree_roots();
+            let roots = self.lazy_worktree_roots();
             let channeled = worktree_ui::channeled_cards(&self.durable);
             let titles = cards
                 .iter()
@@ -589,7 +662,7 @@ impl Cagents {
                 };
             }
         }
-        if retitled && self.find_ambiguous_terminals() {
+        if retitled && self.chrome_ui.find_ambiguous_terminals() {
             return self.sync_chrome();
         }
         // So can a chat, for the chats beside it.
@@ -834,22 +907,6 @@ impl Cagents {
         })
     }
 
-    /// Finds the terminal tabs titled alike from `terminal_titles`, and
-    /// whether that changed which tabs show their number.
-    pub(super) fn find_ambiguous_terminals(&mut self) -> bool {
-        let mut seen = HashMap::<(&Path, &str), CardId>::new();
-        let mut ambiguous = HashSet::new();
-        for (id, title) in &self.chrome_ui.terminal_titles {
-            if let Some(first) = seen.insert((title.scope.as_path(), title.key.as_str()), *id) {
-                ambiguous.insert(first);
-                ambiguous.insert(*id);
-            }
-        }
-        let changed = ambiguous != self.chrome_ui.ambiguous_terminals;
-        self.chrome_ui.ambiguous_terminals = ambiguous;
-        changed
-    }
-
     /// What `card`'s caption is formatted from: the editor's file, a
     /// terminal's reported directory, or what the card's kind names.
     pub(super) fn card_caption_source<'a>(&'a self, card: &'a CardState) -> CaptionSource<'a> {
@@ -1057,10 +1114,13 @@ impl Cagents {
             conversation: Some(own).filter(named).or_else(|| {
                 // What the channel took from this conversation, which a pane
                 // saved before it was named never heard. One that has not
-                // begun gave it nothing: an earlier chat did.
+                // begun gave it nothing: an earlier chat did. Nor did one
+                // right of the agent the channel is named after.
                 leads
                     .filter(|channel| {
-                        !channel.title_source.is_given() && session.launch.session_id.is_some()
+                        !channel.title_source.is_given()
+                            && session.launch.session_id.is_some()
+                            && !self.agent_leads(channel, card.id)
                     })
                     .map(|channel| channel.title.as_str())
                     .filter(named)
@@ -1083,19 +1143,18 @@ impl Cagents {
         if card.kind == CardKind::Work && self.work_ui.shows_candidates() {
             return "Candidates";
         }
-        if card.kind == CardKind::Work && self.work_ui.shows_agents() {
-            return "Agents";
-        }
         // So is the Automations pane while it shows Commands.
         if card.kind == CardKind::Automations && self.automation_ui.shows_commands() {
             return "Commands";
         }
         if let CardKind::Browser(session) = &card.kind {
             // An agent's page is named for its agent, as a delegated
-            // agent's pane is.
-            return self
-                .browser_agent_title(session.id)
-                .unwrap_or(browser_host::TITLE);
+            // agent's pane is, and any other for the site it shows.
+            return self.browser_agent_title(session.id).unwrap_or_else(|| {
+                #[cfg(target_os = "linux")]
+                let session = self.browser_stand_in(card.id).unwrap_or(session);
+                session.site()
+            });
         }
         if let CardKind::Chat(session) = &card.kind {
             return self.chat_title(card, session, &card.title, leads());
@@ -1300,6 +1359,7 @@ impl Cagents {
         self.sidebar_state.forget_card_attention(card);
         self.sidebar_state.clear_agent_activity(card);
         self.pull_request_inspector.forget_card(card);
+        self.forget_file_search(card);
         if let Some(runtime) = self.cards.remove(&card) {
             match runtime {
                 CardRuntime::Terminal(_handle) => {
@@ -1315,7 +1375,6 @@ impl Cagents {
                     self.work_ui.reset();
                     self.worktrees_ui.reset();
                     self.candidates_ui.reset();
-                    self.agents_ui.reset();
                 }
                 CardRuntime::Loading
                 | CardRuntime::Failed(_)
@@ -1359,6 +1418,8 @@ impl Cagents {
             .retain(|target| *target != card);
         self.slots_ui.recent_panes.retain(|target| *target != card);
         self.tab_history.retain(|target| target != card);
+        // The usage limit of a closed chat stops nobody's work.
+        self.refresh_candidate_halts();
     }
 
     pub(super) fn fail_runtime(&mut self, card: CardId, message: String) {
@@ -1402,6 +1463,16 @@ impl Cagents {
         } else {
             FailedPaneLead::Retry(retry_label(browser))
         }
+    }
+
+    /// A failed pane's way on when Retry isn't one.
+    pub(super) fn failed_pane_new_terminal(&self, card: CardId) -> Element<'_, Message> {
+        crate::ui_controls::button::primary("Open new terminal")
+            .id(card_control_id(card, "failure.new_terminal"))
+            .on_press_maybe((!self.terminal_close_in_progress(card)).then_some(
+                Message::TerminalFailure(super::terminal_failure::Action::NewTerminal(card)),
+            ))
+            .into()
     }
 
     /// What a notice about `card`'s failure tells the reader to do in its
@@ -1459,7 +1530,7 @@ impl Cagents {
         notice.with_key(key)
     }
 
-    fn is_terminal_card(&self, card: CardId) -> bool {
+    pub(super) fn is_terminal_card(&self, card: CardId) -> bool {
         matches!(
             self.card_state(card).map(|state| &state.kind),
             Some(CardKind::Terminal(_))
@@ -1552,7 +1623,13 @@ impl Cagents {
         self.lifecycle.remove(card);
         self.sidebar_state.clear_agent_activity(card);
         self.set_residency(card, Residency::Hibernated);
-        if !already_ended && !intentional && (exit_code != 0 || signal.is_some()) {
+        // An install says how it went once its agent has been looked for.
+        let installs = matches!(
+            self.card_state(card).map(|state| &state.kind),
+            Some(CardKind::Terminal(session))
+                if crate::account::install::installs(&session.launch).is_some()
+        );
+        if !already_ended && !intentional && !installs && (exit_code != 0 || signal.is_some()) {
             match self.card_signs_in_to(card) {
                 // In view, it says so itself, with the way to start it over.
                 Some(_) if self.workspace.visibility(card) == Some(VisibilityClass::Visible) => {}
@@ -1718,7 +1795,7 @@ impl Cagents {
         {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "Cagents needs to reach this pane's shared workspace before it can retry the terminal. Reconnect, then try again.",
+                "cagents needs to reach its background service before it can retry the terminal. Reconnect, then try again.",
             ));
             return Task::none();
         }

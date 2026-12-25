@@ -3,6 +3,11 @@
 use super::*;
 
 impl RepositoryRuntime {
+    /// Whether typing an opening bracket or quote also puts in its closer.
+    pub fn set_auto_close(&mut self, enabled: bool) {
+        self.auto_close = enabled;
+    }
+
     pub fn set_auto_save(&mut self, enabled: bool) {
         if self.auto_save != enabled {
             self.auto_save = enabled;
@@ -92,6 +97,34 @@ impl RepositoryRuntime {
     /// Called after buffer changes (including LSP completions) and save results.
     /// Unchanged revisions do not create timers; stale timers cannot write.
     pub fn auto_save_task(&mut self, card: CardId) -> Task<RepositoryAction> {
+        match (self.unsaved_copy_task(), self.timed_save_task(card)) {
+            (Some(copy), save) => Task::batch([copy, save]),
+            (None, save) => save,
+        }
+    }
+
+    /// Keeps a copy of edits no save is writing yet, on this computer. A
+    /// save waits for typing to pause, so its being due is no reason to go
+    /// without. A device's text never touches this one's disk.
+    fn unsaved_copy_task(&self) -> Option<Task<RepositoryAction>> {
+        let DocumentState::Editable(document) = &self.document else {
+            return None;
+        };
+        if !document.dirty || document.active_save.is_some() || !self.host.is_local() {
+            return None;
+        }
+        document
+            .unsaved_copy
+            .keep(
+                &self.descriptor.worktree.join(&document.source),
+                document.edited_version(),
+                document.revision,
+                || document.content.text_snapshot(),
+            )
+            .map(|writes| Task::future(writes).discard())
+    }
+
+    fn timed_save_task(&mut self, card: CardId) -> Task<RepositoryAction> {
         let Some(revision) = self.auto_save_revision() else {
             self.auto_save_pending = None;
             return Task::none();
@@ -189,10 +222,17 @@ impl RepositoryRuntime {
     }
 
     pub fn request_save(&mut self, card: CardId, overwrite: bool) -> Task<RepositoryAction> {
+        let mut overwrite = overwrite;
         // Save is an editing boundary even when the current bytes are already
         // saved, or a background write currently prevents starting a new one.
         if let DocumentState::Editable(document) = &mut self.document {
             document.history.seal();
+            // The reader was asked about the file's permissions, not about
+            // newer text in it, which is still a conflict.
+            if overwrite && document.write_protection == WriteProtection::Refused {
+                document.write_protection = WriteProtection::Allowed;
+                overwrite = document.conflict;
+            }
         }
         self.request_save_inner(card, overwrite)
     }
@@ -250,10 +290,27 @@ impl RepositoryRuntime {
         if let FileHost::Device(device) = &self.host {
             return self.request_device_save(card, overwrite, device.clone());
         }
+        if !overwrite
+            && let DocumentState::Editable(document) = &mut self.document
+            && document.older_than_file() == Some(DiskVersionOrigin::Recovered)
+            && document.disk_problem != Some(DiskProblem::Deleted)
+        {
+            // The edits were made to an older file, so writing them takes a
+            // choice, as for a file that changed while it was open.
+            document.error = Some(SAVE_CONFLICT.into());
+            document.error_from_document_watch = false;
+            return Task::none();
+        }
+        // A file created again replaces nothing, so it needs no attested
+        // read of what is there, which a Reload that found nothing can't give.
+        let recreate = matches!(&self.document, DocumentState::Editable(document)
+            if document.deleted_on_disk());
+        let attested = self.original_read_attested;
+        let linked = self.saves_elsewhere();
         let Some(root) = self
             .original_editor_root
             .clone()
-            .filter(|_| self.original_read_attested)
+            .filter(|_| attested || recreate)
         else {
             if let DocumentState::Editable(document) = &mut self.document {
                 document.error = Some(
@@ -274,24 +331,40 @@ impl RepositoryRuntime {
             }
             return Task::none();
         };
-        let (path, destination, text, disk_hash, revision, history_revision, snapshot_source) =
-            match &self.document {
-                DocumentState::Editable(document)
-                    if (document.dirty || document.durability_warning().is_some())
-                        && document.active_save.is_none() =>
-                {
-                    (
-                        document.path.clone(),
-                        document.source.clone(),
-                        document.content.text(),
-                        document.disk_hash,
-                        document.revision,
-                        document.history.revision(),
-                        document.content.text_snapshot(),
-                    )
-                }
-                _ => return Task::none(),
-            };
+        let (ask_first, executable) = match &self.document {
+            DocumentState::Editable(document) => (
+                document.write_protection != WriteProtection::Allowed,
+                document.executable,
+            ),
+            _ => (true, 0),
+        };
+        let (
+            path,
+            destination,
+            text,
+            disk_hash,
+            revision,
+            history_revision,
+            basis,
+            snapshot_source,
+        ) = match &self.document {
+            DocumentState::Editable(document)
+                if (document.dirty || document.durability_warning().is_some() || recreate)
+                    && document.active_save.is_none() =>
+            {
+                (
+                    document.path.clone(),
+                    document.source.clone(),
+                    document.content.text(),
+                    document.disk_hash,
+                    document.revision,
+                    document.history.revision(),
+                    document.history.basis().cloned(),
+                    document.content.text_snapshot(),
+                )
+            }
+            _ => return Task::none(),
+        };
         let operation = match crate::operation_recovery::begin_operation(
             &window,
             self.descriptor.worktree.clone(),
@@ -316,6 +389,7 @@ impl RepositoryRuntime {
             identity: identity.clone(),
             revision,
             history_revision,
+            basis,
             snapshot_source,
             snapshot: text.clone(),
         };
@@ -323,14 +397,44 @@ impl RepositoryRuntime {
             // Background persistence is not a new editing gesture. Its
             // 800 ms debounce can expire inside a one-second typing group;
             // explicit Save seals that group at its public entry point.
+            if document.write_protection == WriteProtection::Refused {
+                document.write_protection = WriteProtection::Unasked;
+            }
             document.active_save = Some(ticket.clone());
             document.error = None;
             document.error_from_document_watch = false;
         }
         let saved_text = text.clone();
         cosmic::task::future(async move {
+            // Another file of this worktree may still be being written.
+            let turn = operation.turn().await;
             let result = tokio::task::spawn_blocking(move || {
+                turn.map_err(crate::editor::retained_save::RetainedSaveError::Io)?;
                 operation.start();
+                // The file may be there after all: come back, or never gone,
+                // where only a link to it broke. An ordinary save takes it,
+                // held to the text last read, and creating it anew refuses
+                // to replace one nobody has been shown.
+                if recreate
+                    && (!attested
+                        || (overwrite && !linked)
+                        || crate::editor::retained_save::target_is_missing(&root, &destination))
+                {
+                    let result = crate::editor::retained_save::recreate_file_at(
+                        &root,
+                        &destination,
+                        &text,
+                        executable,
+                    );
+                    operation.finish(None);
+                    return result;
+                }
+                if ask_first
+                    && crate::editor::retained_save::write_protected(&root, &destination)
+                {
+                    operation.finish(None);
+                    return Err(crate::editor::retained_save::RetainedSaveError::WriteProtected);
+                }
                 let result =
                     crate::filesystem_recovery_context::FilesystemRecoveryContext::acquire_for_save(
                         &root, &destination, &known,
@@ -379,6 +483,17 @@ impl RepositoryRuntime {
                             );
                         }
                         crate::editor::retained_save::finish_context(&context, result)
+                    })
+                    .map_err(|error| match error {
+                        crate::editor::retained_save::RetainedSaveError::Io(message)
+                            if crate::editor::retained_save::target_is_missing(
+                                &root,
+                                &destination,
+                            ) =>
+                        {
+                            crate::editor::retained_save::RetainedSaveError::Missing(message)
+                        }
+                        error => error,
                     });
                 let authority = match &result {
                     Ok(outcome) => outcome.recovery_authority(),
@@ -432,6 +547,7 @@ impl RepositoryRuntime {
             unconfirmed,
             revision,
             history_revision,
+            basis,
             snapshot_source,
         ) = match &self.document {
             DocumentState::Editable(document)
@@ -460,6 +576,7 @@ impl RepositoryRuntime {
                     document.device_unconfirmed.clone(),
                     document.revision,
                     document.history.revision(),
+                    document.history.basis().cloned(),
                     document.content.text_snapshot(),
                 )
             }
@@ -472,6 +589,7 @@ impl RepositoryRuntime {
             identity: identity.clone(),
             revision,
             history_revision,
+            basis,
             snapshot_source,
             snapshot: text.clone(),
         };
@@ -513,12 +631,16 @@ impl RepositoryRuntime {
 
     /// The shell owns this subscription for every open buffer, including
     /// background tabs. Its identity is the document lifetime, not its path.
+    ///
+    /// The first change is told at once and later ones at most every 200 ms,
+    /// so a file written without pause starts a bounded number of reads. The
+    /// channel holds one change, which stands for all that came meanwhile.
     pub fn document_subscription(&self, card: CardId) -> iced::Subscription<RepositoryAction> {
         let Some(watch) = &self.document_watch else {
             return iced::Subscription::none();
         };
         #[derive(Clone)]
-        struct Source(CardId, DocumentWatch);
+        struct Source(CardId, FileWatch);
         impl std::hash::Hash for Source {
             fn hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
                 std::hash::Hash::hash(&self.0, hasher);
@@ -529,9 +651,13 @@ impl RepositoryRuntime {
             let card = source.0;
             let watch = source.1.id();
             let receiver = source.1.receiver();
-            iced::futures::stream::unfold(receiver, move |receiver| async move {
+            iced::futures::stream::unfold((receiver, false), move |(receiver, told)| async move {
+                if told {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
                 receiver.recv().await.ok()?;
-                Some((RepositoryAction::DocumentChanged { card, watch }, receiver))
+                let changed = RepositoryAction::DocumentChanged { card, watch };
+                Some((changed, (receiver, true)))
             })
         })
     }
@@ -643,6 +769,53 @@ impl RepositoryRuntime {
         })
     }
 
+    pub(super) fn document_read_starts(&mut self) {
+        self.document_reading = true;
+        self.document_read_outrun = false;
+        self.document_read_began = (!self.host.is_local()).then(Instant::now);
+    }
+
+    /// Notes that a read of the open file is over. After one that `arrived`,
+    /// a large file that keeps changing leaves its device's link to others
+    /// for twice as long as that took. A lost device has a wait of its own.
+    pub(super) fn document_read_ends(&mut self, arrived: bool) {
+        self.document_reading = false;
+        let now = Instant::now();
+        self.document_rests_until = self
+            .document_read_began
+            .take()
+            .filter(|_| arrived)
+            .map(|began| now + now.saturating_duration_since(began) * 2);
+    }
+
+    /// Someone asked for the file, so it is read without waiting further.
+    pub(super) fn end_document_rest(&mut self) {
+        self.document_rests_until = None;
+        self.document_rest = None;
+    }
+
+    /// Waits until the open file may be read again, once: what the wait ends
+    /// with is the watch's word that the file changed.
+    fn rest_document(&mut self, card: CardId, watch: uuid::Uuid) -> Option<Task<RepositoryAction>> {
+        let left = self
+            .document_rests_until?
+            .saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            self.end_document_rest();
+            return None;
+        }
+        if self.document_rest.is_some() {
+            return Some(Task::none());
+        }
+        let (rest, handle) = cosmic::task::future(async move {
+            tokio::time::sleep(left).await;
+            RepositoryAction::DocumentChanged { card, watch }
+        })
+        .abortable();
+        self.document_rest = Some(handle.abort_on_drop());
+        Some(rest)
+    }
+
     pub(super) fn reload_changed_document(&mut self, card: CardId) -> Task<RepositoryAction> {
         if !self.document_reload_pending
             || self.document_reading
@@ -651,16 +824,22 @@ impl RepositoryRuntime {
         {
             return Task::none();
         }
-        let Some(selected) = &self.selected else {
-            return Task::none();
-        };
         let watch = self.document_watch.clone();
         if watch.is_none() && self.host.is_local() {
             return Task::none();
         }
+        if let Some(watch) = watch.as_ref().map(FileWatch::id)
+            && let Some(rest) = self.rest_document(card, watch)
+        {
+            return rest;
+        }
+        let Some(selected) = &self.selected else {
+            return Task::none();
+        };
+        let path = selected.path.clone();
         self.document_reload_pending = false;
-        self.document_reading = true;
-        let identity = self.current_identity(card, selected.path.clone());
+        self.document_read_starts();
+        let identity = self.current_identity(card, path);
         let retained_source = match &self.document {
             DocumentState::Editable(document)
             | DocumentState::Loading {

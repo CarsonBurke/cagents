@@ -15,6 +15,7 @@ import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.ItemBody
 import dev.cagents.mobile.protocol.SendMode
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -41,6 +42,7 @@ import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TestTimeSource
 
 private const val S = "8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10"
 
@@ -114,6 +116,21 @@ class RemoteControllerTest {
 
         connection.send(sessionsEvent("waiting"))
         controller.await { it.sessions?.single()?.activity == Activity.Waiting }
+    }
+
+    @Test
+    fun aComputerAddedMeanwhileShowsWithoutConnectingAgain() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        controller.await { it.connection == ConnectionState.Connected && it.computers.isEmpty() }
+        val key = "SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s"
+        connection.send(
+            """{"type":"event","event":"computers","data":{"computers":[""" +
+                """{"name":"laptop","user":"sam","port":22,"host_key":"$key","hosts":["laptop.example"]}]}}""",
+        )
+        assertEquals("laptop", controller.await { it.computers.isNotEmpty() }.computers.single().name)
+        assertEquals(ConnectionState.Connected, controller.state.value.connection)
     }
 
     @Test
@@ -265,6 +282,30 @@ class RemoteControllerTest {
         connection.error(image, "unknown_op", "Update cagents.")
         assertEquals(ErrorCode.UnknownOp, assertIs<RequestFailed>(sending.await().exceptionOrNull()).code)
         assertTrue(connection.isQuiet())
+    }
+
+    @Test
+    fun readsOneDetailAtATimeAndHearsOutOneNobodyWaitsFor() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        controller.open(S)
+        connection.ok(connection.expect("conversation.watch"))
+        val left = async { controller.readDetail(Call.ReadDetail(S, "a", DetailKind.Output)) }
+        val first = connection.expect("conversation.output")
+        val wanted = async { controller.readDetail(Call.ReadDetail(S, "b", DetailKind.Output)) }
+        runCurrent()
+        left.cancel()
+        runCurrent()
+        assertTrue(connection.isQuiet())
+
+        fun answer(request: kotlinx.serialization.json.JsonObject, text: String) =
+            connection.send("""{"type":"ok","id":${request["id"]!!.jsonPrimitive.long},"page":{"kind":"output","text":"$text"}}""")
+        answer(first, "A")
+        val second = connection.expect("conversation.output")
+        assertEquals("b", second.params["item"]!!.jsonPrimitive.content)
+        answer(second, "B")
+        assertEquals("B", wanted.await().text)
     }
 
     @Test
@@ -550,6 +591,41 @@ class RemoteControllerTest {
         assertTrue(silent.isClosedByClient())
     }
 
+    @Test
+    fun anAttemptLeftOnAnOldNetworkStartsOverAtOnce() = runTest {
+        val controller = controller()
+        bridge.hangs = 1
+        controller.start()
+        runCurrent()
+        // Stuck reaching the computer, and then waiting for cagents there.
+        assertTrue(controller.restartAttempt())
+        val silent = bridge.accept()
+        silent.next() // hello, never answered
+        assertTrue(controller.restartAttempt())
+        val connection = bridge.acceptWelcomed()
+        controller.await { it.connection == ConnectionState.Connected }
+        assertEquals(0L, testScheduler.currentTime)
+        assertTrue(silent.isClosedByClient())
+
+        // One that is made isn't an attempt any more.
+        assertFalse(controller.restartAttempt())
+        connection.expect("sessions.watch")
+        assertEquals(3, bridge.opens)
+    }
+
+    @Test
+    fun stoppingDuringAnAttemptStartsNoOther() = runTest {
+        val controller = controller()
+        bridge.hangs = 1
+        controller.start()
+        runCurrent()
+        controller.stop()
+        runCurrent()
+        assertEquals(ConnectionState.Offline, controller.state.value.connection)
+        assertFalse(controller.restartAttempt())
+        assertEquals(1, bridge.opens)
+    }
+
     /** A controller connected to a computer, following its sessions, a notice and conversation [S]. */
     private suspend fun TestScope.following(): RemoteController {
         val controller = controller()
@@ -712,14 +788,122 @@ class RemoteControllerTest {
         assertEquals("conversation.unwatch", connection.nextRequest().op)
     }
 
+    @Test
+    fun aConversationOpenedAgainOfflineShowsWhatItHeldAndSinceWhen() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.ok(connection.expect("sessions.watch"))
+        connection.send(sessionsEvent("working"))
+        connection.loadHello(controller, checkpoint = "before")
+        controller.await { it.live }
+
+        controller.close(S)
+        // The connection goes on for a while without it.
+        advanceTimeBy(5.minutes)
+        connection.hangUp()
+        controller.await { it.connection is ConnectionState.Retrying }
+        controller.open(S)
+        val held = controller.state.value.conversations.getValue(S)
+        assertEquals("Hello", (held.items.single().body as ItemBody.Text).text)
+        assertTrue(held.stale)
+        assertTrue(held.staleSince!!.elapsedNow() >= 5.minutes)
+        // What it showed then isn't read again on the strength of this.
+        assertNull(held.readCheckpoint)
+
+        val next = bridge.acceptWelcomed()
+        next.ok(next.expect("conversation.watch"))
+        next.send(conversation(reset = true, order = """["a"]""", items = "[${text("a", "Hello there")}]", checkpoint = "after"))
+        val fresh = controller.await { it.conversations[S]?.stale == false }.conversations.getValue(S)
+        assertEquals("Hello there", (fresh.items.single().body as ItemBody.Text).text)
+        assertEquals("after", fresh.readCheckpoint)
+    }
+
+    @Test
+    fun aConversationOpenedAgainAsksOnlyWhatTheListStillNames() = runTest {
+        fun listed(request: String?) = """{"type":"event","event":"sessions","data":{"sessions":[{"id":"$S","lineage":"$S","surface":"chat",""" +
+            (request?.let { """"request":{"kind":"approval","summary":"Bash: ls","id":"$it"},""" } ?: "") +
+            """"title":"Fix the build","activity":"working","exited":false,"watchable":true}]}}"""
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.send(listed("r1"))
+        connection.loadHello(controller)
+        val asking = """{"type":"event","event":"conversation","data":{"session":"$S","reset":false,"state":{"busy":true,"ready":true,""" +
+            """"requests":[{"id":"r1","kind":"approval","title":"Bash"},{"id":"r2","kind":"approval","title":"Bash"}]},"items":[],"appends":[]}}"""
+        connection.send(asking)
+        fun RemoteState.asks() = conversations[S]?.state?.requests?.map { it.id }
+        controller.await { it.asks() == listOf("r1", "r2") }
+
+        controller.close(S)
+        // The first answered on the computer meanwhile, then the other.
+        connection.send(listed("r2"))
+        controller.await { it.sessions?.single()?.request?.id == "r2" }
+        controller.open(S)
+        assertEquals(listOf("r2"), controller.state.value.asks())
+
+        controller.close(S)
+        connection.send(listed(null))
+        controller.await { it.sessions?.single()?.request == null }
+        controller.open(S)
+        assertEquals(emptyList(), controller.state.value.asks())
+        assertTrue(controller.state.value.conversations.getValue(S).loaded)
+    }
+
+    @Test
+    fun theAgeOfAConversationLeftCountsWhileThePhoneSleeps() = runTest {
+        val awake = testScheduler.timeSource
+        val ages = TestTimeSource()
+        val controller = RemoteController(backgroundScope, bridge, ControllerConfig(pingInterval = 10.hours), Random(1), awake, ages = ages)
+        controller.start()
+        bridge.acceptWelcomed().loadHello(controller)
+        controller.close(S)
+        ages += 2.hours
+        controller.open(S)
+        assertEquals(2.hours, controller.state.value.conversations.getValue(S).staleSince!!.elapsedNow())
+    }
+
+    @Test
+    fun onlyTheConversationsLeftLastAreKept() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        val sessions = (1..9).map { "s$it" }
+        for (session in sessions) {
+            controller.open(session)
+            connection.ok(connection.expect("conversation.watch"))
+            connection.send(conversation(reset = true, order = """["a"]""", items = "[${text("a", "Hello")}]").replace(S, session))
+            controller.await { it.conversations[session]?.loaded == true }
+            controller.close(session)
+        }
+        sessions.forEach(controller::open)
+        assertEquals(sessions.drop(1), sessions.filter { controller.state.value.conversations.getValue(it).loaded })
+    }
+
+    @Test
+    fun conversationsLeftAreForgottenWithTheirComputer() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.loadHello(controller)
+        controller.close(S)
+        controller.open(S)
+        assertTrue(controller.state.value.conversations.getValue(S).loaded)
+        controller.close(S)
+
+        controller.restart(computerChanged = true)
+        controller.open(S)
+        assertFalse(controller.state.value.conversations.getValue(S).loaded)
+    }
+
     private fun unreadable(reset: Boolean) =
         """{"type":"event","event":"conversation","data":{"session":"$S","reset":$reset,"state":"from a newer cagents","items":[],"appends":[]}}"""
 
     /** Opens the conversation and loads it with one text item, "Hello". */
-    private suspend fun FakeConnection.loadHello(controller: RemoteController) {
+    private suspend fun FakeConnection.loadHello(controller: RemoteController, checkpoint: String? = null) {
         controller.open(S)
         ok(expect("conversation.watch"))
-        send(conversation(reset = true, order = """["a"]""", items = "[${text("a", "Hello")}]"))
+        send(conversation(reset = true, order = """["a"]""", items = "[${text("a", "Hello")}]", checkpoint = checkpoint))
         controller.await { it.conversations[S]?.loaded == true }
     }
 
@@ -1487,6 +1671,78 @@ class RemoteControllerTest {
         busy()
         assertNotEquals<ConnectionState>(ConnectionState.Connected, controller.state.value.connection)
         bridge.acceptWelcomed()
+    }
+
+    /** A connection up to date, with a photo on its way over it that leaves once the result completes. */
+    private suspend fun TestScope.sendingAPhoto(controller: RemoteController): Pair<FakeConnection, CompletableDeferred<Unit>> {
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.ok(connection.expect("sessions.watch"))
+        connection.ok(connection.expect("notifications.watch"))
+        connection.send(sessionsEvent("working"))
+        controller.await { it.live }
+        val leaves = CompletableDeferred<Unit>()
+        connection.photoLeaves = leaves
+        backgroundScope.launch {
+            runCatching { controller.send(S, "Look", SendMode.Queue, listOf(ImageAttachment("photo.png", "iVBORw0KGgo="))) }
+        }
+        runCurrent()
+        return connection to leaves
+    }
+
+    @Test
+    fun aPhotoStillLeavingKeepsTheConnection() = runTest {
+        val controller = controller(ControllerConfig(pingInterval = 10.seconds, pingTimeout = 10.seconds, unresponsiveAfter = 3.seconds))
+        val (connection, leaves) = sendingAPhoto(controller)
+        // Far longer than any deadline, with a keepalive waiting behind it, and the app opened again meanwhile.
+        repeat(20) { step ->
+            advanceTimeBy(6.seconds)
+            runCurrent()
+            assertTrue(controller.state.value.live)
+            connection.drain(testScheduler.timeSource.markNow())
+            if (step == 10) controller.checkConnection()
+            runCurrent()
+        }
+        leaves.complete(Unit)
+        val photo = connection.next()
+        assertEquals("conversation.send_image", photo.op)
+        val ping = connection.next()
+        assertEquals("ping", ping.op)
+        // Its deadline starts only now that it has left.
+        advanceTimeBy(8.seconds)
+        connection.ok(photo)
+        connection.ok(ping)
+        controller.await { it.live }
+        assertEquals(1, bridge.opens)
+    }
+
+    @Test
+    fun aLinkThatTakesNoMoreOfAPhotoIsDroppedAtTheUsualDeadline() = runTest {
+        val controller = controller(ControllerConfig(pingInterval = 10.seconds, pingTimeout = 10.seconds, unresponsiveAfter = 3.seconds))
+        val (connection, _) = sendingAPhoto(controller)
+        advanceTimeBy(12.seconds)
+        connection.drain(testScheduler.timeSource.markNow())
+        val lastByte = testScheduler.currentTime
+        controller.await { it.connection is ConnectionState.Retrying }
+        assertEquals(10.seconds, (testScheduler.currentTime - lastByte).milliseconds)
+        assertTrue(connection.isClosedByClient())
+    }
+
+    @Test
+    fun aCheckRightAfterAPhotoWaitsForTheEndOfIt() = runTest {
+        val controller = controller(ControllerConfig(pingInterval = 10.hours, pingTimeout = 10.seconds, unresponsiveAfter = 3.seconds))
+        val (connection, leaves) = sendingAPhoto(controller)
+        advanceTimeBy(4.seconds)
+        leaves.complete(Unit)
+        assertEquals("conversation.send_image", connection.next().op)
+        controller.checkConnection()
+        val ping = connection.next()
+        assertEquals("ping", ping.op)
+        // Past the short deadline of such a check, while the photo's end is still on its way.
+        advanceTimeBy(7.seconds)
+        connection.ok(ping)
+        controller.await { it.live }
+        assertEquals(1, bridge.opens)
     }
 
     /** A proof signs one connection's challenge, so the next connection never gets it. */

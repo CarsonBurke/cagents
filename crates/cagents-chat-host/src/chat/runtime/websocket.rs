@@ -86,10 +86,10 @@ impl ReadProgress {
             if let Some((header, length)) = FrameHeader::parse(&mut cursor)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
             {
-                if length > FRAME_LIMIT as u64 {
+                if length > READ_LIMIT as u64 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "WebSocket frame exceeds 32 MiB",
+                        "WebSocket frame exceeds 128 MiB",
                     ));
                 }
                 let data = matches!(header.opcode, OpCode::Data(_));
@@ -344,6 +344,11 @@ fn join_launched_with_clock(
     }
 }
 
+/// What a reader needs of a connection that failed, before what it failed with.
+fn connection_lost(detail: impl std::fmt::Display) -> String {
+    format!("{}\n{detail}", crate::chat::failure::CONNECTION_LOST)
+}
+
 fn startup_halt_reason(child: Option<&ChildGuard>, cancelled: bool) -> Option<&'static str> {
     if cancelled {
         return Some("Provider startup cancelled");
@@ -429,8 +434,8 @@ impl Actor {
             .read_buffer_size(8192)
             .write_buffer_size(0)
             .max_write_buffer_size(FRAME_LIMIT + 1024)
-            .max_message_size(Some(FRAME_LIMIT))
-            .max_frame_size(Some(FRAME_LIMIT));
+            .max_message_size(Some(READ_LIMIT))
+            .max_frame_size(Some(READ_LIMIT));
         let stream = Stream {
             socket,
             budget: 64 * 1024,
@@ -441,14 +446,18 @@ impl Actor {
             match handshake {
                 Ok((socket, _)) => break socket,
                 Err(HandshakeError::Failure(error)) => {
-                    return Err(format!("Codex WebSocket handshake: {error}"));
+                    return Err(connection_lost(format!(
+                        "Codex WebSocket handshake: {error}"
+                    )));
                 }
                 Err(HandshakeError::Interrupted(mut pending)) => {
                     if self.stop.load(Ordering::Acquire) {
                         return Ok(());
                     }
                     if self.started.elapsed() > IO_TIMEOUT {
-                        return Err("Codex WebSocket handshake timed out after 30 seconds".into());
+                        return Err(connection_lost(
+                            "Codex WebSocket handshake timed out after 30 seconds",
+                        ));
                     }
                     // A short bounded wait also handles interrupted writes without
                     // polling a writable socket in a busy loop while awaiting HTTP.
@@ -504,7 +513,9 @@ impl Actor {
                     match socket.close(None) {
                         Ok(()) => {}
                         Err(error) if would_block(&error) => {}
-                        Err(error) => return Err(format!("Codex WebSocket close: {error}")),
+                        Err(error) => {
+                            return Err(connection_lost(format!("Codex WebSocket close: {error}")));
+                        }
                     }
                     close_sent = true;
                     flushing = true;
@@ -513,7 +524,12 @@ impl Actor {
             }
             if closing.is_some_and(|at: Instant| at.elapsed() > crate::chat::INTERRUPT_TIMEOUT) {
                 return Err(format!(
-                    "Codex interruption/close was not confirmed within 30 seconds ({interrupt_error}); backend work may still be active. Inspect exact provider session before recovery"
+                    "Codex didn't confirm that it stopped within 30 seconds, so it may still be working. Check what it did before you continue.{}",
+                    if interrupt_error.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({interrupt_error})")
+                    }
                 ));
             }
             let mut idle_close_granted = false;
@@ -527,7 +543,9 @@ impl Actor {
                     match socket.write(Message::Text(text.into())) {
                         Ok(()) => {}
                         Err(error) if would_block(&error) => {}
-                        Err(error) => return Err(format!("Codex WebSocket write: {error}")),
+                        Err(error) => {
+                            return Err(connection_lost(format!("Codex WebSocket write: {error}")));
+                        }
                     }
                     flushing = true;
                 }
@@ -544,7 +562,9 @@ impl Actor {
                     }
                     Err(WsError::ConnectionClosed) => return self.websocket_closed(busy),
                     Err(error) if would_block(&error) => {}
-                    Err(error) => return Err(format!("Codex WebSocket flush: {error}")),
+                    Err(error) => {
+                        return Err(connection_lost(format!("Codex WebSocket flush: {error}")));
+                    }
                 }
             }
             let stream = socket.get_mut();
@@ -604,12 +624,16 @@ impl Actor {
                     Err(error) if would_block(&error) => {
                         read_again = socket.get_ref().budget == 0;
                     }
-                    Err(error) => return Err(format!("Codex WebSocket read: {error}")),
+                    Err(error) => {
+                        return Err(connection_lost(format!("Codex WebSocket read: {error}")));
+                    }
                 }
             }
             let partial_started = socket.get_ref().progress.partial_started();
             if partial_started.is_some_and(|at| at.elapsed() > IO_TIMEOUT) {
-                return Err("Codex WebSocket message remained incomplete for 30 seconds".into());
+                return Err(connection_lost(
+                    "Codex WebSocket message remained incomplete for 30 seconds",
+                ));
             }
             let initializing = !self.first_frame || self.adapter.initialization_pending();
             if closing.is_none()
@@ -629,7 +653,17 @@ impl Actor {
                 .write_started
                 .is_some_and(|at| at.elapsed() > IO_TIMEOUT)
             {
-                return Err("Codex WebSocket write stalled for 30 seconds".into());
+                return Err(connection_lost(
+                    "Codex WebSocket write stalled for 30 seconds",
+                ));
+            }
+            // An answer already received settles its outcome first.
+            let settles = !close_sent && !peer_closed && !flushing;
+            if settles && !read_again {
+                let now = Instant::now();
+                while let Some(step) = self.adapter.expire_outcome(now) {
+                    self.provider_step(step)?;
+                }
             }
             self.retry_receipts();
             if self.dirty
@@ -658,7 +692,10 @@ impl Actor {
             } else {
                 -1
             };
-            let timeout = self.receipt_retries.poll_timeout(timeout, Instant::now());
+            let now = Instant::now();
+            let timeout = self.receipt_retries.poll_timeout(timeout, now);
+            let deadline = self.adapter.outcome_deadline().filter(|_| settles);
+            let timeout = Self::poll_timeout_at(timeout, deadline, now);
             let command_stops = self
                 .native_holder
                 .as_ref()
@@ -683,7 +720,9 @@ impl Actor {
             || (!self.stop.load(Ordering::Acquire)
                 && (!self.first_frame || self.adapter.initialization_pending()))
         {
-            Err("Codex shared connection closed before pending work was confirmed; inspect the exact thread before recovery".into())
+            Err(connection_lost(
+                "Codex closed the connection before pending work was confirmed",
+            ))
         } else {
             Ok(())
         }
@@ -757,16 +796,17 @@ mod tests {
         let server = thread::spawn(move || {
             let (stream, _) = crate::descriptor::accept(&listener).unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
+                .set_read_timeout(Some(Duration::from_secs(30)))
                 .unwrap();
             stream
                 .set_write_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut socket = tungstenite::accept(stream).unwrap();
             assert!(matches!(socket.read().unwrap(), Message::Text(_)));
-            socket
-                .send(Message::Text(json!({"ready":true}).to_string().into()))
-                .unwrap();
+            // More than may be written to a provider, as a page of history with
+            // many pictures is.
+            let page = json!({"ready":true, "page":"x".repeat(FRAME_LIMIT)});
+            socket.send(Message::Text(page.to_string().into())).unwrap();
             assert!(matches!(socket.read().unwrap(), Message::Close(_)));
             // Model an application reply already in flight when the client
             // closes. Write its server frame directly because tungstenite's
@@ -798,7 +838,7 @@ mod tests {
         let mut initial = adapter.initialize().unwrap();
         let store = preflight(&spec, &mut initial).unwrap();
         let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
-        initialized.recv_timeout(Duration::from_secs(5)).unwrap();
+        initialized.recv_timeout(Duration::from_secs(30)).unwrap();
         let (closed, settled) = crossbeam_channel::bounded(1);
         let closing = handle.clone();
         let closer = thread::spawn(move || closed.send(closing.close()).unwrap());
@@ -817,6 +857,117 @@ mod tests {
             Some("Final provider title"),
             "closing must retain semantic events from the in-flight response"
         );
+    }
+
+    /// The server says nothing more, so only the deadline can wake the chat.
+    #[test]
+    fn an_outcome_the_server_never_settles_expires() {
+        use serde_json::{Value, json};
+
+        struct Unanswered(Option<Instant>);
+        impl Adapter for Unanswered {
+            fn initialize(&mut self) -> Result<Step, String> {
+                Ok(Step {
+                    writes: vec![json!({"method":"initialize"})],
+                    ..Step::default()
+                })
+            }
+
+            fn command(&mut self, _: Command) -> Result<Step, String> {
+                Err("fixture does not accept provider commands".into())
+            }
+
+            fn receive(&mut self, _: Value) -> Result<Step, String> {
+                self.0 = Some(Instant::now() + Duration::from_millis(50));
+                Ok(Step {
+                    events: vec![Event::Ready(true)],
+                    ..Step::default()
+                })
+            }
+
+            fn outcome_deadline(&self) -> Option<Instant> {
+                self.0
+            }
+
+            fn expire_outcome(&mut self, now: Instant) -> Option<Step> {
+                self.0.take_if(|deadline| *deadline <= now)?;
+                Some(Step {
+                    writes: vec![json!({"method":"expired"})],
+                    ..Step::default()
+                })
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("unanswered.sock");
+        let listener = crate::descriptor::bind(&path).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let (expired, told) = crossbeam_channel::bounded(1);
+        let server = thread::spawn(move || {
+            let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            assert!(matches!(socket.read().unwrap(), Message::Text(_)));
+            socket.send(Message::Text("{}".into())).unwrap();
+            let sent = socket.read();
+            expired
+                .send(matches!(&sent, Ok(Message::Text(text)) if text.contains("expired")))
+                .unwrap();
+            // Until the chat closes, answering its close.
+            while socket.read().is_ok() {}
+        });
+        let spec = ProcessSpec {
+            execution: None,
+            messages: None,
+            stdout_noise: None,
+            followed: false,
+            transport: TransportSpec::UnixWebSocket {
+                socket: path,
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+            program: "/nonexistent/unanswered-fixture".into(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: BTreeMap::new(),
+            unset_environment: Default::default(),
+        };
+        let mut adapter: Box<dyn Adapter> = Box::new(Unanswered(None));
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+        let expired = told.recv_timeout(Duration::from_secs(30));
+        let closed = handle.close();
+        server.join().unwrap();
+        assert_eq!(expired, Ok(true));
+        closed.unwrap();
+    }
+
+    /// A page of a conversation full of screenshots is one large message.
+    #[test]
+    fn a_message_may_be_larger_than_a_request_but_not_boundless() {
+        for (length, fits) in [
+            (FRAME_LIMIT + 1, true),
+            (READ_LIMIT, true),
+            (READ_LIMIT + 1, false),
+        ] {
+            let mut progress = ReadProgress {
+                upgraded: true,
+                ..ReadProgress::default()
+            };
+            let mut header = vec![0x81, 127];
+            header.extend_from_slice(&(length as u64).to_be_bytes());
+            assert_eq!(progress.receive(&header).is_ok(), fits, "{length}");
+            let mut line = Vec::new();
+            // With the newline that ends it.
+            assert_eq!(
+                reserve_frame(&mut line, length + 1).is_ok(),
+                fits,
+                "{length}"
+            );
+        }
     }
 
     #[test]

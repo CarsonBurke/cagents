@@ -87,9 +87,7 @@ impl Widget<Message, Theme, Renderer> for NoticeVisibility<'_> {
             // The application owns acknowledgment. A focus change queued
             // before this frame can reject the report, so a later redraw
             // must still report a notice the application considers unread.
-            shell.publish(Message::ChromeUi(Action::MergedWorktreeNoticeVisible(
-                self.notice,
-            )));
+            shell.publish(Message::ChromeUi(Action::NoticeVisible(self.notice)));
         }
         self.body.as_widget_mut().update(
             &mut tree.children[0],
@@ -300,9 +298,7 @@ mod tests {
         let visible = messages
             .into_iter()
             .find_map(|message| match message {
-                Message::ChromeUi(action @ Action::MergedWorktreeNoticeVisible(id))
-                    if id == notice =>
-                {
+                Message::ChromeUi(action @ Action::NoticeVisible(id)) if id == notice => {
                     Some(action)
                 }
                 _ => None,
@@ -332,9 +328,9 @@ mod tests {
         let cache = ui.into_cache();
         assert!(matches!(
             messages.as_slice(),
-            [Message::ChromeUi(Action::MergedWorktreeNoticeVisible(id))] if *id == notice
+            [Message::ChromeUi(Action::NoticeVisible(id))] if *id == notice
         ));
-        let _ = app.update_chrome(Action::MergedWorktreeNoticeVisible(notice));
+        let _ = app.update_chrome(Action::NoticeVisible(notice));
         assert_eq!(
             app.project_ui.acknowledged_merged_worktree_notices[&worktree],
             "merged-changes"
@@ -406,9 +402,9 @@ mod tests {
         drop(daemon_ui);
         assert!(daemon_messages.iter().any(|message| matches!(
             message,
-            Message::ChromeUi(Action::MergedWorktreeNoticeVisible(id)) if *id == daemon_entry
+            Message::ChromeUi(Action::NoticeVisible(id)) if *id == daemon_entry
         )));
-        let _ = app.update_chrome(Action::MergedWorktreeNoticeVisible(daemon_entry));
+        let _ = app.update_chrome(Action::NoticeVisible(daemon_entry));
         assert!(app.notification_ui.acknowledged_for_test(daemon_id));
         app.report_notice(TransientNotice {
             merged_worktree_fingerprint: Some("other-changes".into()),
@@ -506,7 +502,7 @@ mod tests {
             messages
                 .into_iter()
                 .filter_map(|message| match message {
-                    Message::ChromeUi(Action::MergedWorktreeNoticeVisible(id))
+                    Message::ChromeUi(Action::NoticeVisible(id))
                         if id == clipped || id == offscreen =>
                     {
                         Some(id)

@@ -386,6 +386,27 @@ pub struct SavedSnapshot {
     pub worktree: Option<PathBuf>,
 }
 
+/// Makes the worktree that `snapshot` was taken from again, where it was, with
+/// the unsaved work the snapshot keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restore {
+    /// The project as [`SavedSnapshot::project`] names it, or any checkout of
+    /// its repository.
+    pub project: PathBuf,
+    /// The snapshot's full ref name.
+    pub snapshot: String,
+}
+
+/// The answer to [`Restore`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restored {
+    pub path: PathBuf,
+    /// The branch it is on, which was made again if it was gone.
+    pub branch: Option<String>,
+    /// Why it isn't on the branch it was on.
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Board<S> {
     pub generated_at_unix_ms: u64,
@@ -724,7 +745,21 @@ pub struct PullRequest {
 }
 
 /// How long after a push a pull request with no checks may still get some.
-pub const CHECKS_START_WITHIN: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const CHECKS_START_WITHIN_MS: u64 = 10 * 60 * 1000;
+
+/// Whether a pull request without checks, which GitHub last saw change at
+/// `updated_at_unix_ms`, may still get some. Right after a push, GitHub lists
+/// none for a repository that has some. One that changed nobody knows when may.
+pub fn checks_may_start(updated_at_unix_ms: Option<u64>, now_unix_ms: u64) -> bool {
+    updated_at_unix_ms
+        .is_none_or(|updated| now_unix_ms.saturating_sub(updated) <= CHECKS_START_WITHIN_MS)
+}
+
+/// The moment GitHub writes as `time`.
+pub(crate) fn github_time_unix_ms(time: &str) -> Option<u64> {
+    let seconds = crate::timestamp::parse_rfc3339(time)?;
+    u64::try_from(seconds).ok()?.checked_mul(1000)
+}
 
 /// One read of GitHub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -779,8 +814,7 @@ impl PullRequest {
 
     /// When GitHub last saw it change: a push, a comment, a review or an edit.
     pub fn updated_at_unix_ms(&self) -> Option<u64> {
-        let seconds = crate::timestamp::parse_rfc3339(&self.updated_at)?;
-        u64::try_from(seconds).ok()?.checked_mul(1000)
+        github_time_unix_ms(&self.updated_at)
     }
 }
 

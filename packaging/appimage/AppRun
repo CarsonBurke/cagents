@@ -1,12 +1,45 @@
 #!/bin/bash
 set -euo pipefail
 
-fail() { printf 'cagents AppImage: %s\n' "$*" >&2; exit 1; }
+# A file manager shows nothing this prints, so without a terminal the same
+# words go to the desktop. Never lets a missing or stuck tool stop the launch.
+on_desktop() { [[ ! -t 2 && -n ${WAYLAND_DISPLAY:-}${DISPLAY:-} ]]; }
+notify() {
+    if command -v notify-send >/dev/null; then
+        timeout 5 notify-send --app-name=cagents --icon="$appdir/dev.cagents.Cagents.png" -- "$1" "$2"
+    elif command -v gdbus >/dev/null; then
+        timeout 5 gdbus call --session --dest org.freedesktop.Notifications \
+            --object-path /org/freedesktop/Notifications \
+            --method org.freedesktop.Notifications.Notify \
+            cagents 0 '' "$1" "$2" '[]' '{}' 10000
+    fi >/dev/null 2>&1 || :
+}
+# Shows a failure until the person closes it, where the desktop has a dialog.
+show_failure() {
+    on_desktop || return 0
+    if command -v zenity >/dev/null; then
+        zenity --error --no-markup --title=cagents --width=420 --text="$1" >/dev/null 2>&1 && return 0
+        # Closing the dialog another way also exits 1; only a dialog that
+        # never appeared exits otherwise.
+        [[ $? != 1 ]] || return 0
+    fi
+    if command -v kdialog >/dev/null; then
+        kdialog --title cagents --error "$1" >/dev/null 2>&1 && return 0
+    fi
+    notify "cagents couldn't open" "$1"
+}
+fail() {
+    printf 'cagents AppImage: %s\n' "$*" >&2
+    # The next double-click needn't wait for this one's dialog to close.
+    exec 9<&-
+    show_failure "$*"
+    exit 1
+}
 appdir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 IFS= read -r version < "$appdir/VERSION"
 stable='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
 [[ $version =~ ^$stable$ ]] || fail 'invalid bundled version'
-: "${HOME:?HOME is not set}"
+[[ -n ${HOME:-} ]] || fail 'HOME is not set'
 data_home=${XDG_DATA_HOME:-"$HOME/.local/share"}
 [[ $HOME == /* && $data_home == /* ]] || fail 'HOME and XDG_DATA_HOME must be absolute'
 prefix=$data_home/cagents-install
@@ -27,6 +60,26 @@ owned() {
 unset APPIMAGE APPDIR OWD ARGV0
 expected=-
 open_after_stage=1
+# Holds descriptor 9 while this image installs, and fails only if another one
+# does. Where there is no flock, or the file system refuses it, go on without.
+lock_install() {
+    local status=0
+    mkdir -p -- "$data_home" 2>/dev/null && [[ -r $data_home ]] ||
+        fail "cannot use the folder $data_home"
+    exec 9<"$data_home"
+    flock -n 9 2>/dev/null || status=$?
+    [[ $status != 1 ]]
+}
+if [[ (! -e $current && ! -L $current) || -e $current/.cagents-retained-candidate-v1.json ]]; then
+    # A second double-click waits here for the first one's install, then opens
+    # what it installed.
+    if ! lock_install; then
+        waiting='cagents is still installing. It opens when that is done.'
+        printf '%s\n' "$waiting" >&2
+        ! on_desktop || notify cagents "$waiting"
+        flock 9 || :
+    fi
+fi
 if [[ -e $current || -L $current ]]; then
     [[ -L $current ]] || fail 'invalid installed selection'
     expected=$(readlink -- "$current")
@@ -54,7 +107,7 @@ if [[ -e $current || -L $current ]]; then
         # before this image can run the selected CLI.
         :
     elif [[ $newest == "$installed" ]]; then
-        exec "$existing/bin/cagents" ui "$@"
+        exec "$existing/bin/cagents" ui "$@" 9<&-
     else
         # Early local builds can support staging before the first tagged
         # release that includes it. Ask the installed CLI before staging.
@@ -63,16 +116,37 @@ if [[ -e $current || -L $current ]]; then
             fail 'the installed version cannot review a staged update. Follow the cold installation steps at https://github.com/CarsonBurke/cagents/blob/main/docs/installation.md#cold-installation-for-older-linux-installs'
         fi
         # Keep the existing UI open so it can offer the staged update.
-        "$existing/bin/cagents" ui "$@"
+        "$existing/bin/cagents" ui "$@" 9<&-
         open_after_stage=0
+        # Another double-click is adding this update, or just did. The app is
+        # open either way.
+        lock_install || exit 0
+        [[ $(readlink -- "$current") == "$expected" ]] || exit 0
     fi
 fi
 
-CAGENTS_ARCHIVE=$appdir/cagents-$version-x86_64-unknown-linux-gnu.tar.gz \
+if [[ $open_after_stage == 1 ]]; then
+    installing="Installing cagents $version. It opens when that's done."
+    printf '%s\n' "$installing" >&2
+    ! on_desktop || notify cagents "$installing"
+fi
+# The installer describes an update for review. This says what applies here,
+# and passes on what went wrong.
+errors=$(mktemp 2>/dev/null) || fail "cannot write to ${TMPDIR:-/tmp}. Is the disk full?"
+trap 'rm -f -- "$errors"' EXIT
+if ! CAGENTS_ARCHIVE=$appdir/cagents-$version-x86_64-unknown-linux-gnu.tar.gz \
     CAGENTS_CHECKSUMS=$appdir/SHA256SUMS \
     sh "$appdir/install.sh" --version "$version" --prefix "$prefix" \
-        --stage-only --appimage-current "$expected"
+        --stage-only --appimage-current "$expected" >/dev/null 2>"$errors" 9<&-; then
+    cat -- "$errors" >&2
+    # The installer names the cause first; what ran it adds only that it failed.
+    reason=$(sed -n '/^cagents-install: /{s///p;q}' "$errors")
+    [[ -n $reason ]] || reason=$(tail -n 1 -- "$errors")
+    fail "${reason:-the installer stopped without saying why}"
+fi
+cat -- "$errors" >&2
 
 if [[ $open_after_stage == 1 ]]; then
-    exec "$current/bin/cagents" ui "$@"
+    rm -f -- "$errors"
+    exec "$current/bin/cagents" ui "$@" 9<&-
 fi

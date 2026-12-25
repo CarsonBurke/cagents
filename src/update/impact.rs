@@ -323,12 +323,16 @@ pub struct SessionReview {
     pub wait_reason: Option<WaitReason>,
     pub reason: String,
     pub warns_about_agent_run: bool,
+    /// It waits for background tasks nothing the update sends can stop.
+    pub waits_for_tasks: bool,
 }
 
 impl SessionReview {
     pub fn label(&self) -> &'static str {
         if self.wait_reason == Some(WaitReason::TerminalInput) {
             "Waits for input"
+        } else if self.waits_for_tasks {
+            "Waits for tasks"
         } else {
             self.disposition.label()
         }
@@ -363,6 +367,13 @@ impl SessionImpact {
 
     pub fn waits_for_work(&self) -> bool {
         self.disposition == Disposition::WaitsForIdle || self.settles_terminal_input()
+    }
+
+    /// Whether it waits for background tasks nothing the update sends can
+    /// stop, rather than for a turn an interruption would end.
+    pub fn waits_for_tasks(&self) -> bool {
+        self.wait_reason() == Some(WaitReason::FinishingTurn)
+            && self.reason == SessionCause::BackgroundUnstoppable
     }
 
     fn input_only_consent(&self) -> bool {
@@ -449,7 +460,7 @@ impl SessionImpact {
                 SessionKind::NativeChat if warns_about_agent_run => "The chat keeps running.".into(),
                 SessionKind::NativeChat => "The chat and its running work stay alive.".into(),
             },
-            Disposition::Resumes => "Restarts on its recorded conversation.".into(),
+            Disposition::Resumes => "Restarts on its recorded chat.".into(),
             Disposition::WaitsForIdle => {
                 if wait_reason == Some(WaitReason::PendingDelivery) {
                     "Messages sent to it are still being delivered; the update waits for them.".into()
@@ -480,7 +491,7 @@ impl SessionImpact {
                     format!("Its current turn and {}{listed} stop; background work will not resume automatically.", its_background_tasks(tasks))
                 }
             }
-            Disposition::ResumePicker => "Its conversation cannot reopen automatically.".into(),
+            Disposition::ResumePicker => "Its chat cannot reopen automatically.".into(),
             Disposition::Blocked => match &self.reason {
                 SessionCause::BackgroundWork => BACKGROUND_WORK.into(),
                 SessionCause::UnsettledProvider => "Its provider stopped with unfinished work. Close this chat before updating.".into(),
@@ -523,8 +534,8 @@ impl SessionImpact {
                 QueuedPrompts::None => " ends this agent’s current run as stopped; the agent takes new prompts after the update.",
                 QueuedPrompts::Withdrawable => " ends this agent’s current run as stopped and can withdraw the prompts queued behind it, unsent; messages from other agents are still sent after the update.",
                 QueuedPrompts::Kept => " ends this agent’s current run as stopped; the prompts queued behind it are kept and sent after the update, in order.",
-                QueuedPrompts::Continues => " stops this agent’s current turn; after the update it carries on from where it stopped, where its conversation can.",
-                QueuedPrompts::ContinuesWithQueue => " stops this agent’s current turn; after the update it carries on from where it stopped, where its conversation can, then takes the prompts queued behind it, in order.",
+                QueuedPrompts::Continues => " stops this agent’s current turn; after the update it carries on from where it stopped, where its chat can.",
+                QueuedPrompts::ContinuesWithQueue => " stops this agent’s current turn; after the update it carries on from where it stopped, where its chat can, then takes the prompts queued behind it, in order.",
             });
         }
         if self.paired_input_pending && self.disposition != Disposition::Blocked {
@@ -539,6 +550,7 @@ impl SessionImpact {
             wait_reason,
             reason,
             warns_about_agent_run,
+            waits_for_tasks: self.waits_for_tasks(),
         }
     }
 }
@@ -645,7 +657,7 @@ impl Disposition {
             Self::Resumes => "Resumes",
             Self::WaitsForIdle => "Waits for idle",
             Self::Interrupted => "Interrupted",
-            Self::ResumePicker => "Choose a conversation",
+            Self::ResumePicker => "Choose a chat",
             Self::Blocked => "Needs attention",
         }
     }
@@ -676,10 +688,10 @@ impl DaemonImpact {
         for blocker in &self.blockers {
             let notice = match blocker.as_str() {
                 "Wait for native provider cleanup to finish." => {
-                    "A conversation is still closing. Wait for it to finish before updating."
+                    "A chat is still closing. Wait for it to finish before updating."
                 }
                 "Wait for starting sessions to finish opening." => {
-                    "Wait for starting sessions to finish opening."
+                    "Chats and terminals are still starting. Wait for them to finish opening before updating."
                 }
                 "Finish saving the pending return to terminal." => {
                     "Finish saving the pending return to terminal."
@@ -697,7 +709,7 @@ impl DaemonImpact {
                     "Running work cannot be kept through this update, and waiting will not change that. Installing it means stopping the background service and the work running in it."
                 }
                 _ => {
-                    "The update could not confirm that running work can be preserved. Let pending work finish, check that conversations and terminals respond, then try the update again."
+                    "The update could not confirm that running work can be preserved. Let pending work finish, check that chats and terminals respond, then try the update again."
                 }
             };
             if !notices.iter().any(|existing| existing == notice) {
@@ -705,6 +717,28 @@ impl DaemonImpact {
             }
         }
         notices
+    }
+
+    /// What waiting for background tasks means for the whole update: no
+    /// other chat is interrupted while it lasts, and it doesn't last forever.
+    pub fn task_wait_notice(&self) -> Option<String> {
+        if self.blocked() || !self.sessions.iter().any(SessionImpact::waits_for_tasks) {
+            return None;
+        }
+        let hours = super::confirmation::DRAIN_LIMIT.as_secs() / 3600;
+        let interrupts = self
+            .sessions
+            .iter()
+            .any(|session| session.disposition == Disposition::Interrupted);
+        Some(if interrupts {
+            format!(
+                "Nothing is interrupted until the background tasks this update is waiting for have finished. If they're still running after {hours} hours, the update gives up without interrupting anything."
+            )
+        } else {
+            format!(
+                "The update can't start until the background tasks it's waiting for have finished. If they're still running after {hours} hours, it gives up."
+            )
+        })
     }
 
     /// Whether something holds the update back that waiting never clears,
@@ -776,8 +810,8 @@ impl DaemonImpact {
         }
         match self.parkable_idle_sessions().len() {
             0 => None,
-            1 => Some("Update anyway (park 1 idle session)".into()),
-            count => Some(format!("Update anyway (park {count} idle sessions)")),
+            1 => Some("Update anyway (park 1 idle chat)".into()),
+            count => Some(format!("Update anyway (park {count} idle chats)")),
         }
     }
 
@@ -804,17 +838,29 @@ impl DaemonImpact {
             })
     }
 
-    /// An idle approval can outlive new warnings about interrupting a turn.
-    /// A separate choice to interrupt still has to show those warnings.
+    /// An idle approval can outlive a turn that starts, new warnings about
+    /// interrupting one, and new background tasks an interruption would stop.
+    /// A separate choice to interrupt still has to show them.
     pub(super) fn expands_interruption_warning(&self, observed: &Self) -> bool {
+        let works = |session: &SessionImpact| {
+            session.kind == SessionKind::NativeChat
+                && session.wait_reason() == Some(WaitReason::FinishingTurn)
+        };
         observed.sessions.iter().any(|current| {
+            let previous = self
+                .sessions
+                .iter()
+                .find(|previous| previous.id == current.id && previous.kind == current.kind);
             current.disposition == Disposition::WaitsForIdle
-                && current.reason.unconfirmed_agent_run()
-                && !self.sessions.iter().any(|previous| {
-                    previous.id == current.id
-                        && previous.kind == current.kind
-                        && previous.reason.permits_agent_run_warning(&current.reason)
-                })
+                && (works(current) && !previous.is_some_and(works)
+                    || current.reason.unconfirmed_agent_run()
+                        && !previous.is_some_and(|previous| {
+                            previous.reason.permits_agent_run_warning(&current.reason)
+                        })
+                    || current.interrupted_subagents.iter().any(|task| {
+                        !previous
+                            .is_some_and(|previous| previous.interrupted_subagents.contains(task))
+                    }))
         })
     }
 
@@ -850,6 +896,42 @@ impl DaemonImpact {
             }
         }
         observed
+    }
+
+    /// This confirmed wait, covering as well what only makes it longer in
+    /// `observed`: a reviewed conversation that was idle and works again,
+    /// because its turn started before the update held new ones or its
+    /// provider or a message on its way started it since, and background
+    /// tasks a turn it waits for started. The person chose to let turns
+    /// finish, and waiting stops nothing. Only the wait itself may widen so:
+    /// a step past it takes a working conversation as a change, and choosing
+    /// to interrupt instead needs a review that lists the new tasks.
+    pub fn waiting_again(&self, observed: &Self) -> Self {
+        let mut waits = self.clone();
+        if self.policy != Policy::WhenIdle {
+            return waits;
+        }
+        for session in &mut waits.sessions {
+            if session.kind == SessionKind::NativeChat
+                && matches!(
+                    session.disposition,
+                    Disposition::WaitsForIdle | Disposition::Resumes | Disposition::Continues
+                )
+                && let Some(current) = observed.sessions.iter().find(|current| {
+                    current.id == session.id
+                        && current.kind == session.kind
+                        && current.disposition == Disposition::WaitsForIdle
+                })
+            {
+                session.disposition = Disposition::WaitsForIdle;
+                // Whether a message is still on its way or its turn runs.
+                session.reason.clone_from(&current.reason);
+                session
+                    .interrupted_subagents
+                    .clone_from(&current.interrupted_subagents);
+            }
+        }
+        waits
     }
 
     /// Whether this confirmed impact still covers what the source reports
@@ -888,7 +970,7 @@ impl DaemonImpact {
             return Some("the source answered for a different way of updating".into());
         }
         if self.capability.proof != observed.capability.proof {
-            return Some("the source daemon is a different one".into());
+            return Some("the background service is a different one".into());
         }
         if self.blockers != observed.blockers {
             let list = |blockers: &[String]| match blockers {
@@ -930,10 +1012,10 @@ impl DaemonImpact {
                 detail.push(format!("removed: {}", removed.join(", ")));
             }
             return Some(if detail.is_empty() {
-                "its conversations and terminals are no longer those reviewed".into()
+                "its chats and terminals are no longer those reviewed".into()
             } else {
                 format!(
-                    "its conversations and terminals are no longer those reviewed ({})",
+                    "its chats and terminals are no longer those reviewed ({})",
                     detail.join("; ")
                 )
             });
@@ -953,7 +1035,7 @@ impl DaemonImpact {
             .iter()
             .find(|previous| previous.id == current.id && previous.kind == SessionKind::NativeChat)
         else {
-            return Some("the conversation was not reviewed".into());
+            return Some("the chat was not reviewed".into());
         };
         self.session_consent_gap(previous, current, Stage::Confirmed)
     }
@@ -1153,8 +1235,8 @@ pub struct RefusedSession {
 const DETAILS_LABEL: &str = " Details: ";
 
 impl Refusal {
-    /// "1 session needs attention", or "2 sessions need attention and other
-    /// work must finish first".
+    /// "1 chat or terminal needs attention", or "2 chats and terminals need
+    /// attention and other work must finish first".
     pub fn summary(&self) -> String {
         self.told(
             ("needs", "need"),
@@ -1176,8 +1258,8 @@ impl Refusal {
     fn told(&self, (one, several): (&str, &str), work: &str, expired: &str) -> String {
         let sessions = match self.sessions.len() {
             0 => None,
-            1 => Some(format!("1 session {one} attention")),
-            count => Some(format!("{count} sessions {several} attention")),
+            1 => Some(format!("1 chat or terminal {one} attention")),
+            count => Some(format!("{count} chats and terminals {several} attention")),
         };
         let work = (!self.blockers.is_empty()).then_some(work);
         let held = match (sessions, work) {
@@ -1242,7 +1324,7 @@ fn generic_blocked_reason(kind: SessionKind) -> &'static str {
             "Its terminal could not be prepared for this update. Let its work finish, then try again; close the terminal if the problem continues."
         }
         SessionKind::NativeChat => {
-            "Its conversation could not be prepared for this update. Let its work finish, then try again; close the conversation if the problem continues."
+            "Its chat could not be prepared for this update. Let its work finish, then try again; close the chat if the problem continues."
         }
     }
 }
@@ -1254,12 +1336,12 @@ fn known_detail_reason(detail: &str) -> Option<&'static str> {
     let normalized: String = detail.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = normalized.to_ascii_lowercase();
     if lower.contains("still active and has not recorded a resume id") {
-        return Some("Its conversation is still active and has not recorded a resume ID yet.");
+        return Some("Its chat is still active and has not recorded a resume ID yet.");
     }
     if lower.contains("no exact resumable provider identity")
         || lower.contains("no exact resumable conversation")
     {
-        return Some("Its conversation has no recorded resume ID yet.");
+        return Some("Its chat has no recorded resume ID yet.");
     }
     if lower.contains("execution environment cannot survive daemon upgrade") {
         return Some("Its account or environment settings cannot be carried across this update.");
@@ -1269,7 +1351,7 @@ fn known_detail_reason(detail: &str) -> Option<&'static str> {
         || lower.contains("source recipe is inconsistent")
         || lower.contains("terminal ownership is inconsistent")
     {
-        return Some("Its saved session state is out of sync with the running provider.");
+        return Some("Its saved state is out of sync with the running agent.");
     }
     if lower.contains("paired codex terminal ownership changed")
         || lower.contains("paired codex chat has no confirmed source process")
@@ -1386,14 +1468,14 @@ pub(super) mod tests {
             SessionCause::Detail("Upgrade native continuity evidence is inconsistent".into());
         assert_eq!(
             session.review().reason,
-            "Its saved session state is out of sync with the running provider."
+            "Its saved state is out of sync with the running agent."
         );
 
         session.reason =
             SessionCause::Detail("Upgrade native terminal ownership is inconsistent".into());
         assert_eq!(
             session.review().reason,
-            "Its saved session state is out of sync with the running provider."
+            "Its saved state is out of sync with the running agent."
         );
 
         session.reason = SessionCause::Detail("Its working directory no longer exists".into());
@@ -1406,7 +1488,7 @@ pub(super) mod tests {
             SessionCause::idle_cannot_carry("Native chat has no exact resumable provider identity");
         assert_eq!(
             session.review().reason,
-            "Its conversation has no recorded resume ID yet. You can close or park this idle chat to continue updating."
+            "Its chat has no recorded resume ID yet. You can close or park this idle chat to continue updating."
         );
 
         // Unknown IdleCannotCarry fallback must use idle-appropriate wording
@@ -1441,7 +1523,7 @@ pub(super) mod tests {
         assert!(daemon.parkable_idle_only());
         assert_eq!(
             daemon.park_idle_action_label().as_deref(),
-            Some("Update anyway (park 1 idle session)")
+            Some("Update anyway (park 1 idle chat)")
         );
         let first_digest = daemon.parkable_idle_digest().expect("digest for 1 idle");
 
@@ -1453,7 +1535,7 @@ pub(super) mod tests {
         assert!(daemon.parkable_idle_only());
         assert_eq!(
             daemon.park_idle_action_label().as_deref(),
-            Some("Update anyway (park 2 idle sessions)")
+            Some("Update anyway (park 2 idle chats)")
         );
         assert_ne!(
             daemon.parkable_idle_digest().as_deref(),
@@ -1840,6 +1922,33 @@ pub(super) mod tests {
         interrupted.sessions[0].disposition = Disposition::Interrupted;
         interrupted.sessions[0].interrupted_subagents = vec!["late".into()];
         assert!(!waits.covers(&interrupted));
+    }
+
+    #[test]
+    fn a_wait_for_background_tasks_says_what_it_holds_and_for_how_long() {
+        let mut daemon = waiting();
+        assert_eq!(daemon.task_wait_notice(), None);
+        assert_eq!(daemon.sessions[0].review().label(), "Waits for idle");
+
+        daemon.policy = Policy::Interrupt;
+        daemon.sessions[0].reason = SessionCause::BackgroundUnstoppable;
+        assert_eq!(daemon.sessions[0].review().label(), "Waits for tasks");
+        assert_eq!(
+            daemon.task_wait_notice().unwrap(),
+            "The update can't start until the background tasks it's waiting for have finished. If they're still running after 2 hours, it gives up."
+        );
+
+        let mut interrupted = waiting().sessions.remove(0);
+        interrupted.id = TerminalId::new();
+        interrupted.disposition = Disposition::Interrupted;
+        daemon.sessions.push(interrupted);
+        assert_eq!(
+            daemon.task_wait_notice().unwrap(),
+            "Nothing is interrupted until the background tasks this update is waiting for have finished. If they're still running after 2 hours, the update gives up without interrupting anything."
+        );
+        // An update held back isn't waiting for anything yet.
+        daemon.sessions[1].disposition = Disposition::Blocked;
+        assert_eq!(daemon.task_wait_notice(), None);
     }
 
     /// A conversation reviewed as waiting because nothing can stop its
@@ -2293,11 +2402,11 @@ pub(super) mod tests {
         );
         assert_eq!(
             refusal.summary(),
-            "1 session needs attention and other work must finish first"
+            "1 chat or terminal needs attention and other work must finish first"
         );
         assert_eq!(
             refusal.message(),
-            "Update not installed: 1 session needs attention and other work must finish first. \
+            "Update not installed: 1 chat or terminal needs attention and other work must finish first. \
              Details: Claude: Its provider stopped with unfinished work. \
              Close this chat before updating; \
              Agents are still starting. Wait for them to finish opening before updating."
@@ -2332,7 +2441,7 @@ pub(super) mod tests {
         daemon.sessions[1].disposition = Disposition::Blocked;
         assert_eq!(
             sessions.refusal().unwrap().summary(),
-            "2 sessions need attention"
+            "2 chats and terminals need attention"
         );
         let expired = Refusal {
             expired: true,
@@ -2340,7 +2449,7 @@ pub(super) mod tests {
         };
         assert_eq!(
             expired.summary(),
-            "the review expired while 2 sessions need attention"
+            "the review expired while 2 chats and terminals need attention"
         );
     }
 
@@ -2499,6 +2608,15 @@ impl Preview {
             observed.daemon = Some(reviewed.keeping_waits(daemon));
         }
         observed
+    }
+
+    /// See [`DaemonImpact::waiting_again`].
+    pub fn waiting_again(&self, observed: &Self) -> Self {
+        let mut waits = self.clone();
+        if let (Some(reviewed), Some(current)) = (&self.daemon, &observed.daemon) {
+            waits.daemon = Some(reviewed.waiting_again(current));
+        }
+        waits
     }
 
     pub(super) fn keeping_input_consent(&self, mut observed: Self, granted: bool) -> Self {

@@ -253,6 +253,11 @@ pub(crate) fn slot_lock_name(slot: &str) -> String {
     format!("{APPLICATION_LOCK_FILE}.{slot}")
 }
 
+/// Held while a screen explains why device window `slot` did not open.
+pub(crate) fn device_reconnect_lock_name(slot: &str) -> String {
+    format!("{APPLICATION_LOCK_FILE}-reconnect-{slot}")
+}
+
 pub(crate) fn device_identity_file_name(slot: &str) -> String {
     format!("{ACTIVATION_SOCKET_FILE}.{slot}.device")
 }
@@ -287,9 +292,33 @@ fn touch_device_identity_file(runtime: &Path, slot: &str) {
 
 const DEAD_DEVICE_FILE_GRACE: Duration = Duration::from_secs(60);
 
+/// Removes what closed device windows left, except those in `reopening`.
+fn clean_up_device_windows(runtime: &Path, reopening: &[String]) {
+    if let Err(error) = sweep_dead_device_files_in(runtime, DEAD_DEVICE_FILE_GRACE, reopening) {
+        tracing::debug!(%error, "could not sweep stale device runtime files");
+    }
+    if let Some(dirs) = project_dirs()
+        && let Err(error) = crate::device::window_retirement::reap_stale_device_windows(
+            dirs.data_dir(),
+            runtime,
+            DEAD_DEVICE_FILE_GRACE,
+            Duration::from_secs(3600),
+            reopening,
+        )
+    {
+        tracing::debug!(%error, "could not reap stale device window directories");
+    }
+}
+
 /// Sweep stale `{ACTIVATION_SOCKET_FILE}.{slot}.device` files whose slot lock
-/// is unheld and whose modification time is older than `min_age`.
-fn sweep_dead_device_files_in(runtime: &Path, min_age: Duration) -> io::Result<usize> {
+/// is unheld, whose window no screen waits to open, and whose modification
+/// time is older than `min_age`. A failed update can still open those in
+/// `reopening`, whose device only this file names.
+fn sweep_dead_device_files_in(
+    runtime: &Path,
+    min_age: Duration,
+    reopening: &[String],
+) -> io::Result<usize> {
     require_owned_runtime_directory(runtime)?;
     let prefix = format!("{ACTIVATION_SOCKET_FILE}.");
     let suffix = ".device";
@@ -308,7 +337,7 @@ fn sweep_dead_device_files_in(runtime: &Path, min_age: Duration) -> io::Result<u
         else {
             continue;
         };
-        if validate_window_slot(slot).is_err() {
+        if validate_window_slot(slot).is_err() || reopening.iter().any(|name| name == slot) {
             continue;
         }
         let path = entry.path();
@@ -318,29 +347,35 @@ fn sweep_dead_device_files_in(runtime: &Path, min_age: Duration) -> io::Result<u
         if !meta.is_file() || meta.uid() != uid {
             continue;
         }
-        if !min_age.is_zero() {
-            let old_enough = meta
-                .modified()
-                .ok()
-                .and_then(|modified| now.duration_since(modified).ok())
-                .is_some_and(|age| age >= min_age);
-            if !old_enough {
-                continue;
-            }
+        let old_enough = |meta: &fs::Metadata| {
+            min_age.is_zero()
+                || meta
+                    .modified()
+                    .ok()
+                    .and_then(|modified| now.duration_since(modified).ok())
+                    .is_some_and(|age| age >= min_age)
+        };
+        if !old_enough(&meta) {
+            continue;
         }
-        // Only sweep when the window's slot lock is absent or unheld.
-        let slot_lock_path = runtime.join(slot_lock_name(slot));
-        let _slot_lock = match open_owned_lock_if_exists(&slot_lock_path) {
-            Ok(Some(file)) => match owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB) {
-                Ok(lock) => Some(lock),
-                Err(_) => continue,
-            },
-            Ok(None) => None,
-            Err(_) => continue,
+        // Only sweep when both locks are absent or unheld. The screen's comes
+        // first: the window it opens may be taking the slot lock now.
+        let unheld = |name: String| -> io::Result<Option<OwnedLock>> {
+            open_owned_lock_if_exists(&runtime.join(name))?
+                .map(|file| owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB))
+                .transpose()
+        };
+        let Ok(_reconnect_lock) = unheld(device_reconnect_lock_name(slot)) else {
+            continue;
+        };
+        let Ok(_slot_lock) = unheld(slot_lock_name(slot)) else {
+            continue;
         };
         // Hold the identity file exclusively before unlinking so concurrent
-        // readers cannot observe a half-removed file.
+        // readers cannot observe a half-removed file. A window that closed for
+        // an update since its age was read has made it new again.
         if let Ok(Some(file)) = open_owned_lock_if_exists(&path)
+            && file.metadata().is_ok_and(|meta| old_enough(&meta))
             && let Ok(_id_lock) = owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB)
             && fs::remove_file(&path).is_ok()
         {
@@ -426,6 +461,32 @@ pub fn is_update_in_progress(error: &(dyn std::error::Error + 'static)) -> bool 
 /// Whether a window gave up waiting for a daemon that is still starting.
 pub fn is_daemon_still_starting(error: &(dyn std::error::Error + 'static)) -> bool {
     caused_by::<DaemonStillStarting>(error)
+}
+
+/// Whether `error` is a daemon that ended while it started, on a disk with no
+/// room for what it writes then. Nobody hears its own reason: it has no window
+/// or terminal to say it in.
+#[cfg(feature = "ui")]
+pub fn daemon_had_no_disk_space(error: &(dyn std::error::Error + 'static)) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    /// What a new daemon writes takes more than this.
+    const NEEDED_BYTES: u64 = 1024 * 1024;
+    let mut current = Some(error);
+    let ended = loop {
+        let Some(error) = current else { break false };
+        if matches!(
+            error.downcast_ref(),
+            Some(crate::terminal::HostedTerminalStartError::HostExited { .. })
+        ) {
+            break true;
+        }
+        current = error.source();
+    };
+    ended
+        && project_dirs()
+            .and_then(|dirs| std::ffi::CString::new(dirs.data_dir().as_os_str().as_bytes()).ok())
+            .and_then(|path| crate::device_stats::block_counts(&path))
+            .is_some_and(|(unit, _, _, available)| available.saturating_mul(unit) < NEEDED_BYTES)
 }
 
 fn caused_by<T: std::error::Error + 'static>(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -582,18 +643,11 @@ impl WindowLease {
             private_lock_is_held(&daemon_admission::fence_path_in(&runtime)),
             Ok(false)
         ) {
-            if let Err(error) = sweep_dead_device_files_in(&runtime, DEAD_DEVICE_FILE_GRACE) {
-                tracing::debug!(%error, "could not sweep stale device runtime files");
-            }
-            if let Some(dirs) = project_dirs()
-                && let Err(error) = crate::device::window_retirement::reap_stale_device_windows(
-                    dirs.data_dir(),
-                    &runtime,
-                    DEAD_DEVICE_FILE_GRACE,
-                    Duration::from_secs(3600),
-                )
-            {
-                tracing::debug!(%error, "could not reap stale device window directories");
+            match crate::update::slots_to_reopen() {
+                Ok(reopening) => clean_up_device_windows(&runtime, &reopening),
+                Err(error) => {
+                    tracing::debug!(%error, "could not tell which windows an update may reopen");
+                }
             }
         }
         crate::worktree_cleanup::register_display_protection();
@@ -1080,6 +1134,15 @@ pub fn install_tracing(_product: &'static str, default_filter: &str) {
 fn install_global_subscriber(default_filter: &str) {
     use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
     let enabled = crate::diagnostics::local_debug();
+    let writer = tracing_subscriber::fmt::writer::BoxMakeWriter::new(io::stderr);
+    #[cfg(feature = "ui")]
+    let writer = if crate::diagnostics::ui_trace_log::requested() {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(|| {
+            crate::diagnostics::ui_trace_log::Writer
+        })
+    } else {
+        writer
+    };
     let _ = tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1093,7 +1156,7 @@ fn install_global_subscriber(default_filter: &str) {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
-                .with_writer(io::stderr),
+                .with_writer(writer),
         )
         .try_init();
 }
@@ -1125,6 +1188,25 @@ pub fn window_database_path(slot: &str) -> io::Result<PathBuf> {
             .join(slot)
             .join("sessions.sqlite3")
     })
+}
+
+/// Marks what window `slot` saved as in use from now. A device window holds
+/// none of its locks until its device has answered, and the cleanup of closed
+/// ones goes by when each was last used.
+pub fn mark_window_opening(slot: &str) -> io::Result<()> {
+    mark_window_opening_at(&window_database_path(slot)?)
+}
+
+pub(crate) fn mark_window_opening_at(database: &Path) -> io::Result<()> {
+    let Some(directory) = database.parent() else {
+        return Ok(());
+    };
+    match File::open(directory) {
+        Ok(directory) => directory.set_modified(std::time::SystemTime::now()),
+        // It has saved nothing yet.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 pub fn window_database_paths() -> io::Result<Vec<PathBuf>> {
@@ -1217,6 +1299,14 @@ fn window_database_paths_at(primary: PathBuf, include_devices: bool) -> io::Resu
     }
     paths.sort();
     Ok(paths)
+}
+
+/// Whether window `slot` is open, or opening.
+#[cfg(feature = "ui")]
+pub fn window_running(slot: &str) -> io::Result<bool> {
+    Ok(running_window_slots(&runtime_directory()?)?
+        .iter()
+        .any(|running| running == slot))
 }
 
 fn running_window_slots(runtime: &Path) -> io::Result<Vec<String>> {
@@ -1845,15 +1935,15 @@ pub fn launch_window(new_window: bool, slot: Option<&str>, source: Option<&str>)
 
 fn device_reconnect_lock_path(slot: &str) -> io::Result<PathBuf> {
     validate_window_slot(slot)?;
-    Ok(runtime_directory()?.join(format!("{APPLICATION_LOCK_FILE}-reconnect-{slot}")))
+    Ok(runtime_directory()?.join(device_reconnect_lock_name(slot)))
 }
 
 /// Claims the screen that explains why device window `slot` did not open,
 /// or `None` when one already does.
 pub fn hold_device_reconnect(slot: &str) -> io::Result<Option<OwnedLock>> {
     let path = device_reconnect_lock_path(slot)?;
-    // `device_reconnect_showing` holds the lock for an instant to look; a
-    // screen holds it for as long as it shows.
+    // `device_reconnect_showing` and the cleanup of closed windows hold the
+    // lock for an instant to look; a screen holds it for as long as it shows.
     for attempt in 0..5 {
         match owned_lock(&path, libc::LOCK_EX | libc::LOCK_NB) {
             Ok(lock) => return Ok(Some(lock)),
@@ -2107,6 +2197,8 @@ impl ApplicationLease {
 pub struct UiActivation {
     pub token: Option<String>,
     pub session: Option<crate::model::TerminalId>,
+    /// A clicked notice of the device this window works with.
+    pub notice: Option<uuid::Uuid>,
     pub update: Option<UiUpdateRequest>,
 }
 
@@ -2268,26 +2360,38 @@ fn activate_window_session_in(
     token: Option<&str>,
 ) -> io::Result<bool> {
     validate_window_slot(slot)?;
-    require_owned_runtime_directory(runtime)?;
-    let mut stream = match connect_activation_socket(&runtime.join(slot_socket_name(slot))) {
-        Ok(stream) => stream,
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            return Ok(false);
-        }
-        Err(error) => return Err(error),
-    };
-    stream.set_write_timeout(Some(ACTIVATION_IO_TIMEOUT))?;
-    stream.set_read_timeout(Some(ACTIVATION_IO_TIMEOUT))?;
-    match token.filter(|token| valid_activation_token(token)) {
-        Some(token) => writeln!(stream, "session {session} {token}")?,
-        None => writeln!(stream, "session {session}")?,
-    }
-    Ok(read_capped_line(&stream)? == "ok")
+    request_activation(
+        runtime,
+        slot_socket_name(slot),
+        &format!("session {session}"),
+        token,
+    )
+}
+
+/// Asks a device's window to open what one of the device's notices is about.
+/// Only that window can: the notice names nothing on this computer. `false`
+/// when it has closed.
+pub fn activate_window_notice(
+    slot: &str,
+    notice: uuid::Uuid,
+    token: Option<&str>,
+) -> io::Result<bool> {
+    activate_window_notice_in(&runtime_directory()?, slot, notice, token)
+}
+
+fn activate_window_notice_in(
+    runtime: &Path,
+    slot: &str,
+    notice: uuid::Uuid,
+    token: Option<&str>,
+) -> io::Result<bool> {
+    validate_window_slot(slot)?;
+    request_activation(
+        runtime,
+        slot_socket_name(slot),
+        &format!("notice {notice}"),
+        token,
+    )
 }
 
 pub fn activate_destination(
@@ -2480,6 +2584,17 @@ fn activate_socket_with_token(
     socket: String,
     token: Option<&str>,
 ) -> io::Result<bool> {
+    request_activation(runtime_directory, socket, "activate", token)
+}
+
+/// Sends one activation line and waits for the window to take it. `false`
+/// when no window is listening.
+fn request_activation(
+    runtime_directory: &Path,
+    socket: String,
+    request: &str,
+    token: Option<&str>,
+) -> io::Result<bool> {
     require_owned_runtime_directory(runtime_directory)?;
     let socket_path = runtime_directory.join(socket);
     let mut stream = match connect_activation_socket(&socket_path) {
@@ -2496,15 +2611,10 @@ fn activate_socket_with_token(
     };
     stream.set_write_timeout(Some(ACTIVATION_IO_TIMEOUT))?;
     stream.set_read_timeout(Some(ACTIVATION_IO_TIMEOUT))?;
-    let token = token.filter(|token| valid_activation_token(token));
-    writeln!(
-        stream,
-        "{}",
-        match token {
-            Some(token) => format!("activate {token}"),
-            None => "activate".to_owned(),
-        }
-    )?;
+    match token.filter(|token| valid_activation_token(token)) {
+        Some(token) => writeln!(stream, "{request} {token}")?,
+        None => writeln!(stream, "{request}")?,
+    }
     Ok(read_capped_line(&stream)? == "ok")
 }
 
@@ -2636,6 +2746,7 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                     .send_blocking(UiActivation {
                         token,
                         session: None,
+                        notice: None,
                         update: None,
                     })
                     .is_err()
@@ -2650,6 +2761,22 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                     .send_blocking(UiActivation {
                         token,
                         session: Some(session),
+                        notice: None,
+                        update: None,
+                    })
+                    .is_err()
+                {
+                    let _ = writeln!(&stream, "error: window is no longer accepting activations");
+                    break;
+                }
+                let _ = writeln!(&stream, "ok");
+            }
+            Ok(ActivationRequest::Notice(notice, token)) => {
+                if events
+                    .send_blocking(UiActivation {
+                        token,
+                        session: None,
+                        notice: Some(notice),
                         update: None,
                     })
                     .is_err()
@@ -2665,6 +2792,7 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                     .send_blocking(UiActivation {
                         token: None,
                         session: None,
+                        notice: None,
                         update: Some(UiUpdateRequest { action, response }),
                     })
                     .is_err()
@@ -2703,6 +2831,7 @@ fn recheck_cutover_ready(
                 .try_send(UiActivation {
                     token: None,
                     session: None,
+                    notice: None,
                     update: Some(UiUpdateRequest {
                         action: UiUpdateAction::Recheck(job),
                         response,
@@ -2834,6 +2963,7 @@ fn wait_for_cutover_window(
 enum ActivationRequest {
     Activate(Option<String>),
     Session(crate::model::TerminalId, Option<String>),
+    Notice(uuid::Uuid, Option<String>),
     Shutdown,
     UpdateReady,
     Update(UiUpdateAction),
@@ -2863,6 +2993,26 @@ fn read_capped_line(stream: &UnixStream) -> io::Result<String> {
     Ok(line)
 }
 
+/// What an activation names, and the token that lets its window come forward.
+#[cfg(feature = "ui")]
+fn activation_identity<T>(identity: &str) -> io::Result<(T, Option<String>)>
+where
+    T: std::str::FromStr<Err: Into<Box<dyn std::error::Error + Send + Sync>>>,
+{
+    let (id, token) = identity
+        .split_once(' ')
+        .map_or((identity, None), |(id, token)| (id, Some(token)));
+    if token.is_some_and(|token| !valid_activation_token(token)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid activation token",
+        ));
+    }
+    id.parse()
+        .map(|id| (id, token.map(str::to_owned)))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 #[cfg(feature = "ui")]
 fn parse_activation_request(line: &str) -> io::Result<ActivationRequest> {
     match line.split_once(' ') {
@@ -2876,20 +3026,10 @@ fn parse_activation_request(line: &str) -> io::Result<ActivationRequest> {
         None if line == "update-prepare" => Ok(ActivationRequest::Update(UiUpdateAction::Prepare)),
         None if line == "update-cancel" => Ok(ActivationRequest::Update(UiUpdateAction::Cancel)),
         None if line == "update-commit" => Ok(ActivationRequest::Update(UiUpdateAction::Commit)),
-        Some(("session", identity)) => {
-            let (id, token) = identity
-                .split_once(' ')
-                .map_or((identity, None), |(id, token)| (id, Some(token)));
-            if token.is_some_and(|token| !valid_activation_token(token)) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid activation token",
-                ));
-            }
-            id.parse::<crate::model::TerminalId>()
-                .map(|id| ActivationRequest::Session(id, token.map(str::to_owned)))
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-        }
+        Some(("session", identity)) => activation_identity(identity)
+            .map(|(session, token)| ActivationRequest::Session(session, token)),
+        Some(("notice", identity)) => activation_identity(identity)
+            .map(|(notice, token)| ActivationRequest::Notice(notice, token)),
         Some(("activate", token)) if !token.is_empty() => {
             Ok(ActivationRequest::Activate(Some(token.to_owned())))
         }
@@ -3529,7 +3669,7 @@ printf 'ready\n'
         fs::write(&dead_device, b"old-host").unwrap();
 
         assert_eq!(
-            sweep_dead_device_files_in(runtime.path(), Duration::ZERO).unwrap(),
+            sweep_dead_device_files_in(runtime.path(), Duration::ZERO, &[]).unwrap(),
             1
         );
         assert!(!dead_device.exists());
@@ -3552,6 +3692,46 @@ printf 'ready\n'
         .unwrap();
         drop(update_lease);
         assert!(update_device.exists());
+    }
+
+    /// An update names the device of a window that waits by this file.
+    #[test]
+    fn a_window_waiting_to_reconnect_keeps_its_device_file() {
+        let runtime = tempfile::tempdir().unwrap();
+        fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let slot = "device-0123456789abcdef";
+        let device = runtime.path().join(device_identity_file_name(slot));
+        fs::write(&device, b"build-host").unwrap();
+        let screen = owned_lock(
+            &runtime.path().join(device_reconnect_lock_name(slot)),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+        .unwrap();
+        let sweep = || sweep_dead_device_files_in(runtime.path(), Duration::ZERO, &[]).unwrap();
+        assert_eq!(sweep(), 0);
+        assert!(device.exists());
+
+        drop(screen);
+        assert_eq!(sweep(), 1);
+        assert!(!device.exists());
+    }
+
+    /// `cagents daemon reopen-update-windows` finds their devices by it.
+    #[test]
+    fn a_window_an_update_may_reopen_keeps_its_device_file() {
+        let runtime = tempfile::tempdir().unwrap();
+        fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let slot = "device-0123456789abcdef";
+        let device = runtime.path().join(device_identity_file_name(slot));
+        fs::write(&device, b"build-host").unwrap();
+        let sweep = |reopening: &[String]| {
+            sweep_dead_device_files_in(runtime.path(), Duration::ZERO, reopening).unwrap()
+        };
+        assert_eq!(sweep(&[slot.to_owned()]), 0);
+        assert!(device.exists());
+
+        assert_eq!(sweep(&[]), 1);
+        assert!(!device.exists());
     }
 
     #[test]

@@ -15,10 +15,11 @@
 use super::*;
 
 impl Scale {
-    const LARGE: Self = Self {
+    pub(super) const LARGE: Self = Self {
         worktrees: 3000,
         channels: 76,
         chats: 45,
+        side_by_side: 1,
         loose_terminals: 20,
         closed_cards: 1680,
         historical_views: 1850,
@@ -67,16 +68,16 @@ fn timed_frame(
 /// counter. Unlike wall time, the count does not depend on what else the host
 /// is running. Elsewhere there is no counter and the workload says so.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-struct RetiredInstructions(std::fs::File);
+pub(super) struct RetiredInstructions(std::fs::File);
 
 impl RetiredInstructions {
     #[cfg(not(target_os = "linux"))]
-    fn open() -> Option<Self> {
+    pub(super) fn open() -> Option<Self> {
         None
     }
 
     #[cfg(target_os = "linux")]
-    fn open() -> Option<Self> {
+    pub(super) fn open() -> Option<Self> {
         // `perf_event_attr` in its first, 64-byte layout: the type
         // (PERF_TYPE_HARDWARE, 0) and size share the first word, the config
         // (PERF_COUNT_HW_INSTRUCTIONS, 1) is the second, and the flag word at
@@ -107,7 +108,7 @@ impl RetiredInstructions {
         })))
     }
 
-    fn read(&self) -> u64 {
+    pub(super) fn read(&self) -> u64 {
         use std::io::Read;
         let mut count = [0; 8];
         (&self.0)
@@ -285,7 +286,7 @@ fn navigation_save_timing() {
 /// view, as the daemon does once the window's first save reaches it. A
 /// running window publishes into seeded scopes, so a save that still meets
 /// over a thousand unseeded ones measures a state the window is never in.
-fn settle_seeds(app: &mut Cagents) {
+pub(super) fn settle_seeds(app: &mut Cagents) {
     // The save that seeds every scope the window shows.
     app.persist();
     // With no daemon to deliver them, the seeds fail as they are published.
@@ -316,7 +317,7 @@ fn settle_seeds(app: &mut Cagents) {
 /// applying each to the model's view and acknowledging it, until a
 /// reconciliation publishes no more. Without a daemon they would stay pending,
 /// and every later pass would project its own unacknowledged inserts again.
-fn answer_view_edits(app: &mut Cagents) {
+pub(super) fn answer_view_edits(app: &mut Cagents) {
     for _ in 0..8 {
         let pending = std::mem::take(&mut app.shared_views.pending);
         if pending.is_empty() {

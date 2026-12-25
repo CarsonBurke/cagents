@@ -1192,10 +1192,10 @@ fn quiesce_inner(
     if let Some(gap) = super::worker::pane_inspection_gap(confirmed, &preview) {
         super::worker::write_job_log(
             job,
-            &format!("Session ownership changed before stopping the source ({gap})"),
+            &format!("Chats or terminals changed before stopping the background service ({gap})"),
         );
         return Err(invalid(format!(
-            "Session ownership changed before stopping the source; review the update again: {gap}"
+            "Chats or terminals changed before stopping the background service; review the update again: {gap}"
         )));
     }
     preview = confirmed.keeping_input_consent(preview, true);
@@ -1753,7 +1753,7 @@ fn settle_for_preparation(
         }
         if pass == LATE_TURN_PASSES {
             return Err(invalid(format!(
-                "{} kept starting new turns after the update interrupted {}; nothing was changed in the installation. Existing windows were kept open, and the source daemon and panes are still running. Update again once {} idle.",
+                "{} kept starting new turns after the update interrupted {}; nothing was changed in the installation. Existing windows were kept open, and the background service and its panes are still running. Update again once {} idle.",
                 late.join(", "),
                 if late.len() == 1 { "it" } else { "them" },
                 if late.len() == 1 { "it is" } else { "they are" },
@@ -1779,7 +1779,7 @@ fn settle_for_preparation(
         };
     }
     Err(invalid(
-        "Session ownership or work changed before closing windows. Review the update again. Existing windows were kept open.",
+        "Chats, terminals or their work changed before closing windows. Review the update again. Existing windows were kept open.",
     ))
 }
 
@@ -1876,7 +1876,7 @@ fn interrupt_turns(
             ));
         }
         invalid(format!(
-            "{}; nothing was changed in the installation. The source daemon and panes are still running.{}",
+            "{}; nothing was changed in the installation. The background service and its panes are still running.{}",
             causes.join(", and "),
             if background.is_empty() {
                 ""
@@ -1963,7 +1963,7 @@ fn interrupt_turns(
                 })
             {
                 return Err(invalid(
-                    "Conversations changed while stopping their turns; review the update again. The source daemon is still running.",
+                    "Chats changed while stopping their turns; review the update again. The background service is still running.",
                 ));
             }
             return Ok(expected.keeping_input_consent(current, true));
@@ -2312,7 +2312,7 @@ impl Survivors {
             .as_ref()
             .ok_or_else(|| invalid("The acknowledged source has no captured preparation census"))?;
         let handoff = handoff.ok_or_else(|| {
-            invalid("The acknowledged source has not released its daemon lease for recovery")
+            invalid("The acknowledged source has not released its background service lease for recovery")
         })?;
         if let Some(captured) = self.captured_preparation.take() {
             let receipt = match verified_digest {
@@ -2676,7 +2676,7 @@ impl Survivors {
             for (key, label) in &self.unconfirmed_interrupts {
                 if !self.ended.contains_key(key) {
                     report.push_str(&format!(
-                        "  {label}: check its current turn in the running daemon\n"
+                        "  {label}: check its current turn in the running background service\n"
                     ));
                 }
             }

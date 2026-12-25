@@ -455,6 +455,32 @@ def measured(project, head):
     return sum(int(added) for added, _ in changes), sum(int(removed) for _, removed in changes), len(changes)
 
 
+def changed_files(project, head):
+    """The files it changes, as a review of it reads them."""
+    kinds = {"A": "ADDED", "M": "MODIFIED", "D": "DELETED"}
+    def rows(form):
+        return git(project, "diff", "--no-renames", form, f"main...{head}").splitlines()
+    kind = {path: kinds[status] for status, path in (row.split("\t", 1) for row in rows("--name-status"))}
+    return [{"path": path, "changeType": kind[path], "additions": int(added), "deletions": int(removed),
+             "viewerViewedState": "UNVIEWED"}
+            for added, removed, path in (row.split("\t", 2) for row in rows("--numstat"))]
+
+
+def serve(project, served):
+    """Has the project fetch its pull requests from a repository beside it, so
+    that they can be reviewed. The remote's address stays GitHub's."""
+    served = require_fixture_home("fixture Git remote", served)
+    served.parent.mkdir(exist_ok=True)
+    git(project, "init", "--quiet", "--bare", "--initial-branch=main", str(served))
+    refs = ["main:refs/heads/main"]
+    for number, title, head, _, how in PULL_REQUESTS[project.name]:
+        if how.get("here", True):
+            head = head or f"feat/{slug(title)}"
+            refs += [f"{head}:refs/heads/{head}", f"{head}:refs/pull/{number}/head"]
+    git(project, "push", "--quiet", served.as_uri(), *refs)
+    git(project, "config", f"url.{served.as_uri()}.insteadOf", f"https://github.com/{OWNER}/{project.name}")
+
+
 def when(age):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - age))
 
@@ -482,8 +508,11 @@ def seed(project, number, title, head, age, how):
             "startedAt": updated, "completedAt": None if running and check == "test" else updated,
             "detailsUrl": f"{remote}/actions/runs/{number}",
         } for check in ("build", "test")]
+    # One whose branch only GitHub has can be listed, but not reviewed.
+    review = {"baseRefOid": git(project, "rev-parse", "main"),
+              "fixtureReviewFiles": changed_files(project, head)} if here else {}
     return {
-        "id": f"PR_{project.name}{number}", "number": number, "title": title,
+        **review, "id": f"PR_{project.name}{number}", "number": number, "title": title,
         "body": how.get("body") or PROJECTS[project.name][title],
         "state": how.get("state", "OPEN"), "isDraft": how.get("draft", False), "headRefName": head,
         "headRefOid": git(project, "rev-parse", head) if here else
@@ -536,6 +565,8 @@ def main():
     config = require_fixture_home("XDG_CONFIG_HOME", home / ".config")
     config.mkdir(exist_ok=True)
     require_fixture_home("fixture forge", config / "fixture-forge").touch()
+    for project, _ in made:
+        serve(project, fixture / "triage-served" / f"{project.name}.git")
     if made:
         write(config / "fixture-forge-prs.json", json.dumps(
             [seed(project, *pull_request) for project, _ in made for pull_request in PULL_REQUESTS[project.name]],

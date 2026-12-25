@@ -21,6 +21,34 @@ use std::{
 
 pub(super) type Reservations = Arc<Mutex<BTreeMap<uuid::Uuid, Arc<Scope>>>>;
 
+/// How many removed worktrees are being made again. An upgrade or shutdown
+/// between Git's two steps would leave one without its unsaved work.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Restores(Arc<std::sync::atomic::AtomicUsize>);
+
+/// Counts one restore until dropped.
+#[derive(Debug)]
+pub(super) struct Restoring(Restores);
+
+impl Restores {
+    /// Caller holds shared control admission, which orders this before the
+    /// exclusive admission that an upgrade or shutdown takes.
+    pub(super) fn begin(&self) -> Restoring {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Restoring(self.clone())
+    }
+
+    pub(super) fn running(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+}
+
+impl Drop for Restoring {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Removals reserved at once, which also bounds the work every launch does to
 /// check them.
 const MAX_RESERVATIONS: usize = 16;
@@ -244,6 +272,9 @@ impl Scope {
                     .into(),
             );
         }
+        super::chat::retained_actor::release_abandoned_startups(host, |directory| {
+            self.contains(directory)
+        })?;
         let hosted = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             let mut hosted: Vec<(&'static str, PathBuf)> = Vec::new();
@@ -345,10 +376,10 @@ impl Scope {
             if !self.contains(&directory) {
                 continue;
             }
-            // A run waiting for an agent slot will start here; it isn't running.
-            if firing.as_ref().is_some_and(|run| run.awaits_agent_slot()) {
+            // A run waiting for an agent slot or an account will start here; it isn't running.
+            if firing.as_ref().is_some_and(|run| run.awaits_start()) {
                 return Err(
-                    "An automation run waiting for an agent slot will start in this worktree; cancel it first"
+                    "An automation run waiting to start will work in this worktree; cancel it first"
                         .into(),
                 );
             }
@@ -489,25 +520,7 @@ impl Scope {
         own: &[u32],
         grace: std::time::Duration,
     ) -> Result<(), String> {
-        let scan = || occupant(Path::new("/proc"), &self.path, own);
-        let mut found = scan();
-        // From here, so a scan slower than the grace still gets another.
-        let deadline = std::time::Instant::now() + grace;
-        // A short-lived Git child of the board's own scan is gone moments
-        // later; what still uses the worktree after a pause is no passerby.
-        while matches!(found, Ok(Some(_))) && std::time::Instant::now() < deadline {
-            std::thread::sleep(OCCUPANT_GRACE);
-            found = scan();
-        }
-        match found {
-            Ok(None) => Ok(()),
-            Ok(Some((pid, name))) => Err(format!(
-                "{name} (process {pid}) is using this worktree; close it and retry"
-            )),
-            Err(error) => Err(format!(
-                "Cannot check processes using the worktree: {error}"
-            )),
-        }
+        ensure_no_processes_in(&self.path, own, grace)
     }
 
     #[cfg(target_os = "macos")]
@@ -600,8 +613,8 @@ fn scopes(host: &SharedHost) -> Vec<Arc<Scope>> {
         .collect()
 }
 
-/// Refuses a daemon upgrade or shutdown while a removal runs: either would end
-/// Git's deletion partway through.
+/// Refuses a daemon upgrade or shutdown while a removal, a restore or a
+/// creation runs: any of them would end Git's work partway through.
 pub(super) fn admit(
     host: &SharedHost,
     request: &crate::terminal_ipc::ClientRequest,
@@ -613,11 +626,24 @@ pub(super) fn admit(
             | ClientRequest::PrepareConfirmedUpgrade { .. }
             | ClientRequest::Shutdown
             | ClientRequest::ShutdownV1 { .. }
-    ) && !scopes(host).is_empty()
-    {
-        return Err(refusal(
-            "A worktree removal is still finishing. Wait for it before shutting down or upgrading this daemon.",
-        ));
+    ) {
+        let running = if !scopes(host).is_empty() {
+            // Those nobody asked for give way, so that asking again works.
+            // One whose files already go still finishes.
+            host.unattended_removals().cancel();
+            "removal"
+        } else if host.worktree_restores().running() {
+            "restore"
+        } else if host.services().worktree_creations().running() {
+            return Err(refusal(
+                "A worktree is still being created. Wait for it before shutting down or upgrading this daemon.",
+            ));
+        } else {
+            return Ok(());
+        };
+        return Err(refusal(format!(
+            "A worktree {running} is still finishing. Wait for it before shutting down or upgrading this daemon.",
+        )));
     }
     Ok(())
 }
@@ -739,6 +765,58 @@ fn closing_processes(proc: &Path, daemon: u32, scope: &Path) -> io::Result<Vec<u
         .collect())
 }
 
+/// Refuses while a process uses the worktree in the folder `aside`, where its
+/// removal has taken it. One that got in since the last look is still in
+/// there, whatever the folder is called. `windows` only show the worktree.
+pub(super) fn ensure_left(
+    aside: &Path,
+    windows: &[crate::instance::VerifiedWindow],
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let own = windows
+            .iter()
+            .map(crate::instance::VerifiedWindow::pid)
+            .chain([std::process::id()])
+            .collect::<Vec<_>>();
+        ensure_no_processes_in(aside, &own, OCCUPANT_GRACE)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (aside, windows);
+        Ok(())
+    }
+}
+
+/// Refuses while a process besides `own` uses anything in `folder`, once it had
+/// `grace` to leave.
+#[cfg(target_os = "linux")]
+fn ensure_no_processes_in(
+    folder: &Path,
+    own: &[u32],
+    grace: std::time::Duration,
+) -> Result<(), String> {
+    let scan = || occupant(Path::new("/proc"), folder, own);
+    let mut found = scan();
+    // From here, so a scan slower than the grace still gets another.
+    let deadline = std::time::Instant::now() + grace;
+    // A short-lived Git child of the board's own scan is gone moments
+    // later; what still uses the worktree after a pause is no passerby.
+    while matches!(found, Ok(Some(_))) && std::time::Instant::now() < deadline {
+        std::thread::sleep(OCCUPANT_GRACE);
+        found = scan();
+    }
+    match found {
+        Ok(None) => Ok(()),
+        Ok(Some((pid, name))) => Err(format!(
+            "{name} (process {pid}) is using this worktree; close it and retry"
+        )),
+        Err(error) => Err(format!(
+            "Cannot check processes using the worktree: {error}"
+        )),
+    }
+}
+
 /// The first process under `proc` besides `own` with its working
 /// directory, root, executable, open descriptor or mapped file inside `scope`.
 /// Processes that vanish, or that belong to another user, are skipped.
@@ -832,4 +910,4 @@ fn skippable(error: &io::Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

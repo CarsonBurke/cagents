@@ -16,6 +16,7 @@
 //! the device would.
 
 use super::*;
+use crate::chat_pictures::{CommittedPicture, Unread};
 use crate::github::polling::RateLimit;
 use crate::github::{
     AddReviewThreadRequest, GitHubError, GitHubReviewApi, ListPullRequestsRequest, PendingReview,
@@ -77,6 +78,11 @@ pub trait PullRequestGit: Send + Sync {
     ) -> Result<Vec<u64>, RepositoryError>;
 }
 
+/// How long a review on this computer lets its fetch run. A large repository
+/// takes longer than most commands may, and a fetch that is cut short starts
+/// over. The review pane gives up on the whole read after five minutes.
+const REVIEW_FETCH_LIMIT: Duration = Duration::from_secs(4 * 60);
+
 impl<E: ProcessExecutor> PullRequestGit for RepositoryService<E> {
     fn remotes(
         &self,
@@ -102,7 +108,12 @@ impl<E: ProcessExecutor> PullRequestGit for RepositoryService<E> {
         fetch: &PullRequestFetch,
         cancellation: &CancellationToken,
     ) -> Result<PullRequestRange, RepositoryError> {
-        RepositoryService::fetch_pull_request_range(self, worktree, fetch, cancellation)
+        self.fetch_pull_request_range_within(
+            worktree,
+            fetch,
+            Some(REVIEW_FETCH_LIMIT),
+            cancellation,
+        )
     }
 
     fn range_diff_entries(
@@ -238,7 +249,20 @@ pub enum ReviewOperation {
         viewed: bool,
     },
     MatchRemote(GitHubRepoKey),
+    /// A comment on the pull request itself, outside any review. Appended.
+    AddComment {
+        repository: GitHubRepoKey,
+        pull_request_id: String,
+        body: String,
+    },
+    /// A picture a pull request's text shows, from the commit it names in the
+    /// checkout's repository. Appended.
+    Picture(CommittedPicture),
 }
+
+/// A picture's file, as base64 text in JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PictureBytes(#[serde(with = "super::editor_file::base64_bytes")] pub Vec<u8>);
 
 /// What a [`ReviewOperation`] returned.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +289,8 @@ pub enum ReviewAnswer {
     Done(ReviewMutationOutcome<()>),
     Viewed(Vec<(String, Result<ReviewMutationOutcome<()>, ReviewFailure>)>),
     MatchedRemote(Option<String>),
+    /// Appended.
+    Picture(Result<PictureBytes, Unread>),
 }
 
 /// Why a [`ReviewOperation`] has no answer, keeping what the review tells
@@ -293,6 +319,9 @@ const MAX_NUMBERS: usize = 10_000;
 const MAX_LISTED: u16 = crate::github::SIDEBAR_PULL_REQUEST_LIMIT;
 /// The most files one viewed change marks, as one batch does.
 const MAX_VIEWED_PATHS: usize = crate::github::VIEWED_BATCH_SIZE;
+/// The largest picture a device sends: as much as one part of a file, which
+/// stays well inside one device reply.
+const MAX_PICTURE_BYTES: usize = super::editor_file::FILE_PART_BYTES;
 
 fn refused(reason: impl std::fmt::Display) -> ReviewFailure {
     ReviewFailure::Refused(format!(
@@ -328,7 +357,8 @@ impl ReviewOperation {
             Self::Remotes
             | Self::FetchRange(_)
             | Self::RangeEntries { .. }
-            | Self::PruneRefs { .. } => None,
+            | Self::PruneRefs { .. }
+            | Self::Picture(_) => None,
             Self::Context(key)
             | Self::Refresh(key)
             | Self::Files(key)
@@ -347,6 +377,7 @@ impl ReviewOperation {
             | Self::AddThread { repository, .. }
             | Self::Reply { repository, .. }
             | Self::UpdateComment { repository, .. }
+            | Self::AddComment { repository, .. }
             | Self::DeleteComment { repository, .. }
             | Self::Submit { repository, .. }
             | Self::Discard { repository, .. }
@@ -386,6 +417,12 @@ impl ReviewOperation {
                 }
                 if *number == 0 {
                     return Err(refused("it names no pull request"));
+                }
+                Ok(())
+            }
+            Self::Picture(picture) => {
+                if !picture.is_valid() {
+                    return Err(refused("it names no picture at a commit"));
                 }
                 Ok(())
             }
@@ -452,6 +489,14 @@ impl ReviewOperation {
                 comment_id, body, ..
             } => {
                 github(validate_node_id("comment_id", comment_id))?;
+                github(validate_comment_body(body))
+            }
+            Self::AddComment {
+                pull_request_id,
+                body,
+                ..
+            } => {
+                github(validate_node_id("pull_request_id", pull_request_id))?;
                 github(validate_comment_body(body))
             }
             Self::DeleteComment { comment_id, .. } => {
@@ -541,6 +586,11 @@ impl ReviewOperation {
                 |number| retain.contains(&number),
                 c,
             )?),
+            Self::Picture(picture) => ReviewAnswer::Picture(
+                picture
+                    .read_with(git, worktree, MAX_PICTURE_BYTES, c)
+                    .map(PictureBytes),
+            ),
             Self::Context(key) => ReviewAnswer::Context(api.review_context(&key, c)?),
             Self::Refresh(key) => ReviewAnswer::Refresh(Box::new(api.review_refresh(&key, c)?)),
             Self::MergeBase { key, base, head } => {
@@ -608,6 +658,11 @@ impl ReviewOperation {
                 comment_id,
                 body,
             } => ReviewAnswer::Comment(api.update_comment(&repository, &comment_id, &body, c)?),
+            Self::AddComment {
+                repository,
+                pull_request_id,
+                body,
+            } => ReviewAnswer::Done(api.add_comment(&repository, &pull_request_id, &body, c)?),
             Self::DeleteComment {
                 repository,
                 comment_id,

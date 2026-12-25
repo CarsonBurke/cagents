@@ -1,4 +1,4 @@
-use super::*;
+use super::{super::files, *};
 use std::{
     os::unix::net::UnixStream,
     path::Path,
@@ -14,7 +14,10 @@ use cagents::{
         ClientEnvelope, ClientRequest, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION,
         ProtocolError, ProtocolErrorCode, ServerEnvelope, ServerMessage, ServerResponse,
         capabilities::Capabilities,
-        named::{AccountModels, Frame, ListedModels, NamedEnvelope, Operation as _},
+        named::{
+            AccountModels, Frame, ListedModels, NamedEnvelope, Operation as _, StartAttached,
+            StartAttachedReply,
+        },
         read_frame, write_frame,
     },
     workspace_model::{CheckoutFixture, ModelChannel},
@@ -30,6 +33,7 @@ mod history;
 const ALL: super::super::Scope = super::super::Scope {
     start_work: true,
     publish: true,
+    merge: true,
 };
 
 fn proof() -> HostSessionProof {
@@ -101,6 +105,8 @@ struct Computer {
     accounts_renewed: Option<serde_json::Value>,
     models_asked: Arc<Mutex<Vec<AccountId>>>,
     start: Start,
+    /// The starts whose first message carries files, as the daemon got them.
+    attached: Arc<Mutex<Vec<StartAttached>>>,
     make_worktree: MakeWorktree,
     /// A channel creation the daemon keeps out of the model, as it does
     /// a deleted channel's ID.
@@ -155,6 +161,7 @@ impl Computer {
             accounts_renewed: None,
             models_asked: Arc::default(),
             start: Start::Accept,
+            attached: Arc::default(),
             make_worktree: MakeWorktree::Make,
             deleted: None,
             histories: Vec::new(),
@@ -195,11 +202,22 @@ impl Computer {
         op: &str,
         params: serde_json::Value,
     ) -> (Result<Done, api::Error>, Vec<ClientRequest>) {
+        self.ask_with(op, params, &files::Files::default())
+    }
+
+    /// [`Self::ask`] from a phone that staged `files`.
+    fn ask_with(
+        &self,
+        op: &str,
+        params: serde_json::Value,
+        files: &files::Files,
+    ) -> (Result<Done, api::Error>, Vec<ClientRequest>) {
         let call: api::Call = serde_json::from_value(json!({"op": op, "params": params})).unwrap();
-        let request = match Request::of(call).expect("a start-work call") {
+        let mut request = match Request::of(call).expect("a start-work call") {
             Ok(request) => request,
             Err(error) => return (Err(error), Vec::new()),
         };
+        request.take_files(files);
         let (bridge_end, daemon_end) = UnixStream::pair().unwrap();
         let daemon = self.daemon(daemon_end);
         let mut control = ControlClient::from_stream(bridge_end).unwrap();
@@ -215,6 +233,7 @@ impl Computer {
         let accounts_renewed = self.accounts_renewed.clone();
         let models_asked = Arc::clone(&self.models_asked);
         let start = self.start;
+        let attached = Arc::clone(&self.attached);
         let make_worktree = self.make_worktree;
         let deleted = self.deleted;
         let mut histories = self.histories.clone().into_iter();
@@ -245,6 +264,39 @@ impl Computer {
             {
                 let request: ClientEnvelope = match frame {
                     Frame::Baseline(request) => request,
+                    Frame::Named(named)
+                        if named.capability() == Some(StartAttached::CAPABILITY) =>
+                    {
+                        let asked: StartAttached = named.decode_payload().unwrap();
+                        attached.lock().unwrap().push(asked.clone());
+                        match start {
+                            Start::Accept => {
+                                let started = NamedEnvelope::new(
+                                    PROTOCOL_VERSION,
+                                    named.request_id,
+                                    proof(),
+                                    StartAttached::CAPABILITY,
+                                    StartAttachedReply {
+                                        accepted: accepted(asked.request),
+                                    },
+                                )
+                                .unwrap();
+                                write_frame(&mut writer, &started.wire()).unwrap();
+                                continue;
+                            }
+                            Start::Refuse => {
+                                let refusal = ServerMessage::Error(ProtocolError {
+                                    code: ProtocolErrorCode::InvalidRequest,
+                                    message: "No such directory".into(),
+                                    retryable: false,
+                                });
+                                write_frame(&mut writer, &envelope(named.request_id, refusal))
+                                    .unwrap();
+                                continue;
+                            }
+                            _ => break,
+                        }
+                    }
                     Frame::Named(named) => {
                         let AccountModels { accounts: asked } = named.decode_payload().unwrap();
                         models_asked.lock().unwrap().extend(asked);
@@ -461,7 +513,8 @@ fn code(
     (done.expect_err("a refusal").code, asked)
 }
 
-/// Requests that only read: the model, and which CLIs are installed.
+/// Requests that only read: the model, which CLIs are installed, and what a
+/// key started before.
 fn only_reads(asked: &[ClientRequest]) -> bool {
     asked.iter().all(|request| {
         matches!(
@@ -469,6 +522,10 @@ fn only_reads(asked: &[ClientRequest]) -> bool {
             ClientRequest::ReadWorkspaceModel
                 | ClientRequest::DeviceOperation {
                     operation: device_service::Operation::AccountsRead
+                }
+                | ClientRequest::Agent {
+                    operation: Operation::Submitted(_),
+                    ..
                 }
         )
     })
@@ -601,19 +658,27 @@ fn options_say_when_a_stricter_mode_stands_in_and_when_one_must_be_chosen() {
         Some("manual")
     );
 
-    // Set as the default, one is.
-    computer.settings.new_agents.start_with = cagents::settings::StartWith::Fixed;
+    // Nor is one that skips approvals, made the default in a chat there.
     computer
         .settings
-        .set_chat_permission_mode(Provider::Claude, "acceptEdits");
+        .make_default_permission_mode(Provider::Claude, "bypassPermissions");
+    let left_out = claude(&computer);
+    assert_eq!(left_out.default_permission_mode, None);
+    assert_eq!(left_out.permission_mode_replaced, None);
+
+    // Another one is.
+    computer
+        .settings
+        .make_default_permission_mode(Provider::Claude, "acceptEdits");
     let kept = claude(&computer);
     assert_eq!(kept.default_permission_mode.as_deref(), Some("acceptEdits"));
     assert_eq!(kept.permission_mode_replaced, None);
     assert!(!kept.must_choose_permission_mode);
 
-    computer
-        .settings
-        .set_chat_permission_mode(Provider::Claude, "bypassPermissions");
+    // Chosen in the settings of a build that had it hold everywhere, it is
+    // still held to what may start here.
+    let fixed = |mode: &str| [("claude".to_owned(), mode.to_owned())].into();
+    computer.settings.new_agents.permission_modes = Some(fixed("bypassPermissions"));
     let stricter = claude(&computer);
     let mode = stricter.default_permission_mode.as_deref().unwrap();
     assert_ne!(mode, "bypassPermissions");
@@ -623,9 +688,7 @@ fn options_say_when_a_stricter_mode_stands_in_and_when_one_must_be_chosen() {
     assert!(said.contains("which is stricter"), "{said}");
 
     // One this build can't place has nothing known to be stricter.
-    computer
-        .settings
-        .set_chat_permission_mode(Provider::Claude, "future");
+    computer.settings.new_agents.permission_modes = Some(fixed("future"));
     let unknown = claude(&computer);
     assert_eq!(unknown.default_permission_mode, None);
     assert!(unknown.must_choose_permission_mode);
@@ -935,6 +998,10 @@ fn an_agent_starts_in_its_channels_worktree_as_cagents_agent_spawn_starts_one() 
         idempotency_key: "2f1f0a1e-31a4-4b8e-9d2a-2b0c4f6a7e11".into(),
     };
     let [
+        ClientRequest::Agent {
+            operation: Operation::Submitted(_),
+            ..
+        },
         ClientRequest::ReadWorkspaceModel,
         ClientRequest::DeviceOperation { .. },
         ClientRequest::Agent {
@@ -990,12 +1057,16 @@ fn a_start_that_never_showed_the_default_permission_mode_is_refused() {
     let (done, _) = computer.ask("session.start", start_params(channel, "claude"));
     assert!(done.is_ok(), "{done:?}");
 
+    // Nor made the default in a chat there.
     computer
         .settings
-        .set_new_agents_start_with(cagents::settings::StartWith::Fixed);
+        .make_default_permission_mode(Provider::Claude, "bypassPermissions");
+    let (done, _) = computer.ask("session.start", start_params(channel, "claude"));
+    assert!(done.is_ok(), "{done:?}");
+
     computer
         .settings
-        .set_chat_permission_mode(Provider::Claude, "bypassPermissions");
+        .make_default_permission_mode(Provider::Claude, "acceptEdits");
     let (done, asked) = computer.ask("session.start", start_params(channel, "claude"));
     let refused = done.unwrap_err();
     assert_eq!(refused.code, api::ErrorCode::NotAllowed);
@@ -1016,6 +1087,52 @@ fn a_start_that_never_showed_the_default_permission_mode_is_refused() {
     // Another harness has no default to miss.
     let (done, _) = computer.ask("session.start", start_params(channel, "codex"));
     assert!(done.is_ok(), "{done:?}");
+}
+
+/// Refused, the person would start over and have two agents on the same work.
+#[test]
+fn a_start_whose_answer_was_lost_is_found_whatever_the_computer_offers_since() {
+    let mut computer = Computer::new();
+    let repository = computer.checkout.repository.clone();
+    let channel = computer.channel(&repository, None, false);
+    let params = start_params(channel, "claude");
+    let (_, asked) = computer.ask("session.start", params.clone());
+    let Some(ClientRequest::Agent {
+        operation: Operation::Submit(request),
+        ..
+    }) = asked.last()
+    else {
+        panic!("{asked:?}");
+    };
+    let earlier = accepted(request.clone());
+    let id = earlier.agent.id.to_string();
+    computer.submitted = Some(Submitted {
+        request: request.clone(),
+        accepted: earlier,
+    });
+    computer
+        .settings
+        .make_default_permission_mode(Provider::Claude, "acceptEdits");
+    let (done, asked) = computer.ask("session.start", params.clone());
+    let Ok(Done::Started { agent, .. }) = done else {
+        panic!("{done:?}");
+    };
+    assert_eq!(agent, id);
+    assert!(only_reads(&asked), "{asked:?}");
+
+    // The same key with anything else isn't that start.
+    for (name, value) in [
+        ("prompt", "Fix the signup page"),
+        ("permission_mode", "plan"),
+        ("surface", "terminal"),
+        ("account", "another"),
+    ] {
+        let mut other = params.clone();
+        other[name] = json!(value);
+        let (code_, asked) = code(computer.ask("session.start", other));
+        assert_eq!(code_, api::ErrorCode::OutcomeUnknown, "{name}");
+        assert!(only_reads(&asked), "{asked:?}");
+    }
 }
 
 /// The phone names a Codex mode as the desktop's draft does, and the agent
@@ -1113,7 +1230,7 @@ fn an_agent_starts_only_in_a_listed_channel_of_an_open_project() {
     for channel in [ChannelId::new(), internal, closed, unprojected] {
         let (code_, asked) = code(computer.ask("session.start", start_params(channel, "claude")));
         assert_eq!(code_, api::ErrorCode::NotFound);
-        assert_eq!(asked, [ClientRequest::ReadWorkspaceModel]);
+        assert!(only_reads(&asked), "{asked:?}");
     }
     // A channel whose worktree was removed has nowhere to work.
     let (code_, asked) = code(computer.ask("session.start", start_params(removed, "claude")));
@@ -1179,12 +1296,7 @@ fn an_agent_start_needs_a_message_and_a_uuid_key() {
     for params in cases {
         let (code_, asked) = code(computer.ask("session.start", params.clone()));
         assert_eq!(code_, api::ErrorCode::BadRequest, "{params}");
-        assert!(
-            !asked
-                .iter()
-                .any(|request| matches!(request, ClientRequest::Agent { .. })),
-            "{params}"
-        );
+        assert!(only_reads(&asked), "{params}: {asked:?}");
     }
 }
 
@@ -1218,6 +1330,126 @@ fn a_start_the_daemon_refused_says_why_and_one_whose_answer_was_lost_may_have_ha
         assert_eq!(code_, api::ErrorCode::OutcomeUnknown);
         assert!(matches!(asked.last(), Some(ClientRequest::Agent { .. })));
     }
+}
+
+fn attached_params(channel: ChannelId) -> serde_json::Value {
+    let mut params = start_params(channel, "claude");
+    params.as_object_mut().unwrap().remove("surface");
+    params
+}
+
+/// What the person attached is accepted with the start or not at all, and a
+/// start whose answer was lost is found again without the files.
+#[test]
+fn a_start_carries_its_images_and_files_and_a_repeat_needs_neither() {
+    let mut computer = Computer::new();
+    let repository = computer.checkout.repository.clone();
+    let channel = computer.channel(&repository, None, false);
+    let upload = uuid::Uuid::new_v4();
+    let staged = files::Files::holding(upload, "/fixture/uploads/build.log");
+    let mut params = attached_params(channel);
+    params["images"] = json!([super::super::details::fixture_image("screen.png")]);
+    params["files"] = json!([upload.to_string()]);
+    let start = |computer: &Computer, staged: &files::Files| {
+        cagents::chat::attachment_assets::with_test_image(|_| {
+            computer.ask_with("session.start_attached", params.clone(), staged)
+        })
+    };
+
+    // Refused, it leaves the file to go with another try.
+    computer.start = Start::Refuse;
+    let (done, _) = start(&computer, &staged);
+    assert_eq!(done.unwrap_err().code, api::ErrorCode::BadRequest);
+
+    // The daemon may have the start and its file, whose answer was lost.
+    computer.start = Start::Lose;
+    let (done, asked) = start(&computer, &staged);
+    assert_eq!(done.unwrap_err().code, api::ErrorCode::OutcomeUnknown);
+    assert!(
+        !asked.iter().any(|request| matches!(
+            request,
+            ClientRequest::Agent {
+                operation: Operation::Submit(_),
+                ..
+            }
+        )),
+        "never started without its files: {asked:?}"
+    );
+    let attached = computer.attached.lock().unwrap().clone();
+    let [_, lost] = &attached[..] else {
+        panic!("{attached:?}");
+    };
+    assert_eq!(lost.request.prompt, "Fix the login page");
+    let [image, file] = &lost.attachments[..] else {
+        panic!("{lost:?}");
+    };
+    assert!(image.reference.is_some());
+    assert_eq!(
+        *file,
+        cagents::chat::Attachment::file("/fixture/uploads/build.log")
+    );
+
+    // It hadn't started: the phone is asked for the file, and nothing starts
+    // without it.
+    let (done, _) = start(&computer, &staged);
+    assert_eq!(done.unwrap_err().code, api::ErrorCode::NotFound);
+    assert_eq!(computer.attached.lock().unwrap().len(), 2);
+
+    // It had: the repeat answers with its agent.
+    computer.start = Start::Accept;
+    computer.submitted = Some(Submitted {
+        request: lost.request.clone(),
+        accepted: accepted(lost.request.clone()),
+    });
+    let (done, asked) = start(&computer, &staged);
+    assert!(matches!(done, Ok(Done::Started { .. })), "{done:?}");
+    assert!(only_reads(&asked), "{asked:?}");
+    assert_eq!(computer.attached.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_first_message_with_nothing_or_too_much_attached_is_refused_unasked() {
+    let mut computer = Computer::new();
+    let repository = computer.checkout.repository.clone();
+    let channel = computer.channel(&repository, None, false);
+    let image = super::super::details::fixture_image("screen.png");
+    let with = |key: &str, value: serde_json::Value| {
+        let mut params = attached_params(channel);
+        params["images"] = json!([image]);
+        params[key] = value;
+        params
+    };
+    for params in [
+        attached_params(channel),
+        with("images", json!(vec![&image; api::MAX_UPLOAD_IMAGES + 1])),
+        with(
+            "files",
+            json!(vec![
+                uuid::Uuid::new_v4().to_string();
+                api::MAX_UPLOAD_FILES + 1
+            ]),
+        ),
+        with("prompt", json!(" ")),
+        with("prompt", json!("a".repeat(api::MAX_IMAGE_TEXT_BYTES + 1))),
+        with(
+            "images",
+            json!([{"name": "a".repeat(api::MAX_IMAGE_NAME_BYTES + 1), "png_base64": ""}]),
+        ),
+    ] {
+        let (code_, asked) = code(computer.ask("session.start_attached", params));
+        assert_eq!(code_, api::ErrorCode::BadRequest);
+        assert!(asked.is_empty(), "{asked:?}");
+    }
+    // One that isn't an image is never given to the daemon.
+    let (code_, _) = code(computer.ask(
+        "session.start_attached",
+        with(
+            "images",
+            json!([{"name": "a.png", "png_base64": "c2NyZWVu"}]),
+        ),
+    ));
+    assert_eq!(code_, api::ErrorCode::BadRequest);
+    assert!(computer.attached.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -1335,7 +1567,7 @@ fn a_repository_without_a_main_checkout_offers_no_worktree_or_start_there() {
     let channel = computer.channel(&metadata, None, false);
     let (code_, asked) = code(computer.ask("session.start", start_params(channel, "claude")));
     assert_eq!(code_, api::ErrorCode::NotFound);
-    assert_eq!(asked, [ClientRequest::ReadWorkspaceModel]);
+    assert!(only_reads(&asked), "{asked:?}");
 }
 
 #[test]
@@ -1547,6 +1779,7 @@ fn a_phone_paired_without_start_work_is_refused_before_the_daemon_is_asked() {
         Scope {
             start_work: false,
             publish: false,
+            merge: false,
         },
         control,
         outbox,
@@ -1666,7 +1899,7 @@ fn the_remembered_model_is_offered_only_while_the_provider_lists_it() {
     let offered = claude(&computer);
     assert_eq!((offered.model, offered.reasoning), (None, None));
     let said = offered.model_replaced.unwrap();
-    assert!(said.contains("no longer offers opus"), "{said}");
+    assert!(said.contains("doesn't list opus"), "{said}");
 }
 
 /// The phone offers what the account it would start on lists, not whichever
@@ -2019,6 +2252,60 @@ fn two_claude_accounts(
         .unwrap();
     let id = cagents::account::Account::linked(Provider::Claude, key, other.to_path_buf()).id();
     (registry, id)
+}
+
+/// A start that names no model runs the one the project's settings name, or
+/// else its account's.
+#[test]
+fn the_default_model_is_the_one_claudes_settings_name() {
+    let mut computer = Computer::new();
+    let own = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (mut registry, _) = two_claude_accounts(own.path(), work.path());
+    let system = cagents::account::Account::system(Provider::Claude);
+    registry.set_project_default(&computer.checkout.repository, &system);
+    computer.accounts = claude_accounts(
+        &registry,
+        own.path(),
+        json!([
+            {"id": "default", "label": "Default (Opus)", "reasoning": []},
+            {"id": "opus", "label": "Opus", "reasoning": []},
+            {"id": "haiku", "label": "Haiku", "reasoning": []},
+        ]),
+    );
+    let defaults = |computer: &Computer| {
+        let (done, _) = computer.ask("work.options", json!({"project": computer.project_id()}));
+        let Done::Options(options) = done.unwrap() else {
+            panic!("options");
+        };
+        let claude = options.providers.into_iter().next().unwrap();
+        let other = claude.accounts[1].offer.clone();
+        (
+            claude.offer.default_model,
+            other.map(|offer| offer.default_model),
+        )
+    };
+    let name = |path: &Path, model: &str| {
+        std::fs::write(path, json!({"env": {"ANTHROPIC_MODEL": model}}).to_string()).unwrap();
+    };
+    name(&own.path().join("settings.json"), "haiku");
+    name(&work.path().join("settings.json"), "opus");
+    assert_eq!(
+        defaults(&computer),
+        (Some("haiku".into()), Some(Some("opus".into()))),
+        "each account's own settings"
+    );
+    // One the list doesn't have isn't passed off as the provider's default.
+    name(&own.path().join("settings.json"), "opusplan");
+    assert_eq!(defaults(&computer).0, None);
+    let project = computer.checkout.main.join(".claude");
+    std::fs::create_dir_all(&project).unwrap();
+    name(&project.join("settings.json"), "haiku");
+    assert_eq!(
+        defaults(&computer),
+        (Some("haiku".into()), None),
+        "the project's settings outrank both accounts'"
+    );
 }
 
 #[test]

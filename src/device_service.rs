@@ -2,6 +2,8 @@
 //! interpreting a remote path on the computer displaying the window.
 #[cfg(feature = "host")]
 use crate::worktree_cleanup::WORKTREE_CHANGED;
+#[cfg(feature = "host")]
+use cagents_os::credentials::lines_without_credentials;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -45,6 +47,7 @@ pub mod copy_edits;
 pub mod editor;
 pub mod editor_save;
 pub mod file_download;
+pub mod file_replace;
 pub mod file_upload;
 pub mod image_upload;
 pub mod stored_image;
@@ -328,6 +331,22 @@ pub fn recreate_outdated(device: Option<&str>) -> String {
             .to_owned(),
     }
 }
+
+/// What a window says when the daemon it works with predates what was asked
+/// of it. `cannot` follows "runs an older cagents that". Without a device,
+/// the daemon is this computer's, older than this window.
+pub fn device_outdated(device: Option<&str>, cannot: &str) -> String {
+    match device {
+        Some(device) => format!(
+            "{device} runs an older cagents that {cannot}. Run `cagents device update {device}`."
+        ),
+        None => format!(
+            "This computer's cagents service is older than this window and {cannot}. Restart \
+             cagents."
+        ),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub name: String,
@@ -870,7 +889,7 @@ fn navigation(directory: PathBuf, kind: crate::model::ProjectKind) -> Result<Nav
         .execute(&command, &cancellation)
         .map_err(|error| error.to_string())?;
     if !output.success {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        return Err(crate::repository::git_failure(&command, output).to_string());
     }
     let mut worktrees = parse_navigation(&output.stdout)?;
     if let Some(primary) = worktrees.first_mut().filter(|row| !row.bare)
@@ -950,11 +969,12 @@ fn read(root: &crate::fs_safety::Root, path: &std::path::Path) -> Result<String,
 /// The text the device's editor reads `bytes` as, or why it can't edit them.
 #[cfg(any(feature = "host", feature = "ui"))]
 pub fn decode_editor_text(bytes: Vec<u8>) -> Result<String, String> {
-    if bytes.len() as u64 > MAX_TEXT_BYTES {
-        return Err(ReadRefusal::TooLarge.message().into());
-    }
+    // First, since no size would make it text.
     if bytes.contains(&0) {
         return Err(ReadRefusal::Binary.message().into());
+    }
+    if bytes.len() as u64 > MAX_TEXT_BYTES {
+        return Err(ReadRefusal::TooLarge.message().into());
     }
     String::from_utf8(bytes).map_err(|_| ReadRefusal::NotUtf8.message().into())
 }
@@ -1005,12 +1025,11 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
     let lock = mutation_lock(root.clone());
     let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut command = git_command(&root);
-    command.stdout_limit = MAX_TEXT_BYTES as usize;
     let staging = matches!(&operation, GitOperation::Stage { .. });
     let mut created = None;
     command = match operation {
-        GitOperation::Status => command.args(["status", "--short", "--branch"]),
-        GitOperation::Worktrees => command.args(["worktree", "list"]),
+        GitOperation::Status => git_read_command(&root).args(["status", "--short", "--branch"]),
+        GitOperation::Worktrees => git_read_command(&root).args(["worktree", "list"]),
         GitOperation::CreateWorktree { name, branch } => {
             create_worktree_command(command, &name, &branch, None)?
         }
@@ -1065,7 +1084,12 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
             ));
         }
         GitOperation::Diff { staged } => {
-            let command = command.args(["diff", "--no-ext-diff", "--no-textconv"]);
+            let command = git_read_command(&root)
+                .arg("diff")
+                .args(cagents_repository::git_read::PLAIN_DIFF)
+                // `diff.submodule` can ask for a submodule's own patch, which
+                // Git makes without the options above.
+                .arg("--submodule=short");
             if staged {
                 command.arg("--cached")
             } else {
@@ -1100,11 +1124,14 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
             command.args(["commit", "-m"]).arg(message)
         }
     };
+    command.stdout_limit = MAX_TEXT_BYTES as usize;
     let output = SystemProcessExecutor
         .execute(&command, &CancellationToken::new())
         .map_err(|error| error.to_string())?;
     if !output.success {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        return Err(lines_without_credentials(&String::from_utf8_lossy(
+            &output.stderr,
+        )));
     }
     if let Some(path) = created {
         return Ok(Reply::WorktreeCreated { path });
@@ -1192,7 +1219,7 @@ fn recreate_worktree_command(
         .execute(&list, &CancellationToken::new())
         .map_err(|error| error.to_string())?;
     if !output.success {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        return Err(crate::repository::git_failure(&list, output).to_string());
     }
     let listed = parse_navigation(&output.stdout)?;
     let recorded = listed.iter().find(|worktree| worktree.path == path);
@@ -1256,6 +1283,7 @@ fn recreate_worktree_command(
             elsewhere.path.display()
         ));
     }
+    service.refuse_replacing_recorded_work(&root, path, &CancellationToken::new())?;
     // The worktree's own missing record goes first, so the add needs no
     // --force, which would also pass over Git's own checks of the branch,
     // such as another worktree rebasing it. Without --force, Git keeps a
@@ -1267,7 +1295,9 @@ fn recreate_worktree_command(
             .execute(&remove, &CancellationToken::new())
             .map_err(|error| error.to_string())?;
         if !output.success {
-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+            return Err(lines_without_credentials(
+                String::from_utf8_lossy(&output.stderr).trim(),
+            ));
         }
     }
     Ok(command
@@ -1297,9 +1327,8 @@ fn ref_format(
     root: &std::path::Path,
     args: &[&str],
 ) -> Result<bool, String> {
-    use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
-    let mut check = CommandSpec::new("git")
-        .cwd(root)
+    use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+    let mut check = git_read_command(root)
         .args(["check-ref-format"])
         .args(args.iter().copied());
     check.timeout = command.timeout;
@@ -1317,9 +1346,8 @@ fn branch_oid(
     root: &std::path::Path,
     branch: &str,
 ) -> Result<Option<String>, String> {
-    use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
-    let mut find = CommandSpec::new("git")
-        .cwd(root)
+    use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+    let mut find = git_read_command(root)
         .args(["show-ref", "--hash", "--verify", "--"])
         .arg(format!("refs/heads/{branch}"));
     find.timeout = command.timeout;
@@ -1364,6 +1392,14 @@ fn git_command(root: &std::path::Path) -> crate::process::CommandSpec {
     crate::process::CommandSpec::new("git")
         .cwd(root)
         .args(["--no-pager", "-c", "color.ui=false"])
+        .timeout(DEVICE_GIT_TIMEOUT)
+}
+
+/// [`git_command`] for one that only reads the repository.
+#[cfg(feature = "host")]
+fn git_read_command(root: &std::path::Path) -> crate::process::CommandSpec {
+    crate::repository::RepositoryService::system("git")
+        .git_read(root, ["--no-pager", "-c", "color.ui=false"])
         .timeout(DEVICE_GIT_TIMEOUT)
 }
 
@@ -1936,7 +1972,9 @@ fn unstage_command(
         .args(["--literal-pathspecs", "ls-files", "--cached", "-z", "--"])
         .args(paths))?;
     if !indexed.success {
-        return Err(String::from_utf8_lossy(&indexed.stderr).into_owned());
+        return Err(lines_without_credentials(&String::from_utf8_lossy(
+            &indexed.stderr,
+        )));
     }
     if !indexed.stdout.is_empty() && !indexed.stdout.ends_with(b"\0") {
         return Err(
@@ -2012,6 +2050,54 @@ pub fn refresh_routing_usage(
     serde_json::from_str(&outcome).map_err(|error| error.to_string())
 }
 
+/// Checks `account` on the selected device. A daemon that predates saying
+/// whether a sign-in finished is told only that the login may have changed,
+/// and leaves a disagreement about whose login it is standing.
+#[cfg(feature = "ui")]
+pub fn check_account(
+    account: crate::account::Account,
+    force: bool,
+    sign_in: crate::terminal_ipc::named::SignIn,
+) -> Result<crate::account::probe::Outcome, String> {
+    use crate::{
+        account::AccountHome,
+        terminal_ipc::named::{AccountCheck, SignIn},
+    };
+
+    let mut client = connect_described(
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        reader_message,
+    )?;
+    let checked = client
+        .account_check(AccountCheck {
+            id: account.id(),
+            home: match &account.home {
+                AccountHome::System => None,
+                _ => account.resolved_home(),
+            },
+            force,
+            sign_in,
+        })
+        .map_err(reader_message)?;
+    if let Some(checked) = checked {
+        return Ok(checked.into_outcome());
+    }
+    let operation = if sign_in == SignIn::Unknown {
+        Operation::AccountProbe { account, force }
+    } else {
+        Operation::AccountProbeAfterLogin { account }
+    };
+    match client.device_operation(operation).map_err(reader_message)? {
+        Reply::AccountProbe(value) => {
+            serde_json::from_value(value).map_err(|error| error.to_string())
+        }
+        _ => Err("The device did not return account usage".into()),
+    }
+}
+
 /// Reads recorded account usage history from the selected device's daemon.
 /// Returns `Ok(None)` when the remote daemon does not advertise
 /// `AccountsHistory`.
@@ -2062,7 +2148,15 @@ pub struct FileSaveFailure {
 /// file. A later edit requires a revision from a daemon that can fence saves.
 #[cfg(feature = "ui")]
 pub fn request_editor_read(root: PathBuf, path: PathBuf) -> Result<editor::Loaded, String> {
-    let mut client = editor_client()?;
+    editor_read_on(&mut editor_client()?, root, path)
+}
+
+#[cfg(feature = "ui")]
+fn editor_read_on(
+    client: &mut crate::control::ControlClient,
+    root: PathBuf,
+    path: PathBuf,
+) -> Result<editor::Loaded, String> {
     let reply = client
         .device_editor_operation(editor::Request::Read {
             root: root.clone(),
@@ -2082,6 +2176,49 @@ pub fn request_editor_read(root: PathBuf, path: PathBuf) -> Result<editor::Loade
             }),
             _ => Err("Unexpected device editor reply".into()),
         },
+    }
+}
+
+/// What the selected device's file holds now, with the revision a save of a
+/// copy of it is fenced on: as the device's editor reads it, or, for
+/// anything the editor doesn't, by its digest.
+#[cfg(feature = "ui")]
+pub fn request_observed(
+    root: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<copy_edits::Observed, copy_edits::ReadOnly> {
+    request_observed_unless(root, path, &crate::process::CancellationToken::new())
+}
+
+/// [`request_observed`] that `cancel` ends, however long the device needs to
+/// read the file.
+#[cfg(feature = "ui")]
+pub fn request_observed_unless(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    cancel: &crate::process::CancellationToken,
+) -> Result<copy_edits::Observed, copy_edits::ReadOnly> {
+    use copy_edits::{Content, Observed, ReadOnly};
+    let read = connect_unless(cancel, reader_message).and_then(|(mut client, _hang_up)| {
+        editor_read_on(&mut client, root.to_owned(), path.to_owned())
+    });
+    let unread = match read {
+        Ok(loaded) => return Ok(loaded.into()),
+        Err(unread) if ReadRefusal::recognize(&unread).is_none() => {
+            return Err(ReadOnly::Unreadable(unread));
+        }
+        Err(unread) => unread,
+    };
+    tracing::debug!(%unread, "looking at a device file its editor doesn't read");
+    match file_replace::request_look(root.to_owned(), path.to_owned(), cancel) {
+        Ok(looked) => Ok(Observed {
+            content: Content::File(looked.sha256),
+            revision: Some(looked.revision),
+        }),
+        Err(file_replace::Failure::Outdated) => Err(ReadOnly::NotText),
+        Err(
+            file_replace::Failure::Failed(message) | file_replace::Failure::Unanswered(message),
+        ) => Err(ReadOnly::Unreadable(message)),
     }
 }
 
@@ -2190,6 +2327,36 @@ fn editor_save_failure(error: crate::control::ControlError) -> FileSaveFailure {
     }
 }
 
+/// An authenticated connection to the selected daemon that closes when
+/// `cancel` is cancelled, for as long as the waker is held. A device is given
+/// up while it is still being reached; starting this computer's own daemon
+/// isn't cut short.
+#[cfg(feature = "ui")]
+fn connect_unless<'token, E: From<String>>(
+    cancel: &'token crate::process::CancellationToken,
+    mut describe: impl FnMut(crate::control::ControlError) -> E,
+) -> Result<
+    (
+        crate::control::ControlClient,
+        crate::process::CancellationWaker<'token>,
+    ),
+    E,
+> {
+    let authority = crate::agent_execution::Authority::from_environment();
+    let no_start = crate::control::daemon_autostart_disabled();
+    let socket = || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string());
+    if crate::device::is_remote() || authority.token().is_some() || no_start {
+        let (mut client, hang_up) =
+            crate::control::ControlClient::connect_unless(&socket()?, cancel)
+                .map_err(&mut describe)?;
+        client.authenticate(authority).map_err(describe)?;
+        return Ok((client, hang_up));
+    }
+    let mut client = connect_described(authority, no_start, socket, ready_client, &mut describe)?;
+    let hang_up = client.hang_up_on(cancel).map_err(describe)?;
+    Ok((client, hang_up))
+}
+
 #[cfg(feature = "ui")]
 fn editor_client() -> Result<crate::control::ControlClient, String> {
     connect_described(
@@ -2201,15 +2368,15 @@ fn editor_client() -> Result<crate::control::ControlClient, String> {
     )
 }
 
-/// Why a worktree review or deletion gave no answer.
+/// Why a worktree review, deletion or restore gave no answer.
 #[cfg(feature = "ui")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorktreeDeletionError {
-    /// The daemon's own refusal, worded for the person deleting.
+    /// The daemon's own refusal, worded for the person who asked.
     Refused(String),
     /// The daemon could not be reached, so nothing was asked.
     Unreachable(String),
-    /// The answer was lost, so a deletion may have gone ahead.
+    /// The answer was lost, so what was asked may have gone ahead.
     Unanswered(String),
 }
 
@@ -2222,12 +2389,30 @@ pub fn request_worktree_deletion(
     editor_client()
         .map_err(WorktreeDeletionError::Unreachable)?
         .worktree_deletion(request)
-        .map_err(|error| match error {
-            crate::control::ControlError::Remote { message, .. } => {
-                WorktreeDeletionError::Refused(message)
-            }
-            error => WorktreeDeletionError::Unanswered(error.to_string()),
-        })
+        .map_err(WorktreeDeletionError::after_asking)
+}
+
+#[cfg(feature = "ui")]
+impl WorktreeDeletionError {
+    /// For a daemon that was reached and asked.
+    fn after_asking(error: crate::control::ControlError) -> Self {
+        match error {
+            crate::control::ControlError::Remote { message, .. } => Self::Refused(message),
+            error => Self::Unanswered(error.to_string()),
+        }
+    }
+}
+
+/// Makes a removed worktree of the computer this window shows again. `None`
+/// from a daemon that can't.
+#[cfg(feature = "ui")]
+pub fn request_worktree_restore(
+    request: crate::work::Restore,
+) -> Result<Option<crate::work::Restored>, WorktreeDeletionError> {
+    editor_client()
+        .map_err(WorktreeDeletionError::Unreachable)?
+        .restore_worktree(request)
+        .map_err(WorktreeDeletionError::after_asking)
 }
 
 /// Asks the selected device whether its worktree `name` under `root` can be
@@ -2648,6 +2833,20 @@ impl ReadConnection {
         .map_err(read_failure)
     }
 
+    /// [`Self::open`] for reads the caller may stop wanting; see
+    /// [`connect_unless`].
+    fn open_unless<'token>(
+        since: u16,
+        outdated: impl FnOnce(Option<&str>) -> String,
+        cancel: &'token crate::process::CancellationToken,
+    ) -> Result<(Self, crate::process::CancellationWaker<'token>), ReadFailure> {
+        let (client, hang_up) = connect_unless(cancel, read_failure)?;
+        Ok((
+            Self::after_handshake(client, since, outdated, None)?,
+            hang_up,
+        ))
+    }
+
     /// The protocol of the daemon answering, for a reader that asks an
     /// older one in the form it understands.
     pub fn protocol(&self) -> u16 {
@@ -2667,6 +2866,57 @@ pub enum Unanswered {
     /// The daemon wasn't reached, or didn't take the operation up, as when it
     /// is busy; asking again may do.
     Unreached(String),
+}
+
+#[cfg(feature = "ui")]
+impl From<Unanswered> for String {
+    fn from(error: Unanswered) -> Self {
+        let (Unanswered::Outdated(message)
+        | Unanswered::Refused(message)
+        | Unanswered::Unreached(message)) = error;
+        message
+    }
+}
+
+#[cfg(feature = "ui")]
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Outdated(message) | Self::Refused(message) | Self::Unreached(message)) = self;
+        formatter.write_str(message)
+    }
+}
+
+/// Asks the selected daemon for a named operation on a connection of its own,
+/// which `cancel` closes. `cannot` is what a daemon without the operation
+/// can't do, as [`device_outdated`] says it.
+#[cfg(feature = "ui")]
+pub(crate) fn request_named<R: crate::terminal_ipc::named::Operation>(
+    request: R,
+    within: std::time::Duration,
+    cancel: &crate::process::CancellationToken,
+    cannot: &str,
+) -> Result<R::Reply, Unanswered> {
+    let mut client = connect_described(
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        read_failure,
+    )
+    .map_err(|error| Unanswered::Unreached(error.to_string()))?;
+    match client.request_named_unless(request, std::time::Instant::now() + within, cancel) {
+        Ok(Some(reply)) => Ok(reply),
+        Ok(None) => Err(Unanswered::Outdated(device_outdated(
+            crate::device::selected().map(|device| device.name.as_str()),
+            cannot,
+        ))),
+        Err(crate::control::ControlError::Remote {
+            code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+            message,
+            ..
+        }) => Err(Unanswered::Refused(message)),
+        Err(error) => Err(Unanswered::Unreached(read_failure(error).to_string())),
+    }
 }
 
 /// [`request_for_reader`] for an operation appended at protocol `since`. An
@@ -2725,6 +2975,15 @@ pub fn request_unless_busy(operation: Operation) -> Result<Reply, crate::control
 /// whose handshake proved it ready.
 fn ready_client() -> Result<crate::control::ControlClient, ReadyError> {
     crate::terminal::connect_ready_daemon()
+        .map(|ready| ready.client)
+        .map_err(|error| ready_error(error, crate::device::is_remote()))
+}
+
+/// [`ready_client`] for an action a person asked for, on the selected
+/// device's explicit-action transport.
+#[cfg(feature = "ui")]
+fn ready_client_for_explicit_action() -> Result<crate::control::ControlClient, ReadyError> {
+    crate::terminal::connect_ready_daemon_for_explicit_action()
         .map(|ready| ready.client)
         .map_err(|error| ready_error(error, crate::device::is_remote()))
 }
@@ -2976,7 +3235,7 @@ fn antigravity_draft_bypass(account: &crate::account::Account) -> bool {
 
 /// Whether `account`'s last reading shows it can work: signed in, whether or
 /// not it has usage left, or set up and answering without saying who is
-/// signed in, as Codex does on an API key.
+/// signed in, as Codex does with a model provider of its own.
 #[cfg(feature = "host")]
 fn proven(account: &crate::account::Account, entry: &crate::account::cache::Entry) -> bool {
     use crate::account::UsageStatus;
@@ -3116,7 +3375,7 @@ pub fn accounts(release_admission: impl FnOnce()) -> Result<Reply, String> {
         crate::instance::settings_path().and_then(|path| crate::settings::load(path).ok())
     {
         snapshot.turned_off = turned_off(&settings);
-        snapshot.new_agents = Some(crate::new_agents::Defaults::of(&settings));
+        snapshot.new_agents = Some(crate::new_agents::Defaults::elsewhere(&settings));
     }
     snapshot.antigravity_bypass_accounts = accounts
         .iter()
@@ -3222,23 +3481,63 @@ fn registry_reply(registry: crate::account::registry::Registry) -> Result<Reply,
         .map(Reply::AccountRegistry)
         .map_err(|error| error.to_string())
 }
-/// Probe a home's usage. After a sign-in, a Claude home's cached profile
-/// metadata belongs to the previous login and is discarded first.
+/// `account` as this device's own windows name it. A window of another
+/// computer names the system login by the home it was told, which would hide
+/// that a second record of the login disagrees about who it is.
+#[cfg(feature = "host")]
+fn own_account(account: crate::account::Account) -> crate::account::Account {
+    let own = crate::account::Account::system(account.provider);
+    if account.is_system() && account.resolved_home() == own.resolved_home() {
+        own
+    } else {
+        account
+    }
+}
+
+/// Prepares the check of `account` after what is known of a sign-in to it. A
+/// Claude home's cached profile metadata belongs to the previous login and is
+/// discarded; only a finished sign-in settles whose login it is.
+#[cfg(feature = "host")]
+pub fn prepare_check(
+    account: &crate::account::Account,
+    cache: Option<&crate::account::cache::Cache>,
+    sign_in: crate::terminal_ipc::named::SignIn,
+) -> Result<(), String> {
+    use crate::terminal_ipc::named::SignIn;
+    if sign_in == SignIn::Unknown || account.provider != crate::agent::Provider::Claude {
+        return Ok(());
+    }
+    let Some((cache, key)) = cache.zip(account.cache_key()) else {
+        return Ok(());
+    };
+    cache
+        .invalidate_plan(&key)
+        .map_err(|error| error.to_string())?;
+    if sign_in == SignIn::Finished
+        && let Err(error) = crate::account::probe::record_sign_in(account, cache)
+    {
+        tracing::debug!(%error, "cannot record the finished sign-in");
+    }
+    Ok(())
+}
+
+/// Probe a home's usage for a window that can't say whether a sign-in
+/// finished.
 #[cfg(feature = "host")]
 fn probe_account(
     account: crate::account::Account,
     force: bool,
     login_changed: bool,
 ) -> Result<Reply, String> {
+    use crate::terminal_ipc::named::SignIn;
+    let account = own_account(account);
     let cache = crate::account::cache::Cache::installation();
-    if login_changed
-        && account.provider == crate::agent::Provider::Claude
-        && let (Some(cache), Some(key)) = (&cache, account.cache_key())
-    {
-        cache
-            .invalidate_plan(&key)
-            .map_err(|error| error.to_string())?;
-    }
+    let sign_in = if login_changed {
+        SignIn::Possible
+    } else {
+        SignIn::Unknown
+    };
+    prepare_check(&account, cache.as_ref(), sign_in)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

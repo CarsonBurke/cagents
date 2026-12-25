@@ -15,27 +15,31 @@ mod input_queue;
 mod joins;
 mod last_agent;
 mod manager_environment;
+mod prior_output;
+mod pruned_rows;
 mod pty_reader;
 #[cfg(test)]
 mod pty_reader_tests;
 mod scrollback_compression;
 mod search;
+mod transcript;
 mod viewport;
 mod visual;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use close_processes::fail_next_census_for_test;
 use close_processes::{FrozenFamily, ObservedFamily, RootIdentity, SessionStatus};
+pub use last_agent::LastAgentHint;
 use pty_reader::Reader;
+use transcript::{TranscriptOptions, TranscriptWriter};
 pub use viewport::ViewportAnchor;
 use viewport::{ViewportAnchors, ViewportPosition};
 
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
-    ffi::CStr,
     fs::File,
-    io::{BufWriter, Write},
+    io::Write,
     os::{fd::AsRawFd, unix::fs::FileExt},
     path::PathBuf,
     rc::Rc,
@@ -54,7 +58,7 @@ use ghostty_vt::{
     key::{self, Encoder as KeyEncoder},
     mouse::{self, Encoder as MouseEncoder},
     style::{PaletteIndex, RgbColor},
-    terminal::{ColorScheme, CompressionMode, CompressionResult, Mode, ScrollViewport},
+    terminal::{Clipboard, ColorScheme, CompressionMode, CompressionResult, Mode, ScrollViewport},
 };
 use holder::CommandBuilder;
 use portable_pty::{ExitStatus, PtySize};
@@ -65,13 +69,14 @@ use crate::{
         agent_recovery::{AgentProcess, AgentProcessIdentity, ForegroundObservation, reports},
     },
     pinned_process::PinnedProcess,
-    secure_file::open_private_read_append_file,
+    secure_file::open_private_read_write_file,
 };
 
 use super::{
-    KeyAction, KeyInput, KeyModifiers, MouseAction, MouseButton, MouseInput, PasteOrigin,
-    RenderSnapshot, TRANSCRIPT_TRUNCATED_MARKER, TerminalConfig, TerminalEvent, TerminalKey,
-    TerminalSendError, TerminalSize, TerminalTheme, TerminalWake, service_init::ServiceInit,
+    KeyAction, KeyInput, KeyModifiers, KeypadKey, ModifierKey, MouseAction, MouseButton,
+    MouseInput, PasteOrigin, ProgramClipboard, RenderSnapshot, TRANSCRIPT_TRUNCATED_MARKER,
+    TerminalConfig, TerminalEvent, TerminalKey, TerminalSendError, TerminalSize, TerminalTheme,
+    TerminalWake, service_init::ServiceInit,
 };
 use visual::VisualResources;
 
@@ -91,6 +96,14 @@ pub enum TerminalStartError {
 }
 
 const PTY_READ_SIZE: usize = 16 * 1024;
+/// The most text a program may put on the clipboard at once. It is refused
+/// more, since cutting a copy short would lose the rest unseen.
+const PROGRAM_CLIPBOARD_BYTES: usize = 1024 * 1024;
+const PROGRAM_CLIPBOARD_INTERVAL: Duration = Duration::from_millis(250);
+/// How soon, and then at most how often, a terminal looks whether what its
+/// ended program left running has ended too.
+const LEFT_RUNNING_CHECK: Duration = Duration::from_secs(1);
+const LEFT_RUNNING_CHECK_MAX: Duration = Duration::from_secs(8);
 const PTY_BATCH_LIMIT: usize = 256 * 1024;
 /// Encoded ordinary input plus pre-reserved physical-release capacity.
 const PTY_WRITE_CAPACITY: usize = admission::ORDINARY_BYTES + admission::CLEANUP_LIMIT * 512 + 128;
@@ -468,17 +481,12 @@ enum WorkerEvent {
 }
 
 #[derive(Debug)]
-enum TranscriptMessage {
-    Bytes(Vec<u8>),
-    Shutdown,
-}
-
-#[derive(Debug)]
 enum Effect {
     PtyWrite(Vec<u8>),
     Bell,
     Title(String),
     WorkingDirectoryChanged,
+    ClipboardWrite(crate::terminal::ProgramClipboard, String),
 }
 
 /// Collapse parser metadata before it can allocate one effect per escape or
@@ -549,6 +557,38 @@ impl Bell {
         self.pending.then(|| {
             self.next.map_or(Duration::ZERO, |next| {
                 next.saturating_duration_since(std::time::Instant::now())
+            })
+        })
+    }
+}
+
+/// What programs copied, on its way to the clipboard. Only what a clipboard
+/// ends up holding matters, so a program that copies faster than
+/// `PROGRAM_CLIPBOARD_INTERVAL` has the copies in between left out.
+#[derive(Default)]
+struct ProgramCopies {
+    pending: Vec<(ProgramClipboard, String)>,
+    next: Option<Instant>,
+}
+
+impl ProgramCopies {
+    fn push(&mut self, clipboard: ProgramClipboard, text: String) {
+        self.pending.retain(|(waiting, _)| *waiting != clipboard);
+        self.pending.push((clipboard, text));
+    }
+
+    fn take_ready(&mut self, now: Instant) -> Vec<(ProgramClipboard, String)> {
+        if self.pending.is_empty() || self.next.is_some_and(|next| now < next) {
+            return Vec::new();
+        }
+        self.next = Some(now + PROGRAM_CLIPBOARD_INTERVAL);
+        std::mem::take(&mut self.pending)
+    }
+
+    fn release_after(&self) -> Option<Duration> {
+        (!self.pending.is_empty()).then(|| {
+            self.next.map_or(Duration::ZERO, |next| {
+                next.saturating_duration_since(Instant::now())
             })
         })
     }
@@ -1404,7 +1444,7 @@ impl PublishedState {
 }
 
 struct HandleInner {
-    commands: Sender<Command>,
+    commands: CommandSender,
     events: Receiver<TerminalEvent>,
     published: Arc<PublishedState>,
     worker: Arc<joins::JoinOwner>,
@@ -1715,8 +1755,29 @@ fn is_cancelable_input_before(command: &Command, boundary: u64) -> bool {
     }
 }
 
-fn command_channel(capacity: usize) -> (Sender<Command>, Receiver<Command>) {
-    crossbeam_channel::bounded(capacity.max(1))
+/// The handles' end of a worker's command queue. The worker's end drops every
+/// command still queued as it goes, with the reply its caller waits on. A
+/// bounded crossbeam channel would keep them for as long as a handle lives, and
+/// a caller waiting on one would never return. So the queue has no bound of its
+/// own: [`TerminalHandle::command_budget`] admits `capacity` commands.
+struct CommandSender {
+    queue: Sender<Command>,
+    capacity: usize,
+}
+
+impl CommandSender {
+    /// Queues an admitted command, unless the worker is gone.
+    fn send(&self, command: Command) -> Result<(), TerminalSendError> {
+        self.queue
+            .send(command)
+            .map_err(|_| TerminalSendError::Closed)
+    }
+}
+
+fn command_channel(capacity: usize) -> (CommandSender, Receiver<Command>) {
+    let (queue, commands) = crossbeam_channel::unbounded();
+    let capacity = capacity.max(1);
+    (CommandSender { queue, capacity }, commands)
 }
 
 struct WorkerCompletion {
@@ -1754,6 +1815,9 @@ struct Worker {
     terminal_id: crate::model::TerminalId,
     launch: LaunchRecipe,
     resume_hint: Option<String>,
+    /// The last hint a look found and the agent it was for, kept through a look
+    /// that found none.
+    last_named: Option<(String, crate::model::agent_recovery::AgentProcessIdentity)>,
     conversation_reports: Option<conversation_reports::Reports>,
     reported_session: Option<reports::ReportedSession>,
     resume_foreground: Option<libc::pid_t>,
@@ -1774,6 +1838,8 @@ struct Worker {
     /// The directory retains the last report while foreground discovery
     /// temporarily loses the process. Only a confirmed observation clears it.
     published_conversation_title: Option<String>,
+    /// The agent that report came from: another one here withdraws it.
+    published_conversation_agent: Option<crate::model::agent_recovery::AgentProcessIdentity>,
     /// The activity the last title showed, so that only a change of it, not
     /// each frame of a spinner, observes the foreground again.
     title_activity: Option<crate::agent::Activity>,
@@ -1792,12 +1858,14 @@ struct Worker {
     mouse_encoder: MouseEncoder,
     effects: Rc<RefCell<Effects>>,
     bell: Bell,
+    program_copies: ProgramCopies,
     visual: Option<VisualResources>,
     visibility: Visibility,
     generation: u64,
     capture_dirty: bool,
     viewport_cache: visual::ViewportCache,
     viewport_anchors: ViewportAnchors,
+    pruned_rows: pruned_rows::PrunedRows,
     viewport_reads: Vec<ViewportRead>,
     force_capture: bool,
     /// When a capture was first withheld for the synchronized update still in
@@ -1875,27 +1943,6 @@ impl Drop for FreshWorkerStartup<'_> {
     }
 }
 
-struct TranscriptOptions {
-    path: PathBuf,
-    capacity: usize,
-    max_bytes: u64,
-}
-
-impl TranscriptOptions {
-    fn start(
-        self,
-        terminal: TerminalId,
-        published: &PublishedState,
-    ) -> Result<TranscriptWriter, String> {
-        let mut writer =
-            TranscriptWriter::start(self.path, terminal, self.capacity, self.max_bytes)?;
-        if let Some(location) = writer.location.take() {
-            let _ = published.transcript_location.set(location);
-        }
-        Ok(writer)
-    }
-}
-
 fn nonblocking_writer(writer: &File) -> Result<(), String> {
     // Duplicated master descriptors share status flags. Existing reader and
     // detached-holder paths already rearm on WouldBlock.
@@ -1944,8 +1991,34 @@ fn apply_subagent_cache(command: &mut CommandBuilder, execution: &LaunchRecipe) 
     }
 }
 
-/// The foreground group's command name and working directory, read from
-/// /proc, each falling back to the launch's when it cannot be read.
+/// Creates `~/.codex` before Codex first runs on this computer. Codex creates
+/// it itself when `CODEX_HOME` is unset, but refuses to start, even to sign
+/// in, when the variable names a folder that doesn't exist, and cagents always
+/// exports it. Any other home was chosen by somebody and may be on a disk
+/// that isn't mounted, so Codex's own refusal stands for those.
+fn create_default_codex_home(command: &CommandBuilder, execution: &LaunchRecipe) {
+    use crate::agent::Provider;
+    use std::os::unix::fs::DirBuilderExt;
+    if !matches!(Provider::launched(execution), Some((Provider::Codex, _))) {
+        return;
+    }
+    let (Some(home), Some(user)) = (command.get_env("CODEX_HOME"), command.get_env("HOME")) else {
+        return;
+    };
+    let home = std::path::Path::new(home);
+    if !home.is_absolute() || home != std::path::Path::new(user).join(".codex") {
+        return;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(home) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            tracing::warn!(%error, "could not create the Codex home");
+        }
+        _ => {}
+    }
+}
+
+/// The foreground group's command name and working directory, as the kernel
+/// has them, each falling back to the launch's when it cannot be read.
 fn foreground_process(group: Option<libc::pid_t>, launch: &LaunchRecipe) -> (String, PathBuf) {
     #[cfg(target_os = "linux")]
     let (process, directory) = match group.filter(|group| *group > 0) {
@@ -1962,10 +2035,16 @@ fn foreground_process(group: Option<libc::pid_t>, launch: &LaunchRecipe) -> (Str
         }
         None => (None, None),
     };
-    #[cfg(not(target_os = "linux"))]
-    let (process, directory): (Option<String>, Option<PathBuf>) = {
-        let _ = group;
-        (None, None)
+    #[cfg(target_os = "macos")]
+    let (process, directory) = match group.filter(|group| *group > 0) {
+        Some(group) => (
+            crate::process::table::record(group)
+                .ok()
+                .and_then(|record| record.name())
+                .and_then(|name| crate::names::normalize_card_name(&name)),
+            crate::process::inspect::working_directory(group.unsigned_abs()).ok(),
+        ),
+        None => (None, None),
     };
     let process = process.unwrap_or_else(|| {
         std::path::Path::new(&launch.program)
@@ -2636,211 +2715,6 @@ fn pty_size(size: TerminalSize) -> PtySize {
     }
 }
 
-struct TranscriptWriter {
-    location: Option<crate::transcript_location::ValidatedTranscript>,
-    sender: Sender<TranscriptMessage>,
-    /// Published by the writer once the size cap is reached, so the worker can
-    /// stop handing over batches the writer would only drop.
-    capped: Arc<AtomicBool>,
-    worker: JoinHandle<()>,
-}
-
-// A resumed terminal can have a different ID but append to the same inode.
-// Keep the cap and any literal marker's ending offset on the transcript inode.
-const TRANSCRIPT_CAP_ATTRIBUTE: &CStr = c"user.cagents.transcript-cap.v1";
-const TRANSCRIPT_CAPPED: &[u8] = b"1";
-const TRANSCRIPT_MARKER_LEN: usize = TRANSCRIPT_TRUNCATED_MARKER.len();
-
-impl TranscriptWriter {
-    fn start(
-        path: PathBuf,
-        terminal: TerminalId,
-        capacity: usize,
-        max_bytes: u64,
-    ) -> Result<Self, String> {
-        Self::start_with_cap_save(path, terminal, capacity, max_bytes, |file| {
-            save_transcript_cap_attribute(file, TRANSCRIPT_CAPPED)
-        })
-    }
-
-    fn start_with_cap_save(
-        path: PathBuf,
-        terminal: TerminalId,
-        capacity: usize,
-        max_bytes: u64,
-        save_cap: impl Fn(&File) -> std::io::Result<()> + Send + 'static,
-    ) -> Result<Self, String> {
-        let file = open_private_read_append_file(&path)
-            .map_err(|error| format!("open transcript {}: {error}", path.display()))?;
-        // A second writer could append past a fallback cap marker or make
-        // another writer's recorded byte offset stale. Readers do not lock.
-        let file = crate::instance::owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB)
-            .map_err(|error| format!("lock transcript {}: {error}", path.display()))?;
-        let location = crate::transcript_location::capture(terminal, &path, &file);
-        let (written, capped, tail) = transcript_write_position(&file, max_bytes)
-            .map_err(|error| format!("inspect transcript {}: {error}", path.display()))?;
-        let (sender, receiver) = crossbeam_channel::bounded(capacity);
-        let capped_flag = Arc::new(AtomicBool::new(capped));
-        let published_cap = Arc::clone(&capped_flag);
-        let worker = thread::Builder::new()
-            .name("terminal-transcript-writer".into())
-            .spawn(move || {
-                let mut writer = BufWriter::new(&*file);
-                let mut written = written;
-                let mut capped = capped;
-                let mut tail = tail;
-                while let Ok(message) = receiver.recv() {
-                    match message {
-                        TranscriptMessage::Bytes(bytes) => {
-                            if capped {
-                                continue;
-                            }
-                            let Some(next) = written
-                                .checked_add(bytes.len() as u64)
-                                .filter(|&next| next <= max_bytes)
-                            else {
-                                capped = true;
-                                published_cap.store(true, Ordering::Relaxed);
-                                if let Err(error) = finish_transcript_cap(&mut writer, &save_cap) {
-                                    tracing::warn!(%error, "could not persist terminal transcript truncation");
-                                }
-                                continue;
-                            };
-                            advance_transcript_tail(&mut tail, &bytes);
-                            if writer.write_all(&bytes).is_err() {
-                                break;
-                            }
-                            if tail.as_slice() == TRANSCRIPT_TRUNCATED_MARKER {
-                                // Never record an offset ahead of the file:
-                                // after a short write, a later cap might end there.
-                                if writer.flush().is_err() {
-                                    break;
-                                }
-                                log_transcript_attribute_failure(file.sync_data().and_then(|()| {
-                                    save_transcript_cap_attribute(&file, &next.to_le_bytes())
-                                }));
-                            }
-                            written = next;
-                        }
-                        TranscriptMessage::Shutdown => break,
-                    }
-                    // A killed host never reaches the final flush, and its
-                    // transcript is what a person has left. A busy channel
-                    // still coalesces, and this thread is off the PTY path.
-                    if receiver.is_empty() && writer.flush().is_err() {
-                        break;
-                    }
-                }
-                let _ = writer.flush();
-            })
-            .map_err(|error| format!("start transcript writer: {error}"))?;
-        Ok(Self {
-            location,
-            sender,
-            capped: capped_flag,
-            worker,
-        })
-    }
-
-    /// Whether handing over a batch can still record anything. Racy by
-    /// design and deliberately cheap: a full channel or a capped file means
-    /// the batch is dropped, and dropping it here costs nothing at all.
-    fn accepts(&self) -> bool {
-        !self.sender.is_full() && !self.capped.load(Ordering::Relaxed)
-    }
-
-    /// Best-effort and never blocking: output bursts faster than the disk
-    /// writer are dropped instead of stalling PTY processing. Only a dead
-    /// writer thread reports an error.
-    fn send(&self, bytes: Vec<u8>) -> Result<(), ()> {
-        match self.sender.try_send(TranscriptMessage::Bytes(bytes)) {
-            Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
-            Err(TrySendError::Disconnected(_)) => Err(()),
-        }
-    }
-
-    fn finish(self) {
-        let _ = self.sender.send(TranscriptMessage::Shutdown);
-        drop(self.sender);
-        let _ = self.worker.join();
-    }
-}
-
-fn transcript_write_position(
-    file: &File,
-    max_bytes: u64,
-) -> std::io::Result<(u64, bool, [u8; TRANSCRIPT_MARKER_LEN])> {
-    let written = file.metadata()?.len();
-    let mut tail = [0; TRANSCRIPT_MARKER_LEN];
-    if written > max_bytes {
-        return Ok((written, true, tail));
-    }
-    let literal_marker_end =
-        match crate::fs_safety::read_attribute_with_limit(file, TRANSCRIPT_CAP_ATTRIBUTE, 8) {
-            Ok(Some(value)) if value == TRANSCRIPT_CAPPED => return Ok((written, true, tail)),
-            Ok(Some(value)) if value.len() == 8 => Some(u64::from_le_bytes(
-                value.try_into().expect("eight-byte offset"),
-            )),
-            Ok(None) => None,
-            Ok(Some(_)) => {
-                tracing::warn!("unrecognized terminal transcript cap state");
-                None
-            }
-            Err(error) => {
-                if !transcript_attributes_unsupported(&error) {
-                    tracing::warn!(%error, "could not read terminal transcript cap state");
-                }
-                None
-            }
-        };
-    let tail_len = written.min(TRANSCRIPT_MARKER_LEN as u64) as usize;
-    file.read_exact_at(
-        &mut tail[TRANSCRIPT_MARKER_LEN - tail_len..],
-        written - tail_len as u64,
-    )?;
-    let capped =
-        tail.as_slice() == TRANSCRIPT_TRUNCATED_MARKER && literal_marker_end != Some(written);
-    Ok((written, capped, tail))
-}
-
-fn advance_transcript_tail(tail: &mut [u8; TRANSCRIPT_MARKER_LEN], bytes: &[u8]) {
-    let count = bytes.len().min(TRANSCRIPT_MARKER_LEN);
-    tail.copy_within(count.., 0);
-    tail[TRANSCRIPT_MARKER_LEN - count..].copy_from_slice(&bytes[bytes.len() - count..]);
-}
-
-fn finish_transcript_cap(
-    writer: &mut BufWriter<&File>,
-    save_cap: impl FnOnce(&File) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    writer.flush()?;
-    let file = *writer.get_ref();
-    // A failed attribute update leaves at most a proof about an earlier
-    // offset. The appended marker still establishes the cap on reopen.
-    log_transcript_attribute_failure(save_cap(file));
-    let marker = writer.get_mut().write_all(TRANSCRIPT_TRUNCATED_MARKER);
-    let sync = file.sync_all();
-    marker.and(sync)
-}
-
-fn save_transcript_cap_attribute(file: &File, value: &[u8]) -> std::io::Result<()> {
-    crate::fs_safety::write_attribute(file, TRANSCRIPT_CAP_ATTRIBUTE, value)
-}
-
-fn log_transcript_attribute_failure(result: std::io::Result<()>) {
-    if let Err(error) = result
-        && !transcript_attributes_unsupported(&error)
-    {
-        tracing::warn!(%error, "could not save terminal transcript cap state");
-    }
-}
-
-fn transcript_attributes_unsupported(error: &std::io::Error) -> bool {
-    error
-        .raw_os_error()
-        .is_some_and(|errno| errno == libc::ENOTSUP || errno == libc::EOPNOTSUPP)
-}
-
 fn encode_mouse_input(
     terminal: &Terminal<'_>,
     encoder: &mut MouseEncoder,
@@ -2873,6 +2747,23 @@ fn encode_mouse_input(
     Ok(encoded)
 }
 
+/// The main keyboard's key that types what this keypad key does. The keypad's
+/// movement keys keep their modifiers as they are.
+fn main_key(keypad: KeypadKey) -> Option<TerminalKey> {
+    Some(match keypad {
+        KeypadKey::Enter => TerminalKey::Enter,
+        KeypadKey::Digit(digit) => TerminalKey::Character(char::from_digit(u32::from(digit), 10)?),
+        KeypadKey::Decimal => TerminalKey::Character('.'),
+        KeypadKey::Separator => TerminalKey::Character(','),
+        KeypadKey::Divide => TerminalKey::Character('/'),
+        KeypadKey::Multiply => TerminalKey::Character('*'),
+        KeypadKey::Subtract => TerminalKey::Character('-'),
+        KeypadKey::Add => TerminalKey::Character('+'),
+        KeypadKey::Equal => TerminalKey::Character('='),
+        _ => return None,
+    })
+}
+
 fn encode_key_input(
     terminal: &Terminal<'_>,
     encoder: &mut KeyEncoder,
@@ -2886,20 +2777,38 @@ fn encode_key_input(
     })?;
     // Legacy encodings have no repeat event type, so a repeated event must be
     // encoded as another press. Keep Repeat only when the child asked for it.
-    let report_events = terminal
-        .kitty_keyboard_flags()?
-        .contains(key::KittyKeyFlags::REPORT_EVENTS);
+    let kitty = terminal.kitty_keyboard_flags()?;
+    let report_events = kitty.contains(key::KittyKeyFlags::REPORT_EVENTS);
+    // The legacy encoding of the keys the keypad shares with the main keyboard
+    // drops their modifiers: Shift+Enter there would submit where the main one
+    // starts a line, and Alt+1 type a 1. Only the kitty protocol and the
+    // application keypad tell the two apart.
+    let application_keypad =
+        terminal.mode(Mode::KEYPAD_KEYS)? && !terminal.mode(Mode::NUMLOCK_KEYPAD)?;
+    let main = match input.key {
+        TerminalKey::Keypad(keypad) if kitty.is_empty() && !application_keypad => main_key(keypad),
+        _ => None,
+    };
+    let key = main.unwrap_or(input.key);
+    let unshifted_codepoint = match main {
+        Some(TerminalKey::Character(typed)) => Some(typed),
+        _ => input.unshifted_codepoint,
+    };
     let mut event = key::Event::new()?;
     event
         .set_action(map_key_action(input.action, report_events))
-        .set_key(map_key(input.key))
+        .set_key(map_key(key))
         .set_mods(map_modifiers(input.modifiers))
         .set_utf8(input.text);
-    if let Some(codepoint) = input.unshifted_codepoint {
+    if let Some(codepoint) = unshifted_codepoint {
         event.set_unshifted_codepoint(codepoint);
     }
 
-    encoder.set_options_from_terminal(terminal);
+    // The window has settled what a Mac's Option was: Alt here is Alt, on
+    // whichever system this device and the window run.
+    encoder
+        .set_options_from_terminal(terminal)
+        .set_option_as_alt(true);
     let mut encoded = Vec::with_capacity(capacity);
     encoder.encode_to_vec(&event, &mut encoded)?;
     // Legacy shells cannot distinguish Ctrl+Backspace's BS from Ctrl+H.
@@ -3075,6 +2984,51 @@ fn map_key(input: TerminalKey) -> key::Key {
             25 => key::Key::F25,
             _ => key::Key::Unidentified,
         },
+        TerminalKey::Keypad(key) => match key {
+            KeypadKey::Digit(0) => key::Key::Numpad0,
+            KeypadKey::Digit(1) => key::Key::Numpad1,
+            KeypadKey::Digit(2) => key::Key::Numpad2,
+            KeypadKey::Digit(3) => key::Key::Numpad3,
+            KeypadKey::Digit(4) => key::Key::Numpad4,
+            KeypadKey::Digit(5) => key::Key::Numpad5,
+            KeypadKey::Digit(6) => key::Key::Numpad6,
+            KeypadKey::Digit(7) => key::Key::Numpad7,
+            KeypadKey::Digit(8) => key::Key::Numpad8,
+            KeypadKey::Digit(9) => key::Key::Numpad9,
+            KeypadKey::Digit(_) => key::Key::Unidentified,
+            KeypadKey::Decimal => key::Key::NumpadDecimal,
+            KeypadKey::Separator => key::Key::NumpadSeparator,
+            KeypadKey::Divide => key::Key::NumpadDivide,
+            KeypadKey::Multiply => key::Key::NumpadMultiply,
+            KeypadKey::Subtract => key::Key::NumpadSubtract,
+            KeypadKey::Add => key::Key::NumpadAdd,
+            KeypadKey::Equal => key::Key::NumpadEqual,
+            KeypadKey::Enter => key::Key::NumpadEnter,
+            KeypadKey::Insert => key::Key::NumpadInsert,
+            KeypadKey::Delete => key::Key::NumpadDelete,
+            KeypadKey::Home => key::Key::NumpadHome,
+            KeypadKey::End => key::Key::NumpadEnd,
+            KeypadKey::PageUp => key::Key::NumpadPageUp,
+            KeypadKey::PageDown => key::Key::NumpadPageDown,
+            KeypadKey::ArrowUp => key::Key::NumpadUp,
+            KeypadKey::ArrowDown => key::Key::NumpadDown,
+            KeypadKey::ArrowLeft => key::Key::NumpadLeft,
+            KeypadKey::ArrowRight => key::Key::NumpadRight,
+            KeypadKey::Begin => key::Key::NumpadBegin,
+        },
+        TerminalKey::Modifier(key) => match key {
+            ModifierKey::ShiftLeft => key::Key::ShiftLeft,
+            ModifierKey::ShiftRight => key::Key::ShiftRight,
+            ModifierKey::ControlLeft => key::Key::ControlLeft,
+            ModifierKey::ControlRight => key::Key::ControlRight,
+            ModifierKey::AltLeft => key::Key::AltLeft,
+            ModifierKey::AltRight => key::Key::AltRight,
+            ModifierKey::SuperLeft => key::Key::MetaLeft,
+            ModifierKey::SuperRight => key::Key::MetaRight,
+            ModifierKey::CapsLock => key::Key::CapsLock,
+            ModifierKey::NumLock => key::Key::NumLock,
+            ModifierKey::ScrollLock => key::Key::ScrollLock,
+        },
     }
 }
 
@@ -3101,8 +3055,9 @@ fn map_mouse_button(button: MouseButton) -> mouse::Button {
         MouseButton::Left => mouse::Button::Left,
         MouseButton::Right => mouse::Button::Right,
         MouseButton::Middle => mouse::Button::Middle,
-        MouseButton::Back => mouse::Button::Four,
-        MouseButton::Forward => mouse::Button::Five,
+        // X11 numbers the side buttons after the four wheel directions.
+        MouseButton::Back => mouse::Button::Eight,
+        MouseButton::Forward => mouse::Button::Nine,
         MouseButton::WheelUp => mouse::Button::Four,
         MouseButton::WheelDown => mouse::Button::Five,
         MouseButton::Other(number) => match number {

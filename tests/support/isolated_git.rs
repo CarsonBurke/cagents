@@ -90,19 +90,10 @@ impl Drop for IsolatedGitChild {
     }
 }
 
-struct Namespace(PathBuf);
-
-impl Drop for Namespace {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("Retained Git fixture root: {}", self.0.display());
-        }
-    }
-}
-
 pub(super) fn run(name: &str, directory: tempfile::TempDir, timeout: Duration) {
     let name = test_name(name);
-    let directory = Namespace(directory.keep());
+    let directory = crate::test_fixture::KeptOnFailure::new(directory);
+    let root = directory.path().to_owned();
     let mut command = CommandSpec::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -120,8 +111,8 @@ pub(super) fn run(name: &str, directory: tempfile::TempDir, timeout: Duration) {
     }
     let command = fixture_git_environment(command)
         .env(TEST, name)
-        .env(ROOT, &directory.0)
-        .env("TMPDIR", &directory.0);
+        .env(ROOT, &root)
+        .env("TMPDIR", &root);
     let (success, stdout, stderr, status) =
         match SystemProcessExecutor.execute(&command, &CancellationToken::new()) {
             Ok(output) => (
@@ -137,8 +128,8 @@ pub(super) fn run(name: &str, directory: tempfile::TempDir, timeout: Duration) {
                 format!("{:?}: {}", failure.kind, failure.message),
             ),
         };
-    write_capture(&directory.0, "stdout", &stdout);
-    write_capture(&directory.0, "stderr", &stderr);
+    write_capture(&root, "stdout", &stdout);
+    write_capture(&root, "stderr", &stderr);
     let stdout = String::from_utf8_lossy(&stdout);
     let stderr = String::from_utf8_lossy(&stderr);
     assert!(success, "{status}\n{stdout}\n{stderr}");
@@ -155,12 +146,12 @@ pub(super) fn run(name: &str, directory: tempfile::TempDir, timeout: Duration) {
     );
     print!("{stdout}");
     eprint!("{stderr}");
-    if let Err(error) = fs::remove_dir_all(&directory.0)
+    if let Err(error) = directory.close()
         && error.kind() != io::ErrorKind::NotFound
     {
         panic!(
             "removing settled Git fixture root {}: {error}",
-            directory.0.display()
+            root.display()
         );
     }
 }

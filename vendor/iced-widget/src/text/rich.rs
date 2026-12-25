@@ -211,6 +211,8 @@ struct State<Link, P: Paragraph> {
     spans: Vec<Span<'static, Link, P::Font>>,
     span_pressed: Option<usize>,
     paragraph: P,
+    #[cfg(feature = "a11y")]
+    a11y_id: core::widget::Id,
 }
 
 impl<Link, Message, Theme, Renderer> Widget<Message, Theme, Renderer>
@@ -229,6 +231,8 @@ where
             spans: Vec::new(),
             span_pressed: None,
             paragraph: Renderer::Paragraph::default(),
+            #[cfg(feature = "a11y")]
+            a11y_id: core::widget::Id::unique(),
         })
     }
 
@@ -261,6 +265,51 @@ where
             self.wrapping,
             self.ellipsize,
         )
+    }
+
+    #[cfg(feature = "a11y")]
+    /// The spans as one paragraph, which is how they are read.
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        tree: &Tree,
+        _cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        use iced_accessibility::{
+            A11yTree,
+            accesskit::{Node, Rect, Role},
+        };
+
+        let text: String = self
+            .spans
+            .as_ref()
+            .as_ref()
+            .iter()
+            .map(|span| &*span.text)
+            .collect();
+        if text.trim().is_empty() {
+            return A11yTree::default();
+        }
+
+        let Rectangle {
+            x,
+            y,
+            width,
+            height,
+        } = layout.bounds() - layout.virtual_offset();
+        let mut node = Node::new(Role::Paragraph);
+        node.set_label(text);
+        node.set_bounds(Rect::new(
+            f64::from(x),
+            f64::from(y),
+            f64::from(x + width),
+            f64::from(y + height),
+        ));
+
+        let state = tree
+            .state
+            .downcast_ref::<State<Link, Renderer::Paragraph>>();
+        A11yTree::leaf(node, state.a11y_id.clone())
     }
 
     fn draw(

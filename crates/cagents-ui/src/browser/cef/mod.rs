@@ -65,7 +65,8 @@ const HOST_GONE: &str = "The browser host stopped unexpectedly";
 const CANCEL_DEADLINE: Duration = Duration::from_secs(5);
 
 /// What a cancelled import reports when the host doesn't answer in time.
-const CANCEL_UNCONFIRMED: &str = "Import stopped. The browser didn't say how many cookies it had imported; those already imported remain.";
+const CANCEL_UNCONFIRMED: &str =
+    "The browser didn't say how many cookies it had imported. Those already imported remain.";
 
 /// An import the host is setting, and who waits for its answer.
 struct Import {
@@ -1296,8 +1297,13 @@ impl Client {
             }
             Command::Back => self.traverse(index, -1),
             Command::Forward => self.traverse(index, 1),
-            Command::Reload | Command::FreshReload => {
-                self.send(index, |pane| Request::Reload { pane, fresh })
+            Command::Reload | Command::ReloadPastCache | Command::FreshReload => {
+                let past_cache = matches!(command, Command::ReloadPastCache);
+                self.send(index, |pane| Request::Reload {
+                    pane,
+                    fresh,
+                    past_cache,
+                })
             }
             Command::Stop => self.send(index, |pane| Request::Stop { pane }),
             Command::Find {
@@ -1571,11 +1577,24 @@ impl Client {
         if !card.visible {
             return;
         }
-        if let (Some(pane), Some(host)) = (card.pane, &mut self.host)
-            && let Some(request) = input::request(pane, event)
-        {
-            host.send(request);
+        let (Some(pane), Some(host)) = (card.pane, &mut self.host) else {
+            return;
+        };
+        let Some(request) = input::request(pane, event) else {
+            return;
+        };
+        // Many files' paths may be too long for one message.
+        if let Request::DropFiles { pane, x, y, paths } = request {
+            match attach(paths) {
+                Ok((paths, fds)) => host.send_with(Request::DropFiles { pane, x, y, paths }, fds),
+                Err(error) => {
+                    tracing::warn!(%error, "could not pass on dropped files");
+                    host.send(Request::DragFiles { pane, at: None });
+                }
+            }
+            return;
         }
+        host.send(request);
     }
 
     fn apply_coalesced(&mut self, index: usize, commands: CoalescedCommands) {
@@ -2262,7 +2281,7 @@ impl Client {
                         }
                     })));
             }
-            Event::ClipboardWrite { text, .. } => {
+            Event::ClipboardWrite { text, primary, .. } => {
                 let text = match fds.first() {
                     Some(fd) if text.is_empty() => {
                         match cagents_browser::transport::attached_text(
@@ -2281,15 +2300,17 @@ impl Client {
                 card.events
                     .semantic(BrowserEvent::Delegate(DelegateRequest::ClipboardWrite {
                         text,
+                        primary,
                     }));
             }
-            Event::ClipboardRead { pane, id } => {
+            Event::ClipboardRead { pane, id, primary } => {
                 let request = DelegateRequestId::clipboard();
                 card.requests.insert(request, (pane, id));
                 if !card
                     .events
                     .semantic(BrowserEvent::Delegate(DelegateRequest::ClipboardRead {
                         id: request,
+                        primary,
                     }))
                 {
                     paste = Some(request);
@@ -2352,12 +2373,18 @@ impl Client {
             Event::ContextMenuGone { id, .. } => {
                 card.events.semantic(BrowserEvent::ContextMenuGone(id));
             }
-            Event::Popup { url, opened, .. } => {
+            Event::Popup {
+                url,
+                background,
+                opened,
+                ..
+            } => {
                 let url = url.and_then(|url| Url::parse(&url).ok());
                 let window = opened.and_then(|opened| self.windows.handle(opened.pane));
                 card.events
                     .semantic(BrowserEvent::Delegate(DelegateRequest::NewWindow {
                         url,
+                        background,
                         window,
                     }));
             }
@@ -3629,6 +3656,7 @@ mod tests {
             Event::Popup {
                 pane: PaneId(99),
                 url: None,
+                background: false,
                 opened: Some(wire::Opened {
                     pane: window,
                     window: true,

@@ -516,9 +516,8 @@ impl<Message> Widget<Message, Theme, Renderer> for StickyTree<'_, Message> {
         tree: &Tree,
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
-        // The rows' controls take the scroll offset off their bounds and plain
-        // text doesn't. They are all laid out as if nothing were scrolled, and
-        // moved once, at the single boundary of the list.
+        // The rows are all laid out as if nothing were scrolled, and moved
+        // once, at the single boundary of the list.
         let scrolled = layout.virtual_offset();
         let viewport = matches!(self.kind, Kind::Viewport(_));
         let layout = if viewport {

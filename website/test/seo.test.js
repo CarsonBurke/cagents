@@ -316,7 +316,8 @@ test("the platform and update answers name only the installers the release carri
   assert.doesNotMatch(answer([]), /Download/);
   const updates = (names) => questions(names)[4].acceptedAnswer.text;
   assert.doesNotMatch(updates([]), /AppImage/);
-  assert.match(updates([PLATFORMS.linux.asset]), /installations from the AppImage or the verified installer/);
+  assert.match(updates([PLATFORMS.linux.asset]), /Installations from the AppImage or the verified installer on Linux, and installations on a Mac, update in the app/);
+  assert.doesNotMatch(updates([PLATFORMS.linux.asset, PLATFORMS.mac.asset]), /Terminal|installer command/);
   assert.match(answer([PLATFORMS.linux.asset]), /Download the AppImage for Linux from this page\./);
   assert.match(
     answer([PLATFORMS.linux.asset, PLATFORMS.mac.asset]),

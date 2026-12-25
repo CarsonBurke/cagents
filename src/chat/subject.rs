@@ -51,6 +51,19 @@ pub struct Detail {
     pub value: String,
 }
 
+/// The facts a line about the request reads too, by the names adapters give
+/// them: where a command runs, the folder an agent asks to write anywhere in,
+/// the access it asks for, and the host it would reach.
+pub const FOLDER: &str = "Folder";
+pub const WRITES_IN: &str = "Asks to write in";
+pub const ACCESS: &str = "Access";
+pub const NETWORK: &str = "Network";
+
+/// Notes on a shell command that runs wherever earlier ones left the shell,
+/// or where a subagent works, which can be a worktree of its own.
+pub const FOLDER_MOVED: &str = "An earlier command may have changed the folder this runs in.";
+pub const FOLDER_OF_SUBAGENT: &str = "A subagent can run this in a folder of its own.";
+
 /// The most patch text a request carries. A request is part of the
 /// conversation's state, which every window is sent again as it changes, and
 /// nobody reads this much in a card.
@@ -88,6 +101,12 @@ fn has_changed_line(diff: &str) -> bool {
         in_hunk |= line.starts_with("@@");
         in_hunk && line.starts_with(['+', '-'])
     })
+}
+
+/// Says that `agent` sent something with a request that this version doesn't
+/// know, on the card and in the text of those without one.
+pub fn sent_unknown(agent: &str) -> String {
+    format!("{agent} also sent something this version of cagents doesn\u{2019}t know.")
 }
 
 impl Subject {
@@ -130,9 +149,7 @@ impl Subject {
         if !self.unshown.is_empty() {
             self.unshown.push(' ');
         }
-        self.unshown.push_str(&format!(
-            "{agent} also sent something this version of cagents doesn\u{2019}t know."
-        ));
+        self.unshown.push_str(&sent_unknown(agent));
     }
 
     /// "Codex wants to edit a file", for the changes it asks to make.

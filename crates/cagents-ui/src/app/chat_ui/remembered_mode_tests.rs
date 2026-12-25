@@ -1187,7 +1187,7 @@ async fn a_forbidden_mode_s_stricter_stand_in_starts_whatever_the_project_sets()
     );
 }
 
-/// Sets what new chats start with, as Settings does.
+/// Sets every default for new chats, as the settings of an older cagents did.
 fn set_defaults(app: &mut Cagents, set: impl FnOnce(&mut AppSettings)) {
     let before = app.new_chat_defaults();
     app.settings.new_agents.start_with = crate::settings::StartWith::Fixed;
@@ -1251,45 +1251,117 @@ fn a_change_in_a_chat_leaves_set_defaults_alone() {
     assert_eq!(draft_mode(&app, next), both("acceptEdits"));
 }
 
-/// Fixed choices start from what was used last, except a mode that skips
-/// approval checks: they reach the phone and the command line, so it has to be
-/// chosen for them.
+fn permission_footer(app: &mut Cagents, card: CardId) -> make_default::DefaultFooter {
+    let target = chat_runtime(app, card).target;
+    drop(app.handle_chat_ui(Action::PermissionPicker(target, true)));
+    app.default_footer(chat_runtime(app, card)).unwrap()
+}
+
+/// The permission menu makes the chat's mode the default, which another
+/// choice leaves alone, and removes it again.
 #[test]
-fn fixing_the_choices_keeps_no_mode_that_acts_unasked() {
-    use cagents_ui_settings::NewChatsAction;
+fn a_default_made_in_the_permission_menu_stays_until_it_is_removed_there() {
+    use make_default::Press;
+    let provider = Provider::Claude;
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    app.settings
-        .set_chat_permission_mode(Provider::Claude, "bypassPermissions");
-    app.settings
-        .set_chat_permission_mode(Provider::Codex, "readOnly");
-    let fix = NewChatsAction::StartWith(crate::settings::StartWith::Fixed);
-    drop(app.change_new_chats(fix.clone()));
-    assert_eq!(app.settings.chat_permission_mode(Provider::Claude), None);
+    let card = draft_chat_for_provider(&mut app, provider);
+    settle_draft_permission(&mut app, card);
+    let target = chat_runtime(&app, card).target;
+    let part = DefaultPart::PermissionMode;
+    choose_mode(&mut app, card, "acceptEdits");
+    let footer = permission_footer(&mut app, card);
+    assert_eq!(footer.press, Some(Press::Make));
     assert_eq!(
-        app.settings.chat_permission_mode(Provider::Codex),
-        Some("readOnly")
+        footer.text,
+        "New Claude Code chats start with what you used last."
     );
+    drop(app.handle_chat_ui(Action::MakeDefault(target, part)));
+    let footer = permission_footer(&mut app, card);
+    assert_eq!(footer.press, Some(Press::Remove));
+    assert!(
+        footer
+            .text
+            .starts_with("Default for new Claude Code chats\n")
+    );
+    assert!(!footer.warns);
 
-    for (provider, mode) in [
-        (Provider::Claude, "acceptEdits"),
-        (Provider::Codex, "workspaceWrite"),
-    ] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        app.settings.set_chat_permission_mode(provider, mode);
-        drop(app.change_new_chats(fix.clone()));
-        assert_eq!(app.settings.chat_permission_mode(provider), None, "{mode}");
-    }
-
-    // Chosen as a default, it stays one.
-    drop(app.change_new_chats(NewChatsAction::PermissionMode(
-        Provider::Claude,
-        Some("bypassPermissions".into()),
-    )));
-    drop(app.change_new_chats(fix));
+    choose_mode(&mut app, card, "manual");
     assert_eq!(
-        app.settings.chat_permission_mode(Provider::Claude),
-        Some("bypassPermissions")
+        app.settings.chat_permission_mode(provider),
+        Some("acceptEdits")
     );
+    assert_eq!(permission_footer(&mut app, card).press, Some(Press::Make));
+    // No default was made of the model, or for another agent.
+    let defaults = app.new_chat_defaults();
+    assert!(!defaults.sets_start() && !defaults.sets_permission_mode(Provider::Codex));
+
+    choose_mode(&mut app, card, "acceptEdits");
+    drop(app.handle_chat_ui(Action::RemoveDefault(target, part)));
+    assert!(!app.new_chat_defaults().are_set());
+    choose_mode(&mut app, card, "manual");
+    assert_eq!(app.settings.chat_permission_mode(provider), Some("manual"));
+}
+
+/// Before and after, the menu says that new chats here skip approval checks
+/// and that none started elsewhere does.
+#[test]
+fn a_default_that_skips_approvals_says_where_it_holds() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = draft_chat_for_provider(&mut app, Provider::Claude);
+    settle_draft_permission(&mut app, card);
+    choose_mode(&mut app, card, "bypassPermissions");
+    let target = chat_runtime(&app, card).target;
+    let footer = permission_footer(&mut app, card);
+    assert!(footer.warns);
+    assert_eq!(
+        footer.text,
+        "New Claude Code chats you start here will skip approval checks, but not those from your phone, the command line or automations."
+    );
+    drop(app.handle_chat_ui(Action::MakeDefault(target, DefaultPart::PermissionMode)));
+    let footer = permission_footer(&mut app, card);
+    assert!(footer.warns);
+    assert!(footer.text.contains("not those from your phone"));
+    let elsewhere = crate::new_agents::Defaults::elsewhere(&app.settings);
+    assert_eq!(elsewhere.chosen_permission_mode(Provider::Claude), None);
+    assert!(!elsewhere.sets_permission_mode(Provider::Claude));
+
+    // Chosen in the settings of an older cagents, it does reach them.
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    set_defaults(&mut app, |settings| {
+        settings.set_chat_permission_mode(Provider::Claude, "bypassPermissions");
+    });
+    let card = draft_chat_for_provider(&mut app, Provider::Claude);
+    settle_draft_permission(&mut app, card);
+    let footer = permission_footer(&mut app, card);
+    assert!(footer.warns);
+    assert_eq!(
+        footer.text,
+        "New Claude Code chats skip approval checks, also from your phone and the command line."
+    );
+}
+
+/// The model menu makes the agent, its model and effort one default.
+#[test]
+fn a_default_made_in_the_model_menu_is_where_new_chats_start() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = draft_chat_for_provider(&mut app, Provider::Claude);
+    let target = chat_runtime(&app, card).target;
+    let choose = |app: &mut Cagents, provider, model: &str| {
+        drop(app.handle_chat_ui(Action::DraftModel(target, provider, Some(model.into()))));
+    };
+    choose(&mut app, Provider::Claude, "default-model");
+    drop(app.handle_chat_ui(Action::MakeDefault(target, DefaultPart::Model)));
+    choose(&mut app, Provider::Codex, "other-model");
+    assert_eq!(app.settings.new_agent_harness(), Some(Provider::Claude));
+    assert_eq!(app.preferred_chat_provider(), Provider::Claude);
+    assert_eq!(
+        app.settings
+            .chat_model_preference(Provider::Claude)
+            .map(|(model, _)| model),
+        Some("default-model")
+    );
+    drop(app.handle_chat_ui(Action::RemoveDefault(target, DefaultPart::Model)));
+    assert!(!app.new_chat_defaults().are_set());
 }
 
 /// Starting with what was used last, the agent a draft was moved to is the
@@ -1397,7 +1469,7 @@ fn permissions_to_choose_are_told_before_an_unlisted_model() {
         chosen: "retired".into(),
         used: None,
     };
-    let said = choose.sentence(crate::new_agents::Subject::ThisOne);
+    let said = choose.sentence();
 
     runtime.note_unlisted_model(unlisted());
     runtime.note_replaced(vec![choose.clone()]);

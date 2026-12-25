@@ -4,7 +4,7 @@
 use super::worktree_ui::{ResolveRoot, card_directory};
 use super::*;
 use crate::model::{ProjectId, WorktreeId};
-use crate::worktrees_ui::{Action, Agent, AgentChannel, AgentState, Agents, Effect};
+use crate::worktrees_ui::{Action, Agent, AgentChannel, AgentState, Agents, Effect, Menu, Setup};
 
 impl Cagents {
     /// Shows the Work pane on its checkouts, where the user is.
@@ -24,6 +24,18 @@ impl Cagents {
                 crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
             }
             Effect::Layout(layout) => self.update_work_ui(crate::work_ui::Action::Layout(layout)),
+            // The dismiss control leaves with the failure. This pane's row
+            // takes the keyboard, not the sidebar's for the same worktree.
+            Effect::Sidebar(SidebarAction::DismissWorktreeDeletion {
+                project_id,
+                worktree_id,
+            }) => Task::batch([
+                self.dispatch(Message::ProjectUi(
+                    super::project_ui::Action::DismissFailedDelete(worktree_id),
+                )),
+                crate::ui_controls::return_focus(Menu::Worktree(project_id, worktree_id).row_id())
+                    .map(cosmic::Action::App),
+            ]),
             Effect::Sidebar(action) => self.dispatch(Message::Sidebar(action)),
             Effect::FocusPane(card) => self.focus_attention_card(card),
             Effect::SavePullRequestFilter(filter) => {
@@ -32,6 +44,11 @@ impl Cagents {
                 self.save_settings_task(false)
             }
             Effect::OpenCandidate(id) => self.open_candidates(Some(id)),
+            Effect::DeletionReasonShown(worktree) => {
+                self.notices
+                    .shown_on_row(NoticeKey::WorktreeDelete(worktree));
+                Task::none()
+            }
         }
     }
 
@@ -56,12 +73,6 @@ impl Cagents {
                 icon: Icon::DraftPullRequest,
                 starting: "Loading candidates…",
                 unavailable: "Candidates unavailable",
-            },
-            Some(CardKind::Work) if self.work_ui.shows_agents() => CardLabels {
-                type_label: "Agents",
-                icon: Icon::Agent,
-                starting: "Loading agents…",
-                unavailable: "Agents unavailable",
             },
             _ => card_kind_labels(kind),
         }
@@ -160,32 +171,26 @@ impl Cagents {
             .enumerate()
             .filter(|(_, card)| card.existence.is_open())
         {
-            let activity = self.sidebar_state.card_activity(card.id);
-            let (provider, state) = match (&card.kind, activity) {
-                (CardKind::Chat(_) | CardKind::Terminal(_), Some(activity)) => (
-                    Some(activity.provider),
-                    match crate::sidebar::AttentionState::of_activity(activity.state) {
-                        Some(crate::sidebar::AttentionState::Working) => AgentState::Working,
-                        Some(crate::sidebar::AttentionState::Background) => AgentState::Background,
-                        Some(wait) => AgentState::Waiting(wait),
-                        None => AgentState::Idle,
-                    },
-                ),
-                (CardKind::Chat(session), None) => {
-                    (Some(session.launch.provider), AgentState::Idle)
-                }
-                // A shell that ended, or whose runtime failed, has nobody in
-                // it.
-                (CardKind::Terminal(session), None)
-                    if !terminal_ended(session)
-                        && !matches!(session.continuity, TerminalContinuity::Failed { .. }) =>
+            let (provider, state) = match &card.kind {
+                CardKind::Terminal(session)
+                    if crate::upgrade::is_worktree_setup_recipe(&session.launch) =>
                 {
-                    match crate::agent::Provider::recognize_launch(&session.launch) {
-                        Some(provider) => (Some(provider), AgentState::Starting),
-                        None => (None, AgentState::Shell),
-                    }
+                    (
+                        None,
+                        AgentState::Setup(self.worktree_setup(card.id, session)),
+                    )
                 }
-                _ => continue,
+                kind => match (self.card_agent(card), kind) {
+                    (Some((provider, standing)), _) => {
+                        (Some(provider), AgentState::Agent(standing))
+                    }
+                    (None, CardKind::Terminal(session))
+                        if super::standing::terminal_occupied(session) =>
+                    {
+                        (None, AgentState::Shell)
+                    }
+                    (None, _) => continue,
+                },
             };
             // Where the sidebar files the pane: its matched owner or its
             // explicit scope first, so a pane reached through a symlink or
@@ -232,6 +237,22 @@ impl Cagents {
             }
         }
         agents
+    }
+
+    /// How far the setup that `card`'s terminal runs got.
+    fn worktree_setup(&self, card: CardId, session: &TerminalSession) -> Setup {
+        match &session.continuity {
+            TerminalContinuity::Live { .. } | TerminalContinuity::DetachedSameBoot { .. } => {
+                Setup::Running
+            }
+            _ if terminal_completed(session) => Setup::Finished,
+            _ if terminal_ended(session) => Setup::Failed,
+            _ if self.terminal_creation_failed(card) => Setup::NotStarted,
+            TerminalContinuity::Failed { .. } => Setup::Failed,
+            // Saved, and about to start.
+            _ if self.terminal_never_started(card) => Setup::Running,
+            _ => Setup::Interrupted,
+        }
     }
 }
 
@@ -365,6 +386,73 @@ mod tests {
     }
 
     #[test]
+    fn a_new_worktree_shows_how_its_setup_went() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let project = ProjectId::new();
+        let feature = WorktreeId::new();
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "repo".into(),
+            "/repo".into(),
+            vec![SidebarWorktree::from_durable(
+                feature,
+                "/repo-feature".into(),
+                Some("feature".into()),
+            )],
+            vec![],
+        ));
+        let card = app.durable.cards[0].id;
+        let recipe = crate::worktree_setup::launch_recipe("/repo-feature".into(), "npm ci".into());
+        let ended = |code| TerminalContinuity::RelaunchAvailable {
+            recipe: recipe.clone(),
+            last_exit: Some(terminal_exit(code, None)),
+        };
+        let unstarted = TerminalContinuity::RelaunchAvailable {
+            recipe: recipe.clone(),
+            last_exit: None,
+        };
+        if let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind {
+            session.launch = recipe.clone();
+        }
+        drop(app.open_worktrees());
+        let shown = |app: &mut Cagents, continuity: &TerminalContinuity| {
+            if let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind {
+                session.continuity = continuity.clone();
+            }
+            drop(app.project_workspace(false));
+            app.worktrees_ui.agents()[&(project, feature)][0].state
+        };
+
+        assert_eq!(
+            shown(&mut app, &ended(0)),
+            AgentState::Setup(Setup::Finished)
+        );
+        assert_eq!(shown(&mut app, &ended(1)), AgentState::Setup(Setup::Failed));
+        // A restart lost it.
+        assert_eq!(
+            shown(&mut app, &unstarted),
+            AgentState::Setup(Setup::Interrupted)
+        );
+        // New, and waiting for its terminal.
+        Arc::make_mut(&mut app.durable)
+            .pending_terminal_creations
+            .insert(card);
+        assert_eq!(
+            shown(&mut app, &unstarted),
+            AgentState::Setup(Setup::Running)
+        );
+        app.cards.insert(
+            card,
+            CardRuntime::Failed(terminal_failure::Failure::Generic("refused".into())),
+        );
+        assert_eq!(
+            shown(&mut app, &unstarted),
+            AgentState::Setup(Setup::NotStarted)
+        );
+    }
+
+    #[test]
     fn a_pane_in_a_folder_project_lists_under_its_folder_not_a_repository_inside() {
         let mut app = crate::app::tests::context_inspector_test_app(true);
         let folder = SidebarProject::new(
@@ -463,6 +551,27 @@ mod tests {
         assert!(!agents.contains_key(&(work, work_main)));
         work_in(&mut app, "/work/src");
         assert_eq!(app.worktrees_ui.agents()[&(work, work_main)][0].card, shell);
+    }
+
+    /// Dismissing a failed deletion here leaves the keyboard on the row here,
+    /// not on the sidebar's row for the same worktree.
+    #[test]
+    fn dismissing_a_failed_deletion_keeps_the_keyboard_in_the_pane() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let (project_id, worktree_id) = (ProjectId::new(), WorktreeId::new());
+        let mut dismiss = || {
+            app.update_worktrees_ui(Action::Sidebar(SidebarAction::DismissWorktreeDeletion {
+                project_id,
+                worktree_id,
+            }))
+        };
+        let row = Menu::Worktree(project_id, worktree_id).row_id();
+        assert!(crate::app::tests::task_focuses(dismiss(), &row).0);
+        let sidebar = sidebar::selection_row_focus_id(sidebar::SelectionRow::Worktree(
+            project_id,
+            worktree_id,
+        ));
+        assert!(!crate::app::tests::task_focuses(dismiss(), &sidebar).0);
     }
 
     #[test]

@@ -94,8 +94,39 @@ fn an_unloaded_codex_child_does_not_count_as_live_mobile_work() {
 }
 
 #[test]
+fn a_plan_is_put_away_as_on_the_desktop() {
+    use chat::PlanState::{Active, Done};
+    let mut snapshot = snapshot(Vec::new());
+    let mut steps = |states: &[chat::PlanState], turn, busy| {
+        snapshot.plan = states
+            .iter()
+            .map(|status| chat::PlanStep {
+                text: "Fix it".into(),
+                status: *status,
+            })
+            .collect();
+        snapshot.plan_turn = Some(1);
+        snapshot.turn_generation = turn;
+        snapshot.busy = busy;
+        conversation_state(&snapshot).plan.len()
+    };
+    assert_eq!(steps(&[Done, Done], 1, false), 2, "through its own turn");
+    assert_eq!(
+        steps(&[Done, Done], 2, true),
+        0,
+        "finished before this turn"
+    );
+    assert_eq!(steps(&[Done, Active], 2, true), 2, "may be taken up again");
+    assert_eq!(steps(&[Done, Active], 2, false), 0, "wasn't taken up");
+
+    // A plan whose turn isn't known shows.
+    snapshot.plan_turn = None;
+    assert_eq!(conversation_state(&snapshot).plan.len(), 2);
+}
+
+#[test]
 fn a_watch_starts_with_everything_and_then_streams_text_as_appends() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let first = mirror
         .update("s", &snapshot(vec![text("a", "Hello")]), true)
         .unwrap();
@@ -146,7 +177,7 @@ fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
     let shown = |provider, error: &str| {
         let mut failed = snapshot(Vec::new());
         failed.error = Some(error.into());
-        Mirror::new(provider, place())
+        Mirror::new(provider, place(), true)
             .update("s", &failed, true)
             .unwrap()
             .state
@@ -169,7 +200,7 @@ fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
         cagents::agent::Provider::Claude,
         &mut said
     ));
-    let update = Mirror::new(cagents::agent::Provider::Claude, place())
+    let update = Mirror::new(cagents::agent::Provider::Claude, place(), true)
         .update("s", &snapshot(vec![said]), true)
         .unwrap();
     let api::ItemBody::Delivery { body, .. } = &update.items[0].body else {
@@ -179,8 +210,89 @@ fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
 }
 
 #[test]
+fn a_claude_failure_reads_the_same_in_its_item_and_the_error() {
+    use cagents::agent::Provider;
+    let shown = |code: &str, words: &str| {
+        let mut said = text("failed", words);
+        assert!(chat::failure::mark_provider_error(
+            Provider::Claude,
+            &mut said
+        ));
+        let mut mirror = Mirror::new(Provider::Claude, place(), true);
+        // The item comes first; the publication with the error shares it.
+        let before = snapshot(vec![said]);
+        mirror.update("s", &before, true).unwrap();
+        let mut failed = before.clone();
+        failed.generation += 1;
+        failed.error = Some(chat::failure::claude_error_report(code, words));
+        let update = mirror.update("s", &failed, false).unwrap();
+        // A phone that starts following now is told the same.
+        let whole = mirror.update("s", &failed, true).unwrap();
+        let api::ItemBody::Delivery { body, .. } = &whole.items[0].body else {
+            panic!("a report")
+        };
+        assert_eq!(update.state.error, whole.state.error);
+        (body.clone(), whole.state.error.unwrap(), update.items.len())
+    };
+    let limit = "You've hit your limit";
+    assert_eq!(
+        shown("rate_limit", limit),
+        (limit.into(), limit.into(), 0),
+        "the code isn't for reading"
+    );
+    // Only the code says that this key came from the environment, or that
+    // these words refuse a login at all.
+    for (code, words, summary) in [
+        (
+            "authentication_failed",
+            "Something new about this login",
+            "Claude sign-in is no longer valid.",
+        ),
+        (
+            "external_authentication_failed",
+            "Failed to authenticate. API Error: 401 Invalid authentication credentials",
+            "Claude refused the key or token it was given.",
+        ),
+    ] {
+        let (body, error, sent) = shown(code, words);
+        assert_eq!(body, summary);
+        assert!(error.starts_with(summary), "{error}");
+        assert_eq!(sent, 1, "the item is worded again");
+    }
+}
+
+#[test]
+fn a_codex_failure_is_told_without_the_code_above_its_words() {
+    use cagents::agent::Provider;
+    let words = "Your workspace is out of credits. Add credits to continue.";
+    let report =
+        chat::failure::codex_error_report(chat::failure::CodexErrorCode::UsageLimit, words.into());
+    assert_ne!(report, words);
+    let mut said = text("failed", &report);
+    assert!(chat::failure::mark_provider_error(
+        Provider::Codex,
+        &mut said
+    ));
+    // The same words from the person are theirs, whatever they begin with.
+    let mut failed = snapshot(vec![said, text("quoted", &report)]);
+    failed.error = Some(report.clone());
+    let update = Mirror::new(Provider::Codex, place(), true)
+        .update("s", &failed, true)
+        .unwrap();
+    assert_eq!(update.state.error.as_deref(), Some(words));
+    let api::ItemBody::Delivery { body, .. } = &update.items[0].body else {
+        panic!("a report")
+    };
+    assert_eq!(body, words);
+    let api::ItemBody::Text { text, .. } = &update.items[1].body else {
+        panic!("a message")
+    };
+    assert_eq!(text, &report);
+}
+
+#[test]
 fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let held = snapshot(vec![text("a", "Hello")]);
     mirror.update("s", &held, true).unwrap();
     let mut republished = held.clone();
@@ -190,7 +302,7 @@ fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
 
 #[test]
 fn a_turn_that_ends_after_its_last_text_is_sent_as_idle() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let mut streaming = snapshot(vec![text("a", "The answer")]);
     streaming.busy = true;
     mirror.update("s", &streaming, true).unwrap();
@@ -207,7 +319,7 @@ fn a_turn_that_ends_after_its_last_text_is_sent_as_idle() {
 
 #[test]
 fn new_items_and_rewritten_ones_are_sent_whole_with_the_new_order() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     mirror
         .update("s", &snapshot(vec![text("a", "Hello")]), true)
         .unwrap();
@@ -571,6 +683,7 @@ fn delegated_sessions_show_their_owners() {
         context: None,
         request: None,
         background: None,
+        standing: None,
     };
     let translated = session(&member, &mut unnamed);
     assert_eq!(translated.id, id.to_string());
@@ -634,6 +747,19 @@ fn what_an_agent_left_running_is_said_beside_a_state_every_phone_knows() {
         ..Default::default()
     };
     assert_eq!(says(&snapshot), (api::Activity::Idle, None));
+    // A phone that knows more states is told which this is.
+    snapshot = chat::Snapshot {
+        ready: true,
+        left_running: Tasks::new([Task::new(None, "npm run dev", true)]),
+        ..Default::default()
+    };
+    let standing = |snapshot: &chat::Snapshot| conversation_state(snapshot).standing;
+    assert_eq!(standing(&snapshot), Some(api::Standing::LeftRunning));
+    snapshot.busy = true;
+    snapshot.detail = chat::WAITING_ON_BACKGROUND_WORK.into();
+    assert_eq!(standing(&snapshot), Some(api::Standing::Background));
+    snapshot.detail = "Working".into();
+    assert_eq!(standing(&snapshot), None);
     // One that finished and runs again by itself says that.
     let scheduled = background(ActivityState::Scheduled, Some(&Background::default()));
     assert_eq!(scheduled.as_deref(), Some("Runs again by itself"));
@@ -671,6 +797,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         context: None,
         request: None,
         background: None,
+        standing: None,
     };
     let translated = session(&member, &mut by_directory);
     assert_eq!(
@@ -966,7 +1093,7 @@ fn the_catalog_names_permission_modes_as_the_desktop_does_and_omits_what_cant_be
 
 #[test]
 fn the_catalog_is_sent_with_a_reset_and_again_only_when_it_changes() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let mut held = snapshot(vec![text("a", "Hello")]);
     held.capabilities.permission_modes = vec!["default".into()];
     let first = mirror.update("s", &held, true).unwrap();
@@ -1016,9 +1143,12 @@ fn the_state_says_what_the_composer_can_do() {
         text: "Also run clippy".into(),
         editable: true,
         delivery: Default::default(),
-        attachments: Vec::new(),
+        attachments: vec![chat::Attachment::file("/work/journal/notes.pdf")],
     });
     assert!(offered(&snapshot));
+    let queued = &conversation_state(&snapshot).queued[0];
+    assert_eq!(queued.text, "Also run clippy");
+    assert_eq!(queued.files, ["notes.pdf"]);
     snapshot.send_now = Some(chat::SendNow::Delivering);
     let state = conversation_state(&snapshot);
     assert_eq!(
@@ -1374,7 +1504,7 @@ fn a_settled_conversation_says_how_its_last_turn_ended() {
 
     // The outcome is kept from when the turn ended: only the provider's own
     // later account of it moves an ordinary finish.
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let first = mirror.update("s", &ended("", None), true).unwrap();
     assert_eq!(
         first.state.finished.map(|finished| finished.outcome),
@@ -1401,7 +1531,7 @@ fn a_settled_conversation_says_how_its_last_turn_ended() {
 /// translated again, and a reset still sends it.
 #[test]
 fn an_unchanged_item_is_sent_again_only_on_a_reset() {
-    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place());
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let first = snapshot(vec![command("c", "out")]);
     mirror.update("s", &first, true).unwrap();
     let mut next = first.clone();
@@ -1427,4 +1557,338 @@ fn an_unchanged_item_is_sent_again_only_on_a_reset() {
     replaced.items[0] = Arc::new((*next.items[0]).clone());
     let reset = mirror.update("s", &replaced, true).unwrap();
     assert!(reset.items[0].step.is_some());
+}
+
+#[test]
+fn an_answers_picture_is_looked_at_again_when_the_phone_follows_it_anew() {
+    let folder = tempfile::tempdir().unwrap();
+    let shot = folder.path().join("shot.gif");
+    std::fs::write(&shot, b"GIF89a\x04\x00\x03\x00").unwrap();
+    let mut mirror = Mirror::new(
+        Provider::Claude,
+        Place {
+            directory: folder.path().into(),
+            home: None,
+        },
+        true,
+    );
+    let shows = snapshot(vec![text("answer", "Done. ![After](shot.gif)")]);
+    let first = mirror.update("session", &shows, true).unwrap();
+    let [picture] = &first.items[0].pictures[..] else {
+        panic!("one picture")
+    };
+    assert_eq!((picture.width, picture.height), (4, 3));
+    assert_eq!(picture.address, "shot.gif");
+
+    std::fs::remove_file(&shot).unwrap();
+    // Not with every word of the turn after it.
+    assert!(mirror.update("session", &shows, false).is_none());
+    let again = mirror.update("session", &shows, true).unwrap();
+    assert!(again.items[0].pictures[0].unavailable.is_some());
+}
+
+#[test]
+fn a_picture_arriving_in_text_is_sent_with_its_item_rather_than_as_an_append() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("shot.gif"), b"GIF89a\x04\x00\x03\x00").unwrap();
+    let mut mirror = Mirror::new(
+        Provider::Claude,
+        Place {
+            directory: folder.path().into(),
+            home: None,
+        },
+        true,
+    );
+    let mut update = |body: &str| {
+        mirror
+            .update("session", &snapshot(vec![text("answer", body)]), false)
+            .unwrap()
+    };
+    update("Done. ![Aft");
+    let whole = update("Done. ![After](shot.gif)");
+    assert!(whole.appends.is_empty());
+    assert_eq!(whole.items[0].pictures.len(), 1);
+    let more = update("Done. ![After](shot.gif) Say");
+    assert!(more.items.is_empty());
+    assert_eq!(more.appends.len(), 1);
+}
+
+#[test]
+fn an_image_a_tool_returned_can_be_read() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("shot.gif"), b"GIF89a\x04\x00\x03\x00").unwrap();
+    let mut mirror = Mirror::new(
+        Provider::Claude,
+        Place {
+            directory: folder.path().into(),
+            home: None,
+        },
+        true,
+    );
+    let mut image = text("image", "");
+    image.content = chat::ItemContent::Image {
+        path: "shot.gif".into(),
+        description: "A screenshot".into(),
+        reference: None,
+        steered: false,
+    };
+    let update = mirror
+        .update("session", &snapshot(vec![image]), true)
+        .unwrap();
+    assert!(matches!(
+        update.items[0].body,
+        api::ItemBody::Image {
+            available: true,
+            ..
+        }
+    ));
+    assert_eq!(update.items[0].pictures[0].height, 3);
+}
+
+#[test]
+fn a_phone_shown_no_files_still_reads_the_images_the_computer_stored() {
+    let mut mirror = Mirror::new(Provider::Claude, place(), false);
+    let mut image = text("image", "");
+    image.role = chat::Role::User;
+    let mut told = |reference| {
+        image.content = chat::ItemContent::Image {
+            path: "shot.gif".into(),
+            description: "A photo".into(),
+            reference,
+            steered: false,
+        };
+        let update = mirror
+            .update("session", &snapshot(vec![image.clone()]), true)
+            .unwrap();
+        let api::ItemBody::Image { available, .. } = update.items[0].body else {
+            panic!("an image")
+        };
+        (available, update.items[0].pictures.len())
+    };
+    let stored = chat::ImageReference {
+        id: uuid::Uuid::nil(),
+        number: 1,
+        device: uuid::Uuid::nil(),
+        name: "shot".into(),
+        sha256: String::new(),
+        extension: "gif".into(),
+    };
+    assert_eq!(told(Some(stored)), (true, 0));
+    assert_eq!(told(None), (false, 0));
+}
+
+#[test]
+fn text_still_arriving_keeps_what_was_told_of_its_pictures() {
+    let folder = tempfile::tempdir().unwrap();
+    let shot = folder.path().join("shot.gif");
+    std::fs::write(&shot, b"GIF89a\x04\x00\x03\x00").unwrap();
+    let mut mirror = Mirror::new(
+        Provider::Claude,
+        Place {
+            directory: folder.path().into(),
+            home: None,
+        },
+        true,
+    );
+    let shows = |body: &str| snapshot(vec![text("answer", body)]);
+    mirror
+        .update("session", &shows("![After](shot.gif)"), true)
+        .unwrap();
+    std::fs::remove_file(&shot).unwrap();
+    let more = mirror
+        .update("session", &shows("![After](shot.gif) Say"), false)
+        .unwrap();
+    assert!(more.items.is_empty());
+    assert_eq!(more.appends.len(), 1);
+    // One named since is looked for.
+    let another = mirror
+        .update(
+            "session",
+            &shows("![After](shot.gif) Say ![B](b.gif)"),
+            false,
+        )
+        .unwrap();
+    let pictures = &another.items[0].pictures;
+    assert!(pictures[0].unavailable.is_none());
+    assert!(pictures[1].unavailable.is_some());
+}
+
+/// What `activity` alone would hide: each row as the desktop says it, and
+/// `activity` as it was for a phone from before.
+#[test]
+fn a_phone_is_told_what_an_agent_is_really_doing() {
+    use cagents::agent::standing::{Failure, Standing};
+    let id = TerminalId::new();
+    let member = |state, standing, failure: Option<&str>| directory::Member {
+        session: directory::Entry {
+            id,
+            surface: directory::Surface::Chat,
+            provider: Some(Provider::Claude),
+            title: None,
+            channel: None,
+            view_scope: None,
+            channel_repository: None,
+            lineage_channel: None,
+            state,
+            directory: None,
+            worktree: None,
+            project: None,
+            project_name: None,
+            delegation: None,
+            relation: directory::Relation::Peer,
+            lineage: Lineage(id),
+        },
+        exited: false,
+        failure: failure.map(Into::into),
+        active_at: None,
+        limit: None,
+        account: None,
+        cache: None,
+        context: None,
+        request: None,
+        background: None,
+        standing,
+    };
+    let told = |member: &directory::Member| {
+        let session = session(member, &mut unnamed);
+        (session.activity, session.standing, session.failure)
+    };
+    use ActivityState as Does;
+    let refused = Some("Usage limit reached");
+    for (state, standing, failure, activity, word) in [
+        // Its subagents work on.
+        (
+            Does::Working,
+            Standing::Limited,
+            refused,
+            api::Activity::Working,
+            api::Standing::Limited,
+        ),
+        (
+            Does::Working,
+            Standing::Stopping,
+            None,
+            api::Activity::Working,
+            api::Standing::Stopping,
+        ),
+        (
+            Does::Idle,
+            Standing::Starting,
+            None,
+            api::Activity::Idle,
+            api::Standing::Starting,
+        ),
+        (
+            Does::Idle,
+            Standing::Failed(Failure::Failed),
+            Some("Exited with 1"),
+            api::Activity::Idle,
+            api::Standing::Failed,
+        ),
+        (
+            Does::Idle,
+            Standing::Failed(Failure::Crashed),
+            None,
+            api::Activity::Idle,
+            api::Standing::Crashed,
+        ),
+        (
+            Does::Idle,
+            Standing::Failed(Failure::CutOff),
+            None,
+            api::Activity::Idle,
+            api::Standing::CutOff,
+        ),
+        (
+            Does::Unknown,
+            Standing::NotConnected,
+            None,
+            api::Activity::Unknown,
+            api::Standing::NotConnected,
+        ),
+        (
+            Does::Background,
+            Standing::Background,
+            None,
+            api::Activity::Working,
+            api::Standing::Background,
+        ),
+        (
+            Does::LeftRunning,
+            Standing::Background,
+            None,
+            api::Activity::Idle,
+            api::Standing::LeftRunning,
+        ),
+        (
+            Does::Scheduled,
+            Standing::Idle,
+            None,
+            api::Activity::Idle,
+            api::Standing::Scheduled,
+        ),
+    ] {
+        assert_eq!(
+            told(&member(state, Some(standing), failure)),
+            (activity, Some(word), failure.map(Into::into)),
+            "{standing:?}"
+        );
+    }
+
+    // What `activity` says is all there is to say, and a daemon that can't
+    // tell changes nothing.
+    for state in [Does::Working, Does::Idle, Does::Unknown] {
+        assert_eq!(told(&member(state, None, None)).1, None);
+    }
+    assert_eq!(
+        told(&member(Does::Idle, None, refused)),
+        (api::Activity::Idle, None, refused.map(Into::into))
+    );
+    // The person comes first, and an exit is said by itself.
+    let asks = member(Does::Approval, Some(Standing::Limited), refused);
+    assert_eq!(told(&asks).1, None);
+    let mut gone = member(Does::Idle, Some(Standing::NotRunning), refused);
+    gone.exited = true;
+    assert_eq!(told(&gone).1, None);
+    // The person settled this failure on the computer.
+    let settled = member(Does::Idle, Some(Standing::Idle), Some("Exited with 1"));
+    assert_eq!(told(&settled), (api::Activity::Idle, None, None));
+    // Nobody could have settled an automation's.
+    let mut automated = settled;
+    automated.session.delegation = Some(directory::Delegation {
+        agent: AgentId::new(),
+        owner: directory::Owner::Automation(uuid::Uuid::new_v4()),
+        run: None,
+        run_state: None,
+    });
+    assert_eq!(told(&automated).2, Some("Exited with 1".into()));
+    // Why the daemon lost its connection says nothing of the agent.
+    let lost = member(
+        Does::Unknown,
+        Some(Standing::NotConnected),
+        Some("Broken pipe"),
+    );
+    assert_eq!(
+        told(&lost),
+        (
+            api::Activity::Unknown,
+            Some(api::Standing::NotConnected),
+            None
+        )
+    );
+}
+
+#[test]
+fn a_conversation_says_that_it_starts_or_stops() {
+    let mut snapshot = chat::Snapshot::default();
+    let standing = |snapshot: &chat::Snapshot| conversation_state(snapshot).standing;
+    assert_eq!(standing(&snapshot), Some(api::Standing::Starting));
+    snapshot.error = Some("Claude could not start".into());
+    assert_eq!(standing(&snapshot), None);
+    snapshot.error = None;
+    snapshot.ready = true;
+    assert_eq!(standing(&snapshot), None);
+    snapshot.busy = true;
+    snapshot.detail = chat::TURN_STOPPING.into();
+    assert_eq!(standing(&snapshot), Some(api::Standing::Stopping));
 }

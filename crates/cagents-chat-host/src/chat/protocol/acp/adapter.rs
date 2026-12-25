@@ -9,11 +9,14 @@ impl Acp {
     ) -> Result<prompt::Prompt, String> {
         let mut next = 0;
         let base = self.next_item;
+        // What waits can come to share this message's frame.
+        let (_, held) = self.held_for_agent();
         let prompt = prompt::build(
             text,
             attachments,
             self.images == Some(true),
             self.profile.max_image_bytes,
+            super::super::file_references::MAX_INLINE_IMAGES.saturating_sub(held),
             &mut || {
                 next += 1;
                 format!("acp:{}", base + next)
@@ -58,6 +61,8 @@ impl Acp {
                     self.accepts_turn()?;
                 }
                 let prompt = self.prompt(&text, &attachments)?;
+                // Behind a command that left the queue held, this message
+                // lets it go.
                 let step = match mode {
                     // What a stop or a refusal held in the queue was written
                     // first, so it goes first, in the same prompt.
@@ -88,6 +93,7 @@ impl Acp {
                         step
                     }
                 };
+                self.queue_held = false;
                 Ok(step)
             }
             Command::Slash { command } => {
@@ -98,6 +104,8 @@ impl Acp {
                     format!("/{text}")
                 };
                 let id = self.item_id();
+                // Only a message lets go of what a stop or a refusal held.
+                let held = self.queue_held;
                 let step = self.start_turn(
                     vec![json!({"type": "text", "text": text})],
                     vec![Item {
@@ -115,6 +123,7 @@ impl Acp {
                 if let Some(turn) = &mut self.turn {
                     turn.command = true;
                 }
+                self.queue_held = held;
                 Ok(step)
             }
             Command::Compact if self.compacts() => self.command(Command::Slash {
@@ -130,6 +139,8 @@ impl Acp {
                     .as_mut()
                     .filter(|turn| turn.phase != TurnPhase::Cancelling)
                 else {
+                    // Stopped again, what was written since waits too.
+                    self.send_after_stop(false, &mut step);
                     return Ok(step);
                 };
                 turn.phase = TurnPhase::Cancelling;
@@ -143,6 +154,14 @@ impl Acp {
                     &mut step,
                 );
                 step.events.push(self.activity.status(chat::TURN_STOPPING));
+                // A stop forgets what the agent has yet to read, so it waits
+                // like the rest, and the reader can take it back.
+                for steered in &mut self.steered {
+                    steered.message.input.preview.delivery = chat::QueueDelivery::NextTurn;
+                }
+                if self.listed_steers().next().is_some() {
+                    self.queue_changed(&mut step);
+                }
                 Ok(step)
             }
             Command::Answer {
@@ -352,11 +371,23 @@ impl Acp {
                 if let Some(position) = position {
                     self.queued.remove(position);
                 }
+                // A turn being stopped gives up what it has yet to read.
+                let stopping = self
+                    .turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.phase == TurnPhase::Cancelling);
+                let withdrawn = self
+                    .steered
+                    .iter_mut()
+                    .filter(|steered| stopping && !steered.courier && !steered.withdrawn)
+                    .find(|steered| steered.message.input.preview.id == id);
+                let removed = position.is_some() || withdrawn.is_some();
+                if let Some(steered) = withdrawn {
+                    steered.withdrawn = true;
+                }
                 // One already sent has left the queue without being removed.
-                step.events.push(Event::QueueRemoval(chat::QueueRemoval {
-                    id,
-                    removed: position.is_some(),
-                }));
+                step.events
+                    .push(Event::QueueRemoval(chat::QueueRemoval { id, removed }));
                 self.queue_changed(&mut step);
                 Ok(step)
             }
@@ -398,6 +429,15 @@ impl Acp {
                     .iter()
                     .any(|steered| steered.message.input.preview.id == id)
                 {
+                    if self
+                        .turn
+                        .as_ref()
+                        .is_some_and(|turn| turn.phase == TurnPhase::Cancelling)
+                    {
+                        return Err(format!(
+                            "{label} is stopping this turn; send the message once it has stopped."
+                        ));
+                    }
                     return Err(format!(
                         "{label} already has that message; it reads it at its next step."
                     ));
@@ -418,7 +458,9 @@ impl Acp {
                     // starts the next turn, and the rest follow it.
                     self.begin_held_turn(vec![queued], &mut step);
                 } else {
-                    // During one, it goes first when the turn ends.
+                    // During one, it goes first when the turn ends, though
+                    // the turn is a command that left the queue held.
+                    self.queue_held = false;
                     self.queued.insert(0, queued);
                     self.queue_changed(&mut step);
                 }
@@ -623,6 +665,23 @@ impl Adapter for Acp {
                 .pending
                 .values()
                 .any(|pending| !matches!(pending, Pending::ListTitle { .. }))
+    }
+
+    fn mode_pending(&self) -> bool {
+        self.restart_to.is_some()
+            || self
+                .settings
+                .iter()
+                .any(|setting| matches!(setting, Setting::Mode(_)))
+            || self.pending.values().any(|pending| {
+                matches!(
+                    pending,
+                    Pending::Setting {
+                        setting: Setting::Mode(_),
+                        ..
+                    }
+                )
+            })
     }
 
     fn outcome_pending(&self) -> bool {
@@ -894,7 +953,7 @@ impl Adapter for Acp {
         }
         let target = self.restart_to.take()?;
         let restarted = self.restarted(&target);
-        if restarted.is_err() && !self.queued.is_empty() {
+        if restarted.is_err() && !self.queued.is_empty() && !self.queue_held {
             // The turn this change waited on held the queue back for it.
             self.activity.set_reserved(true);
             self.queued_turn_reserved = true;

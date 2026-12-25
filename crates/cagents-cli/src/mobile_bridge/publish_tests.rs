@@ -3,8 +3,8 @@ use std::path::Path;
 use cagents::{
     github::{GitHubRepoKey, PullRequest},
     github_identity::PullRequestKey,
-    process::CancellationToken,
-    repository::{GitHubRead, RepositoryReply, RepositoryService, git_failure},
+    process::{CancellationToken, CommandSpec, ProcessFailureKind, process_failure},
+    repository::{GitHubRead, HeadState, RepositoryReply, RepositoryService, git_failure},
     work::{Forge, Item},
 };
 
@@ -18,6 +18,8 @@ struct Desk {
     remote: tempfile::TempDir,
     github: GitHubAvailability,
     created: Vec<CreatePullRequestRequest>,
+    /// What gh says instead of creating the next pull request.
+    refusal: Option<&'static str>,
     /// Runs in the checkout before the next change, while the phone's request
     /// waits, as an agent might.
     first: Option<fn(&Path)>,
@@ -59,6 +61,7 @@ impl Desk {
             remote,
             github: GitHubAvailability::NotAssociated,
             created: Vec::new(),
+            refusal: None,
             first: None,
             meanwhile: None,
             base: "origin/main",
@@ -246,7 +249,14 @@ impl Change for Desk {
                 request,
                 amend: false,
                 amends: None,
+                shown: Some(shown),
             } => {
+                let branch = git(&request.worktree, &["symbolic-ref", "--short", "HEAD"]);
+                assert_eq!(shown.operation, None);
+                assert!(
+                    matches!(&shown.head, HeadState::Branch { name, .. } if *name == branch),
+                    "{shown:?}"
+                );
                 let commit = service
                     .git_literal_mutation(&request.worktree, ["commit", "--quiet", "--message"])
                     .arg(&request.message);
@@ -265,6 +275,20 @@ impl Change for Desk {
             }
             RepositoryRequest::PushCommit { request, commit } => {
                 RepositoryReply::Push(service.push_commit(&request, &commit, &never).unwrap())
+            }
+            RepositoryRequest::CreatePullRequest { .. } if self.refusal.is_some() => {
+                let said = self.refusal.take().unwrap_or_default();
+                let mut failure = process_failure(
+                    &CommandSpec::new("gh"),
+                    ProcessFailureKind::Exit,
+                    "process exited with status 1",
+                    true,
+                );
+                failure.exit_code = Some(1);
+                failure.stderr = said.into();
+                RepositoryReply::PullRequestCreated(Ok(PullRequestCreationOutcome::NotCreated {
+                    failure,
+                }))
             }
             RepositoryRequest::CreatePullRequest { request, .. } => {
                 let repository = request.repository.clone();
@@ -540,6 +564,50 @@ fn what_an_agent_stages_while_a_hook_runs_stays_staged() {
     assert_eq!(git(root, &["show", ":count"]), "Newer");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_file_staged_while_a_commit_was_refused_is_named() {
+    let mut desk = Desk::new();
+    let root = desk.root().to_owned();
+    before_commits(
+        &root,
+        "echo Late > late && git add late; echo Unsorted >&2; exit 1",
+    );
+    desk.computer.write("count", "3\n2\n1\n");
+    let offer = desk.next().commit.unwrap();
+
+    let refused = desk.commit(&offer.seen, false).unwrap_err();
+
+    assert_eq!(
+        refused.message,
+        "Nothing was committed: Unsorted\nAlso staged meanwhile: late."
+    );
+    let staged = git(&root, &["diff", "--cached", "--name-only"]);
+    assert_eq!(staged, "late", "count is unstaged again");
+
+    // The phone stages nothing where all of it is staged, or for that alone.
+    before_commits(
+        &root,
+        "touch later latest && git add later latest; echo Unsorted >&2; exit 1",
+    );
+    git(&root, &["add", "count"]);
+    let offer = desk.next().commit.unwrap();
+    let refused = desk.commit(&offer.seen, false).unwrap_err();
+    assert_eq!(
+        refused.message,
+        "Nothing was committed: Unsorted\nAlso staged meanwhile: later and 1 more file."
+    );
+    git(&root, &["reset", "--quiet", "--", "later", "latest"]);
+    let offer = desk.next().commit.unwrap();
+    let refused = desk.commit(&offer.seen, true).unwrap_err();
+    assert_eq!(
+        refused.message,
+        "Nothing was committed: Unsorted\nAlso staged meanwhile: later and 1 more file."
+    );
+    let staged = git(&root, &["diff", "--cached", "--name-only"]);
+    assert_eq!(staged, "count\nlate\nlater\nlatest");
+}
+
 /// The index had what neither the checkout nor the last commit does.
 #[cfg(unix)]
 #[test]
@@ -637,6 +705,24 @@ fn commits_of_a_base_the_remote_lacks_are_shown_as_going_too() {
     let offer = desk.next().push.unwrap();
     assert_eq!(subjects(&offer.commits), ["Name it"]);
     assert!(offer.more_commits);
+    assert_eq!(offer.earlier_commits, None);
+}
+
+#[test]
+fn commits_too_many_to_list_are_counted() {
+    let mut desk = Desk::new();
+    for _ in 0..110 {
+        git(
+            desk.root(),
+            &["commit", "--quiet", "--allow-empty", "-m", "One of many"],
+        );
+    }
+
+    let offer = desk.next().push.unwrap();
+
+    assert_eq!(offer.commits.len(), 100);
+    assert!(offer.more_commits);
+    assert_eq!(offer.earlier_commits, Some(12));
 }
 
 #[test]
@@ -678,7 +764,7 @@ fn a_push_is_refused_for_submodule_commits_nobody_else_has() {
         assert_eq!(next.push, None);
         assert_eq!(
             next.blocked.as_deref(),
-            Some("No remote has the commits these submodules are at: lib. Push them there first.")
+            Some("The lib submodule is at a commit no remote has. Push that one first.")
         );
 
         git(&lib, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
@@ -692,8 +778,8 @@ fn a_push_is_refused_for_submodule_commits_nobody_else_has() {
         assert_eq!(refused.code, api::ErrorCode::Unavailable);
         assert_eq!(
             refused.message,
-            "Nothing was pushed: No remote has the commits these submodules are at: lib. \
-             Push them there first"
+            "Nothing was pushed: The lib submodule is at a commit no remote has. Push that one \
+             first"
         );
         assert_eq!(
             git(desk.remote.path(), &["branch", "--list", "feature"]),
@@ -979,7 +1065,7 @@ fn what_a_phone_cannot_finish_is_said() {
     let next = desk.next_of(&item);
     assert_eq!(
         next.blocked.as_deref(),
-        Some("The checkout is on another branch now.")
+        Some("The worktree is on another branch now.")
     );
     assert_eq!(next.commit, None);
 }
@@ -1048,6 +1134,23 @@ fn a_pull_request_is_opened_as_it_was_shown() {
     assert_eq!(created.body, "All of them.");
     assert!(created.draft);
     assert_eq!((&*created.base, &*created.head), ("main", "feature"));
+}
+
+#[test]
+fn a_pull_request_that_already_exists_is_linked() {
+    let mut desk = Desk::on_github();
+    let offer = desk.next().pull_request.unwrap();
+    desk.refusal = Some(
+        "a pull request for branch \"feature\" into branch \"main\" already exists:\nhttps://github.com/acme/shop/pull/8\n",
+    );
+
+    let refused = desk.open(&offer.seen).unwrap_err();
+
+    assert_eq!(
+        refused.message,
+        "The pull request wasn't opened: This branch already has an open pull request: \
+         https://github.com/acme/shop/pull/8"
+    );
 }
 
 #[test]

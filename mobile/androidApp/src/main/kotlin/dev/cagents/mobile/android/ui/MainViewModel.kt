@@ -3,6 +3,8 @@ package dev.cagents.mobile.android.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.cagents.mobile.android.ComputerLink
+import dev.cagents.mobile.android.Shared
 import dev.cagents.mobile.android.data.CollapsedGroups
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.data.DismissedProblems
@@ -11,26 +13,26 @@ import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.android.data.KeptMoves
 import dev.cagents.mobile.android.data.PreferencesSetStore
 import dev.cagents.mobile.android.data.PreferencesTextStore
-import dev.cagents.mobile.android.data.SettledRequests
 import dev.cagents.mobile.android.data.SeenAlerts
 import dev.cagents.mobile.android.data.SeenNotices
-import dev.cagents.mobile.android.ComputerLink
-import dev.cagents.mobile.android.Shared
+import dev.cagents.mobile.android.data.SettledRequests
 import dev.cagents.mobile.android.graph
 import dev.cagents.mobile.android.push.PushRegistrar
+import dev.cagents.mobile.client.AccountsReading
 import dev.cagents.mobile.client.AgentAlerts
-import dev.cagents.mobile.client.AgentStates
 import dev.cagents.mobile.client.AgentsTree
 import dev.cagents.mobile.client.AnswerTurns
-import dev.cagents.mobile.client.AccountsReading
 import dev.cagents.mobile.client.AttentionEntry
 import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.ConnectFailure
+import dev.cagents.mobile.client.LastStart
 import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.ConnectionState
-import dev.cagents.mobile.client.HistorySearch
+import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.DefaultChoice
+import dev.cagents.mobile.client.HistorySearch
 import dev.cagents.mobile.client.LimitWaits
+import dev.cagents.mobile.client.LocalClock
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.RequestFailed
 import dev.cagents.mobile.client.SessionMoves
@@ -39,20 +41,21 @@ import dev.cagents.mobile.client.StartMemory
 import dev.cagents.mobile.client.Started
 import dev.cagents.mobile.client.StepProblem
 import dev.cagents.mobile.client.WorkStarter
-import dev.cagents.mobile.client.mayHaveBeenDone
 import dev.cagents.mobile.client.WorkStep
 import dev.cagents.mobile.client.answerFailure
+import dev.cagents.mobile.client.atWork
+import dev.cagents.mobile.client.defaultMade
 import dev.cagents.mobile.client.describe
+import dev.cagents.mobile.client.mayHaveBeenDone
 import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.placeOf
+import dev.cagents.mobile.client.undone
 import dev.cagents.mobile.client.unknownOpHint
-import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.Feature
-import dev.cagents.mobile.protocol.Notice
-import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.FieldAnswer
+import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.QuickAnswer
 import dev.cagents.mobile.protocol.SavedConversation
 import dev.cagents.mobile.protocol.SendMode
@@ -60,39 +63,39 @@ import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.TerminalHistory
 import dev.cagents.mobile.protocol.Work
 import java.util.UUID
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.launchIn
-import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.receiveAsFlow
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlin.random.Random
-import kotlin.time.Duration.Companion.seconds
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.transformLatest
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** What the screens show and do of one computer, [on]'s, and never another. */
@@ -117,11 +120,11 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     val among: StateFlow<String?> = combine(name, graph.settings.computers) { name, computers -> name.takeIf { computers.all.size > 1 } }
         .stateIn(viewModelScope, SharingStarted.Eagerly, name.value.takeIf { graph.settings.computers.value.all.size > 1 })
 
-    /** [tree], the problems the person cleared in Attention, which its marks leave out, and what each agent is doing. */
-    internal data class Agents(val tree: AgentsTree, val computerChanges: Int, val dismissed: Set<String>, val states: AgentStates)
+    /** [tree], and the problems the person cleared in Attention, which its marks leave out. */
+    internal data class Agents(val tree: AgentsTree, val computerChanges: Int, val dismissed: Set<String>)
 
     /** What [Agents] is made from. */
-    private data class Listed(val sessions: List<Session>?, val projects: List<Project>?, val notices: List<Notice>, val computerChanges: Int)
+    private data class Listed(val sessions: List<Session>?, val projects: List<Project>?, val computerChanges: Int)
 
     private val agentsPrefs = PreferencesSetStore(app.getSharedPreferences("agents", android.content.Context.MODE_PRIVATE))
     private val attentionPrefs = graph.attentionPrefs
@@ -135,13 +138,11 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
 
     /** The sessions as the computer's sidebar arranges them; null until the first list arrives. */
     internal val agents: StateFlow<Agents?> = remote
-        .map { Listed(it.sessions, it.projects, it.notices, it.computerChanges) }
+        .map { Listed(it.sessions, it.projects, it.computerChanges) }
         .distinctUntilChanged()
         .map { listed -> listed.sessions?.let { AgentsTree.of(it, listed.projects) to listed } }
         .combine(dismissedProblems.values) { arranged, dismissed ->
-            arranged?.let { (tree, listed) ->
-                Agents(tree, listed.computerChanges, dismissed, AgentStates.of(tree, listed.notices, dismissed))
-            }
+            arranged?.let { (tree, listed) -> Agents(tree, listed.computerChanges, dismissed) }
         }
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
@@ -158,17 +159,28 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     /** What is being sent to each conversation, outliving its screens. Made before moves are followed, which it follows too. */
     internal val outgoing = OutgoingMessages()
 
+    /** What is being written to each conversation, one for all the screens that show it. */
+    internal val chatDrafts = OpenChatDrafts(viewModelScope) { computer, session, scope -> ChatDraft(outgoing, graph.drafts, computer, session, scope) }
+
+    /** What was typed towards questions that were gone before it was sent. */
+    internal val leftAnswers = LeftAnswers(viewModelScope, chatDrafts, { settings.value.computer }, ::now) { _messages.trySend(ShortMessage(it)) }
+
     /** The messages that weren't sent or may not have been, also from before the app last ended. */
     internal val unconfirmed = UnconfirmedMessages(
         graph.sends,
         graph.drafts,
-    ) { _messages.trySend(ShortMessage(it)) }
+        say = { _messages.trySend(ShortMessage(it)) },
+        takenOff = outgoing::arrived,
+    )
 
     /** The id [session] goes by now; null when it hasn't changed. */
     internal fun wentTo(session: String): String? = generateSequence(moved.value[session]) { moved.value[it] }.lastOrNull()
 
     /** The id [session] goes by now, changed or not. */
-    private fun now(session: String): String = wentTo(session) ?: session
+    internal fun now(session: String): String = wentTo(session) ?: session
+
+    /** [session]'s conversation as it is now, if it is followed. */
+    internal fun conversation(session: String): Conversation? = remote.value.conversations[now(session)]
 
     /** Follows sessions to their new ids, each with the draft written to it. */
     private suspend fun followMoves() {
@@ -194,6 +206,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
                 drafts.move(settings.value.computer, from, to)
                 outgoing.moved(from, to)
                 unconfirmed.moved(from, to)
+                leftAnswers.moved(from, to)
             }
             if (moves.kept != before) keptMoves.keep(settings.value.computer, moves.kept)
             _moved.value = moves.kept.moved
@@ -241,7 +254,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
 
     /** What Attention and the list of computers say of it. */
     internal val standing: StateFlow<Standing> by lazy {
-        val working = remote.map { state -> state.sessions.orEmpty().count { it.activity == Activity.Working && !it.exited } }.distinctUntilChanged()
+        val working = remote.map { state -> state.sessions.orEmpty().count { it.atWork } }.distinctUntilChanged()
         combine(name, link, away, attention, combine(working, attentionUnseen, ::Pair)) { name, link, away, attention, (working, unseen) ->
             Standing(id, name, link, away, attention, working, unseen)
         }.stateIn(viewModelScope, SharingStarted.Eagerly, Standing(id, name.value, link.value, false, attention.value, 0, false))
@@ -516,6 +529,13 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         return StepProblem(step, if (lost && e is ConnectionLost) "The answer was lost, so it may have been done." else explain(e), lost)
     }
 
+    private val merges = mutableMapOf<String, PullRequestMerge>()
+
+    /** Merging the pull request of [item], the same for every page that shows it. */
+    internal fun merge(item: String) = merges.getOrPut(item) {
+        PullRequestMerge(item, viewModelScope, remote.map { it.live }, controller::takeStep, { controller.mergeQuestion(item, it) }, ::explain, ::tell)
+    }
+
     private val workPrefs = app.getSharedPreferences("work", android.content.Context.MODE_PRIVATE)
     private val _sectionsOpen = MutableStateFlow(workPrefs.getBoolean("sections_open", false))
 
@@ -525,16 +545,6 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     fun openSections(open: Boolean) {
         _sectionsOpen.value = open
         workPrefs.edit().putBoolean("sections_open", open).apply()
-    }
-
-    private val _showsBranches = MutableStateFlow(workPrefs.getBoolean("branches", false))
-
-    /** Whether Work shows the branches no pull request names, rather than the pull requests. */
-    val showsBranches: StateFlow<Boolean> = _showsBranches.asStateFlow()
-
-    fun showBranches(show: Boolean) {
-        _showsBranches.value = show
-        workPrefs.edit().putBoolean("branches", show).apply()
     }
 
     suspend fun refreshConversationForRead(session: String) = controller.refreshConversationForRead(session)
@@ -547,7 +557,6 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
      * ended. Its files go to the computer first, which [progress] follows; see
      * [RemoteController.sendFiles]. One that may have been sent before goes
      * again only once the person chose that, under [again], its key then.
-     * [held] is whether that is still what is written there.
      */
     internal fun send(
         computer: String,
@@ -556,14 +565,14 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         mode: SendMode,
         again: String?,
         progress: (Float?) -> Unit,
-        held: () -> Boolean,
         done: (Sending) -> Unit,
     ) = viewModelScope.launch {
         var key: String? = null
         try {
             when (val before = unconfirmed.before(computer, now(session), draft, again, controller::messageOutcome)) {
                 Before.Clear -> {}
-                Before.Arrived -> return@launch done(Sending.Delivered)
+                // Off the draft already: what was written after it, if anything, is still to send.
+                Before.Arrived -> return@launch done(Sending.Failed)
                 is Before.Doubt -> return@launch done(Sending.Doubted(before.key))
             }
             val text = draft.text.trim()
@@ -585,7 +594,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             // Put away, the person is told once they are back; see [UnsentMessageDialog].
             val looking = graph.inForeground
             // The chat's own note says it where that shows.
-            val noted = looking && unconfirmed.noteIn == now(session) && held()
+            val noted = looking && unconfirmed.noteIn == now(session)
             key?.let { if (maybe) unconfirmed.lost(it, told = looking, noted) else unconfirmed.ended(it) }
             done(Sending.Failed)
             when {
@@ -597,15 +606,25 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             }
             return@launch
         }
+        val message = outgoing.going(session)
         done(Sending.Delivered)
         // Only once the draft is gone from the phone: one that came back without this would go twice.
         withContext(NonCancellable) {
             drafts.written()
             unconfirmed.ended(key)
         }
+        if (message != null) {
+            untilShown(
+                remote.map { state ->
+                    state.conversations[now(session)]?.takeIf { state.live && it.loaded && !it.stale && it.ended == null }
+                        ?.let { message !in outgoing.unshown(session, it) }
+                },
+            )
+            outgoing.shown(session, message, conversation(session))
+        }
     }
 
-    /** Stops the message to [session] while its files are still on their way; the draft stays. */
+    /** Stops the message to [session] while its files are still on their way; it goes back to the message box. */
     fun stopSending(session: String) {
         if (outgoing.cancel(session)) unconfirmed.stopped(now(session))
     }
@@ -620,6 +639,8 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
 
     suspend fun readDetail(request: Call.ReadDetail) = controller.readDetail(request)
 
+    /** Held while an image of a transcript is on its way from the computer. */
+    internal val readingImage = Mutex()
 
     fun interrupt(session: String) = change { controller.interrupt(session) }
 
@@ -649,21 +670,25 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         answers: List<FieldAnswer>,
         note: String = "",
         settled: SettledRequest? = null,
-        done: (Boolean) -> Unit,
+        done: (AnswerEnd) -> Unit,
     ) {
+        var inDoubt = false
         val changes = remote.value.computerChanges
         openConversation(session)
         act(
             onSuccess = {
                 closeConversation(session)
                 settled?.let { settledRequests.add(it, changes) }
-                done(true)
+                done(AnswerEnd.Taken)
             },
             onFailure = {
                 closeConversation(session)
-                done(false)
+                done(if (inDoubt) AnswerEnd.InDoubt else AnswerEnd.NotTaken)
             },
-            explain = { answerFailure(it, computer()) },
+            explain = {
+                inDoubt = mayHaveBeenDone(it)
+                answerFailure(it, computer())
+            },
         ) { controller.answer(session, request, action, answers, note) }
     }
 
@@ -718,6 +743,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         NewWorkRun(
             sheet = target.sheet,
             keeper = DraftKeeper(drafts, settings.value.computer, target.draft, viewModelScope),
+            drafts = drafts,
             scope = viewModelScope,
             starter = WorkStarter(controller, { UUID.randomUUID().toString() }, kept?.memory ?: StartMemory()),
             restoredError = kept?.error,
@@ -726,6 +752,8 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             describe = { failure -> failure.describe(computer(), withheld = remote.value.withholds(Feature.StartWork)) },
             onStarted = ::followStart,
             keep = keep,
+            onUsed = { agent, offered -> startedWith.write(settings.value.computerId, lastStart().then(agent, offered).encode()) },
+            about = target.about,
         )
     }
 
@@ -739,14 +767,20 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
 
     /**
      * Where a chat not asked for in any one project starts: the project the
-     * phone last started one in, or the computer's only one. Otherwise null,
-     * for the person to choose.
+     * phone last started one in, unless it was closed since. Null before
+     * that; see [AppViewModel.projectToBeginIn].
      */
     internal fun projectToStartIn(): String? =
-        projectToStartIn(startedIn.read(settings.value.computerId), remote.value.projects.orEmpty().map { it.id })
+        startedIn.read(settings.value.computerId)?.takeIf { last -> remote.value.projects.orEmpty().any { it.id == last } }
 
     /** A chat was started in [project]; see [projectToStartIn]. */
     internal fun startedIn(project: String) = startedIn.write(settings.value.computerId, project)
+
+    /** The agent and model a chat was last started with from this phone, by computer. */
+    private val startedWith = PreferencesTextStore(app.getSharedPreferences("started-with", android.content.Context.MODE_PRIVATE))
+
+    /** What the next chat there starts as, unless the person chooses otherwise. */
+    internal fun lastStart(): LastStart = startedWith.read(settings.value.computerId)?.let(LastStart::decode) ?: LastStart()
 
     private val _starting = MutableStateFlow<Map<String, PendingStart>>(emptyMap())
 
@@ -823,12 +857,29 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
                 ?: AccountsReading(viewModelScope, controller::setDefaultAccount, controller::readAccounts).also { accounts = changes to it }
         }
 
-    /** Has new agents start as [choice] says. */
-    internal fun chooseDefault(choice: DefaultChoice) {
+    /** Has new agents start as [choice] says, and says so, with a way to [undo][undoable] it. */
+    internal fun chooseDefault(choice: DefaultChoice, clock: LocalClock, undoable: Boolean = true) {
         val reading = accountsReading
-        act(explain = { e ->
+        var made = false
+        val undo = {
+            val back = reading.shown.value.accounts?.let(choice::undone)
+            when {
+                // Another computer shows by now, whose accounts aren't these.
+                reading !== accountsReading || back == null ->
+                    _messages.trySend(ShortMessage("Couldn't undo that: the accounts may have changed since. Choose the account in Usage."))
+                else -> chooseDefault(back, clock, undoable = false)
+            }
+            Unit
+        }
+        act(onSuccess = {
+            if (made) {
+                _messages.trySend(ShortMessage(defaultMade(choice, computer(), clock), undo = undo.takeIf { undoable }))
+            } else if (!undoable) {
+                _messages.trySend(ShortMessage("Couldn't undo that while another choice is being saved. Choose the account in Usage."))
+            }
+        }, explain = { e ->
             if (mayHaveBeenDone(e)) "The answer was lost, so the default account may have changed. Look at which one it is before you choose again." else explain(e)
-        }) { reading.choose(choice) }
+        }) { made = reading.choose(choice) }
     }
 
     /** Follows how [session]'s conversation goes on once it ran out of usage. A change asked for is seen through, whatever shows meanwhile. */
@@ -931,8 +982,12 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         if (failure == null) {
             onSuccess()
         } else {
-            onFailure()
-            _messages.send(ShortMessage(failure))
+            // First, so what [onFailure] has to say isn't covered by it.
+            try {
+                _messages.send(ShortMessage(failure))
+            } finally {
+                onFailure()
+            }
         }
     }
 
@@ -966,6 +1021,7 @@ internal sealed interface Sending {
     /** The computer has it. */
     data object Delivered : Sending
 
+    /** What the computer doesn't have of it is a draft again. */
     data object Failed : Sending
 
     /** It didn't go: the same message, under [key], may have been sent before. */

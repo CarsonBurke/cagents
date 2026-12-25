@@ -1,8 +1,8 @@
 use super::*;
 
 pub(crate) use crate::dialog_ui::{
-    MAX_HEIGHT, confirmation_actions, confirmation_actions_beside, scrolled_region,
-    scrolling_surface_with_actions, scrolling_with_actions, surface,
+    MAX_HEIGHT, closing_actions, confirmation_actions, confirmation_actions_beside,
+    scrolled_region, scrolling_surface_with_actions, scrolling_with_actions, surface,
 };
 
 pub(crate) use crate::question::{
@@ -244,7 +244,7 @@ fn overlay_placed<'a>(
     }
     let backdrop = crate::interaction::opaque(backdrop);
     let placed = widget::container(crate::interaction::fade(
-        crate::interaction::opaque(surface),
+        crate::interaction::dialog(crate::interaction::opaque(surface)),
         progress,
     ));
     let placed = match top {
@@ -270,15 +270,6 @@ pub(super) mod tests {
     /// Feed Enter to the real mounted native control after its focus operation.
     pub(in crate::app) fn enter_control(element: Element<'_, Message>, id: widget::Id) -> Message {
         let (mut messages, _) = key_control(element, id, key_press(keyboard::key::Named::Enter));
-        // Moving focus has a native editor queue this, whatever key follows.
-        messages.retain(|message| {
-            !matches!(
-                message,
-                Message::MergePullRequest(crate::app::merge_pull_request::Action::Body(
-                    iced::widget::text_editor::Action::ClearSelection
-                ))
-            )
-        });
         assert_eq!(
             messages.len(),
             1,
@@ -576,6 +567,20 @@ pub(super) mod tests {
             &renderer,
             &mut operation::focusable::focus::<()>(id),
         );
+        // Every editor that lost focus says so at its next event, whatever
+        // that is. A frame takes that, so the key's own messages stand alone.
+        element.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Window(iced::window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            )),
+            Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &bounds,
+        );
         let mut messages = Vec::new();
         let mut shell = Shell::new(&mut messages);
         element.as_widget_mut().update(
@@ -769,6 +774,42 @@ pub(super) mod tests {
             );
             assert!(content > viewport.height, "the body scrolls instead");
         }
+    }
+
+    /// A screen reader meets a dialog as one, named by the question it asks.
+    #[test]
+    fn a_dialog_tells_a_screen_reader_what_it_asks() {
+        use iced_accessibility::accesskit::Role;
+        let mut element = overlay(
+            confirmation_surface(
+                Question::DeleteChannel,
+                widget::column::with_children(vec![
+                    design::title("Delete it?").into(),
+                    design::body("Its agents keep running.").into(),
+                ]),
+                confirmation_actions(
+                    crate::ui_controls::button::secondary("Cancel").on_press(Message::CancelDialog),
+                    crate::ui_controls::button::destructive("Delete")
+                        .on_press(Message::CancelDialog),
+                ),
+                480.0,
+            ),
+            None,
+            1.0,
+        );
+        let nodes = crate::app::tests::accessible_nodes(
+            &mut element,
+            &crate::ui_controls::accessibility_probe::headless_renderer(),
+            iced::Size::new(800.0, 600.0),
+        );
+        let dialogs: Vec<_> = nodes
+            .iter()
+            .map(|node| node.node())
+            .filter(|node| node.role() == Role::Dialog)
+            .collect();
+        assert_eq!(dialogs.len(), 1);
+        assert!(dialogs[0].is_modal());
+        assert_eq!(dialogs[0].label(), Some("Delete it?"));
     }
 
     /// Every confirmation keeps its answers in reach, however long what it

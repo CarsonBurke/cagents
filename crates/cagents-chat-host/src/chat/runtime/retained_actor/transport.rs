@@ -209,6 +209,12 @@ enum InputPayload {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         by_owner: bool,
     },
+    /// Stops the parent turn with this [`CloseObservation::turn_generation`],
+    /// and nothing once another began. Only a helper that publishes
+    /// [`Resident::stops_one_turn`] is sent it.
+    InterruptTurn {
+        generation: u64,
+    },
     /// An answer given in the person's place. A helper that predates it
     /// refuses it as unsupported, which leaves the request for the person.
     Reviewed(Box<chat::ReviewedAnswer>),
@@ -384,6 +390,15 @@ pub struct Resident {
     /// reports none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_turn: Option<bool>,
+    /// Whether the helper can be asked to stop only one turn
+    /// ([`InputPayload::InterruptTurn`]). One that predates it reports false,
+    /// and is never asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stops_one_turn: bool,
+    /// The last confirmed turn known to have ended. A helper that predates
+    /// it reports none, so no Stop is held back from its conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_turn: Option<chat::EndedTurn>,
     /// What holds the conversation, by name. A helper that predates it
     /// reports none; see [`Resident::work_hold`].
     #[serde(default)]
@@ -423,6 +438,10 @@ pub struct Resident {
     /// The proxy found the helper's process gone. A helper never sets it.
     #[serde(skip)]
     pub helper_lost: bool,
+    /// The proxy lost its attachment, whether or not the helper lives on, so
+    /// nothing here says what the provider does. A helper never sets it.
+    #[serde(skip)]
+    pub attachment_lost: bool,
     changed: u64,
 }
 impl Resident {
@@ -532,6 +551,9 @@ struct Startup {
     mailbox_batches: usize,
     provider_directory_observed: bool,
     recovery_environment: BTreeMap<String, String>,
+    /// A row the conversation opens with, which only the daemon could word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opening: Option<chat::Item>,
 }
 
 /// The startup payload can change independently of the resident protocol.
@@ -681,6 +703,7 @@ struct Remote {
     reread_at: Mutex<Option<Instant>>,
 }
 struct StartupOwner {
+    terminal: crate::model::TerminalId,
     control: Mutex<Option<UnixStream>>,
     cancelled: AtomicBool,
     progress: Mutex<StartupProgress>,
@@ -695,6 +718,10 @@ struct StartupProgress {
     ordinary_exit: bool,
     exit: Option<HelperExit>,
     reaped: bool,
+    /// The helper, from its creation on. It leads a session of its own, which
+    /// its provider stays in, so this is enough to tell whether anything of
+    /// it is left.
+    helper: Option<Process>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -767,6 +794,21 @@ impl chat::protocol::LaunchCleanup for StartupOwner {
             .map(|progress| progress.outcome)
     }
 
+    fn startup_reaped(&self) -> bool {
+        self.progress
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reaped
+    }
+
+    fn killed_startup(&self) -> Option<chat::protocol::KilledStartup> {
+        let progress = self.progress.lock().unwrap_or_else(|p| p.into_inner());
+        (progress.reaped && progress.exit.is_none()).then(|| chat::protocol::KilledStartup {
+            terminal: self.terminal,
+            helper: progress.helper.clone(),
+        })
+    }
+
     fn cleanup(&self) -> Result<chat::protocol::LaunchOutcome, String> {
         self.cancel();
         let deadline = Instant::now() + Duration::from_secs(40);
@@ -774,6 +816,9 @@ impl chat::protocol::LaunchCleanup for StartupOwner {
         while progress.outcome == chat::protocol::LaunchOutcome::Uncertain {
             if progress.ordinary_exit {
                 return Err("Daemon shutdown is waiting for the original retained helper".into());
+            }
+            if progress.reaped {
+                return Err("The conversation's Cagents helper was killed while it started, and what it ran may still be running".into());
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -879,6 +924,22 @@ impl RemoteActor {
         remote.launch_account_scope = scope;
         actor
     }
+    /// The helper opens the frames of mail and of what cagents itself sends,
+    /// as an installed one does. Only before the proxy is shared.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::chat::runtime) fn fixture_opens_frames(&mut self) {
+        let remote = Arc::get_mut(&mut self.0).expect("the fixture proxy is unshared");
+        let record = &mut remote.identity.record;
+        let build = record
+            .build
+            .get_or_insert_with(|| registry::BuildIdentity::current(Kind::Native));
+        for capability in [
+            crate::agent_execution::mailbox::EVIDENCE_CAPABILITY,
+            crate::agent_execution::mailbox::CAGENTS_FRAMES_CAPABILITY,
+        ] {
+            build.capabilities.push(capability.into());
+        }
+    }
     /// A fixture proxy whose helper socket is `socket`. The in-process peer
     /// authenticates, because the fixture names this process as its holder.
     #[cfg(any(test, feature = "test-support"))]
@@ -942,6 +1003,8 @@ impl RemoteActor {
             stops_schedule: false,
             scheduled_turn: Some(false),
             parent_turn: Some(false),
+            stops_one_turn: true,
+            ended_turn: None,
             work_hold: None,
             account_reports: Vec::new(),
             side_answers: Vec::new(),
@@ -961,6 +1024,7 @@ impl RemoteActor {
             waiting_attention: Some(super::journal::WaitingAttention::Unknown),
             legacy_waiting_settled: false,
             helper_lost: false,
+            attachment_lost: false,
             changed: 1,
         };
         Self(Arc::new(Remote {
@@ -1079,6 +1143,17 @@ impl RemoteActor {
         remote.source = self.0.source.clone();
         other
     }
+    /// Model the helper reporting a turn under way, as one that can stop only
+    /// that turn or as an older one.
+    #[cfg(test)]
+    pub(in crate::chat::runtime) fn begin_turn_fixture(&self, turn: u64, stops_one_turn: bool) {
+        let mut state = self.0.state.lock().unwrap();
+        let state = Arc::make_mut(&mut state);
+        state.busy = true;
+        state.parent_turn = Some(true);
+        state.close.turn_generation = turn;
+        state.stops_one_turn = stops_one_turn;
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn publish_session_fixture(&self, session: String) {
         let mut state = self.0.state.lock().unwrap();
@@ -1128,6 +1203,13 @@ impl RemoteActor {
             state.outbox_latest = 4;
             state.waiting_attention = Some(super::journal::WaitingAttention::Open(3));
         }
+        actor
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn asking_fixture(requests: Vec<crate::chat::Request>) -> Self {
+        let actor = Self::open_waiting_fixture();
+        Arc::make_mut(&mut actor.0.state.lock().unwrap()).requests = requests;
         actor
     }
 
@@ -1576,6 +1658,7 @@ impl RemoteActor {
         source: chat::Session,
         prepared_identity: Option<chat::protocol::claude::PreparedIdentity>,
         recovery_environment: BTreeMap<String, String>,
+        opening: Option<chat::Item>,
         notify: impl Fn(Update) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         if !supports_retained_json_lines(source.launch.provider)
@@ -1625,6 +1708,7 @@ impl RemoteActor {
             mailbox_batches: 0,
             provider_directory_observed: observed,
             recovery_environment,
+            opening,
         };
         let (control, remote) = UnixStream::pair().map_err(|error| error.to_string())?;
         let fd = remote.as_raw_fd();
@@ -1662,6 +1746,7 @@ impl RemoteActor {
             });
         }
         let owner = Arc::new(StartupOwner {
+            terminal: source.id,
             control: Mutex::new(Some(
                 control.try_clone().map_err(|error| error.to_string())?,
             )),
@@ -1695,21 +1780,22 @@ impl RemoteActor {
             .spawn(move || {
                 if let Ok(mut child) = incoming.recv() {
                     let status = child.wait();
-                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-                    if let Some(observed) = reaped {
-                        let waited = status.as_ref().copied().map_err(ToString::to_string);
-                        let _ = observed.try_send(startup_observation::Event::Reaped(waited));
-                    }
-                    if let Ok(status) = status {
+                    if let Ok(status) = &status {
                         let mut progress =
                             watcher.progress.lock().unwrap_or_else(|p| p.into_inner());
                         progress.reaped = true;
-                        progress.exit = HelperExit::from_status(status);
+                        progress.exit = HelperExit::from_status(*status);
                         if progress.exit.is_some() {
                             progress.outcome = chat::protocol::LaunchOutcome::TeardownProved;
                         }
                         drop(progress);
                         crate::daemon::wake();
+                    }
+                    // Only now can who waits for it ask how it ended.
+                    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+                    if let Some(observed) = reaped {
+                        let waited = status.map_err(|error| error.to_string());
+                        let _ = observed.try_send(startup_observation::Event::Reaped(waited));
                     }
                     watcher.finished.notify_all();
                 }
@@ -1737,6 +1823,12 @@ impl RemoteActor {
                     return Err(error.to_string());
                 }
             };
+            // Its reaper gets it below, so this can't name another process.
+            owner
+                .progress
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .helper = Process::read(child.id() as i32).ok();
             #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
             if let Some(observed) = observed {
                 let _ = observed.try_send(startup_observation::Event::Spawned(
@@ -1749,8 +1841,10 @@ impl RemoteActor {
         }
         drop(remote);
         // Keep this channel through installation. EOF before commit asks the
-        // helper to clean its still-private actor and every descendant.
-        let timeout = Duration::from_secs(30);
+        // helper to clean its still-private actor and every descendant. One
+        // that dies ends the wait by closing it; the time is for reading the
+        // longest transcript from a slow disk, within what a window waits.
+        let timeout = Duration::from_secs(60);
         #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
         let timeout = owner
             .observed
@@ -2428,6 +2522,7 @@ impl RemoteActor {
             state.activity = crate::agent::ActivityState::Unknown;
             state.owns_work = true;
             state.helper_lost = dead;
+            state.attachment_lost = true;
             generation = state.generation;
         }
         for pending in &mut *self.0.pending.lock().unwrap_or_else(|p| p.into_inner()) {

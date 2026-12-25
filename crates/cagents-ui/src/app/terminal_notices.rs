@@ -4,7 +4,8 @@
 //! report as its details. Every one is filed under the pane's
 //! [`NoticeKey::Terminal`] for its [`TerminalTopic`], so a newer report on the
 //! same topic replaces the older one, and the pane closing, or its terminal
-//! starting or reconnecting, withdraws it.
+//! starting or reconnecting, withdraws it. Only typing that may be lost is
+//! still to be checked then.
 
 use super::*;
 use crate::terminal::TerminalSendError;
@@ -130,6 +131,32 @@ pub(super) fn input_notice(
     notice.with_key(key(card, TerminalTopic::Input))
 }
 
+/// Something typed may not have reached the terminal, because its connection
+/// dropped. The pane coming back doesn't answer it: that is when the reader
+/// can look at what arrived. Until they pause, what they type on is held back
+/// as part of the same loss.
+pub(super) fn typing_lost_notice(card: CardId, pane: &str) -> TransientNotice {
+    TransientNotice::warning(
+        Raised::Asked,
+        format!(
+            "The connection to {pane} dropped, and some of what you typed or pasted may not have arrived. Stop typing for a second, check its command line, then go on."
+        ),
+    )
+    .with_key(key(card, TerminalTopic::Typing))
+}
+
+/// A paste or dropped file right after [`typing_lost_notice`]'s loss wasn't sent. It takes
+/// that notice's place, as it asks for the same check and more.
+pub(super) fn paste_held_notice(card: CardId, pane: &str) -> TransientNotice {
+    TransientNotice::warning(
+        Raised::Asked,
+        format!(
+            "The connection to {pane} dropped, so your paste or dropped file wasn't sent, and some of what you typed may not have arrived. Stop typing for a second, check its command line, then try again."
+        ),
+    )
+    .with_key(key(card, TerminalTopic::Typing))
+}
+
 /// Something a terminal still running failed to do for its pane, which leaves
 /// the terminal itself working.
 pub(super) fn operation_notice(
@@ -220,11 +247,28 @@ pub(super) fn sign_in_notice(card: CardId, provider: crate::agent::Provider) -> 
     .with_key(key(card, TerminalTopic::Runtime))
 }
 
+/// Says so of an install that brought no agent, while its tab is out of view.
+pub(super) fn install_notice(card: CardId, provider: crate::agent::Provider) -> TransientNotice {
+    TransientNotice::error(
+        Raised::Asked,
+        format!(
+            "{} wasn't installed. Try again from its tab.",
+            crate::account::install::name(provider)
+        ),
+    )
+    .with_key(key(card, TerminalTopic::Runtime))
+}
+
 fn details(operation: &str, message: &str) -> String {
     format!("{operation}: {message}")
 }
 
 impl Cagents {
+    /// Takes back [`sign_in_notice`], once there is nothing to try again.
+    pub(super) fn withdraw_sign_in_notice(&mut self, card: CardId) {
+        self.resolve_notice(key(card, TerminalTopic::Runtime));
+    }
+
     /// How a terminal notice names `card`: its tab's title, quoted.
     pub(super) fn terminal_notice_pane(&self, card: CardId) -> String {
         self.notice_pane_name(card)
@@ -531,7 +575,7 @@ mod tests {
         std::sync::Arc::make_mut(&mut app.durable).cards.push(state);
         let pane = app.terminal_notice_pane(card);
         let reports = |app: &Cagents| {
-            TerminalTopic::ALL
+            TerminalTopic::RECOVERABLE
                 .iter()
                 .filter(|topic| app.notices.has(key(card, **topic)))
                 .count()
@@ -544,13 +588,19 @@ mod tests {
             );
             app.notices
                 .record(input_rejected_notice(card, &pane, "busy".into()));
+            app.notices.record(typing_lost_notice(card, &pane));
         };
+        let typing = key(card, TerminalTopic::Typing);
 
         raise(&mut app);
         app.resolve_card_notices();
         assert_eq!(reports(&app), 3, "the pane is open");
         app.resolve_terminal_notices(card);
         assert_eq!(reports(&app), 0, "it recovered");
+        assert!(
+            app.notices.has(typing.clone()),
+            "what was typed is still to be checked"
+        );
 
         raise(&mut app);
         std::sync::Arc::make_mut(&mut app.durable)
@@ -558,6 +608,34 @@ mod tests {
             .retain(|state| state.id != card);
         app.resolve_card_notices();
         assert_eq!(reports(&app), 0, "it closed");
+        assert!(!app.notices.has(typing));
+    }
+
+    /// Typing resumes only after a pause, which nobody can guess.
+    #[test]
+    fn lost_typing_says_how_to_go_on_and_a_held_paste_takes_its_place() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let card = CardId::new();
+        let typing = key(card, TerminalTopic::Typing);
+        let shown = |app: &Cagents| {
+            app.notices
+                .recent()
+                .filter(|entry| entry.notice.key.as_ref() == Some(&typing))
+                .map(|entry| entry.notice.message.clone())
+                .collect::<Vec<_>>()
+        };
+        app.notices.record(typing_lost_notice(card, PANE));
+        let lost = shown(&app);
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        assert!(lost[0].contains("Stop typing for a second"), "{lost:?}");
+        app.notices.record(paste_held_notice(card, PANE));
+        let held = shown(&app);
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert!(
+            held[0].contains("your paste or dropped file wasn't sent"),
+            "{held:?}"
+        );
+        assert!(held[0].contains("Stop typing for a second"), "{held:?}");
     }
 
     #[test]

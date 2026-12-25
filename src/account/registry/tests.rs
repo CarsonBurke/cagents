@@ -1039,6 +1039,23 @@ fn archiving_preserves_home_launches_and_defaults_and_can_be_restored() {
 }
 
 #[test]
+fn an_archived_account_is_listed_again_under_its_own_key() {
+    let mut registry = Registry::default();
+    let registered = managed(Provider::Claude, "same@example.com");
+    let key = registered.key;
+    registry.register(registered.clone(), &[]).unwrap();
+    assert!(!registry.unarchive(key), "it isn't archived");
+    assert!(registry.archive_duplicate(key, &Account::system(Provider::Claude)));
+    registry.sign_out_pending.push(key);
+    assert!(!registry.unarchive(key), "it is being signed out");
+    assert!(registry.is_archived(key));
+    registry.sign_out_pending.clear();
+    assert!(registry.unarchive(key));
+    assert!(!registry.is_archived(key));
+    assert_eq!(registry.find(key), Some(&registered));
+}
+
+#[test]
 fn archiving_requires_a_distinct_active_account_of_the_same_provider() {
     let mut registry = Registry::default();
     let registered = managed(Provider::Claude, "me@example.com");
@@ -1921,11 +1938,20 @@ fn a_kept_home_with_a_released_sign_in_is_not_restorable() {
     assert!(!registry.is_released(marked_release));
     for (key, home) in [(listed_release, listed_home), (marked_release, marked_home)] {
         assert!(homes.is_unregistered(&registry, provider, key));
+        let refusal = store
+            .authorize_launch(&homes, &account_recipe(&home), Some(provider))
+            .err()
+            .unwrap();
         assert!(matches!(
-            store.authorize_launch(&homes, &account_recipe(&home), Some(provider)),
-            Err(LaunchAccountError::Removed { key: refused, restorable_home: false, .. })
+            refusal,
+            LaunchAccountError::Removed { key: refused, restorable_home: false, released: true, .. }
                 if refused == key
         ));
+        let said = refusal.to_string();
+        assert!(
+            said.contains("wasn't kept") && !said.contains("removed"),
+            "{said}"
+        );
     }
 }
 

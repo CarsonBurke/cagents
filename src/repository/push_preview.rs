@@ -36,6 +36,21 @@ pub enum RemoteBranch {
     Unanswered,
 }
 
+/// Why a push is refused for `submodules`, which are at commits none of their
+/// remotes has.
+pub fn submodules_unpushed(submodules: &[String]) -> String {
+    match submodules {
+        [names @ .., last] if !names.is_empty() => format!(
+            "The {} and {last} submodules are at commits no remote has. Push those first",
+            names.join(", ")
+        ),
+        names => format!(
+            "The {} submodule is at a commit no remote has. Push that one first",
+            names.concat()
+        ),
+    }
+}
+
 /// How long a remote may take to say what it has.
 const REMOTE_ANSWERS: Duration = Duration::from_secs(5);
 
@@ -113,7 +128,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     }
 
     /// Every value of `key`, in the order Git reads them.
-    fn config_values(
+    pub(super) fn config_values(
         &self,
         worktree: &Path,
         key: &str,
@@ -189,7 +204,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 [
                     "log",
                     "--format=",
-                    "--no-show-signature",
+                    git_read::NO_SIGNATURES,
                     // A merge changes what it has from neither side.
                     "-c",
                     "--raw",
@@ -258,7 +273,7 @@ fn same_place(one: &OsStr, other: &OsStr) -> bool {
 /// person sign in. `GIT_TERMINAL_PROMPT` keeps Git from the terminal, but
 /// neither it nor SSH from a window, which nobody at the computer expects of
 /// a phone's look.
-fn asking_nobody(command: CommandSpec) -> CommandSpec {
+pub(super) fn asking_nobody(command: CommandSpec) -> CommandSpec {
     // Git keeps the count of its settings in the environment beside them.
     let settings = command
         .environment

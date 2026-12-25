@@ -3,7 +3,7 @@ use super::Subcommand;
 #[derive(Debug, Clone, Subcommand)]
 #[command(defer = true)]
 pub enum BootCommand {
-    /// Install and enable the systemd user unit that starts the daemon at boot.
+    /// Install and enable the systemd user unit that starts the background service at boot.
     Enable {
         /// Also resume stopped chats and agents when this computer starts,
         /// without waiting for a window, by turning on this computer's
@@ -16,6 +16,6 @@ pub enum BootCommand {
     },
     /// Disable and remove that unit; graphical-login autostart is unchanged.
     Disable,
-    /// Report whether the daemon starts at boot, and what keeps it from doing so.
+    /// Report whether the background service starts at boot, and what keeps it from doing so.
     Status,
 }

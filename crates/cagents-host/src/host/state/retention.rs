@@ -304,6 +304,7 @@ impl HostState {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .is_empty()
+            && !self.worktree_restores.running()
             && !crate::daemon::child_reaper::has_outstanding_ownership()
     }
 }

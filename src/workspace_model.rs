@@ -899,7 +899,7 @@ impl WorkspaceModel {
                 let current = self.views.iter().any(|view| {
                     view.scope == views::Scope::Channel(*id)
                         && view.revision == *expected_revision
-                        && view.primary_chat() == Some(*card)
+                        && view.may_name_channel(*card)
                 });
                 if current
                     && !title.is_empty()

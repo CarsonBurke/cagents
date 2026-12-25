@@ -72,3 +72,17 @@ data class WorkFile(val change: FileChange, val range: String?) {
 /** Every file, in the order a page lists them: what is not committed, then the commits'. */
 val WorkChanges.everyFile: List<WorkFile>
     get() = uncommitted.map { WorkFile(it, null) } + files.map { WorkFile(it, range) }
+
+/**
+ * How many of the files left out aren't committed. Those are listed first,
+ * so an older computer that doesn't say left none out if it listed any file
+ * of the commits'; null when it can't be told.
+ */
+private val WorkChanges.uncommittedLeftOut: Int?
+    get() = moreUncommitted ?: 0.takeIf { moreFiles == 0 || files.isNotEmpty() }
+
+/** How many files aren't committed, listed or not; null when only that there are more than are listed is known. */
+val WorkChanges.uncommittedCount: Long? get() = uncommittedLeftOut?.let { uncommitted.size.toLong() + it }
+
+/** As [uncommittedCount], of the files the commits change. */
+val WorkChanges.committedCount: Long? get() = uncommittedLeftOut?.let { files.size.toLong() + moreFiles - it }

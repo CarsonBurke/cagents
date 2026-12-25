@@ -11,7 +11,13 @@ fn widget(peer: &Peer) -> TerminalWidget<()> {
         .model_focused(true)
 }
 
-fn dispatch(widget: &mut TerminalWidget<()>, tree: &mut Tree, renderer: &Renderer, event: Event) {
+/// Hands the widget one event, and returns the input method it asked for.
+fn dispatch(
+    widget: &mut TerminalWidget<()>,
+    tree: &mut Tree,
+    renderer: &Renderer,
+    event: Event,
+) -> InputMethod {
     let size = Size::new(640.0, 320.0);
     let layout = layout::Node::new(size);
     let mut messages = Vec::new();
@@ -26,6 +32,7 @@ fn dispatch(widget: &mut TerminalWidget<()>, tree: &mut Tree, renderer: &Rendere
         &mut shell,
         &Rectangle::with_size(size),
     );
+    shell.input_method().clone()
 }
 
 fn down(
@@ -92,8 +99,8 @@ impl Mounted {
         mounted
     }
 
-    fn send(&mut self, event: Event) {
-        dispatch(&mut self.widget, &mut self.tree, &self.renderer, event);
+    fn send(&mut self, event: Event) -> InputMethod {
+        dispatch(&mut self.widget, &mut self.tree, &self.renderer, event)
     }
 
     fn state(&mut self) -> &mut WidgetState {
@@ -155,6 +162,138 @@ fn a_repeat_whose_press_went_elsewhere_is_not_sent_to_the_program() {
     assert_eq!(keys(&terminal.peer), []);
 }
 
+/// The key-up of a key held while a shortcut moves the focus, or while the
+/// window loses the keyboard, never comes here. The program is told anyway, or
+/// it would take the key for held.
+#[test]
+fn leaving_releases_the_keys_still_held() {
+    use keyboard::key::Code;
+    let plain = keyboard::Modifiers::empty();
+    let j = keyboard::Key::Character("j".into());
+    let pressed = (KeyAction::Press, TerminalKey::Character('j'));
+    let released = (KeyAction::Release, TerminalKey::Character('j'));
+    let redraw = || Event::Window(window::Event::RedrawRequested(Instant::now()));
+    let mut terminal = Mounted::new();
+
+    terminal.send(down(j.clone(), Code::KeyJ, plain, false));
+    terminal.widget.model_focused = false;
+    terminal.send(redraw());
+    terminal.send(redraw());
+    assert_eq!(keys(&terminal.peer), [pressed, released]);
+
+    terminal.widget.model_focused = true;
+    terminal.send(redraw());
+    assert_eq!(keys(&terminal.peer), [], "returning presses nothing");
+
+    terminal.send(down(j.clone(), Code::KeyJ, plain, false));
+    terminal.send(Event::Window(window::Event::Unfocused));
+    assert_eq!(keys(&terminal.peer), [pressed, released]);
+
+    // Switching tabs takes the widget down without another event.
+    terminal.send(down(j, Code::KeyJ, plain, false));
+    let Mounted { peer, tree, .. } = terminal;
+    drop(tree);
+    assert_eq!(keys(&peer), [pressed, released]);
+}
+
+/// Shift with Num Lock on makes a keypad 4 a Left. When Shift comes up first,
+/// the same key repeats and comes up as a 4, which the program never had: it
+/// would take Left for held.
+#[test]
+fn a_keypad_key_comes_up_as_it_went_down() {
+    use cagents::terminal::KeypadKey;
+    use keyboard::key::{Code, Named};
+    let left = keyboard::Key::Named(Named::ArrowLeft);
+    let four = keyboard::Key::Character("4".into());
+    let mut terminal = Mounted::new();
+    terminal.send(down(left, Code::Numpad4, keyboard::Modifiers::SHIFT, false));
+    terminal.send(down(
+        four.clone(),
+        Code::Numpad4,
+        keyboard::Modifiers::empty(),
+        true,
+    ));
+    terminal.send(up(four, Code::Numpad4));
+    let key = TerminalKey::Keypad(KeypadKey::ArrowLeft);
+    assert_eq!(
+        keys(&terminal.peer),
+        [
+            (KeyAction::Press, key),
+            (KeyAction::Repeat, key),
+            (KeyAction::Release, key),
+        ]
+    );
+}
+
+/// Typing brings a view scrolled into the history back to the prompt. A
+/// modifier on its own types nothing, an alternate screen has no history, and
+/// the reader can turn this off.
+#[test]
+fn typing_returns_a_scrolled_view_to_the_prompt() {
+    use keyboard::key::{Code, Named};
+    let plain = keyboard::Modifiers::empty();
+    let typed = || {
+        down(
+            keyboard::Key::Character("l".into()),
+            Code::KeyL,
+            plain,
+            false,
+        )
+    };
+    let scrolled = |alternate_screen| {
+        let mut terminal = Mounted::new();
+        let mut snapshot = (*terminal.widget.handle.frame()).clone();
+        snapshot.scroll.total = 100;
+        snapshot.scroll.len = 20;
+        snapshot.scroll.offset = 30;
+        snapshot.scroll.alternate_screen = alternate_screen;
+        terminal.widget.snapshot_override = Some(Arc::new(snapshot));
+        terminal
+    };
+
+    let mut terminal = scrolled(false);
+    terminal.send(down(
+        keyboard::Key::Named(Named::Shift),
+        Code::ShiftLeft,
+        plain,
+        false,
+    ));
+    assert!(terminal.state().owed_scroll.is_none());
+    terminal.send(typed());
+    assert!(matches!(
+        terminal.state().owed_scroll,
+        Some(ViewportScroll::Bottom)
+    ));
+
+    let mut terminal = scrolled(false);
+    terminal.widget.scroll_on_input = false;
+    terminal.send(typed());
+    assert!(terminal.state().owed_scroll.is_none());
+
+    let mut terminal = scrolled(true);
+    terminal.send(typed());
+    assert!(terminal.state().owed_scroll.is_none());
+
+    // A Ctrl+V held back for an image is typing too, though its owner sends it.
+    for scroll_on_input in [true, false] {
+        let mut terminal = scrolled(false);
+        let mut snapshot = (*terminal.widget.current_snapshot()).clone();
+        snapshot.scroll.bracketed_paste = true;
+        terminal.widget.snapshot_override = Some(Arc::new(snapshot));
+        terminal.widget.key_pastes_images = true;
+        terminal.widget.on_clipboard_paste = Some(Box::new(|_| ()));
+        terminal.widget.scroll_on_input = scroll_on_input;
+        terminal.send(down(
+            keyboard::Key::Character("v".into()),
+            Code::KeyV,
+            keyboard::Modifiers::CTRL,
+            false,
+        ));
+        assert_eq!(terminal.state().image_keys.len(), 1, "held for an image");
+        assert_eq!(terminal.state().owed_scroll.is_some(), scroll_on_input);
+    }
+}
+
 /// The copy chord is the widget's. When its Shift (or Command) comes up first,
 /// the held key repeats as the program's own chord, which for Control+C is an
 /// interrupt: the program never had the press, so it gets no repeat either.
@@ -198,6 +337,11 @@ fn an_escape_repeat_neither_drops_a_selection_nor_reaches_the_program() {
     let selection = Selection::new(
         SelectionCell { row: 0, column: 0 },
         SelectionMode::Character,
+        SelectionGrid {
+            rows: &[],
+            offset: 0,
+            columns: 0,
+        },
     );
     terminal.state().selection = Some(selection);
 
@@ -211,6 +355,138 @@ fn an_escape_repeat_neither_drops_a_selection_nor_reaches_the_program() {
     terminal.send(down(escape.clone(), Code::Escape, plain, true));
     terminal.send(up(escape, Code::Escape));
     assert_eq!(keys(&terminal.peer), []);
+}
+
+/// A terminal left while it had the focus comes back in a new widget, perhaps
+/// beside the pane that has it now. Its program must not go on thinking it does.
+#[test]
+fn a_remounted_terminal_reports_that_it_lost_the_focus() {
+    let mut terminal = Mounted::new();
+    let redraw = || Event::Window(window::Event::RedrawRequested(Instant::now()));
+    let reports = |terminal: &Mounted| -> Vec<bool> {
+        let requests = terminal.peer.fence().into_iter();
+        requests
+            .filter_map(|request| match request {
+                ClientRequest::Focus { focused, .. } => Some(focused),
+                _ => None,
+            })
+            .collect()
+    };
+    terminal.widget.model_focused = false;
+    terminal.tree = Tree::new(&terminal.widget as &dyn Widget<(), Theme, Renderer>);
+    terminal.send(redraw());
+    assert_eq!(reports(&terminal), [false]);
+    terminal.send(redraw());
+    assert!(reports(&terminal).is_empty(), "said once");
+}
+
+/// Text goes to the program whether or not its cursor shows, so an input
+/// method must stay open: closed, the first letters of a word go in raw.
+#[test]
+fn composing_stays_possible_while_the_cursor_is_hidden_or_out_of_view() {
+    use cagents::terminal::CursorSnapshot;
+    let mut terminal = Mounted::new();
+    let geometry = terminal
+        .widget
+        .geometry(Rectangle::with_size(Size::new(640.0, 320.0)));
+    let last_row = geometry.rows - 1;
+    let mut composes_at = |cursor: Option<(u16, u16)>, visible| {
+        let mut snapshot = (*terminal.widget.handle.frame()).clone();
+        snapshot.cursor = cursor.map(|(column, row)| CursorSnapshot {
+            column,
+            row,
+            shape: CursorShape::Block,
+            color: Rgb::default(),
+            visible,
+            blinking: false,
+        });
+        terminal.widget.snapshot_override = Some(Arc::new(snapshot));
+        match terminal.send(Event::Window(
+            window::Event::RedrawRequested(Instant::now()),
+        )) {
+            InputMethod::Enabled { cursor, .. } => Some(cursor),
+            InputMethod::Disabled => None,
+        }
+    };
+
+    assert_eq!(
+        composes_at(Some((3, 2)), false),
+        geometry.cell_bounds(3, 2),
+        "the program hides its cursor"
+    );
+    let bottom = geometry.cell_bounds(3, last_row);
+    assert!(bottom.is_some());
+    assert_eq!(
+        composes_at(Some((3, last_row + 40)), false),
+        bottom,
+        "the prompt is scrolled out of view"
+    );
+    assert_eq!(composes_at(None, false), geometry.cell_bounds(0, last_row));
+
+    terminal.widget.model_focused = false;
+    assert_eq!(
+        terminal.send(Event::Window(window::Event::RedrawRequested(
+            Instant::now(),
+        ))),
+        InputMethod::Disabled
+    );
+}
+
+/// The pane keeps counting its "Select all" requests while its widget is taken
+/// down and mounted again, as by switching worktrees. Coming back selects
+/// nothing, so the next Escape is the program's.
+#[test]
+fn a_remounted_terminal_does_not_repeat_an_earlier_select_all() {
+    use keyboard::key::{Code, Named};
+    let escape = || {
+        down(
+            keyboard::Key::Named(Named::Escape),
+            Code::Escape,
+            keyboard::Modifiers::empty(),
+            false,
+        )
+    };
+    let mut terminal = Mounted::new();
+    let mut live = (*terminal.widget.handle.frame()).clone();
+    live.columns = 80;
+    live.scroll.total = 100;
+    live.scroll.len = 20;
+    live.scroll.offset = 80;
+    let live = Arc::new(live);
+    // A terminal hidden for a while comes back without its screen at first.
+    let hibernated = Arc::new(RenderSnapshot::detached(1));
+
+    for first in [live.clone(), hibernated] {
+        terminal.widget.select_all_request = 1;
+        terminal.widget.snapshot_override = Some(first);
+        terminal.tree = Tree::new(&terminal.widget as &dyn Widget<(), Theme, Renderer>);
+        terminal.send(Event::Window(
+            window::Event::RedrawRequested(Instant::now()),
+        ));
+        terminal.widget.snapshot_override = Some(live.clone());
+        terminal.peer.fence();
+        terminal.send(escape());
+        assert_eq!(
+            keys(&terminal.peer),
+            [(KeyAction::Press, TerminalKey::Escape)]
+        );
+
+        terminal.widget.select_all_request = 2;
+        terminal.send(Event::Window(
+            window::Event::RedrawRequested(Instant::now()),
+        ));
+        let selection = terminal.state().selection.expect("asked for while shown");
+        assert_eq!(
+            selection.span(),
+            (
+                SelectionCell { row: 0, column: 0 },
+                SelectionCell {
+                    row: 99,
+                    column: 79
+                }
+            )
+        );
+    }
 }
 
 #[test]
@@ -372,7 +648,7 @@ fn command_errors_name_the_gesture_and_suppress_self_retrying_backpressure() {
         .model_focused(false)
         .on_command_error(|command, error| (command, error));
     let mut blur_state = WidgetState {
-        focused: true,
+        focused: Some(true),
         ..WidgetState::default()
     };
     let mut messages = Vec::new();

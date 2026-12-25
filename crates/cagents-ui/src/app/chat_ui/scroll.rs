@@ -1,6 +1,7 @@
 //! Layout-time anchoring around iced's native scrollable. Its own state remains
 //! authoritative for wheel, thumb, keyboard and touch input.
 mod block;
+pub(super) mod ticks;
 mod viewport;
 pub(super) use block::{block, block_source};
 pub(super) use viewport::{minimum_width, viewport};
@@ -52,6 +53,7 @@ pub(super) type Observations = Rc<std::cell::RefCell<HashMap<Option<String>, Scr
 pub(super) struct Memory(
     Rc<std::cell::RefCell<Anchor>>,
     Rc<std::cell::RefCell<block::Positions>>,
+    Rc<std::cell::RefCell<ticks::Ticks>>,
 );
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Edge {
@@ -106,6 +108,7 @@ struct ReaderState {
     waiting: Option<iced::time::Instant>,
     says_loading: bool,
     a11y_id: Id,
+    ticks: std::cell::RefCell<ticks::Drawn>,
 }
 
 /// How long a conversation being prepared stays blank before it says so. It
@@ -136,11 +139,13 @@ impl Memory {
     pub(super) fn request_edge(&self, subagent: Option<&str>, edge: Edge) {
         let mut anchor = self.0.borrow_mut();
         anchor.revision = anchor.revision.wrapping_add(1);
+        anchor.returning = None;
         let index = anchor.context_index(subagent);
         anchor.clock += 1;
         anchor.contexts[index].used = anchor.clock;
         anchor.contexts[index].edge = Some(edge);
         anchor.contexts[index].pending_wheel = None;
+        anchor.contexts[index].catches_up = false;
     }
     /// Clear a deferred Main wheel before a different reader action owns it.
     pub(super) fn cancel_history_wheel(&self) {
@@ -162,6 +167,20 @@ impl Memory {
         let mut anchor = self.0.borrow_mut();
         anchor.revision = anchor.revision.wrapping_add(1);
         anchor.landing = Some(Landing { index, at });
+        if let Some(main) = anchor
+            .contexts
+            .iter_mut()
+            .find(|context| context.subagent.is_none())
+        {
+            main.catches_up = false;
+        }
+        // Only a window asked for to bring them back does so.
+        anchor.returning = anchor.returning.take().filter(|reading| {
+            reading
+                .item
+                .as_ref()
+                .is_some_and(|item| item.index == index)
+        });
     }
     /// Forget where the reader asked to land: they are back in loaded rows.
     pub(super) fn cancel_landing(&self) {
@@ -173,6 +192,105 @@ impl Memory {
     /// The conversation index the reader is waiting to land on.
     pub(super) fn landing(&self) -> Option<u64> {
         self.0.borrow().landing.map(|landing| landing.index)
+    }
+    /// Where the reader is in `subagent`'s transcript, once it was laid out.
+    pub(super) fn reading(&self, subagent: Option<&str>) -> Option<Reading> {
+        let anchor = self.0.borrow();
+        let context = anchor
+            .contexts
+            .iter()
+            .find(|context| context.subagent.as_deref() == subagent)?;
+        let (geometry, top) = context.geometry.zip(context.top)?;
+        let at_end = context.at_end(geometry, top);
+        Some(Reading {
+            subagent: context.subagent.clone(),
+            geometry,
+            top,
+            rows: context.shown_rows().cloned().collect(),
+            spaced: context.spaced,
+            covered: context.covered,
+            at_end,
+            item: None,
+        })
+    }
+    /// Bring the reader back to where `reading` was, once the rows they saw
+    /// are laid out.
+    pub(super) fn go_back(&self, reading: Reading) {
+        let mut anchor = self.0.borrow_mut();
+        anchor.revision = anchor.revision.wrapping_add(1);
+        anchor.landing = None;
+        if let Some(context) = anchor
+            .contexts
+            .iter_mut()
+            .find(|context| context.subagent == reading.subagent)
+        {
+            context.goes_elsewhere();
+            context.pending_wheel = None;
+        }
+        anchor.returning = Some(reading);
+    }
+    /// Bring the main transcript's reader to its loaded row `id`, `at` below
+    /// the viewport's top.
+    pub(super) fn go_to(&self, id: &str, at: f32) {
+        let Some(mut reading) = self.reading(None) else {
+            return;
+        };
+        reading.top = 0.0;
+        reading.at_end = false;
+        reading.rows = vec![Row {
+            id: id.to_owned(),
+            bounds: Rectangle::new(iced::Point::new(0.0, at), Size::new(1.0, 1.0)),
+            placeholder: false,
+        }];
+        self.go_back(reading);
+    }
+    /// Whether the main transcript's reader is as far as it goes toward `edge`.
+    pub(super) fn at_edge(&self, edge: Edge) -> bool {
+        self.reading(None).is_some_and(|reading| match edge {
+            Edge::Start => reading.top <= 1.0,
+            // Not whether they follow it: more can come after what is loaded.
+            Edge::End | Edge::Latest => reading.geometry.travel() - reading.top <= 1.0,
+        })
+    }
+    /// How far below the viewport's top each row of the main transcript was
+    /// last laid out.
+    pub(super) fn offsets(&self) -> HashMap<String, f32> {
+        let anchor = self.0.borrow();
+        anchor
+            .contexts
+            .iter()
+            .find(|context| context.subagent.is_none())
+            .and_then(|context| Some((context, context.top?)))
+            .map(|(context, top)| {
+                context
+                    .rows
+                    .iter()
+                    .map(|row| (row.id.clone(), row.bounds.y - top))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    /// The conversation's item the reader is on the way back to, and how far
+    /// below the viewport's top it was.
+    pub(super) fn returning(&self) -> Option<(u64, f32)> {
+        let anchor = self.0.borrow();
+        let item = anchor.returning.as_ref()?.item.as_ref()?;
+        Some((item.index, item.at))
+    }
+    /// Moves the item the reader is on the way back to by as many as arrived
+    /// before it, which the loaded items' `places` tell.
+    pub(super) fn place_returning(&self, places: &HashMap<String, u64>) {
+        let mut anchor = self.0.borrow_mut();
+        let Some(item) = (anchor.returning.as_mut()).and_then(|reading| reading.item.as_mut())
+        else {
+            return;
+        };
+        if let Some((id, was)) = &mut item.known
+            && let Some(now) = places.get(id)
+        {
+            item.index += now.saturating_sub(*was);
+            *was = (*was).max(*now);
+        }
     }
     /// Let the main transcript's reader go from `edge`, if they are held
     /// there.
@@ -232,6 +350,7 @@ impl Memory {
                 .is_some_and(|preserve| preserve.request == request)
         {
             context.preserve = None;
+            context.catches_up = false;
             anchor.revision = anchor.revision.wrapping_add(1);
         }
     }
@@ -409,6 +528,74 @@ impl Memory {
         saved.shown_rows().any(|row| pending(&row.id))
     }
 
+    /// Has [`Action::ReadingMoved`] say when any of `rows`, in place of those
+    /// awaited before, leaves the reader's view of the main transcript, or
+    /// they reach its end.
+    pub(super) fn await_leaving(&self, rows: impl Iterator<Item = String>) {
+        self.0.borrow_mut().awaited = rows.collect();
+    }
+
+    /// Whether the reader is at the end of the main transcript, which they
+    /// then follow as it grows, or has yet to be shown it.
+    pub(super) fn follows_end(&self) -> bool {
+        self.0
+            .borrow()
+            .contexts
+            .iter()
+            .find(|context| context.subagent.is_none())
+            .and_then(|context| Some(context.at_end(context.geometry?, context.top?)))
+            .unwrap_or(true)
+    }
+
+    /// Where [`Context::rest`] left the reader of the main transcript, while
+    /// they haven't moved from there.
+    pub(super) fn resting(&self) -> Option<Rested> {
+        self.0
+            .borrow()
+            .contexts
+            .iter()
+            .find(|context| context.subagent.is_none())
+            .and_then(Context::resting)
+            .cloned()
+    }
+    /// The chat goes out of the reader's sight as `seen` says it is, or with
+    /// `None` they see it as it is now. One that goes again before it could
+    /// show them anything is still as they saw it last.
+    pub(super) fn look_away(&self, seen: Option<Seen>) {
+        let mut anchor = self.0.borrow_mut();
+        for context in &mut anchor.contexts {
+            if let Some(rested) = &mut context.rested
+                && (seen.is_none() || rested.away.is_none())
+            {
+                rested.away.clone_from(&seen);
+            }
+        }
+    }
+    /// Take a reader who rests, and was away while the agent went on, along
+    /// to its newest message once the window holds it.
+    pub(super) fn catch_up(&self) {
+        let mut anchor = self.0.borrow_mut();
+        anchor.revision = anchor.revision.wrapping_add(1);
+        if let Some(main) = anchor
+            .contexts
+            .iter_mut()
+            .find(|context| context.subagent.is_none())
+        {
+            main.rested = None;
+            main.catches_up = true;
+        }
+    }
+
+    /// Whether the reader is still to be taken along by [`Self::catch_up`]:
+    /// going anywhere themselves ends it.
+    pub(super) fn catching_up(&self) -> bool {
+        self.0
+            .borrow()
+            .contexts
+            .iter()
+            .any(|context| context.subagent.is_none() && context.catches_up)
+    }
+
     /// The rows in `context`'s viewport as it was last laid out: those the
     /// reader sees, or that a returning reader sees first. There are none
     /// before a first layout.
@@ -556,12 +743,19 @@ pub(super) struct History<'a> {
     pub unloaded: view::Unloaded,
     /// The loaded item the reader asked to land on, see [`Memory::land`].
     pub landing: Option<Cow<'a, str>>,
+    /// The message the agent has said last, where nothing follows it: a
+    /// reader following the end stops at its first line once it is taller
+    /// than the pane, see [`Context::rest`].
+    pub answer: Option<Cow<'a, str>>,
     /// The provider extent when a page failure can be retried in its placeholder.
     pub earlier_failure: Option<crate::chat::HistoryExtent>,
     /// The main history window this viewport presents.
     pub window_layout: Option<view::HistoryLayout>,
     /// A reader's request to hold history can now resume on a new layout.
     pub awaiting_navigation: bool,
+    /// How much of the pane's top a list over the transcript takes. The rows
+    /// under it stay where they are on screen as it comes, grows and goes.
+    pub covered: f32,
 }
 
 /// The item a page slides the window around, by its place among the
@@ -1379,6 +1573,51 @@ impl Anchored<'_> {
     }
 }
 
+/// Where a reader was in a transcript: the rows they saw, and how far down it
+/// they were.
+#[derive(Clone)]
+pub(super) struct Reading {
+    subagent: Option<String>,
+    geometry: Geometry,
+    top: f32,
+    rows: Vec<Row>,
+    spaced: bool,
+    covered: f32,
+    /// They were at its end, following what is added.
+    pub(super) at_end: bool,
+    /// The first of the conversation's items they saw, by which the window
+    /// is brought back where it moved on since.
+    pub(super) item: Option<ReadItem>,
+}
+#[derive(Clone)]
+pub(super) struct ReadItem {
+    pub(super) id: String,
+    /// Its place in the conversation.
+    pub(super) index: u64,
+    /// How far below the viewport's top it was.
+    pub(super) at: f32,
+    /// An item loaded when `index` was given, and its place then. Earlier
+    /// messages that arrive move both alike.
+    pub(super) known: Option<(String, u64)>,
+}
+impl Reading {
+    pub(super) fn subagent(&self) -> Option<&str> {
+        self.subagent.as_deref()
+    }
+    /// The measured rows the reader saw, from the top, and how far below the
+    /// viewport's top each was.
+    pub(super) fn rows(&self) -> impl Iterator<Item = (&str, f32)> {
+        self.rows
+            .iter()
+            .filter(|row| !row.placeholder)
+            .map(|row| (row.id.as_str(), row.bounds.y - self.top))
+    }
+    fn is_among(&self, rows: &[(&str, Rectangle)]) -> bool {
+        rows.iter()
+            .any(|(id, _)| self.rows.iter().any(|row| row.id == *id))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Geometry {
     viewport: Size,
@@ -1395,6 +1634,7 @@ impl Geometry {
     }
 }
 
+#[derive(Clone)]
 struct Row {
     id: String,
     bounds: Rectangle,
@@ -1442,6 +1682,8 @@ struct Context {
     history_layout: Option<view::HistoryLayout>,
     pending_wheel: Option<(view::HistoryLayout, view::Page)>,
     rows: Vec<Row>,
+    /// The layout pass that last put one of `rows` somewhere else.
+    moved: u64,
     /// Whether messages were ever shown here. The rows don't say: moving
     /// while some are prepared clears them.
     read: bool,
@@ -1454,8 +1696,77 @@ struct Context {
     /// was placed, so their distance from the top is a place in the whole
     /// conversation.
     spaced: bool,
+    /// What [`History::covered`] was when the reader was placed.
+    covered: f32,
+    /// Where [`Self::rest`] left the reader.
+    rested: Option<Rested>,
+    /// The reader follows the end again: see [`Memory::catch_up`].
+    catches_up: bool,
 }
+
+/// A reader left at the first line of `message`, which was `top` down.
+#[derive(Clone)]
+pub(super) struct Rested {
+    pub message: String,
+    top: f32,
+    /// What there was when the chat went out of their sight. What the agent
+    /// does from then on, nobody was reading beside.
+    pub away: Option<Seen>,
+}
+
+/// How far a conversation had come when it was last in sight.
+#[derive(Clone)]
+pub(super) struct Seen {
+    /// The loaded window's last item.
+    pub last: String,
+    /// What that item held, which may have been arriving still.
+    pub token: ChangeToken,
+    /// How many items came after the window.
+    pub later: u64,
+}
+
 impl Context {
+    /// Whether all there was fit the pane, `message` not being there yet.
+    fn fit_without(&self, message: &str) -> bool {
+        self.geometry
+            .is_some_and(|geometry| geometry.travel() <= 0.5)
+            && !self.rows.is_empty()
+            && self.rows.iter().all(|row| row.id != message)
+    }
+
+    /// The reader moves themselves, so nothing takes them anywhere else.
+    fn goes_elsewhere(&mut self) {
+        self.edge = None;
+        self.catches_up = false;
+    }
+
+    /// Where the reader was left, if they are still there.
+    fn resting(&self) -> Option<&Rested> {
+        self.rested
+            .as_ref()
+            .zip(self.top)
+            .filter(|(rest, top)| (rest.top - top).abs() <= 1.0)
+            .map(|(rest, _)| rest)
+    }
+    /// Has the viewport begin under the first `covered` pixels of the pane,
+    /// at the rows that are there.
+    fn cover(&mut self, covered: f32) {
+        let by = covered - std::mem::replace(&mut self.covered, covered);
+        if by != 0.0
+            && let Some((geometry, top)) = self.geometry.as_mut().zip(self.top.as_mut())
+        {
+            geometry.viewport.height -= by;
+            *top += by;
+        }
+    }
+    /// Whether a reader `top` down `geometry` is at the end, or on their way.
+    fn at_end(&self, geometry: Geometry, top: f32) -> bool {
+        match self.edge {
+            Some(Edge::Start) => false,
+            Some(Edge::End | Edge::Latest) => true,
+            None => self.follow_end && geometry.travel() - top <= 0.5,
+        }
+    }
     /// The saved rows that intersected the saved viewport.
     fn shown_rows(&self) -> impl Iterator<Item = &Row> {
         // A row outside the painted viewport cannot anchor what the reader
@@ -1625,19 +1936,76 @@ impl Context {
         })
     }
 
+    /// Where a reader who would follow the end to `followed` stops instead:
+    /// at the first line of the newest message, once it no longer fits the
+    /// pane with its end in view. Carried on to its last line they would have
+    /// to find their way back to begin reading. `catches_up` says they follow
+    /// it from another message they had been left at.
+    ///
+    /// Only what arrives stops them, and only while that first line is ahead
+    /// of them. One who has gone past it to the end follows it from there,
+    /// and a pane that narrows or shortens keeps its end in view.
+    fn rest(
+        &self,
+        next: Geometry,
+        rows: &[(&str, Rectangle)],
+        placeholders: &Names<'_>,
+        followed: &Position,
+        catches_up: bool,
+        answer: Option<&str>,
+    ) -> Option<Position> {
+        let answer = answer.filter(|_| self.subagent.is_none())?;
+        if followed.top < next.travel() - 0.5 {
+            return None;
+        }
+        let (_, start) = rows.iter().find(|(id, _)| *id == answer)?;
+        let stop = |start: Rectangle| (start.y - crate::interaction::OVERFLOW_FADE).max(0.0);
+        if let Some((previous, top)) = self.geometry.zip(self.top) {
+            let ahead = match self.rows.iter().find(|row| row.id == answer) {
+                Some(row) => stop(row.bounds) >= top - 0.5,
+                // It arrived since, unless no row of this place is known.
+                None => !self.rows.is_empty() || stop(*start) >= top - 0.5,
+            };
+            // The total says little: rows out of view may be estimated anew.
+            let arrives = match self.rows.iter().find(|row| row.id == answer) {
+                Some(row) => {
+                    next.content.width == previous.content.width
+                        && next.content.height - start.y
+                            > previous.content.height - row.bounds.y + 0.5
+                }
+                None => !self.rows.is_empty() || next.content.height > previous.content.height,
+            };
+            // One who catches up may have had it below them for a while.
+            if !ahead || !catches_up && (!arrives || previous.travel() - top > 0.5) {
+                return None;
+            }
+        }
+        let top = stop(*start);
+        (top < next.travel()).then(|| Position {
+            top,
+            estimated: placeholders.contains(answer),
+            landed: false,
+        })
+    }
+
+    /// Takes where the reader and the rows are, and says whether any row is
+    /// another one than before or begins elsewhere.
     fn remember(
         &mut self,
         next: Geometry,
         rows: &[(&str, Rectangle)],
         placeholders: &Names<'_>,
         top: f32,
-    ) {
+    ) -> bool {
+        let mut moved = self.rows.len() != rows.len();
         for (index, (id, bounds)) in rows.iter().enumerate() {
             let placeholder = placeholders.contains(*id);
             if let Some(row) = self.rows.get_mut(index) {
                 if row.id != *id {
                     row.id = (*id).to_owned();
+                    moved = true;
                 }
+                moved |= row.bounds.y != bounds.y;
                 row.bounds = *bounds;
                 row.placeholder = placeholder;
             } else {
@@ -1651,6 +2019,7 @@ impl Context {
         self.rows.truncate(rows.len());
         self.geometry = Some(next);
         self.top = Some(top);
+        moved
     }
 }
 
@@ -1679,6 +2048,11 @@ struct Anchor {
     /// scrollbar thumb is dragged.
     held: bool,
     landing: Option<Landing>,
+    /// Where the reader goes back to, once its rows are laid out.
+    returning: Option<Reading>,
+    /// The main transcript's rows whose leaving the model waits for; see
+    /// [`Memory::await_leaving`].
+    awaited: Vec<String>,
 }
 
 /// Where the reader asked to be in history that was not loaded yet.
@@ -1689,6 +2063,30 @@ struct Landing {
 }
 
 impl Anchor {
+    /// Forgets the awaited rows that have left the reader's view, all of them
+    /// at the end. Returns whether there were any.
+    fn awaited_left(&mut self) -> bool {
+        let before = self.awaited.len();
+        if before == 0 {
+            return false;
+        }
+        let Some(context) = self
+            .contexts
+            .iter()
+            .find(|context| context.subagent.is_none())
+        else {
+            return false;
+        };
+        let place = context.geometry.zip(context.top);
+        if place.is_some_and(|(geometry, top)| context.at_end(geometry, top)) {
+            self.awaited.clear();
+        } else {
+            self.awaited
+                .retain(|id| context.shown_rows().any(|row| row.id == *id));
+        }
+        self.awaited.len() < before
+    }
+
     /// Where the halves a page around `pivot` keeps end, from the rows
     /// `subagent`'s transcript last laid out. `items` is the transcript's
     /// ids, its items in order first. A row can hold several items, such as
@@ -1739,9 +2137,10 @@ impl Anchor {
 
     /// A wheel heading for an edge asks for its page once: further notches
     /// toward the same edge, before the page moves the window, would only
-    /// cost the model an update each. A reader who turns back, or a window
-    /// around another item, asks again. In unloaded history every notch is
-    /// reported, since each moves where the window has to go.
+    /// cost the model an update each. A reader who turns back, one who has
+    /// been at the end since, or a window around another item, asks again.
+    /// In unloaded history every notch is reported, since each moves where
+    /// the window has to go.
     fn ahead_once(
         &mut self,
         direction: Option<view::Page>,
@@ -1749,6 +2148,11 @@ impl Anchor {
         scroll: Scroll,
         pivot: Option<&str>,
     ) -> Option<view::Page> {
+        // However the reader came back to the end, the window follows the
+        // newest items again, so leaving it has to be told again.
+        if scroll.at_bottom() {
+            self.prefetched = None;
+        }
         if !wheel || scroll.at_top() || scroll.at_bottom() || scroll.unseen().is_some() {
             return direction;
         }
@@ -1872,8 +2276,30 @@ impl Anchor {
         }
         self.clock += 1;
         let seed = self.seed.take();
+        // The saved place takes over from the one they are at, as if this
+        // layout were the first since they left it.
+        let returned = self
+            .returning
+            .take_if(|reading| reading.subagent() == subagent && reading.is_among(rows));
+        let goes_back = returned.is_some();
+        if goes_back {
+            self.landing = None;
+        }
         let landing = self.landing;
         let context = &mut self.contexts[index];
+        if let Some(reading) = returned {
+            context.geometry = Some(reading.geometry);
+            context.top = Some(reading.top);
+            context.rows = reading.rows;
+            context.moved = self.clock;
+            context.spaced = reading.spaced;
+            context.covered = reading.covered;
+            context.follow_end = false;
+            context.edge = None;
+            context.preserve = None;
+            context.rested = None;
+            context.catches_up = false;
+        }
         if context.geometry.is_none()
             && let Some(seed) = seed
         {
@@ -1884,6 +2310,7 @@ impl Anchor {
             context.top = Some(seed.offset_from_top());
             context.follow_end = seed.at_bottom() && follow_end;
         }
+        context.cover(history.covered);
         let switched = previous_active != Some(index) || context.geometry.is_none();
         let old_bottom = context
             .geometry
@@ -1899,10 +2326,33 @@ impl Anchor {
             .as_deref()
             .zip(landing)
             .map(|(id, landing)| (id, landing.at));
+        let catches_up = context.catches_up && follow_end;
+        let mut rested = context
+            .resting()
+            .filter(|_| edge.is_none() && !catches_up)
+            .cloned();
         let position = match edge {
             Some(Edge::Start) => Position::exact(0.0),
             Some(Edge::End | Edge::Latest) => Position::exact(next.travel()),
-            None => context.position(next, rows, placeholders, follow_end, landing),
+            None => {
+                let position = if catches_up {
+                    Position::exact(next.travel())
+                } else {
+                    context.position(next, rows, placeholders, follow_end, landing)
+                };
+                let answer = history.answer.as_deref().filter(|_| follow_end);
+                match context.rest(next, rows, placeholders, &position, catches_up, answer) {
+                    Some(rest) => {
+                        rested = answer.map(|answer| Rested {
+                            message: answer.to_owned(),
+                            top: rest.top,
+                            away: None,
+                        });
+                        rest
+                    }
+                    None => position,
+                }
+            }
         };
         // Once the window holds the item, the reader is placed: by it, or
         // by rows they still see.
@@ -1918,6 +2368,9 @@ impl Anchor {
             return Placement::Estimated(next.travel() - position.top);
         }
         let top = position.top;
+        context.rested = rested.map(|rested| Rested { top, ..rested });
+        // Following waits for the conversation's newest window.
+        context.catches_up &= rows.is_empty() || !follow_end;
         // The place is now one in this layout, and the space in it.
         context.spaced = history.unloaded != view::Unloaded::default();
         // Either explicit edge remains deliberate while a nonempty prepared
@@ -1933,7 +2386,9 @@ impl Anchor {
         let bottom = next.travel() - top;
         context.used = self.clock;
         context.history_layout = None;
-        context.remember(next, rows, placeholders, top);
+        if context.remember(next, rows, placeholders, top) {
+            context.moved = self.clock;
+        }
         if let Some(preserve) = &mut context.preserve
             && preserve.arrived
         {
@@ -1948,12 +2403,15 @@ impl Anchor {
             self.pending_input = None;
         }
         if landing_used {
+            // Where the window they were to go back to no longer draws what
+            // they saw, this is as near as they come.
             self.landing = None;
+            self.returning = None;
         }
         // The next layout reads the native offset back. Leaving a fractional
         // correction unapplied loses it, so repeated changes can drift by
         // whole pixels even when the total height stays unchanged.
-        let explicit_jump = position.landed || edge.is_some() || switched;
+        let explicit_jump = position.landed || edge.is_some() || switched || goes_back;
         let anchor_delta = (!explicit_jump)
             .then(|| old_bottom.map(|old| bottom - old))
             .flatten();
@@ -2332,6 +2790,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             waiting: None,
             says_loading: false,
             a11y_id: Id::unique(),
+            ticks: Default::default(),
         })
     }
 
@@ -2442,6 +2901,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             && self.anchors.is_empty()
             && self.preparing.is_empty()
             && anchor.landing.is_none()
+            && anchor.returning.is_none()
             && let Some(steady) = &state.steady
             && steady.aliases.as_ptr() == Rc::as_ptr(&self.items)
             && steady.subagent.as_deref() == self.subagent_str()
@@ -2473,6 +2933,22 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         }
         state.steady = None;
         let aliases = &self.items;
+        // One who asked for the end is taken there however many passes it
+        // takes to measure what is on the way. The end of a transcript that
+        // fit was in view when they asked, as on sending a message: an answer
+        // since then arrives to them like any other.
+        if let Some(answer) = &self.history.answer
+            && let Some(context) = anchor.contexts.iter_mut().find(|context| {
+                context.subagent.as_deref() == self.subagent.as_deref()
+                    && matches!(context.edge, Some(Edge::End | Edge::Latest))
+            })
+        {
+            if context.fit_without(answer) {
+                context.edge = None;
+            } else {
+                self.history.answer = None;
+            }
+        }
         const PASSES: usize = 4;
         let mut settle = false;
         for pass in 0..PASSES {
@@ -2502,6 +2978,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 .active
                 .into_iter()
                 .flat_map(|index| anchor.contexts[index].shown_rows())
+                .chain(anchor.returning.iter().flat_map(|reading| &reading.rows))
                 .filter_map(|row| {
                     row.id
                         .strip_prefix("virtual-chunk-")
@@ -2759,7 +3236,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                         {
                             anchor.active = Some(index);
                             let context = &mut anchor.contexts[index];
-                            context.edge = None;
+                            context.goes_elsewhere();
                             context.top = Some(top);
                             context.pending_wheel = None;
                             if self.restoration_pending {
@@ -2883,7 +3360,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 Event::Touch(_) | Event::Window(iced::window::Event::Resized(_))
             ) || cursor.is_over(layout.bounds().intersection(viewport).unwrap()))
         {
-            intent.cancel();
+            // A resize leaves the reader at their match, as does a touch
+            // elsewhere.
+            if !matches!(event, Event::Window(_)) && cursor.is_over(layout.bounds()) {
+                intent.cancel();
+            } else {
+                intent.outdate();
+            }
         }
         // A returning native tree can still be at its default end. Apply a
         // wheel relative to the saved reader, never that provisional offset.
@@ -2995,7 +3478,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                         .position(|context| context.subagent.as_deref() == self.subagent_str())
                 {
                     let context = &mut anchor.contexts[index];
-                    context.edge = None;
+                    context.goes_elsewhere();
                     let movement = if after.2 && before.0 == Some(top) {
                         after.1.unwrap_or(top) - before.1.unwrap_or(top)
                     } else {
@@ -3078,12 +3561,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 if self.subagent.is_none() {
                     anchor.landing = None;
                 }
+                anchor.returning = None;
                 if let Some(context) = anchor
                     .contexts
                     .iter_mut()
                     .find(|context| context.subagent.as_deref() == self.subagent_str())
                 {
-                    context.edge = None;
+                    context.goes_elsewhere();
                 }
             }
             if state.restore && self.restoration_pending && !moved {
@@ -3119,6 +3603,14 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                         || previous.top != top
                         || previous.geometry != geometry
                 });
+            if changed
+                && self.subagent.is_none()
+                && !self.restoration_pending
+                && anchor.awaited_left()
+                && let Some(target) = self.target
+            {
+                shell.publish(action(Action::ReadingMoved(target)));
+            }
             // Only navigation toward an edge can request its page. Content
             // scrollables own their gestures, including retries at their ends.
             let wheel = match event {
@@ -3245,6 +3737,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             layout,
             cursor,
             viewport,
+        );
+        ticks::draw(
+            &state.memory,
+            &state.ticks,
+            self.subagent_str(),
+            self.history.unloaded,
+            renderer,
+            theme,
+            layout.bounds(),
         );
     }
 

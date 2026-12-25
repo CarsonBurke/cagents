@@ -45,6 +45,53 @@ pub(super) fn named_project_publisher(
     publisher_connection_with(Capabilities::only(Capability::ReopenObservedProject), serve)
 }
 
+/// A daemon that answers one question about a checkout's channel with
+/// `reply`, and the read of the model that follows with `model`.
+pub(super) fn checkout_channel_publisher(
+    expected: crate::terminal::ipc::named::CheckoutChannel,
+    reply: crate::terminal::ipc::named::CheckoutChannelReply,
+    model: WorkspaceModel,
+) -> (ControlClient, std::thread::JoinHandle<()>) {
+    publisher_connection_with(
+        Capabilities::only(Capability::CheckoutChannel),
+        move |peer, proof| {
+            let Frame::Named(frame) = FrameCodec::new(MAX_FRAME_BYTES)
+                .read_decoding(peer, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("the question must use negotiated framing");
+            };
+            assert_eq!(frame.capability(), Some(Capability::CheckoutChannel));
+            assert_eq!(
+                frame
+                    .decode_payload::<crate::terminal::ipc::named::CheckoutChannel>()
+                    .unwrap(),
+                expected
+            );
+            let response = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                frame.request_id,
+                proof.clone(),
+                Capability::CheckoutChannel,
+                reply,
+            )
+            .unwrap();
+            write_frame(peer, &response.wire()).unwrap();
+            let read: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            assert_eq!(read.request, ClientRequest::ReadWorkspaceModel);
+            publisher_reply(
+                peer,
+                proof,
+                read.request_id,
+                ServerMessage::Response {
+                    response: ServerResponse::WorkspaceModel { model },
+                },
+            );
+        },
+    )
+}
+
 fn publisher_connection_with(
     capabilities: Capabilities,
     serve: impl FnOnce(&mut std::os::unix::net::UnixStream, &crate::model::HostSessionProof)
@@ -433,6 +480,71 @@ pub(in crate::app) fn published_events_with_conflict(
     send_with_mirror(&mut client, &request, &updates, &mut mirror).unwrap();
     drop(client);
     server.join().unwrap();
+    std::iter::from_fn(|| received.try_recv().ok()).collect()
+}
+
+/// The publisher's receipt for this window's own deletion of channel `id`.
+pub(in crate::app) fn channel_deleted(model: &WorkspaceModel, id: ChannelId) -> ModelUpdate {
+    let scope = Scope::Channel(id);
+    let sequence = model.sequence + 1;
+    let view = model.views.iter().find(|view| view.scope == scope);
+    ModelUpdate::Committed {
+        receipt: EditReceipt {
+            identity: model.identity,
+            sequence,
+            effects: EditEffects {
+                removed_channels: vec![id],
+                closed: view
+                    .into_iter()
+                    .flat_map(|view| &view.panes)
+                    .map(|pane| pane.id)
+                    .collect(),
+                ..Default::default()
+            },
+        },
+        edit: ModelEdit::DeleteChannel { id },
+        views: ViewChanges {
+            sequence,
+            removed: view
+                .map(|view| (scope, view.revision))
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        },
+    }
+}
+
+/// What the publisher tells the window when the daemon refuses `edit` for
+/// good, saying `reason`.
+pub(in crate::app) fn refused(edit: ModelEdit, reason: &str) -> Vec<ModelUpdate> {
+    let expected = edit.clone();
+    let reason = reason.to_owned();
+    let (mut client, server) = publisher_connection(move |peer, proof| {
+        let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert_eq!(
+            request.request,
+            ClientRequest::ApplyWorkspaceEdit { edit: expected }
+        );
+        publisher_reply(
+            peer,
+            proof,
+            request.request_id,
+            ServerMessage::Error(ProtocolError::new(
+                ProtocolErrorCode::StartupRecoveryHeld,
+                reason,
+                false,
+            )),
+        );
+    });
+    let (requests, receiver) = async_channel::unbounded();
+    requests.try_send(edit.into()).unwrap();
+    drop(requests);
+    let mut pending = None;
+    let (updates, received) = async_channel::unbounded();
+    let _ = publish_with_client(&updates, &receiver, &mut pending, &mut client);
+    drop(client);
+    server.join().unwrap();
+    assert!(pending.is_none(), "a refusal is not retried");
     std::iter::from_fn(|| received.try_recv().ok()).collect()
 }
 

@@ -14,7 +14,10 @@
 //! completion, discarding unsaved edits — is a step of its own.
 //!
 //! Memory is bounded per document by both the number of steps and the bytes
-//! they retain; the oldest steps are forgotten first.
+//! they retain; the oldest steps are forgotten first. One step too large for
+//! the whole byte budget, such as taking in a large file rewritten on disk,
+//! is kept beside it, so typing afterwards doesn't cost the reader the text
+//! that step replaced.
 //!
 //! A step may also carry *effects*: changes the document's owner made beside
 //! its text, such as taking an attachment off a draft, which undo reverses
@@ -22,6 +25,10 @@
 //! uses `()`.
 
 use std::collections::VecDeque;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use cosmic::iced::widget::text_editor::{Cursor, Position};
@@ -106,6 +113,17 @@ impl TextChange {
     }
 }
 
+/// Which side of text put in the draft a pending insertion at that very place
+/// belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// With what precedes the text, as where a question is added to a draft.
+    Before,
+    /// With what follows it, as where a waiting message comes back ahead of
+    /// the draft.
+    After,
+}
+
 /// What kind of gesture produced a change, which decides whether it may
 /// coalesce with the step before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,10 +170,80 @@ pub trait EditBuffer<E = ()> {
     fn effect(&mut self, _effect: &E, _undone: bool) {}
 }
 
+/// The version of a file that text was made from. Every edit is made from the
+/// version of the text it edits, until the text is taken from the file again.
+///
+/// Versions are in the order they were read, so text made from an earlier one
+/// than the file's newest is recognized as older whichever way the buffer
+/// comes to it.
+#[derive(Debug)]
+pub struct Basis {
+    order: u64,
+    disk: blake3::Hash,
+    recovered: bool,
+    /// The newest version the reader chose text made from this one over, or
+    /// zero.
+    chosen_over: AtomicU64,
+}
+
+impl Basis {
+    /// The version of the file with the hash `disk`, just read.
+    pub fn read(disk: blake3::Hash) -> Arc<Self> {
+        Self::new(disk, false)
+    }
+
+    /// An earlier version, to which edits were made that a window left
+    /// behind.
+    pub fn recovered(disk: blake3::Hash) -> Arc<Self> {
+        Self::new(disk, true)
+    }
+
+    fn new(disk: blake3::Hash, recovered: bool) -> Arc<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Arc::new(Self {
+            order: NEXT.fetch_add(1, Ordering::Relaxed),
+            disk,
+            recovered,
+            chosen_over: AtomicU64::new(0),
+        })
+    }
+
+    pub fn disk(&self) -> blake3::Hash {
+        self.disk
+    }
+
+    /// Whether text made from it is older than the file, whose newest version
+    /// is `file`, and the reader has not chosen such text over that one.
+    pub fn is_older_than(&self, file: &Self) -> bool {
+        self.order.max(self.chosen_over.load(Ordering::Relaxed)) < file.order
+    }
+
+    /// The reader chose text made from it over the version `file`.
+    pub fn choose_over(&self, file: &Self) {
+        self.chosen_over.fetch_max(file.order, Ordering::Relaxed);
+    }
+
+    /// Whether the edits made to it were left behind by a window, and the
+    /// reader has never chosen them.
+    pub fn is_recovered(&self) -> bool {
+        self.recovered && self.chosen_over.load(Ordering::Relaxed) == 0
+    }
+}
+
+impl PartialEq for Basis {
+    fn eq(&self, other: &Self) -> bool {
+        self.order == other.order
+    }
+}
+
+impl Eq for Basis {}
+
 #[derive(Debug, Clone)]
 struct Transaction<E> {
     before_revision: u64,
     after_revision: u64,
+    before_basis: Option<Arc<Basis>>,
+    after_basis: Option<Arc<Basis>>,
     changes: Vec<TextChange>,
     /// What the step changed beside the text, in the order it was done.
     effects: Vec<E>,
@@ -194,12 +282,18 @@ pub enum Replay {
 pub struct History<E = ()> {
     revision: u64,
     next_revision: u64,
+    /// What the text at `revision` was made from, for a document that has
+    /// a file.
+    basis: Option<Arc<Basis>>,
     undo: VecDeque<Transaction<E>>,
     redo: Vec<Transaction<E>>,
     /// Whether the newest undo step may still absorb the next keystroke.
     open: bool,
     /// Bytes retained by both stacks, as [`Transaction::bytes`] counts them.
     bytes: usize,
+    /// Bytes of the one step kept although it alone exceeds the byte budget,
+    /// which the other steps then have to themselves; zero without one.
+    oversize: usize,
     max_transactions: usize,
     max_bytes: usize,
 }
@@ -220,10 +314,12 @@ impl<E> History<E> {
         Self {
             revision: 0,
             next_revision: 1,
+            basis: None,
             undo: VecDeque::new(),
             redo: Vec::new(),
             open: false,
             bytes: 0,
+            oversize: 0,
             max_transactions: max_transactions.max(1),
             max_bytes,
         }
@@ -268,6 +364,28 @@ impl<E> History<E> {
         self.seal();
     }
 
+    /// What the current text was made from.
+    pub fn basis(&self) -> Option<&Arc<Basis>> {
+        self.basis.as_ref()
+    }
+
+    /// The current text, and edits of it from here, are made from `basis`.
+    /// The states on either side keep their own.
+    pub fn set_basis(&mut self, basis: Arc<Basis>) {
+        if let Some(transaction) = self.undo.back_mut()
+            && transaction.after_revision == self.revision
+        {
+            transaction.after_basis = Some(basis.clone());
+        }
+        if let Some(transaction) = self.redo.last_mut()
+            && transaction.before_revision == self.revision
+        {
+            transaction.before_basis = Some(basis.clone());
+        }
+        self.basis = Some(basis);
+        self.seal();
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
@@ -298,6 +416,7 @@ impl<E> History<E> {
         self.redo.clear();
         self.open = false;
         self.bytes = 0;
+        self.oversize = 0;
     }
 
     /// Records one edit that has just been applied to the buffer.
@@ -321,11 +440,12 @@ impl<E> History<E> {
         {
             let previous_bytes = last.bytes();
             if coalesce(last, &change, kind, now) {
-                self.bytes = self.bytes - previous_bytes + last.bytes();
+                let bytes = last.bytes();
                 last.after_revision = after_revision;
                 last.after = after;
                 last.last_edit = now;
-                self.enforce_limits();
+                self.bytes = self.bytes - previous_bytes + bytes;
+                self.admit(bytes);
                 return;
             }
         }
@@ -333,6 +453,8 @@ impl<E> History<E> {
             Transaction {
                 before_revision,
                 after_revision,
+                before_basis: self.basis.clone(),
+                after_basis: self.basis.clone(),
                 before,
                 changes: vec![change],
                 effects: Vec::new(),
@@ -366,6 +488,8 @@ impl<E> History<E> {
             Transaction {
                 before_revision,
                 after_revision,
+                before_basis: self.basis.clone(),
+                after_basis: self.basis.clone(),
                 changes,
                 effects: Vec::new(),
                 before,
@@ -386,6 +510,8 @@ impl<E> History<E> {
             Transaction {
                 before_revision,
                 after_revision,
+                before_basis: self.basis.clone(),
+                after_basis: self.basis.clone(),
                 changes: Vec::new(),
                 effects: vec![effect],
                 before: at,
@@ -420,6 +546,7 @@ impl<E> History<E> {
         }
         buffer.set_cursor(transaction.before);
         self.revision = transaction.before_revision;
+        self.basis.clone_from(&transaction.before_basis);
         self.redo.push(transaction);
         Replay::Applied
     }
@@ -447,36 +574,70 @@ impl<E> History<E> {
         }
         buffer.set_cursor(transaction.after);
         self.revision = transaction.after_revision;
+        self.basis.clone_from(&transaction.after_basis);
         self.undo.push_back(transaction);
         Replay::Applied
     }
 
     fn push(&mut self, transaction: Transaction<E>, open: bool) {
-        self.bytes += transaction.bytes();
+        let bytes = transaction.bytes();
+        self.bytes += bytes;
         self.undo.push_back(transaction);
         self.open = open;
-        self.enforce_limits();
+        self.admit(bytes);
     }
 
     fn drop_redo(&mut self) {
+        let mut dropped_oversize = false;
         for transaction in self.redo.drain(..) {
-            self.bytes -= transaction.bytes();
+            let bytes = transaction.bytes();
+            self.bytes -= bytes;
+            dropped_oversize |= bytes > self.max_bytes;
         }
+        if dropped_oversize {
+            self.find_oversize();
+        }
+    }
+
+    /// Makes room for the newest step, which now takes `bytes`.
+    fn admit(&mut self, bytes: usize) {
+        if bytes > self.max_bytes {
+            self.oversize = bytes;
+        }
+        self.enforce_limits();
     }
 
     /// Forgets the oldest steps until the history fits its budget. The
     /// newest step is always kept, however large: the edit the user just
-    /// made is the one they are most likely to want back.
+    /// made is the one they are most likely to want back. The newest step
+    /// larger than the whole budget is kept too, beside it, until it is among
+    /// the steps the later ones push out.
     fn enforce_limits(&mut self) {
         while self.undo.len() > 1
             && (self.undo.len() + self.redo.len() > self.max_transactions
-                || self.bytes > self.max_bytes)
+                || self.bytes > self.max_bytes.saturating_add(self.oversize))
         {
             let Some(oldest) = self.undo.pop_front() else {
                 break;
             };
-            self.bytes -= oldest.bytes();
+            let bytes = oldest.bytes();
+            self.bytes -= bytes;
+            if bytes > self.max_bytes {
+                self.find_oversize();
+            }
         }
+    }
+
+    /// Finds the newest oversize step again, once one was forgotten.
+    fn find_oversize(&mut self) {
+        // The first step to redo is the newest one made.
+        self.oversize = self
+            .redo
+            .iter()
+            .chain(self.undo.iter().rev())
+            .map(Transaction::bytes)
+            .find(|bytes| *bytes > self.max_bytes)
+            .unwrap_or(0);
     }
 }
 
@@ -676,7 +837,8 @@ impl Excerpt {
         excerpt
     }
 
-    fn from_native_text(text: String, endings: &[usize]) -> Self {
+    /// `text` split at `endings`, the offsets just after each native ending.
+    pub fn from_native_text(text: String, endings: &[usize]) -> Self {
         let mut lines = Vec::with_capacity(endings.len() + 1);
         let mut start = 0;
         for &end in endings {
@@ -759,7 +921,8 @@ impl Excerpt {
         (text_end, next)
     }
 
-    /// The buffer position of a byte offset into this excerpt.
+    /// The buffer position of a byte offset into this excerpt. Inside a line
+    /// break of two bytes there is none, so it is the one just after it.
     pub fn position(&self, offset: usize) -> Position {
         let index = self.line_of(offset);
         match self.lines.get(index) {
@@ -770,7 +933,7 @@ impl Excerpt {
             // Past the break that ends the excerpt: the start of the line
             // after it.
             _ => Position {
-                line: self.first_line + self.lines.len(),
+                line: self.first_line + (index + 1).min(self.lines.len()),
                 column: 0,
             },
         }
@@ -885,6 +1048,27 @@ mod tests {
             position: at(line, column),
             selection: None,
         }
+    }
+
+    #[test]
+    fn a_place_inside_a_line_break_is_the_line_after_it() {
+        let excerpt = Excerpt::document("a\r\nb\n\rc");
+        let places: Vec<_> = (0..=excerpt.text().len())
+            .map(|offset| order(excerpt.position(offset)))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                (0, 0),
+                (0, 1),
+                (1, 0),
+                (1, 0),
+                (1, 1),
+                (2, 0),
+                (2, 0),
+                (2, 1)
+            ]
+        );
     }
 
     /// A plain-string buffer with the editor's line rules, standing in for
@@ -1025,6 +1209,45 @@ mod tests {
         assert_eq!(history.revision(), saved);
         assert_eq!(history.undo(&mut model), Replay::Applied);
         assert_eq!(history.revision(), initial);
+    }
+
+    #[test]
+    fn each_state_keeps_what_its_text_was_made_from() {
+        let (first, second) = (
+            Basis::read(blake3::hash(b"first")),
+            Basis::read(blake3::hash(b"second")),
+        );
+        let mut history = History::default();
+        let mut model = Model::new("");
+        let now = Instant::now();
+        history.set_basis(first.clone());
+        model.type_text(&mut history, "mine", now);
+        history.seal();
+        // Taken from the file again, then edited.
+        model.type_text(&mut history, "!", now);
+        history.set_basis(second.clone());
+        model.type_text(&mut history, "?", now);
+        let mut expected = [&second, &first, &first].into_iter();
+        assert_eq!(history.basis(), Some(&second));
+        while history.undo(&mut model) == Replay::Applied {
+            assert_eq!(history.basis(), expected.next());
+        }
+        let mut expected = [&first, &second, &second].into_iter();
+        while history.redo(&mut model) == Replay::Applied {
+            assert_eq!(history.basis(), expected.next());
+        }
+    }
+
+    #[test]
+    fn text_is_older_until_it_is_chosen_over_the_newest_version() {
+        let [first, second, third] =
+            ["1", "2", "3"].map(|text| Basis::read(blake3::hash(text.as_bytes())));
+        assert!(first.is_older_than(&second) && !second.is_older_than(&first));
+        assert!(!first.is_older_than(&first));
+        first.choose_over(&second);
+        assert!(!first.is_older_than(&second));
+        assert!(first.is_older_than(&third));
+        assert!(second.is_older_than(&third));
     }
 
     #[test]
@@ -1407,6 +1630,56 @@ mod tests {
         model.edit(&mut history, 0, 0, "big paste", EditKind::Other, now);
         assert_eq!(undo_all(&mut history, &mut model), 1);
         assert_eq!(model.text, "");
+    }
+
+    /// #4339: a large file rewritten on disk is one step larger than the
+    /// whole budget, and the next keystroke must not cost it.
+    #[test]
+    fn typing_after_an_oversize_step_keeps_it() {
+        let now = Instant::now();
+        let budget = 3 * (TRANSACTION_OVERHEAD + std::mem::size_of::<TextChange>()) + 64;
+        let mut history = History::with_limits(usize::MAX, budget);
+        let mut model = Model::new("mine");
+        let reloaded = "x".repeat(4 * budget);
+        model.edit(&mut history, 0, 4, &reloaded, EditKind::Other, now);
+        for word in ["1 ", "2 ", "3 "] {
+            model.type_text(&mut history, word, now);
+            history.seal();
+        }
+        assert_eq!(undo_all(&mut history, &mut model), 4);
+        assert_eq!(model.text, "mine");
+        // Undone, it still counts beside the budget rather than against it.
+        while matches!(history.redo(&mut model), Replay::Applied) {}
+        assert_eq!(model.text, format!("{reloaded}1 2 3 "));
+
+        // It is forgotten in its turn, and its allowance with it.
+        for word in ["4 ", "5 ", "6 ", "7 "] {
+            model.type_text(&mut history, word, now);
+            history.seal();
+        }
+        assert_eq!(history.oversize, 0);
+        assert!(history.bytes <= budget);
+        undo_all(&mut history, &mut model);
+        assert!(model.text.starts_with(&reloaded));
+    }
+
+    /// Only one oversize step is kept, so rewriting a large file again and
+    /// again doesn't add a copy each time.
+    #[test]
+    fn a_newer_oversize_step_replaces_the_older_one() {
+        let now = Instant::now();
+        let mut history = History::with_limits(usize::MAX, 1024);
+        let mut model = Model::new("");
+        for letter in ["a", "b", "c"] {
+            let length = model.text.len();
+            let text = letter.repeat(4096);
+            model.edit(&mut history, 0, length, &text, EditKind::Other, now);
+        }
+        assert_eq!(undo_all(&mut history, &mut model), 1);
+        assert_eq!(model.text, "b".repeat(4096));
+        // Dropping it from the redo steps gives its allowance back.
+        model.type_text(&mut history, "typed", now);
+        assert_eq!(history.oversize, 0);
     }
 
     #[test]

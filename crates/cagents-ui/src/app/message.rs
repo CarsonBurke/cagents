@@ -9,9 +9,21 @@ pub enum Message {
     DeviceUpdate(device_update_ui::Action),
     Phone(phone_ui::Action),
     Start(start_ui::Action),
+    QuickChat(chat_ui::composer_box::BoxAction),
     ReviewFilePanelToggle {
         card: CardId,
         collapsed: bool,
+    },
+    /// A diff pane's header steps to the file after (`forward`) or before
+    /// its own among the changes it belongs to.
+    ReviewStepFile {
+        card: CardId,
+        forward: bool,
+    },
+    /// A diff pane's header stages or unstages its file and goes on to the
+    /// next one.
+    ReviewFinishFile {
+        card: CardId,
     },
     ReviewFilePanelResize {
         card: CardId,
@@ -128,7 +140,15 @@ pub enum Message {
     RetainedTerminalAttached {
         card: CardId,
         terminal: TerminalId,
-        result: Result<Option<TerminalSurface>, String>,
+        result: Result<Option<TerminalSurface>, terminal_end_ui::NoRetainedOutput>,
+    },
+    /// A card whose final screen could not be had may ask for it again.
+    RetainedOutputDue(CardId),
+    /// A terminal's program finished a moment ago, and what still used the
+    /// terminal then has had time to end too.
+    TerminalProgramExited {
+        card: CardId,
+        worker: Option<uuid::Uuid>,
     },
     /// A background restore either attached a terminal or checked that its
     /// saved recipe is available to relaunch when someone opens the card.
@@ -150,7 +170,7 @@ pub enum Message {
     /// The reader asked a lost terminal's pane to look again now.
     TerminalRejoinNow(CardId),
     TerminalHandoffsCommitted {
-        result: Result<Vec<(TerminalSession, Result<(), String>)>, String>,
+        result: Result<Vec<(TerminalId, Result<(), String>)>, String>,
     },
     /// A terminal another client just created.
     HostedTerminalsObserved(Vec<crate::terminal::ipc::TerminalDescriptor>),
@@ -195,6 +215,11 @@ pub enum Message {
     DeviceGitHubRead {
         project_id: ProjectId,
         result: Result<crate::repository::GitHubRead, String>,
+    },
+    /// The changes and commits a device's checkouts of a project hold.
+    DeviceStatusesRead {
+        project_id: ProjectId,
+        result: Result<Vec<(PathBuf, StatusSnapshot)>, String>,
     },
     /// The GitHub repository an opening project's remotes name, ahead of
     /// what gh says of it.
@@ -246,6 +271,12 @@ pub enum Message {
     /// The person chose this pane: its tab, its row, a command or a link
     /// to it. See [`Cagents::placement_anchor`].
     FocusCard(CardId),
+    /// The person opened this pane with a key pressed in `list`, which keeps
+    /// the keyboard if all of it is still in view beside what it opened.
+    ShowBeside {
+        card: CardId,
+        list: CardId,
+    },
     /// A pane's own widget took the keyboard, which a hover handoff does
     /// too, so this focuses the pane without choosing it.
     PaneWidgetFocused(CardId),
@@ -302,6 +333,8 @@ pub enum Message {
     },
     TerminationRequested,
     CancelTransientWorkClose,
+    /// Closes the window whose panes and drafts couldn't be saved.
+    CloseWithoutSaving,
     ReturnToDeviceBeforeClose,
     ReturnToAutomationBeforeClose,
     DiscardAutomationAndClose(u64),
@@ -309,6 +342,7 @@ pub enum Message {
     DiscardCommandAndClose(u64),
     ReturnToFeedbackBeforeClose,
     DiscardFeedbackAndClose(u64),
+    DiscardUnsentChangesAndClose(u64),
     /// iced has removed a window, and winit has queued its destruction.
     WindowClosed(window::Id),
     NewWindow,
@@ -316,6 +350,16 @@ pub enum Message {
         saved: Result<SettingsSaved, String>,
         result: Result<(), String>,
     },
+    /// What a read of the settings file found wrong with it, ahead of the
+    /// settings it holds.
+    SettingsFileChecked {
+        generation: u64,
+        problem: Option<settings::FileProblem>,
+    },
+    /// The settings file was copied so that a reset may replace it.
+    SettingsCopyKept(Result<Option<PathBuf>, String>),
+    /// The settings file exists and can be opened.
+    SettingsFileReady(Result<PathBuf, String>),
     SharedPreferencesObserved {
         generation: u64,
         settings: Box<AppSettings>,
@@ -409,6 +453,9 @@ pub enum Message {
     /// Reconcile the repositories whose background loads finished since the
     /// last reconciliation; see [`Cagents::defer_repository_reconciliation`].
     RepositoryReconciliationDue,
+    /// Run the full projection the background arrivals before this share;
+    /// see [`projection_state::SharedProjection`].
+    SharedProjectionDue,
     WorkspaceSwitcherSelected {
         since: Instant,
         index: usize,
@@ -481,13 +528,19 @@ pub enum Message {
         session: TerminalId,
         token: Option<String>,
     },
+    ActivateNotice {
+        notice: uuid::Uuid,
+        token: Option<String>,
+    },
     OpenBrowserFromPage(Url),
-    /// Shows the window the page in pane `opener` opened, at its address.
+    /// Opens what the page in pane `opener` asked for beside it: the window
+    /// it has open at that address, or a pane that opens the address afresh.
     #[cfg(target_os = "linux")]
     OpenPageWindow {
         opener: CardId,
         url: Url,
-        window: crate::browser::PageWindow,
+        background: bool,
+        window: Option<crate::browser::PageWindow>,
     },
     /// The page in this pane closed itself, as a sign-in's window does.
     #[cfg(target_os = "linux")]
@@ -517,7 +570,7 @@ pub enum Message {
     DeviceFileProgress(uuid::Uuid, u64, u64),
     /// A device file being opened here was copied to this computer, or why
     /// it wasn't.
-    DeviceFileFetched(uuid::Uuid, Result<file_ui::Fetched, String>),
+    DeviceFileFetched(uuid::Uuid, Result<Box<file_ui::Fetched>, String>),
     /// A device file's copy, open in this computer's app, changed, or its
     /// save back to the device came to something.
     DeviceCopy(device_copy::Event),
@@ -527,6 +580,13 @@ pub enum Message {
         label: String,
         reference: cagents::chat::ImageReference,
         result: Result<PathBuf, chat_ui::images::StoredCopyFailure>,
+    },
+    /// A page an agent showed was checked against its card before it opens:
+    /// its copy's path, or why it can't be opened.
+    PageChecked {
+        shown: crate::artifact::Shown,
+        destination: LinkOpenDestination,
+        result: Result<PathBuf, crate::artifact::kept::NotKept>,
     },
     FileRevealed(Result<file_manager::RevealOutcome, String>),
     NewBrowser,
@@ -544,6 +604,9 @@ pub enum Message {
     BrowserForward(CardId),
     #[cfg(target_os = "linux")]
     BrowserReload(CardId),
+    /// Reloads from the page's servers rather than the cache.
+    #[cfg(target_os = "linux")]
+    BrowserReloadPastCache(CardId),
     #[cfg(target_os = "linux")]
     BrowserStop(CardId),
     #[cfg(target_os = "linux")]
@@ -588,7 +651,12 @@ pub enum Message {
         update: crate::browser::DownloadUpdate,
     },
     #[cfg(target_os = "linux")]
-    BrowserDocumentOpened(Result<(), String>),
+    /// A download or a browser pane's PDF opened in its application: the
+    /// file's name, and what the opener reported.
+    BrowserDocumentOpened {
+        name: String,
+        result: Result<file_manager::Opened, String>,
+    },
     #[cfg(target_os = "linux")]
     /// Which of the pane's own controls has the keyboard now.
     BrowserTyping {
@@ -608,6 +676,8 @@ pub enum Message {
         message: String,
     },
     ClipboardReadFailed,
+    /// The mouse's back or forward button, for the editor in front.
+    Travel(repository_widget::Travel),
     #[cfg(target_os = "linux")]
     ClipboardRead {
         card: CardId,
@@ -619,21 +689,60 @@ pub enum Message {
     WorktreeBaseChanged(String),
     WorktreeDestinationChanged(String),
     ToggleWorktreeAdvanced,
-    WorktreeSetupLoaded {
-        project_id: ProjectId,
-        repository: PathBuf,
-        result: Result<Option<Box<worktree_dialog::LoadedWorktreeSetup>>, String>,
+    /// Start the new worktree from this base instead.
+    UseWorktreeBase(String),
+    /// One of the branches offered under a field of the New worktree dialog.
+    PickWorktreeBranch(WorktreeField, String),
+    /// Linear answered about the issue the new worktree's Branch field named
+    /// as `typed`, or `None` if it was edited since.
+    WorktreeIssueAnswered {
+        typed: String,
+        answer: Option<Box<worktree_dialog::IssueAnswer>>,
+    },
+    /// Name the new worktree's branch as typed, not as Linear names it.
+    DeclineWorktreeIssue,
+    /// Ask Linear again about the issue it had no answer about.
+    RetryWorktreeIssue,
+    WorktreeRefsLoaded {
+        dialog: uuid::Uuid,
+        result: Result<Box<crate::repository::WorktreeRefs>, String>,
+    },
+    WorktreeBaseCompared {
+        copy: Box<crate::repository::LocalCopy>,
+        counts: Option<(u64, u64)>,
+    },
+    /// The device running a creation stopped answering.
+    DeviceWorktreeLost {
+        operation: crate::model::OperationId,
+        generation: u64,
+        reason: String,
+    },
+    DeviceWorktreesListed {
+        settled: bool,
+        result: Result<Vec<crate::worktree_creation::Operation>, crate::device_service::Unanswered>,
+    },
+    WorktreeProjectLoaded {
+        dialog: uuid::Uuid,
+        result: Result<Box<crate::worktree_creation::Project>, crate::device_service::Unanswered>,
     },
     ToggleWorktreeSetupSkip,
     TrustWorktreeSetup,
+    /// Opens the worktree that has the dialog's branch already.
+    OpenExistingWorktree(PathBuf),
     WorktreeSetupTrusted {
-        project_id: ProjectId,
+        dialog: uuid::Uuid,
         fingerprint: String,
         result: Result<(), String>,
     },
     WorktreeSetupPrepared {
         worktree: PathBuf,
-        result: Result<Box<worktree_dialog::PreparedWorktreeSetup>, String>,
+        result: Result<Box<crate::worktree_setup::SetupPreparation>, String>,
+    },
+    /// The daemon that will run a worktree's setup commands reserved the ID
+    /// of their terminal, or couldn't.
+    SetupTerminalReserved {
+        recipe: Box<LaunchRecipe>,
+        id: Result<TerminalId, String>,
     },
     WorktreeInputResolved {
         project_id: ProjectId,
@@ -679,8 +788,11 @@ pub enum Message {
         generation: u64,
         result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
     },
+    /// Opens the page of a pull request that was just created, once no dialog
+    /// is in the way.
+    OpenCreatedPullRequest(Url),
     RestorePullRequestDialog {
-        dialog: PullRequestDialog,
+        dialog: Box<PullRequestDialog>,
         generation: u64,
     },
     CancelDialog,
@@ -710,21 +822,24 @@ pub enum Message {
     /// Collapses this pane's inspector from over its content.
     ClosePaneInspector(CardId),
     ContextSection(context_sections::Action),
+    /// The search of files in this pane's inspector.
+    FileSearch(CardId, crate::project_search_ui::Action),
     ContextInspector(InspectorAction),
     /// A quick action from the top of a pane's inspector.
     InspectorToolbar(inspector_toolbar::Action),
     SelectSettingsCategory(SettingsCategory),
     SettingsSearchChanged(String),
     SelectConflictLayout(cagents_ui_settings::ConflictLayout),
-    /// A change to what new chats start with, from Settings.
-    NewChats(cagents_ui_settings::NewChatsAction),
-    /// The permission modes this computer's policy lets each agent's new
-    /// chats start in.
-    StartableModesRead(BTreeMap<crate::agent::Provider, Vec<String>>),
     KeyboardLayoutChanged(window::Id, Option<iced::core::keyboard::Layout>),
     SettingsChanged {
         field: SettingsField,
         value: String,
+    },
+    /// Changes the person's answer about trusting a project, named as the
+    /// settings keep it.
+    TrustProject {
+        project: String,
+        trusted: bool,
     },
     /// Retains the typed draft until its per-field debounce expires.
     SettingsDraftChanged {
@@ -752,12 +867,38 @@ pub enum Message {
         card: CardId,
         action: pull_request_review::Action,
     },
+    /// Whose work the pull request an agent is asked about on `card` is, the
+    /// session that has it now first.
+    AgentAsked {
+        card: CardId,
+        ask: Box<pull_request_review::AgentAsk>,
+        workers: Vec<TerminalId>,
+    },
+    /// The same for `quote`, lines of that pull request selected on `card`
+    /// while the keyboard was in `focused`.
+    LinesAsked {
+        card: CardId,
+        focused: Option<CardId>,
+        quote: String,
+        target: Box<pull_request_review::ReviewTarget>,
+        workers: Vec<TerminalId>,
+    },
+    /// The same for `quote`, lines of a comparison in `worktree` shown on
+    /// `card`: whose work that worktree's branch is.
+    DiffLinesAsked {
+        card: CardId,
+        focused: Option<CardId>,
+        quote: String,
+        worktree: PathBuf,
+        workers: Vec<TerminalId>,
+    },
     NativeWindowAction(cosmic::app::Action),
     ChatUi(chat_ui::Action),
     UpdateUi(update_ui::Action),
     UpdateResume(update_resume::Action),
     MovedPane(pane_follow::Action),
-    PutAway(put_away::Action),
+    Landing(keyboard_focus::LandingEvent),
+    WorktreeRestore(worktree_restore::Action),
     NoticeRow(notice_row::Action),
     MissingCheckout(channel_ui::missing_checkout::Action),
     ChromeUi(chrome_ui::Action),
@@ -765,6 +906,7 @@ pub enum Message {
     SidebarSelection(sidebar_selection_ui::Action),
     CandidatesSelection(candidates_selection_ui::Action),
     MergePullRequest(merge_pull_request::Action),
+    Steward(steward_ui::Action),
     BranchUi(branch_ui::Action),
     CommitUi(history_ui::Action),
     RefreshUi(refresh_ui::Action),
@@ -786,6 +928,14 @@ pub enum Message {
     AutomationUi(crate::automation_ui::Action),
     AutomationPaneOpened(automation_pane::Opened),
     AutomationPaneHoverReady(CardId),
+    /// Whether the automation keeps the run whose pane came into view.
+    AutomationPaneSeen {
+        card: CardId,
+        registry: uuid::Uuid,
+        kept: bool,
+    },
+    /// The person left a background run's pane that was held only for them.
+    AutomationPaneLeft,
     /// The saved commands: their cached list and the pane's Commands view.
     Commands(command_ui::Action),
     PromptAnswering(crate::prompt_answering_ui::Action),
@@ -804,8 +954,7 @@ pub enum Message {
     DeviceLoadTransition,
     WorktreesUi(crate::worktrees_ui::Action),
     CandidatesUi(crate::candidates_ui::Action),
-    AgentsUi(crate::agents_ui::Action),
-    DecisionInbox(decision_inbox::Action),
+    DecisionInbox(decision_inbox::Way),
     AutomationApproval(automation_approval::Action),
     /// The shell's light or dark mode changed, so a rendered document page no
     /// longer matches the surface it sits on.

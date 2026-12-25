@@ -7,7 +7,6 @@ import dev.cagents.mobile.android.data.Drafts
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -165,15 +164,12 @@ class DraftKeeperTest {
         advanceUntilIdle()
         val second = screen(drafts)
         assertEquals(Draft("hello"), second.restore())
-        val heard = mutableListOf<Draft>()
-        backgroundScope.launch { second.deliveries.collect { heard += it } }
         runCurrent()
 
         first.delivered(Draft("hello"))
         // Deliveries are heard in the background, which advanceUntilIdle doesn't wait for.
         runCurrent()
         advanceUntilIdle()
-        assertEquals(listOf(Draft("hello")), heard)
         assertNull(kept())
         // What the screen shows once it lets the sent text go is nothing to write.
         second.keep(Draft())
@@ -197,6 +193,30 @@ class DraftKeeperTest {
         advanceUntilIdle()
         assertEquals(Draft(), restored.await())
         assertNull(kept())
+    }
+
+    @Test
+    fun whatIsWrittenWhileAMessageIsOnItsWayIsTheDraftOnceItIsDelivered() = runTest {
+        for (since in listOf("and the tests", "hello")) {
+            val drafts = drafts()
+            val screen = screen(drafts)
+            screen.restore()
+            val sent = Draft("hello")
+            screen.keep(sent)
+            screen.edited(sent.followedBy(Draft(since)))
+            advanceUntilIdle()
+            // As the app would find it, had it ended now.
+            assertEquals(Draft("hello\n\n$since"), kept())
+
+            screen.delivered(sent)
+            screen.keep(Draft(since))
+            runCurrent()
+            advanceUntilIdle()
+            assertEquals(Draft(since), kept(), "the same words can be sent twice on purpose")
+            screen.keep(Draft())
+            advanceUntilIdle()
+            assertNull(kept())
+        }
     }
 
     @Test

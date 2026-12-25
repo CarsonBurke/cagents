@@ -891,6 +891,69 @@ fn terminal_menu_copy_cannot_overwrite_a_newer_pane_copy() {
     }
 }
 
+/// A selection that reaches past the rows in view is read from the terminal,
+/// for the primary selection alone.
+#[test]
+fn a_long_selection_reaches_the_primary_selection_and_not_the_clipboard() {
+    use cagents_ui_transcript::chat_ui::text_copy::{Intent, isolated_context};
+    use iced::advanced::clipboard::Kind;
+    use iced::runtime::clipboard::Action;
+    let _context = isolated_context();
+    let (mut app, card, mut peer) = fixture();
+    let copied = Intent::begin();
+    drop(
+        app.update(Message::TerminalFind(terminal_ui::Action::Selected(
+            card,
+            Some(copy_range()),
+        ))),
+    );
+    assert!(copied.is_current(), "a copy under way is still the latest");
+    let request = receive_copy_request(&peer);
+    let effects = clipboard_effects(reply_to_copy(&mut app, card, &mut peer, request));
+    let [Action::Write { target, contents }] = effects.as_slice() else {
+        panic!("one write to the primary selection");
+    };
+    assert_eq!(*target, Kind::Primary);
+    assert_eq!(contents, "terminal output");
+
+    // One that another selection replaced meanwhile comes too late.
+    let select = |app: &mut Cagents, range| {
+        drop(
+            app.update(Message::TerminalFind(terminal_ui::Action::Selected(
+                card, range,
+            ))),
+        );
+    };
+    select(&mut app, Some(copy_range()));
+    let request = receive_copy_request(&peer);
+    select(&mut app, None);
+    assert!(clipboard_effects(reply_to_copy(&mut app, card, &mut peer, request)).is_empty());
+}
+
+#[test]
+fn a_program_copies_only_from_the_focused_terminal_of_the_window_in_use() {
+    use crate::terminal::ProgramClipboard::Standard;
+    use cagents_ui_transcript::chat_ui::text_copy::isolated_context;
+    let _context = isolated_context();
+    let (mut app, card, _peer) = fixture();
+    let copy = |app: &Cagents, card| {
+        clipboard_writes(app.write_program_clipboard(card, Standard, "yanked".into()))
+    };
+    app.refresh_ui.focused = true;
+    app.set_exposure(card, Exposure::Visible);
+    assert_eq!(app.workspace.focused(), Some(card));
+    assert_eq!(copy(&app, card), ["yanked"]);
+    assert!(copy(&app, CardId::new()).is_empty());
+    app.refresh_ui.focused = false;
+    assert!(copy(&app, card).is_empty());
+    app.refresh_ui.focused = true;
+    app.set_exposure(card, Exposure::Offscreen);
+    assert!(copy(&app, card).is_empty());
+    app.set_exposure(card, Exposure::Visible);
+    app.settings.terminal_clipboard_write = false;
+    assert!(copy(&app, card).is_empty());
+}
+
 #[test]
 fn a_docked_files_filter_takes_keys_from_the_live_terminal_until_focus_returns() {
     use super::{
@@ -1029,15 +1092,17 @@ fn captured_terminal_copy_key_does_not_cancel_its_own_reply() {
     let _context = isolated_context();
     let (mut app, card, mut peer) = fixture();
     let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut ui = UserInterface::build(
-        TerminalWidget::new(peer.handle.clone())
+    let handle = peer.handle.clone();
+    let terminal = |select_all_request| {
+        TerminalWidget::new(handle.clone())
             .model_focused(true)
-            .select_all_request(1)
-            .on_copy(move |range| terminal_ui::copy_selection(card, range)),
-        Size::new(500.0, 500.0),
-        Cache::new(),
-        &mut renderer,
-    );
+            .select_all_request(select_all_request)
+            .on_copy(move |range| terminal_ui::copy_selection(card, range))
+    };
+    let size = Size::new(500.0, 500.0);
+    // Only a request made while the terminal is mounted selects.
+    let mounted = UserInterface::build(terminal(0), size, Cache::new(), &mut renderer).into_cache();
+    let mut ui = UserInterface::build(terminal(1), size, mounted, &mut renderer);
     let event = keyboard::Event::KeyPressed {
         key: keyboard::Key::Character("c".into()),
         modified_key: keyboard::Key::Character("C".into()),
@@ -2279,6 +2344,180 @@ fn late_input_notice_cannot_replace_a_fatal_or_completed_original() {
                 || entry.notice.message.starts_with("Interrupting ")
         }));
     }
+}
+
+#[test]
+fn a_program_that_leaves_a_process_running_keeps_its_output_on_screen() {
+    let (mut app, card, mut peer) = fixture();
+    let generation = peer.publish(Some(WireTerminalEvent::Error {
+        operation: "wait for processes left running".into(),
+        message: "Terminal process cleanup remains unconfirmed".into(),
+    }));
+    drop(app.update(Message::TerminalWake { card, generation }));
+    assert!(matches!(
+        app.cards.get(&card),
+        Some(CardRuntime::Terminal(_))
+    ));
+    // The pane says it, and nothing else does.
+    assert!(app.notices.entries.is_empty());
+    assert!(app.ended_terminal(card).is_none());
+    assert!(!app.terminal_takes_input(card));
+    let Some(crate::app::pane_retention::TerminalFooterProps::LeftRunning {
+        headline,
+        close_asks: true,
+    }) = app.terminal_footer_props(card, false, false)
+    else {
+        panic!("the footer says what still runs");
+    };
+    assert!(
+        headline.ends_with("ended. Something it started is still running."),
+        "{headline}"
+    );
+
+    // The end is reported once the process is gone.
+    let generation = peer.publish(Some(WireTerminalEvent::Completed {
+        exit_code: 0,
+        signal: None,
+        intentional: false,
+    }));
+    drop(app.update(Message::TerminalWake { card, generation }));
+    assert!(app.ended_terminal(card).is_some());
+    assert!(app.terminal_left_running(card).is_none());
+    assert!(matches!(
+        app.terminal_footer_props(card, false, false),
+        Some(crate::app::pane_retention::TerminalFooterProps::Ended(_))
+    ));
+}
+
+/// A shell's background job keeps the terminal: `sleep 600 &`, then `exit`.
+#[test]
+fn a_finished_program_whose_terminal_is_still_used_says_so_and_takes_input() {
+    let (mut app, card, mut peer) = fixture();
+    let (exit_code, signal, intentional) = (0, None, false);
+    apply(
+        &mut app,
+        card,
+        &mut peer,
+        Some(WireTerminalEvent::Exited {
+            exit_code,
+            signal: signal.clone(),
+            intentional,
+        }),
+    );
+    // It may be ending altogether.
+    assert!(app.terminal_left_running(card).is_none());
+    let Some(CardRuntime::Terminal(handle)) = app.cards.get(&card) else {
+        panic!("the terminal stays");
+    };
+    let worker = handle.execution_instance();
+    let look = |worker| Message::TerminalProgramExited { card, worker };
+    drop(app.update(look(Some(uuid::Uuid::new_v4()))));
+    assert!(app.terminal_left_running(card).is_none());
+    drop(app.update(look(worker)));
+    assert!(matches!(
+        app.terminal_footer_props(card, false, false),
+        Some(crate::app::pane_retention::TerminalFooterProps::LeftRunning { .. })
+    ));
+    // What is left may be the program a launcher started.
+    assert!(app.terminal_takes_input(card));
+
+    apply(
+        &mut app,
+        card,
+        &mut peer,
+        Some(WireTerminalEvent::Completed {
+            exit_code,
+            signal,
+            intentional,
+        }),
+    );
+    drop(app.update(look(worker)));
+    assert!(app.ended_terminal(card).is_some());
+    assert!(app.terminal_left_running(card).is_none());
+}
+
+/// The end of a program that failed is recorded before the terminal knows that
+/// something it started still runs.
+#[test]
+fn a_failed_program_that_leaves_a_process_running_says_so_until_it_ends() {
+    let (mut app, card, mut peer) = fixture();
+    let left_running = |app: &Cagents| match app.terminal_footer_props(card, false, false) {
+        Some(crate::app::pane_retention::TerminalFooterProps::Ended(footer)) => footer.left_running,
+        _ => panic!("the footer says how the program ended"),
+    };
+    let end = |exited: bool| {
+        let (exit_code, signal, intentional) = (3, None, false);
+        Some(if exited {
+            WireTerminalEvent::Exited {
+                exit_code,
+                signal,
+                intentional,
+            }
+        } else {
+            WireTerminalEvent::Completed {
+                exit_code,
+                signal,
+                intentional,
+            }
+        })
+    };
+    apply(&mut app, card, &mut peer, end(true));
+    assert!(!left_running(&app));
+    apply(
+        &mut app,
+        card,
+        &mut peer,
+        Some(WireTerminalEvent::Error {
+            operation: "wait for processes left running".into(),
+            message: "Terminal process cleanup remains unconfirmed".into(),
+        }),
+    );
+    assert!(left_running(&app));
+    assert!(!app.terminal_takes_input(card));
+    apply(&mut app, card, &mut peer, end(false));
+    assert!(!left_running(&app));
+}
+
+/// `sleep 600 &`, a command that fails, then `exit`: the job has the terminal,
+/// so nothing but its staying open says that anything is left.
+#[test]
+fn a_failed_program_whose_terminal_is_still_used_says_so_until_it_ends() {
+    let (mut app, card, mut peer) = fixture();
+    let left_running = |app: &Cagents| match app.terminal_footer_props(card, false, false) {
+        Some(crate::app::pane_retention::TerminalFooterProps::Ended(footer)) => footer.left_running,
+        _ => panic!("the footer says how the program ended"),
+    };
+    let (exit_code, signal, intentional) = (3, None, false);
+    apply(
+        &mut app,
+        card,
+        &mut peer,
+        Some(WireTerminalEvent::Exited {
+            exit_code,
+            signal: signal.clone(),
+            intentional,
+        }),
+    );
+    let Some(CardRuntime::Terminal(handle)) = app.cards.get(&card) else {
+        panic!("the terminal stays");
+    };
+    let worker = handle.execution_instance();
+    assert!(!left_running(&app));
+    drop(app.update(Message::TerminalProgramExited { card, worker }));
+    assert!(left_running(&app));
+    apply(
+        &mut app,
+        card,
+        &mut peer,
+        Some(WireTerminalEvent::Completed {
+            exit_code,
+            signal,
+            intentional,
+        }),
+    );
+    assert!(!left_running(&app));
+    drop(app.update(Message::TerminalProgramExited { card, worker }));
+    assert!(!left_running(&app));
 }
 
 #[test]

@@ -4,7 +4,7 @@ use crate::{
     agent::Provider,
     app::chat_ui::{
         test_support::{a11y_nodes, laid_out, texts},
-        tests::{held, live_chat_for_provider, sent},
+        tests::{chat_runtime_mut, held, live_chat_for_provider, sent},
     },
     update::{UpdatePhase, in_flight::Fate},
 };
@@ -112,11 +112,11 @@ fn resume_all_starts_what_was_long_out_of_usage_but_nothing_to_look_at_first() {
     assert_eq!(chats(app.overdue_here()), [], "the row goes at once");
     assert_eq!(chats(app.unsure_here()), [unsure]);
 
-    app.limit_waits_changed(Answer {
+    drop(app.limit_waits_changed(Answer {
         chats: vec![overdue],
         refused: Vec::new(),
         waits: Some(vec![wait(unsure, LimitWaitState::Unsure)]),
-    });
+    }));
     assert!(app.update_resume.waits.asking.is_empty());
     assert_eq!(chats(app.overdue_here()), []);
     assert_eq!(chats(app.unsure_here()), [unsure]);
@@ -180,23 +180,33 @@ fn what_is_dismissed_stays_stopped() {
 /// One the daemon refused to start is offered again, with the reason.
 #[test]
 fn a_conversation_that_was_not_started_stays_offered() {
-    let (mut app, _, [first, second]) = app_with(["first", "second"]);
+    let (mut app, cards, [first, second]) = app_with(["first", "second"]);
+    for card in cards {
+        chat_runtime_mut(&mut app, card).hold_followup("next task".into());
+    }
     app.limit_waits_told(
         [first, second]
             .map(|chat| wait(chat, LimitWaitState::Overdue))
             .into(),
     );
     drop(app.update_update_resume(Action::ResumeAll));
+    drop(app.dispatch_followups_held_for_update());
+    for card in cards {
+        assert_eq!(sent(&app, card), None, "the stopped turn goes first");
+    }
     let why = "The daemon is not ready.";
-    app.limit_waits_changed(Answer {
+    drop(app.limit_waits_changed(Answer {
         chats: vec![first, second],
         refused: vec![(second, why.into())],
         waits: None,
-    });
+    }));
     assert_eq!(chats(app.overdue_here()), [second]);
     let notice = app.status.as_ref().map(|notice| notice.message.clone());
     let expected = format!("{} wasn’t resumed. {why}", app.resting_label(second));
     assert_eq!(notice, Some(expected));
+    // Only where no turn comes does what is queued go by itself.
+    assert_eq!(sent(&app, cards[0]), None);
+    assert!(sent(&app, cards[1]).is_some());
 }
 
 /// What a pane hears of its own chat counts here too.
@@ -211,6 +221,32 @@ fn a_panes_own_answer_updates_the_offer() {
     app.limit_wait_told(chat, Some(wait(chat, LimitWaitState::Waiting)));
     assert_eq!(chats(app.unsure_here()), []);
     assert!(buttons(&app).is_empty());
+}
+
+/// A chat reopened by a restart hasn't hit its limit again, but its row still
+/// says that it waits.
+#[test]
+fn a_row_says_that_a_reopened_chat_waits_for_usage() {
+    let (mut app, [card], [chat]) = app_with(["chat"]);
+    let soon = crate::chat::now_ms().unwrap() + 3_600_000;
+    let waiting = LimitWaitView {
+        until_ms: Some(soon),
+        back: false,
+        ..wait(chat, LimitWaitState::Waiting)
+    };
+    assert!(app.window_facts().is_empty());
+    app.limit_waits_told(vec![waiting.clone()]);
+    let facts = app.window_facts();
+    let fact = &facts[&card];
+    assert_eq!(fact.kind, crate::sidebar::OUT_OF_USAGE);
+    assert!(fact.words.starts_with("Out of usage until "), "{fact:?}");
+    // It went on, or the person stopped it.
+    app.limit_waits_told(Vec::new());
+    assert!(app.window_facts().is_empty());
+    app.limit_wait_told(chat, Some(waiting));
+    assert!(app.window_facts().contains_key(&card));
+    app.limit_wait_told(chat, Some(wait(chat, LimitWaitState::Overdue)));
+    assert!(app.window_facts().is_empty());
 }
 
 #[test]

@@ -119,7 +119,7 @@ impl Cagents {
             return;
         };
         let (state, background) = handle.take_activity();
-        let activity = Activity::new(runtime.session.launch.provider, state);
+        let activity = runtime.observed_activity(state);
         self.observe_agent_status_for_card(target.card, Some(activity), background);
     }
     /// The chat runtime the card `target` names shows, never one parked
@@ -218,6 +218,7 @@ impl Cagents {
                 && (channel.title_source == crate::model::ChannelTitleSource::Manual
                     && !channel.title.is_empty()
                     || channel.title == title && channel.title_source == source
+                    || !channel.title.is_empty() && self.agent_leads(channel, target.card)
                     // One that names no task is only for a channel with none.
                     || source == crate::model::ChannelTitleSource::Prompt
                         && !channel.title.is_empty()
@@ -247,12 +248,20 @@ impl Cagents {
     }
 
     /// The name channel `id`'s conversation has given it, as this window's
-    /// copy of that conversation knows it.
+    /// copy of that conversation knows it. None where an agent in a terminal
+    /// names the channel first: only the daemon knows what it is called.
     pub(in crate::app) fn automatic_channel_name(
         &self,
         id: crate::model::ChannelId,
     ) -> Option<&str> {
         let target = self.channel_naming_chat(id)?;
+        let channels = &self.durable.channels;
+        if channels
+            .iter()
+            .any(|channel| channel.id == id && self.agent_leads(channel, target.card))
+        {
+            return None;
+        }
         self.chat_ui
             .channel_names
             .get(&target)?
@@ -621,8 +630,7 @@ impl Cagents {
             SendRefusal::StorageUnavailable.record(target.card, target.generation);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 runtime.error = Some(
-                    "Session storage is unavailable. Nothing was started; your draft is retained."
-                        .into(),
+                    "cagents can't save right now. Nothing was started; your draft is kept.".into(),
                 );
             }
             return Task::none();
@@ -807,6 +815,18 @@ impl Cagents {
         // The start names the chosen model and effort; the started chat's
         // launch, which identity checks compare, keeps no draft choice.
         candidate.launch.draft_model = None;
+        // With no model named, nothing sets the effort once the chat has
+        // started, so it goes with the launch and the model stays the
+        // settings' own.
+        if candidate.launch.provider == Provider::Claude
+            && runtime.draft_model_chosen
+            && runtime.snapshot.selected_model.is_none()
+        {
+            set_launch_effort(
+                &mut candidate.launch.recipe,
+                runtime.snapshot.reasoning.as_deref(),
+            );
+        }
         let text = runtime.composer.text();
         let skills = Self::draft_start_skills(runtime, automatic_account, backend.is_some());
         let resolved_text =
@@ -845,10 +865,19 @@ impl Cagents {
         self.checkpoint_draft_start(pending)
     }
 
+    /// Starts the draft `pending` holds, asking first whether to trust its
+    /// project where the person wants to be asked.
     pub(super) fn checkpoint_draft_start(
         &mut self,
         pending: DraftStartCheckpoint,
     ) -> Task<Message> {
+        match self.check_project_trust(pending) {
+            Ok(checking) => checking,
+            Err(pending) => self.save_draft_start(*pending),
+        }
+    }
+
+    pub(super) fn save_draft_start(&mut self, pending: DraftStartCheckpoint) -> Task<Message> {
         let target = pending.target;
         let attempt = pending.attempt;
         let source = pending.source.id;
@@ -959,27 +988,8 @@ impl Cagents {
         }
         runtime.draft_permission.checking_start = None;
         let same_permission = runtime.chosen_permission_mode() == Some(shown.as_str());
-        if let Some(reason) = self.deleting_card_reason(target.card) {
-            return self.decline_send(
-                target,
-                SendRefusal::WorkspaceRemoving,
-                format!("{reason} This chat can't start there."),
-            );
-        }
-        if self.pane_transfer_pending(target.card) {
-            return self.decline_send(target, SendRefusal::PaneMoving, PANE_MOVING);
-        }
-        if self.chat_start_pending(target.card) {
-            let (reason, note) = self
-                .chat_send_refusal(target)
-                .unwrap_or_else(|| (SendRefusal::Starting, STARTING_REFUSAL.into()));
+        if let Some((reason, note)) = self.draft_start_held(target) {
             return self.decline_send(target, reason, note);
-        }
-        if self.modal_is_open() {
-            return self.decline_send(target, SendRefusal::DialogOpen, DIALOG_OPEN_REFUSAL);
-        }
-        if self.workspace_holds_chat_start(target.card) {
-            return self.decline_send(target, SendRefusal::WaitingForWorkspace, WORKSPACE_REFUSAL);
         }
         if !same_permission {
             return self.decline_send(
@@ -988,19 +998,10 @@ impl Cagents {
                 "The permissions changed during the device's permission check. Review them and send again.",
             );
         }
-        if !self.draft_start_source_matches(&checkpoint)
-            || !self.draft_start_context_matches(&checkpoint)
-            || !self.draft_start_message_matches(&checkpoint)
-        {
-            return self.decline_send(
-                target,
-                SendRefusal::StaleComposer,
-                "The draft changed during the device's permission check. Review it and send again.",
-            );
-        }
-        if let Some((reason, note)) =
-            self.attachments_elsewhere_refusal(target.card, &checkpoint.attachments)
-        {
+        if let Some((reason, note)) = self.draft_start_changed(
+            &checkpoint,
+            "The draft changed during the device's permission check. Review it and send again.",
+        ) {
             return self.decline_send(target, reason, note);
         }
         // A fresher reading on another account cannot replace the one whose
@@ -1093,27 +1094,8 @@ impl Cagents {
         }
         runtime.draft_permission.checking_start = None;
         let same_permission = runtime.chosen_permission_mode() == shown.as_deref();
-        if let Some(reason) = self.deleting_card_reason(target.card) {
-            return self.decline_send(
-                target,
-                SendRefusal::WorkspaceRemoving,
-                format!("{reason} This chat can't start there."),
-            );
-        }
-        if self.pane_transfer_pending(target.card) {
-            return self.decline_send(target, SendRefusal::PaneMoving, PANE_MOVING);
-        }
-        if self.chat_start_pending(target.card) {
-            let (reason, note) = self
-                .chat_send_refusal(target)
-                .unwrap_or_else(|| (SendRefusal::Starting, STARTING_REFUSAL.into()));
+        if let Some((reason, note)) = self.draft_start_held(target) {
             return self.decline_send(target, reason, note);
-        }
-        if self.modal_is_open() {
-            return self.decline_send(target, SendRefusal::DialogOpen, DIALOG_OPEN_REFUSAL);
-        }
-        if self.workspace_holds_chat_start(target.card) {
-            return self.decline_send(target, SendRefusal::WaitingForWorkspace, WORKSPACE_REFUSAL);
         }
         if !same_permission {
             return self.decline_send(
@@ -1122,19 +1104,10 @@ impl Cagents {
                 "The permissions changed while checking permission settings. Review them and send again.",
             );
         }
-        if !self.draft_start_source_matches(&checkpoint)
-            || !self.draft_start_context_matches(&checkpoint)
-            || !self.draft_start_message_matches(&checkpoint)
-        {
-            return self.decline_send(
-                target,
-                SendRefusal::StaleComposer,
-                "The draft changed while checking permission settings. Review it and send again.",
-            );
-        }
-        if let Some((reason, note)) =
-            self.attachments_elsewhere_refusal(target.card, &checkpoint.attachments)
-        {
+        if let Some((reason, note)) = self.draft_start_changed(
+            &checkpoint,
+            "The draft changed while checking permission settings. Review it and send again.",
+        ) {
             return self.decline_send(target, reason, note);
         }
         if let Some(account) = &account
@@ -1204,6 +1177,47 @@ impl Cagents {
         self.checkpoint_draft_start(checkpoint)
     }
 
+    /// Why draft `target` can't start now, whatever it holds: found again
+    /// after a check that ran off the UI thread.
+    pub(super) fn draft_start_held(&self, target: Target) -> Option<(SendRefusal, String)> {
+        if let Some(reason) = self.deleting_card_reason(target.card) {
+            return Some((
+                SendRefusal::WorkspaceRemoving,
+                format!("{reason} This chat can't start there."),
+            ));
+        }
+        if self.pane_transfer_pending(target.card) {
+            return Some((SendRefusal::PaneMoving, PANE_MOVING.into()));
+        }
+        if self.chat_start_pending(target.card) {
+            return Some(
+                self.chat_send_refusal(target)
+                    .unwrap_or_else(|| (SendRefusal::Starting, STARTING_REFUSAL.into())),
+            );
+        }
+        if self.modal_holds_sends() {
+            return Some((SendRefusal::DialogOpen, DIALOG_OPEN_REFUSAL.into()));
+        }
+        self.workspace_holds_chat_start(target.card)
+            .then(|| (SendRefusal::WaitingForWorkspace, WORKSPACE_REFUSAL.into()))
+    }
+
+    /// Why `checkpoint` is no longer the draft to start, after a check that
+    /// ran off the UI thread; `changed` says so of the draft itself.
+    pub(super) fn draft_start_changed(
+        &self,
+        checkpoint: &DraftStartCheckpoint,
+        changed: &str,
+    ) -> Option<(SendRefusal, String)> {
+        if !self.draft_start_source_matches(checkpoint)
+            || !self.draft_start_context_matches(checkpoint)
+            || !self.draft_start_message_matches(checkpoint)
+        {
+            return Some((SendRefusal::StaleComposer, changed.into()));
+        }
+        self.attachments_elsewhere_refusal(checkpoint.target.card, &checkpoint.attachments)
+    }
+
     /// Says beside composer `target` why its message was not sent: a Send that
     /// does nothing looks like a broken composer.
     pub(in crate::app) fn decline_send(
@@ -1215,6 +1229,7 @@ impl Cagents {
         reason.record(target.card, target.generation);
         if let Some(runtime) = self.chat_runtime_mut(target) {
             runtime.note_attempt(note);
+            runtime.composer_notes.declined = true;
             runtime.keep_refused_send();
         } else {
             let pane = self.pane_name(target.card);
@@ -1307,7 +1322,7 @@ impl Cagents {
     ) -> String {
         use crate::session::PaneSaveRefusal;
         const LEAD: &str =
-            "The chat could not be saved, so nothing was started. Your draft is retained.";
+            "The chat could not be saved, so nothing was started. Your draft is kept.";
         match error {
             PaneSaveRefusal::Unsaved(reason) => {
                 let mut letters = reason.chars();
@@ -1327,7 +1342,7 @@ impl Cagents {
             // The storage rule and category stay in the log: "saved state is
             // invalid" would suggest the reader's data is damaged.
             PaneSaveRefusal::Identity { .. } => format!(
-                "{LEAD} Copy it into a new chat and send it there. Storage won't let this pane start one, so sending here fails again."
+                "{LEAD} Move it to a new chat and send it there. Sending it here will fail again."
             ),
             PaneSaveRefusal::Refused { pane, category, .. } => {
                 let label = category.label();
@@ -1388,6 +1403,7 @@ impl Cagents {
         };
         if !self.refresh_ui.focused
             || !self.card_holds_keyboard(target.card)
+            || self.landed_on(target.card)
             || runtime.target != target
             || runtime.session != *source
             || !runtime.choosing()
@@ -1516,9 +1532,9 @@ impl Cagents {
                 return adopted;
             };
             runtime.error = Some(if source_matches {
-                "The workspace changed while saving. Nothing was started; your draft is retained, so send it again when ready.".into()
+                "Your projects changed while saving. Nothing was started; your draft is kept, so send it again when ready.".into()
             } else {
-                "This draft changed in another window while saving. Nothing was started; your draft is retained, so review it and send again.".into()
+                "This draft changed in another window while saving. Nothing was started; your draft is kept, so review it and send again.".into()
             });
             // The same draft keeps the keyboard; another conversation's reader
             // in this card owns its own.
@@ -1533,18 +1549,18 @@ impl Cagents {
         if creation_revoked {
             self.release_draft_start_capture(target.card);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
-                runtime.error = Some("This pane was closed or its creation was refused. Nothing was started. Your draft is retained; copy it before closing this pane.".into());
+                runtime.error = Some("This pane was closed or its creation was refused. Nothing was started. Your draft is kept; copy it before closing this pane.".into());
             }
             return self.restore_failed_draft_start_focus(target, &source);
         }
         if self.shared_views.reopening.is_some()
             || !message_matches
-            || self.modal_is_open()
+            || self.modal_holds_sends()
             || (pending.automatic_account && self.window_exit.update_prepared)
         {
             self.release_draft_start_capture(target.card);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
-                runtime.error = Some("The draft or its workspace changed while saving. Nothing was started; review it and send again.".into());
+                runtime.error = Some("The draft or its channel changed while saving. Nothing was started; review it and send again.".into());
             }
             return self.restore_failed_draft_start_focus(target, &source);
         }
@@ -1563,6 +1579,9 @@ impl Cagents {
             tracing::warn!(card = %target.card, %error, "First chat checkpoint did not complete");
             let message = self.draft_start_save_failure(target.card, &error);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                runtime.identity_refusal =
+                    matches!(error, crate::session::PaneSaveRefusal::Identity { .. })
+                        .then(|| message.clone());
                 runtime.error = Some(message);
             }
             return self.restore_failed_draft_start_focus(target, &source);
@@ -1607,8 +1626,7 @@ impl Cagents {
         runtime.replace_edited_draft(text_editor::Content::new());
         runtime.error = None;
         runtime.view_refused = None;
-        runtime.model_picker = None;
-        runtime.close_account_picker();
+        runtime.close_start_pickers();
         runtime.set_session(pending.candidate.clone());
         // The checkpoint saves the candidate here. Only the host's reservation
         // publishes it to the shared pane, together with its draft lineage.
@@ -1836,8 +1854,10 @@ impl Cagents {
     /// next snapshot to say so brings back here. A provider that cannot get
     /// that far says so by ending the conversation, which sends the card back
     /// to its draft with the reason. A model the conversation does not list is not
-    /// waited for past [`MODEL_PATIENCE`]; the message is sent on the default
-    /// instead, and the transcript says so.
+    /// waited for past [`MODEL_PATIENCE`]. One the person chose for this draft
+    /// sends the message back to the composer, since another would answer it
+    /// unseen; one only remembered gives way to the default, and the
+    /// transcript says so.
     pub(super) fn dispatch_queued(&mut self, target: Target) -> Task<Message> {
         let held = self.chat_ui.held_for_start.remove(&target.card);
         let prompts = self.chat_ui.held_for_update.remove(&target.card);
@@ -1896,6 +1916,14 @@ impl Cagents {
                 }
             }
         }
+        // Going to its terminal, the conversation takes no message from here:
+        // what waits goes to the composer, or goes on waiting should it stay.
+        if matches!(
+            self.chat_ui.phases.get(&target.card),
+            Some(Phase::Returning { .. })
+        ) {
+            return Task::none();
+        }
         // Held until a confirmed update is installed or given up, when the
         // update's own end dispatches it here or after the window reopens.
         if self.chat_held_for_update(target) {
@@ -1932,12 +1960,19 @@ impl Cagents {
             // holds them: a turn that runs long is no reason to give up.
             runtime.restored_wait = None;
         }
+        // What the person has finished first begins before what waits here.
+        let chat = runtime.session.id;
+        if let Some(looks_again) = self.queue_waits_for_start(target, chat, &latest) {
+            return looks_again;
+        }
         if self.queue_leaves_spent_account(target)
             && !self.chat_submit_blocked(&Action::Submit(target, PromptMode::Send))
         {
             return self.submit_queue(target);
         }
         let elsewhere = self.card_elsewhere_device(target.card);
+        let starting =
+            self.chat_start_pending(target.card) || self.workspace_holds_chat_start(target.card);
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
         };
@@ -1961,6 +1996,21 @@ impl Cagents {
                 Message::ChatUi(Action::DispatchQueued(target))
             });
         }
+        // Nobody asked its provider, parked while idle, for anything since
+        // these were restored, so they start it again themselves, once.
+        if latest.exited && latest.provider_parked {
+            let wakes = !runtime.woken_for_followups
+                && !runtime.followups_stopped
+                && runtime.silently_parked()
+                && runtime.commands.outgoing().next().is_none()
+                && runtime.going_followups().next().is_some();
+            if wakes && !starting {
+                runtime.woken_for_followups = true;
+                return self.take_chat_recovery(target, stopped::Press::Reconnect);
+            }
+        } else if latest.ready && !latest.exited {
+            runtime.woken_for_followups = false;
+        }
         // Held follow-ups wait until a message just sent has shown, which
         // is when the turn it starts can be seen.
         if latest.ready
@@ -1968,7 +2018,7 @@ impl Cagents {
             && !latest.busy
             && !latest.exited
             && !(latest.history_loading && !runtime.resume_guards.is_empty())
-            && !runtime.followups.is_empty()
+            && runtime.going_followups().next().is_some()
             && runtime.commands.outgoing().next().is_none()
         {
             if !runtime.resume_guards.is_empty() {
@@ -2000,7 +2050,7 @@ impl Cagents {
                     return Task::none();
                 }
             }
-            let (text, attachments) = runtime.combined_followups();
+            let (text, attachments) = combine_followups(runtime.going_followups());
             if !attachments.is_empty()
                 && let Some(device) = elsewhere
             {
@@ -2027,8 +2077,7 @@ impl Cagents {
                 }
             };
             let ids = runtime
-                .followups
-                .iter()
+                .going_followups()
                 .map(|followup| followup.id)
                 .collect();
             let message =
@@ -2036,7 +2085,7 @@ impl Cagents {
             return self.chat_send_step(
                 target,
                 command,
-                Carrying::Followups(ids, message),
+                Carrying::Followups(ids, Box::new(message)),
                 None,
                 LatestReader::Follow,
             );
@@ -2095,13 +2144,22 @@ impl Cagents {
                 let reasoning = if provider.speaks_acp() {
                     reasoning
                 } else {
-                    let reasoning =
-                        reasoning.filter(|reasoning| listed.reasoning.contains(reasoning));
+                    let kept = reasoning
+                        .clone()
+                        .filter(|reasoning| listed.reasoning.contains(reasoning));
                     // A draft this message goes back to offers the effort it used.
                     if queued.chosen.0.as_ref() == Some(&model) {
-                        queued.chosen.1.clone_from(&reasoning);
+                        queued.chosen.1.clone_from(&kept);
                     }
-                    reasoning
+                    if let (Some(dropped), None) = (&reasoning, &kept)
+                        && runtime.draft_model_chosen
+                    {
+                        runtime.note(format!(
+                            "This chat doesn't offer {dropped} effort for {}, so this message will use its default effort.",
+                            listed.label
+                        ));
+                    }
+                    kept
                 };
                 return self.chat_send_step(
                     target,
@@ -2111,17 +2169,24 @@ impl Cagents {
                     LatestReader::Follow,
                 );
             } else if !snapshot.models.is_empty() || waited >= MODEL_PATIENCE {
-                if provider.speaks_acp() {
-                    return self.revert_chat_draft(
-                        target,
-                        Some(format!("This chat does not offer {model}.")),
-                    );
+                if provider.speaks_acp() || runtime.draft_model_chosen {
+                    let named = self.account_ui.model_label(provider, &model);
+                    let unsent = if snapshot.models.is_empty() {
+                        format!(
+                            "This chat hasn't listed its models, so {named} couldn't be chosen and your message wasn't sent. Send it again, or choose another model."
+                        )
+                    } else {
+                        format!(
+                            "This chat doesn't offer {named}, so your message wasn't sent. Choose another model."
+                        )
+                    };
+                    return self.revert_chat_draft(target, Some(unsent));
                 }
                 queued.model = None;
                 // A draft this message goes back to offers what it ran on.
                 queued.chosen = (None, None);
                 runtime.note(format!(
-                    "This chat does not offer {model}, so this message will use its default model."
+                    "This chat doesn't offer {model}, so this message will use its default model."
                 ));
                 self.reject_draft_model(provider, &model);
             } else {
@@ -2155,9 +2220,10 @@ impl Cagents {
 
     /// Carries on after a step of a queued first message was answered.
     ///
-    /// ACP requires the chosen model before sending. If dispatch fails,
-    /// return the message to its draft unless the transcript already shows
-    /// the provider took it.
+    /// ACP requires the chosen model before sending, and so does a model the
+    /// person chose for this draft: without it the message goes back to the
+    /// composer, unsent. If dispatch fails, return the message to its draft
+    /// unless the transcript already shows the provider took it.
     pub(super) fn queued_step_finished(
         &mut self,
         target: Target,
@@ -2179,6 +2245,31 @@ impl Cagents {
             }
             (QueuedStep::Model, Err(error)) if provider.speaks_acp() => {
                 return self.revert_chat_draft(target, Some(error));
+            }
+            (QueuedStep::Model, Err(error)) if runtime.draft_model_chosen => {
+                let model = queued.model.as_ref().map(|(model, _)| model.clone());
+                let named = model.as_deref().map_or("The model", |model| {
+                    self.account_ui.model_label(provider, model)
+                });
+                let outcome = chat::failure::DeliveryOutcome::parse(&error);
+                let unsent = match &outcome {
+                    Some(outcome) if outcome.unknown => format!(
+                        "{named} isn't confirmed as this chat's model, so your message wasn't sent. Send it again, or choose another model."
+                    ),
+                    Some(_) => format!(
+                        "The switch to {named} didn't go through, so your message wasn't sent. Send it again, or choose another model."
+                    ),
+                    None => format!(
+                        "{named} couldn't be chosen, so your message wasn't sent. Choose another model."
+                    ),
+                };
+                if outcome.is_none() {
+                    tracing::warn!(%error, "a queued model choice was refused");
+                    if let Some(model) = &model {
+                        self.reject_draft_model(provider, model);
+                    }
+                }
+                return self.revert_chat_draft(target, Some(unsent));
             }
             (QueuedStep::Model, Err(error)) => {
                 let model = queued.model.take().map(|(model, _)| model);
@@ -2211,8 +2302,7 @@ impl Cagents {
             }
             (QueuedStep::Prompt, Ok(())) => Some(None),
             (QueuedStep::Prompt, Err(error))
-                if provider == Provider::Omp
-                    && error.starts_with(chat::failure::OMP_PROMPT_REFUSED) =>
+                if provider == Provider::Omp && chat::failure::omp_prompt_returned(&error) =>
             {
                 let queued = runtime.queued.take().expect("first prompt still pending");
                 runtime.restore_refused_omp_prompt(queued.prompt, pending.prompt_source.take());
@@ -2578,6 +2668,12 @@ impl Cagents {
         {
             return Task::none();
         }
+        if runtime.goes_to_own_message() {
+            return self.go_on_to_own_message(target);
+        }
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
         let scroll = runtime.settled_history_scroll();
         let edge = runtime.scroll_memory.edge(None);
         // A hidden pane with follow-ups still receives updates. Otherwise
@@ -2623,7 +2719,11 @@ impl Cagents {
         {
             return Task::none();
         }
-        let page = match runtime.deferred_page.take() {
+        // One who has gone elsewhere reads on there, beside what is loaded.
+        let deferred = runtime.deferred_page.take().filter(|page| {
+            *page != HistoryNavigation::CatchUp || runtime.scroll_memory.catching_up()
+        });
+        let page = match deferred {
             Some(page) => page,
             // A reader held at the start while its history is fetched is
             // what asks for the next page. A refresh, a reconnect or a
@@ -2658,13 +2758,18 @@ impl Cagents {
                 self.handle_chat_action(Action::Latest(target))
             }
             // The fetch survives Home, Find, or a wheel; its original snap does not.
-            HistoryNavigation::Latest if runtime.needs_latest_history() => self.chat_send_step(
-                target,
-                Command::Refresh,
-                Carrying::Nothing,
-                None,
-                LatestReader::Preserve,
-            ),
+            HistoryNavigation::Latest | HistoryNavigation::CatchUp
+                if runtime.needs_latest_history() =>
+            {
+                self.chat_send_step(
+                    target,
+                    Command::Refresh,
+                    Carrying::Nothing,
+                    None,
+                    LatestReader::Preserve,
+                )
+            }
+            HistoryNavigation::CatchUp => Task::none(),
             // Home since: the reader waits at the start instead.
             HistoryNavigation::Latest if edge != Some(scroll::Edge::Start) => Task::none(),
             HistoryNavigation::NewerEdge
@@ -2691,6 +2796,10 @@ impl Cagents {
             HistoryNavigation::Seek
             | HistoryNavigation::ContinueSeek
             | HistoryNavigation::Latest => {
+                // On the way back to where they were, not to where they are.
+                if let Some((index, at)) = runtime.find_return() {
+                    return self.seek_history(target, index, Some(at));
+                }
                 let sought = if edge == Some(scroll::Edge::Start) {
                     (runtime.snapshot.history.earlier() > 0).then(|| runtime.history_start())
                 } else {
@@ -2759,41 +2868,6 @@ impl Cagents {
         }
     }
 
-    /// Scrolls `session`'s open conversation to the transcript item `item`,
-    /// when its loaded window holds that item; whether it did.
-    pub(in crate::app) fn reveal_transcript_item(
-        &mut self,
-        session: TerminalId,
-        item: &str,
-    ) -> Option<Task<Message>> {
-        let (target, index, id) = self.cards.values().find_map(|runtime| {
-            let CardRuntime::Chat(runtime) = runtime else {
-                return None;
-            };
-            if runtime.session.id != session {
-                return None;
-            }
-            let (offset, id) = runtime
-                .window_items()
-                .enumerate()
-                .find_map(|(offset, row)| {
-                    let id = runtime.snapshot.items[row].id.as_str();
-                    (chat::TranscriptPart::parse(id).map_or(id, |part| part.item) == item)
-                        .then(|| (offset, id.to_owned()))
-                })?;
-            Some((
-                runtime.target,
-                runtime.snapshot.history.before + u64::try_from(offset).ok()?,
-                id,
-            ))
-        })?;
-        // It lands on the item, not on the line of a fold holding it.
-        if let Some(runtime) = self.chat_runtime_mut(target) {
-            runtime.open_fold_holding(&id);
-        }
-        Some(self.seek_history(target, index, Some(0.0)))
-    }
-
     /// Moves the transcript window to the conversation's item at `index`,
     /// unless that is where it is already being moved.
     pub(super) fn seek_history(
@@ -2853,8 +2927,18 @@ impl Cagents {
         step: Option<QueuedStep>,
         latest_reader: LatestReader,
     ) -> Task<Message> {
-        self.enqueue_chat_command(target, command, carrying, step, latest_reader)
-            .unwrap_or_else(Task::none)
+        // A draft says itself why it wasn't sent, and a first message's step
+        // is not the person's press.
+        let pressed = (step.is_none()
+            && matches!(carrying, Carrying::Nothing | Carrying::Again(_)))
+        .then(|| command.clone());
+        let sent = self.enqueue_chat_command(target, command, carrying, step, latest_reader);
+        if sent.is_none()
+            && let Some(command) = pressed
+        {
+            self.say_command_refused(target, &command);
+        }
+        sent.unwrap_or_else(Task::none)
     }
 
     /// Wakes a silently parked conversation and queues `pending` to run once
@@ -2870,31 +2954,46 @@ impl Cagents {
         let reconnects = self
             .chat_runtime(target)
             .is_some_and(Runtime::sends_by_reconnecting);
-        let reconnect = self.handle_chat_ui(Action::Reconnect(target));
+        let saved = self
+            .chat_runtime(target)
+            .is_some_and(Runtime::sends_by_resuming_saved);
+        let reconnect = self.handle_chat_ui(if saved {
+            Action::ResumeSaved(target)
+        } else {
+            Action::Reconnect(target)
+        });
+        if saved
+            && let Some(Phase::SavingHistoryResume(checkpoint)) =
+                self.chat_ui.phases.get_mut(&target.card)
+        {
+            // It starts once this pane is saved, and the message goes then.
+            checkpoint.pending = Some(pending);
+        } else {
+            self.run_once_started(target, pending, reconnects || saved);
+        }
+        reconnect
+    }
+
+    /// Runs `pending` once the start now under way for `target` has its
+    /// provider up, or says that it won't. `starts` counts any start as this
+    /// one, rather than only a parked provider's.
+    pub(super) fn run_once_started(
+        &mut self,
+        target: Target,
+        pending: IdleResumeAction,
+        starts: bool,
+    ) {
         if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.get(&target.card)
-            && (attempt.intent == chat::Intent::Resume || reconnects)
+            && (attempt.intent == chat::Intent::Resume || starts)
         {
             let attempted = attempt.target;
             if let Some(runtime) = self.chat_runtime_mut(target) {
                 runtime.idle_resume = Some((attempted, pending));
+                let _ = runtime.present();
             }
-        } else if matches!(pending, IdleResumeAction::Submit { .. }) {
-            let connecting = self
-                .chat_ui
-                .deferred_pane_resumes
-                .contains_key(&target.card);
-            if let Some(runtime) = self.chat_runtime_mut(target) {
-                if connecting {
-                    // It connects once its pane is saved, without the message.
-                    runtime.note_attempt(
-                        "This chat is still connecting. Send again once it's back; your message is kept.",
-                    );
-                } else if runtime.composer_note().is_none() {
-                    runtime.note_attempt(NOT_CONNECTED_NOT_SENT);
-                }
-            }
+        } else {
+            self.say_wake_refused(target, &pending);
         }
-        reconnect
     }
 
     pub(super) fn dispatch_idle_resume(
@@ -2916,10 +3015,13 @@ impl Cagents {
                     // box, or it was edited: what it holds now is not what
                     // was sent.
                     None => {
-                        if let Some(runtime) = self.chat_runtime_mut(target)
-                            && runtime.composer_has_draft()
+                        if self
+                            .chat_runtime(target)
+                            .is_some_and(Runtime::composer_has_draft)
                         {
-                            runtime.note_attempt(
+                            return self.decline_send(
+                                target,
+                                SendRefusal::StaleComposer,
                                 "This chat is back, but the message box changed meanwhile. Check it, then send.",
                             );
                         }
@@ -2979,7 +3081,7 @@ impl Cagents {
         }
         if runtime.disconnected
             || runtime.handle().is_none()
-            || (permissions && runtime.provider_stopped() && !runtime.silently_parked())
+            || (permissions && runtime.provider_stopped() && !runtime.can_send_after_idle_resume())
         {
             let fresh = self.chat_offers_fresh_conversation(target.card);
             return Some(match runtime.way_back("choose again", fresh) {
@@ -3104,6 +3206,9 @@ impl Cagents {
         let id = runtime.next_command;
         let mut pending = commands::PendingCommand::new(id, &command);
         pending.queued = step;
+        if command == Command::Interrupt {
+            pending.saw = runtime.name_seen_turn();
+        }
         if runtime.session.launch.provider == Provider::Omp
             && matches!(command, Command::Prompt { .. })
         {
@@ -3159,9 +3264,12 @@ impl Cagents {
         }
         match carrying {
             Carrying::Nothing => {}
-            Carrying::Followups(ids, message) => pending.carry_followups(ids, message),
-            Carrying::Again(outgoing) => {
-                pending.outgoing = Some(outgoing);
+            Carrying::Followups(ids, message) => pending.carry_followups(ids, *message),
+            Carrying::Again(key) => {
+                pending.outgoing = runtime
+                    .commands
+                    .take_unconfirmed(key)
+                    .map(|(outgoing, _)| outgoing);
                 runtime.prepare_local_prompt();
             }
             Carrying::Draft => {
@@ -3308,7 +3416,8 @@ impl Cagents {
 
     /// Saves follow-ups on their way from `target` as such, where storage has
     /// them to send on their own: the next window would send them again, were
-    /// this one to stop before that is replaced. They go once this has landed.
+    /// this one to stop before that is replaced. They go once this has landed,
+    /// also where they left the queue for the composer and go from there.
     /// While an earlier such save is still waited for, any message waits for
     /// this one, as it may be what came back then. `command` is the one to go,
     /// and `held` whether it carries follow-ups.
@@ -3319,12 +3428,30 @@ impl Cagents {
         held: bool,
     ) -> Option<GoingSave> {
         let card = target.card;
-        if !(held && self.durable.chat_update_held.contains_key(&card)
-            || self.chat_ui.held_until_saved.contains_key(&card))
-        {
+        let stored = self.durable.chat_update_held.get(&card).cloned();
+        let waited_for = self.chat_ui.held_until_saved.contains_key(&card);
+        if stored.is_none() && !waited_for {
             return None;
         }
         self.persist();
+        // Any other message leaves the queue as storage has it.
+        let mut left: Vec<_> = self
+            .durable
+            .chat_update_held
+            .get(&card)
+            .into_iter()
+            .flatten()
+            .collect();
+        // Each stands for one, as two can read the same.
+        let taken = stored.into_iter().flatten().any(|prompt| {
+            left.iter()
+                .position(|left| left.text == prompt.text && left.attachments == prompt.attachments)
+                .map(|found| left.swap_remove(found))
+                .is_none()
+        });
+        if !taken && !waited_for {
+            return None;
+        }
         let receipt = self.session.as_ref()?.request_pane_flush(card);
         self.chat_ui
             .held_until_saved
@@ -3386,9 +3513,14 @@ impl Cagents {
         let Some(scope) = action.local_scope() else {
             return (self.handle_chat_ui(action), None);
         };
+        let card = scope.card(self).cloned();
         let before = ProjectionInputs::capture(self, scope);
         let task = self.handle_chat_ui(action);
-        let projection = before.projection(&ProjectionInputs::capture(self, scope));
+        let projection = before.projection(
+            &ProjectionInputs::capture(self, scope),
+            card.as_ref(),
+            scope.card(self),
+        );
         (task, Some(projection))
     }
 
@@ -3615,6 +3747,9 @@ impl Cagents {
     }
 
     pub(in crate::app) fn handle_chat_ui(&mut self, action: Action) -> Task<Message> {
+        if let Some(sent) = self.send_quick_chat(&action) {
+            return sent;
+        }
         if let Some(target) = action
             .mutation_target()
             .or_else(|| action.submission_target())
@@ -3627,6 +3762,7 @@ impl Cagents {
         }
         let changed = action.mutation_target();
         let task = self.apply_chat_ui_action(action);
+        self.return_kept_messages();
         self.unfold_emptied_queues();
         // Its account may be pinned now, or what it says keep it there.
         if let Some(target) = changed {
@@ -3677,5 +3813,30 @@ impl Cagents {
             _ => false,
         };
         local.then(|| self.apply_chat_ui_action(action))
+    }
+}
+
+/// Names `effort` for a Claude launch of `recipe`, in place of any it named.
+pub(super) fn set_launch_effort(recipe: &mut LaunchRecipe, effort: Option<&str>) {
+    let arguments = &mut recipe.arguments;
+    let mut end = arguments
+        .iter()
+        .position(|argument| argument == "--")
+        .unwrap_or(arguments.len());
+    let mut index = 0;
+    while index < end {
+        let length = if arguments[index] == "--effort" {
+            2.min(end - index)
+        } else if arguments[index].starts_with("--effort=") {
+            1
+        } else {
+            index += 1;
+            continue;
+        };
+        arguments.drain(index..index + length);
+        end -= length;
+    }
+    if let Some(effort) = effort {
+        arguments.splice(end..end, ["--effort".to_owned(), effort.to_owned()]);
     }
 }

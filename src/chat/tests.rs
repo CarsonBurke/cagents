@@ -82,8 +82,9 @@ fn a_better_user_prompt_replaces_an_automatic_conversation_placeholder() {
 #[cfg(feature = "host")]
 fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
     use super::{
-        CARRY_ON, CONTINUE_AFTER_UPDATE, CONTINUE_ON_ACCOUNT, DeliveryKind, Item, ItemContent,
-        Phase, Role, continue_on_account, internal_prompt,
+        CARRY_ON, CONTINUE_AFTER_UPDATE, CONTINUE_ELSEWHERE, CONTINUE_ON_ACCOUNT,
+        CONTINUE_SIGNED_OUT, DeliveryKind, Item, ItemContent, Phase, Role, continue_on_account,
+        internal_prompt,
     };
     let item = |text: &str| Item {
         id: "prompt".into(),
@@ -96,23 +97,37 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
         started_at: None,
         at: None,
     };
-    let notice = "Continued on Work. Personal is out until Tuesday.";
-    for ended in 0..3 {
-        let sent = continue_on_account(notice, ended);
-        assert_eq!(sent.contains("in the background"), ended > 0);
-        let Some(ItemContent::Delivery {
-            kind,
-            summary,
-            body,
-            ..
-        }) = internal_prompt(&item(&sent))
-        else {
-            panic!("{sent:?} reads as the person's message");
-        };
-        assert_eq!(kind, DeliveryKind::Notice);
-        assert_eq!(summary, notice);
-        assert!(body.starts_with(CONTINUE_ON_ACCOUNT));
-        assert_eq!(super::OpeningTitle::from_text(&sent), None);
+    for (why, notice) in [
+        (
+            CONTINUE_ON_ACCOUNT,
+            "Continued on Work. Personal is out until Tuesday.",
+        ),
+        (
+            CONTINUE_SIGNED_OUT,
+            "Continued on Work. Personal is signed out.",
+        ),
+        (
+            CONTINUE_ELSEWHERE,
+            "Continued on Work. Personal had no capacity for the model.",
+        ),
+    ] {
+        for ended in 0..3 {
+            let sent = continue_on_account(notice, why, ended);
+            assert_eq!(sent.contains("in the background"), ended > 0);
+            let Some(ItemContent::Delivery {
+                kind,
+                summary,
+                body,
+                ..
+            }) = internal_prompt(&item(&sent))
+            else {
+                panic!("{sent:?} reads as the person's message");
+            };
+            assert_eq!(kind, DeliveryKind::Notice);
+            assert_eq!(summary, notice);
+            assert!(body.starts_with(why));
+            assert_eq!(super::OpeningTitle::from_text(&sent), None);
+        }
     }
     for other in [
         format!("Two\nlines\n\n{CONTINUE_ON_ACCOUNT}"),
@@ -124,6 +139,7 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
     // An encoded read is searched for one sentence before it is opened.
     assert!(CONTINUE_AFTER_UPDATE.contains(CARRY_ON));
     assert!(CONTINUE_ON_ACCOUNT.contains(CARRY_ON));
+    assert!(CONTINUE_SIGNED_OUT.contains(CARRY_ON));
     assert!(super::CONTINUE_PAST_LIMIT.contains(CARRY_ON));
     // A provider's own queue has messages refused after the stop.
     let asked_before = super::CONTINUE_PAST_LIMIT
@@ -143,6 +159,46 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
         Some(ItemContent::Delivery { summary, .. })
             if summary == super::CONTINUED_AFTER_CUT_NOTICE
     ));
+}
+
+/// The reader sees that cagents did it, when and how many times, and not the
+/// words meant for the agent.
+#[test]
+#[cfg(feature = "host")]
+fn going_on_after_a_cut_says_that_nobody_asked_for_it() {
+    use super::{
+        CARRY_ON, CUT_OFF_NOTICE, Item, ItemContent, Phase, Role, continue_after_cut,
+        internal_prompt, stop_explained_by,
+    };
+    for went_down in [false, true] {
+        let cut = crate::agent_execution::CutOff {
+            times: 2,
+            went_on_ms: None,
+            went_down,
+        };
+        let text = continue_after_cut("15:03 on 24 December", &cut);
+        assert!(text.contains(CARRY_ON));
+        assert_eq!(text.contains("went down"), went_down);
+        let asked = Item {
+            id: "prompt".into(),
+            role: Role::User,
+            content: ItemContent::Text {
+                text,
+                thinking: false,
+                phase: Phase::default(),
+            },
+            started_at: None,
+            at: None,
+        };
+        let Some(ItemContent::Delivery { summary, .. }) = internal_prompt(&asked) else {
+            panic!("it reads as the person's own message");
+        };
+        assert_eq!(
+            summary,
+            "Carried on after being cut off. cagents did this by itself at 15:03 on 24 December (attempt 2 of 3)."
+        );
+        assert_eq!(stop_explained_by(&asked), Some(CUT_OFF_NOTICE));
+    }
 }
 
 /// The prompt the daemon sends to carry on a turn an update stopped
@@ -194,6 +250,51 @@ fn only_the_prompt_cagents_sent_reads_as_its_note() {
     ] {
         assert_eq!(internal_prompt(&other), None, "{other:?}");
     }
+}
+
+/// A provider records only that a turn was interrupted. What cagents asked
+/// next tells its own stops from the person's.
+#[test]
+fn a_stop_is_explained_by_what_cagents_asked_next() {
+    use super::{
+        CONTINUE_AFTER_CUT, CONTINUE_AFTER_UPDATE, CONTINUE_PAST_LIMIT, CUT_OFF_NOTICE, Item,
+        ItemContent, Phase, Role, STOPPED_BY_UPDATE_NOTICE, explain_stop, is_stopped_notice,
+        recognize_internal_prompt, stop_explained_by, stopped_notice,
+    };
+    let asked = |role, text: &str| Item {
+        id: "next".into(),
+        role,
+        content: ItemContent::Text {
+            text: text.into(),
+            thinking: false,
+            phase: Phase::default(),
+        },
+        started_at: None,
+        at: None,
+    };
+    for (text, notice) in [
+        (CONTINUE_AFTER_UPDATE, Some(STOPPED_BY_UPDATE_NOTICE)),
+        (CONTINUE_AFTER_CUT, Some(CUT_OFF_NOTICE)),
+        (CONTINUE_PAST_LIMIT, None),
+        ("Carry on", None),
+    ] {
+        let mut next = asked(Role::User, text);
+        assert_eq!(stop_explained_by(&next), notice, "{text}");
+        // The note it is shown as explains the stop as well.
+        recognize_internal_prompt(&mut next);
+        assert_eq!(stop_explained_by(&next), notice, "{text}");
+    }
+    assert_eq!(
+        stop_explained_by(&asked(Role::Assistant, CONTINUE_AFTER_UPDATE)),
+        None
+    );
+
+    let mut marker = stopped_notice("stop".into());
+    assert!(explain_stop(&mut marker, STOPPED_BY_UPDATE_NOTICE));
+    assert!(is_stopped_notice(&marker.content));
+    assert!(!explain_stop(&mut marker, STOPPED_BY_UPDATE_NOTICE));
+    let mut other = asked(Role::User, "Carry on");
+    assert!(!explain_stop(&mut other, STOPPED_BY_UPDATE_NOTICE));
 }
 
 #[test]
@@ -306,6 +407,12 @@ fn a_message_answered_by_its_own_reply_is_unknown_without_one() {
         assert!(!awaits(Provider::Claude, mode), "{mode:?}");
     }
     assert!(!Command::Interrupt.awaits_prompt_receipt(Provider::Codex));
+    // Codex answers a `/goal`; Claude has a command once it is written.
+    let goal = Command::Slash {
+        command: "/goal Fix the build".into(),
+    };
+    assert!(goal.awaits_prompt_receipt(Provider::Codex));
+    assert!(!goal.awaits_prompt_receipt(Provider::Claude));
 }
 
 #[test]
@@ -521,6 +628,36 @@ fn a_waiting_conversation_is_classified_by_its_requests() {
     assert_eq!(snapshot.activity(), ActivityState::Waiting);
 }
 
+/// Nothing waits on a question whose provider exited: it neither holds the
+/// conversation nor hides the usage limit that stopped it. It stays for its
+/// reader, who may have typed an answer.
+#[test]
+fn a_question_whose_provider_exited_holds_nothing() {
+    let mut snapshot = super::Snapshot {
+        requests: vec![super::Request {
+            kind: RequestKind::Question,
+            id: "question".into(),
+            title: String::new(),
+            description: String::new(),
+            fields: Vec::new(),
+            actions: Vec::new(),
+            subject: None,
+        }],
+        ..Default::default()
+    };
+    assert_eq!(snapshot.open_requests().len(), 1);
+    assert!(snapshot.turn_accepted());
+    assert!(snapshot.holds_work());
+    assert!(snapshot.work_hold().turn);
+
+    snapshot.exited = true;
+    assert!(snapshot.open_requests().is_empty());
+    assert!(!snapshot.turn_accepted());
+    assert!(!snapshot.holds_work());
+    assert!(!snapshot.work_hold().turn);
+    assert_eq!(snapshot.requests.len(), 1);
+}
+
 /// The request a session's line and notification describe is the one
 /// its activity names: the first of the highest rank, not merely the
 /// first, so a question asked before an approval doesn't read as one.
@@ -676,6 +813,189 @@ fn terminal_handoff_uses_confirmed_claude_permissions_without_changing_identity(
         launch.terminal_recipe_with_permission_mode(None).ok(),
         launch.terminal_recipe()
     );
+}
+
+const CODEX_THREAD: &str = "d1714898-6c54-4727-8113-0d5b9db7aeb9";
+
+fn codex_launch(session_id: Option<&str>, arguments: &[&str]) -> Launch {
+    Launch {
+        provider: Provider::Codex,
+        recipe: LaunchRecipe {
+            program: "codex".into(),
+            arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+            working_directory: "/project".into(),
+            environment: [("CODEX_HOME".into(), "/account".into())].into(),
+            unset_environment: Default::default(),
+        },
+        session_id: session_id.map(Into::into),
+        draft_model: None,
+    }
+}
+
+/// Codex sets a resumed thread to the permission options it is given, and
+/// won't resume one on another server with any. With none it keeps the
+/// thread's own, which a chat changes as it changes its mode.
+#[test]
+fn a_codex_terminal_resumes_with_its_threads_own_permissions() {
+    const BYPASS: &str = "--dangerously-bypass-approvals-and-sandbox";
+    let recorded: &[&[&str]] = &[
+        &[],
+        &[BYPASS],
+        &["-a", "never", "-s", "danger-full-access"],
+        &["--ask-for-approval=on-request", "--sandbox=read-only"],
+        &["--add-dir", "../lib"],
+        &["--add-dir=../lib", "-s", "workspace-write"],
+        &["-c", "approval_policy=never"],
+        &["--config=sandbox_mode=\"danger-full-access\""],
+        &["-c", "sandbox_workspace_write.network_access=true"],
+        &["-c", "default_permissions=full"],
+        &["-c", "permissions.full.network.enabled=true"],
+        &["-c", "network.enabled=true"],
+        &["-c", "approvals_reviewer=user"],
+    ];
+    for remote in ["unix://", "unix:///run/cagents-codex-1/control.sock"] {
+        for options in recorded {
+            let launch = codex_launch(
+                Some(CODEX_THREAD),
+                &[
+                    &["--remote", remote, "-c", "model_verbosity=low"],
+                    *options,
+                    &["--model", "gpt-5"],
+                ]
+                .concat(),
+            );
+            // Unchanged, tightened, loosened, a pair, and not reported yet.
+            for mode in [
+                Some("yolo"),
+                Some("readOnly"),
+                Some("workspaceWrite"),
+                Some("never/workspace-write"),
+                None,
+            ] {
+                let recipe = launch.terminal_recipe_with_permission_mode(mode).unwrap();
+                assert_eq!(
+                    recipe.arguments,
+                    [
+                        "resume",
+                        CODEX_THREAD,
+                        "--remote",
+                        remote,
+                        "-c",
+                        "model_verbosity=low",
+                        "--model",
+                        "gpt-5"
+                    ],
+                    "{options:?} {mode:?}"
+                );
+                assert_eq!(recipe.environment, launch.recipe.environment);
+                assert_eq!(recipe.working_directory, launch.recipe.working_directory);
+                assert!(launch.resumes_in_terminal(&recipe), "{options:?}");
+            }
+            // An older daemon returned the chat with the options it recorded.
+            assert!(launch.resumes_in_terminal(&launch.terminal_recipe().unwrap()));
+        }
+    }
+}
+
+/// Only the options it was launched with may tell a Codex terminal from the
+/// chat's resume.
+#[test]
+fn a_codex_chat_refuses_a_terminal_that_differs_in_more_than_permissions() {
+    let launch = codex_launch(
+        Some(CODEX_THREAD),
+        &[
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--model",
+            "gpt-5",
+        ],
+    );
+    let returned = launch
+        .terminal_recipe_with_permission_mode(Some("readOnly"))
+        .unwrap();
+    assert!(launch.resumes_in_terminal(&returned));
+    let changed = |change: &dyn Fn(&mut LaunchRecipe)| {
+        let mut recipe = returned.clone();
+        change(&mut recipe);
+        recipe
+    };
+    for wrong in [
+        changed(&|recipe| recipe.arguments.push("--search".into())),
+        changed(&|recipe| recipe.arguments.insert(0, "--search".into())),
+        changed(&|recipe| {
+            recipe
+                .arguments
+                .extend(["--sandbox".into(), "danger-full-access".into()]);
+        }),
+        changed(&|recipe| *recipe.arguments.last_mut().unwrap() = "anything".into()),
+        changed(&|recipe| recipe.arguments[1] = "88888888-1111-4111-8111-111111111111".into()),
+        changed(&|recipe| recipe.arguments[3] = "another".into()),
+        changed(&|recipe| recipe.working_directory = "/elsewhere".into()),
+        changed(&|recipe| recipe.program = "claude".into()),
+        changed(&|recipe| {
+            recipe
+                .environment
+                .insert("CODEX_HOME".into(), "/another".into());
+        }),
+    ] {
+        assert!(!launch.resumes_in_terminal(&wrong), "{wrong:?}");
+    }
+}
+
+/// Released versions refuse a whole update checkpoint holding a launch they
+/// have no resume for, so this one offers none for Codex's other name for the
+/// switch either.
+#[test]
+fn a_codex_launch_by_the_switchs_other_name_has_no_resume() {
+    let launch = codex_launch(Some(CODEX_THREAD), &["--yolo"]);
+    assert_eq!(launch.terminal_recipe(), None);
+    assert!(launch.terminal_recipe_with_permission_mode(None).is_err());
+}
+
+/// A new thread has no permissions of its own for Codex to restore.
+#[test]
+fn a_new_codex_terminal_starts_in_the_mode_the_chat_showed() {
+    let terminal = |recorded: &[&str], mode| {
+        let mut recipe = codex_launch(None, recorded).recipe;
+        apply_terminal_permission_mode(&mut recipe, Provider::Codex, mode).unwrap();
+        recipe.arguments
+    };
+    let edits = [
+        "--ask-for-approval",
+        "on-request",
+        "--sandbox",
+        "workspace-write",
+    ];
+    assert_eq!(terminal(&[], Some("workspaceWrite")), edits);
+    assert_eq!(terminal(&["--yolo"], Some("workspaceWrite")), edits);
+    assert_eq!(terminal(&edits, Some("workspaceWrite")), edits);
+    assert_eq!(terminal(&edits, None), edits);
+    assert_eq!(terminal(&["--yolo"], None), ["--yolo"]);
+    assert_eq!(terminal(&["--yolo"], Some("yolo")), ["--yolo"]);
+    let elsewhere = ["--add-dir", "../lib", "--sandbox", "read-only"];
+    assert_eq!(
+        terminal(&elsewhere, Some("yolo")),
+        [
+            "--add-dir",
+            "../lib",
+            "--dangerously-bypass-approvals-and-sandbox"
+        ]
+    );
+    // A policy Codex's own option no longer takes.
+    assert_eq!(
+        terminal(&["--yolo"], Some("on-failure/workspace-write")),
+        [
+            "--config",
+            "approval_policy=on-failure",
+            "--sandbox",
+            "workspace-write"
+        ]
+    );
+
+    let mut recipe = codex_launch(None, &["--yolo"]).recipe;
+    let refusal = apply_terminal_permission_mode(&mut recipe, Provider::Codex, Some("sometimes"))
+        .unwrap_err();
+    assert!(refusal.contains("Choose a supported mode in chat"));
+    assert_eq!(recipe.arguments, ["--yolo"]);
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]
@@ -1602,7 +1922,7 @@ fn codex_pane_allocation_preserves_external_endpoints_and_resume_identity() {
     for (arguments, session_id) in [
         (&["--remote", "unix://"][..], None),
         (&["--remote", "unix:///shared/elsewhere"][..], Some("begun")),
-        (&["--search"][..], Some("begun")),
+        (&["--search"][..], None),
     ] {
         let mut other = session(arguments, session_id);
         let before = other.clone();
@@ -1612,6 +1932,20 @@ fn codex_pane_allocation_preserves_external_endpoints_and_resume_identity() {
         );
         assert_eq!(other, before);
     }
+
+    // A thread begun by hand in a terminal names no server, which means the
+    // shared daemon too.
+    let mut by_hand = session(&["resume", "begun", "--search"], Some("begun"));
+    let saved = by_hand.clone();
+    assert!(!by_hand.claim_owned_codex_listener(root, &allocator));
+    assert_eq!(by_hand, saved);
+    assert!(by_hand.claim_owned_codex_listener_for_unserved_thread(root, &allocator));
+    by_hand.proof = Some(allocator.clone());
+    assert!(by_hand.owns_codex_listener());
+    assert!(saved.resolved_to_owned_codex_listener(&by_hand));
+    let mut changed = by_hand.clone();
+    changed.launch.recipe.arguments.remove(2);
+    assert!(!saved.resolved_to_owned_codex_listener(&changed));
 
     // Proof rotation does not rewrite the allocator or the saved endpoint.
     let mut restored: Session =

@@ -4,6 +4,7 @@ use super::*;
 use crate::github::{
     PullRequestConversation, PullRequestReviewThread, ReviewEvent, SubmitReviewRequest,
 };
+use crate::repository_widget::CommentRoom;
 use cosmic::iced::widget::{markdown, text_editor};
 
 #[derive(Debug, Clone)]
@@ -32,19 +33,43 @@ pub enum Action {
     Composer(text_editor::Action),
     Preview,
     Cancel,
+    /// Takes up the comment that was last cancelled or deleted.
+    Undo,
+    /// Goes to the comment being written.
+    ShowComposer,
+    /// [`Self::ShowComposer`] on this file, for a comment that shows above
+    /// every file while the one open can't show it.
+    ShowComposerOn(RepoPath),
+    /// Puts the comment being written on the clipboard.
+    CopyComposer,
+    /// Lets go of it, and offers the one before it.
+    Forget,
     Save,
     SaveNow,
     Reanchor,
     Reanchored {
         generation: u64,
         composer_revision: u64,
-        context: ReviewContext,
+        /// Boxed: this is the review's largest message.
+        context: Box<ReviewContext>,
         result: Result<Anchor, String>,
+        /// Whether the person has gone to a file that isn't the review's by
+        /// now, or to none; [`State::apply_action`] knows.
+        away: bool,
     },
     PrepareDiscard,
     ConfirmDiscard,
     CancelDiscard,
     Summary(text_editor::Action),
+    /// Writes in the comment box beneath the description.
+    CommentBox(text_editor::Action),
+    /// Posts what is in the comment box on the pull request itself.
+    PostComment,
+    /// Hands what is in the comment box to an agent's chat, unsent.
+    AskAgent,
+    /// [`Self::AskAgent`] is answered: this text of the box is in a chat now,
+    /// or none of it is.
+    HandedOver(Option<String>),
     Event(ReviewEvent),
     /// Shows or hides the review submission popover.
     ToggleReview,
@@ -60,7 +85,11 @@ pub enum Action {
         generation: u64,
         outcome: Outcome,
     },
-    AcknowledgeUnknown,
+    /// The person looked for the write GitHub never answered, and whether it
+    /// is there.
+    Settle {
+        arrived: bool,
+    },
     OpenLink(String),
 }
 
@@ -71,6 +100,8 @@ struct Composer {
     range: Option<PullRequestRange>,
     destination: Destination,
     content: text_editor::Content<cosmic::Renderer>,
+    /// What GitHub last had of the comment it edits, which may be gone since.
+    original: String,
     preview: bool,
     /// What the reader wrote, parsed when they last turned to the preview.
     ///
@@ -86,6 +117,79 @@ impl Composer {
     fn parse(&mut self, theme: crate::settings::SyntaxTheme) {
         self.markdown = crate::code_fence::parse(&self.content.text());
         self.fences.sync(theme, [&self.markdown]);
+    }
+}
+
+/// Why what a draft answers or edits has no place in the changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    /// Its file isn't one the pull request changes.
+    Unlisted,
+    /// GitHub returned only part of the discussions, without it, or was asked
+    /// as another account.
+    Unread,
+    /// It was deleted.
+    Gone,
+    /// It may be in a pending review only the account that wrote this can see.
+    OtherAccount,
+}
+
+/// A comment cancelled or deleted, kept while the review is open.
+struct Cancelled {
+    /// What became of it, and how it starts.
+    said: String,
+    composer: Composer,
+    /// The line or file it was on, for when what it answered or changed is
+    /// gone from there.
+    place: Option<Destination>,
+    /// The version of the saved drafts another window may have taken this
+    /// text from, until they are known to have been cleared from here.
+    basis: Option<String>,
+    /// Its place among the comments cancelled; a save leaves out those before
+    /// it.
+    number: u64,
+}
+
+/// A save of the drafts.
+struct DraftSave {
+    version: String,
+    /// Whether it holds any, rather than clearing them.
+    drafted: bool,
+    /// The open comment's text in it.
+    text: Option<String>,
+    /// How many comments had been cancelled by then.
+    cancels: u64,
+    /// The version of the saved drafts that what it holds comes from.
+    basis: Option<String>,
+    /// What became of it, while one made before it has no answer yet.
+    answer: Option<DraftSaved>,
+}
+
+/// What became of a save of the drafts.
+#[derive(Clone, Copy)]
+pub(super) enum DraftSaved {
+    Kept,
+    /// It cleared them, but another window had saved over them, whose stay.
+    Overtaken,
+    Failed,
+}
+
+impl Cancelled {
+    fn new(what: &str, composer: Composer, place: Option<Destination>) -> Self {
+        const SHOWN: usize = 40;
+        let text = composer.content.text();
+        let mut start = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some((end, _)) = start.char_indices().nth(SHOWN) {
+            start.truncate(end);
+            start.push('…');
+        }
+        Self {
+            said: format!("{what}: “{start}”"),
+            composer,
+            place,
+            basis: None,
+            number: 0,
+        }
     }
 }
 
@@ -122,6 +226,10 @@ impl From<&Mutation> for Write {
         const POSTED: &str = "Comment posted to GitHub.";
         const ADDED: &str = "Added to your pending review.";
         let (sending, applied) = match mutation {
+            Mutation::OnPullRequest { .. } => (
+                "Your comment is still being sent. Try again once it's posted.",
+                POSTED,
+            ),
             Mutation::Comment { single: true, .. } | Mutation::FileComment { single: true, .. } => {
                 (
                     "Your comment is still being sent. Try again once it's posted.",
@@ -174,27 +282,53 @@ impl From<&Mutation> for Write {
     }
 }
 
-/// The button that settles a write GitHub never answered.
-const CHECKED_GITHUB: &str = "I checked GitHub; continue";
 // What something else has to wait for. Each of these is also said away from
 // the review, whose files can be hidden, and the button it names with them.
-/// Waits for [`CHECKED_GITHUB`].
-const UNCONFIRMED: &str = "GitHub didn't confirm your last review change. Check it there, then press “I checked GitHub; continue” above the review's files. If they're hidden, press Show review files first.";
+/// Waits for [`Action::Settle`].
+const UNCONFIRMED: &str = "GitHub didn't confirm your last review change. Look for it there, then answer the question on the pull request's page.";
+/// What to say when the pull request changed under a draft at `destination`,
+/// and the button that brings the draft up to the latest changes.
+fn moved_draft(destination: &Destination) -> (&'static str, &'static str) {
+    match destination {
+        Destination::File(_) => (
+            "Your draft is kept, but the pull request has changed. Choose Use the latest changes before posting it.",
+            "Use the latest changes",
+        ),
+        _ => (
+            "Your draft is kept, but the changes under it have moved. Choose Find its line again, or pick the new line beside the code.",
+            "Find its line again",
+        ),
+    }
+}
+
+/// How a refused submission starts while a rate limit keeps the pending
+/// comments from being read again.
+const UNREAD: &str =
+    "Nothing was submitted, because your pending comments can’t be read again yet.";
 /// Waits for a draft that couldn't be saved. Trying again doesn't always
 /// help, and the reason, which is beside the button, says what does.
-const UNSAVED: &str = "Your review draft couldn't be saved. The reason and Retry saving draft are above the review's files. If they're hidden, press Show review files first.";
+const UNSAVED: &str = "Your review draft couldn't be saved. The reason and Retry saving draft are at the top of the pull request's page.";
 const SAVING: &str = "Your review draft is still being saved. Try again in a moment.";
 const CHECKING_OUT: &str = "This pull request is still being checked out. Try again once it's done, or press Cancel checkout above the review's files. If they're hidden, press Show review files first.";
 
 pub(super) struct DiscussionState {
     revision: u64,
     conversation: Option<Arc<PullRequestConversation>>,
+    /// The account `conversation` was read as. Another one's pending comments
+    /// aren't in it.
+    read_as: Option<String>,
     threads: HashMap<String, FileThreads>,
     markdown: HashMap<String, Arc<[markdown::Item]>>,
     /// The fences of every comment in [`Self::markdown`].
     fences: crate::code_fence::Fences,
     expanded: BTreeSet<String>,
     composer: Option<Composer>,
+    /// The last one is the first taken up again.
+    cancelled: Vec<Cancelled>,
+    /// The comment being deleted, with a draft of its text.
+    deleting: Option<(String, Cancelled)>,
+    /// Whether the write being sent, or last sent, is that deletion.
+    delete_sent: bool,
     /// The submission surface is disclosed on demand rather than parked
     /// under every diff.
     review_open: bool,
@@ -202,6 +336,19 @@ pub(super) struct DiscussionState {
     /// Why GitHub refused the last submission, shown inside the popover.
     submit_error: Option<String>,
     summary: text_editor::Content<cosmic::Renderer>,
+    /// The account the summary was begun as, which alone submits it. Means
+    /// nothing while the summary is blank.
+    summary_by: Option<String>,
+    /// The comment box beneath the description.
+    comment: text_editor::Content<cosmic::Renderer>,
+    /// The same of the comment.
+    comment_by: Option<String>,
+    /// Either was found out since the drafts were saved.
+    drafts_claimed: bool,
+    /// Why the comment box's last comment wasn't posted.
+    comment_error: Option<String>,
+    /// What is in the comment box is on its way to a chat.
+    asking: bool,
     event: ReviewEvent,
     confirmation: Option<(
         Authority,
@@ -210,18 +357,33 @@ pub(super) struct DiscussionState {
     )>,
     busy: bool,
     submitting: bool,
-    saving_composer: bool,
+    /// The draft the write in flight, or the last one, carries.
+    sent: Option<cache::Sent>,
+    /// The version of the drafts that is saved as being sent while the write
+    /// is in flight.
+    receipt: Option<String>,
     discarding: bool,
     /// The open discard confirmation was reached from the composer.
     discard_from_composer: bool,
     /// The write in flight, or the last one.
     write: Write,
     unknown: Option<String>,
-    loading: bool,
+    pub(super) loading: bool,
+    /// A write may have changed the pending comments since they were read.
+    rewritten: bool,
     drafts_saved: bool,
     /// Fences asynchronous anchor mapping to the draft and destination it read.
     composer_revision: u64,
+    /// The version of the saved drafts what is written here comes from.
     cache_version: Option<String>,
+    /// The comment's text in that version.
+    cache_text: Option<String>,
+    /// The saves of the drafts not answered yet, the latest last.
+    saving: Vec<DraftSave>,
+    /// How many written comments were cancelled.
+    cancels: u64,
+    /// The comment gets the keyboard once the changes it is in are read.
+    pub(super) focus_waits: bool,
 }
 
 impl Default for DiscussionState {
@@ -229,28 +391,44 @@ impl Default for DiscussionState {
         Self {
             revision: 0,
             conversation: None,
+            read_as: None,
             threads: HashMap::new(),
             markdown: HashMap::new(),
             fences: crate::code_fence::Fences::default(),
             expanded: BTreeSet::new(),
             composer: None,
+            cancelled: Vec::new(),
+            deleting: None,
+            delete_sent: false,
             review_open: false,
             discard_confirmation: None,
             submit_error: None,
             summary: text_editor::Content::new(),
+            summary_by: None,
+            comment: text_editor::Content::new(),
+            comment_by: None,
+            drafts_claimed: false,
+            comment_error: None,
+            asking: false,
             event: ReviewEvent::Comment,
             confirmation: None,
             busy: false,
             submitting: false,
-            saving_composer: false,
+            sent: None,
+            receipt: None,
             discarding: false,
             discard_from_composer: false,
             write: Write::default(),
             unknown: None,
             loading: false,
+            rewritten: false,
             drafts_saved: true,
             composer_revision: 0,
             cache_version: None,
+            cache_text: None,
+            saving: Vec::new(),
+            cancels: 0,
+            focus_waits: false,
         }
     }
 }
@@ -261,10 +439,15 @@ impl DiscussionState {
         Self {
             composer: self.composer.take(),
             summary: std::mem::take(&mut self.summary),
+            summary_by: self.summary_by.take(),
+            comment: std::mem::take(&mut self.comment),
+            comment_by: self.comment_by.take(),
+            drafts_claimed: self.drafts_claimed,
             event: self.event,
             review_open: self.review_open,
             drafts_saved: self.drafts_saved,
             cache_version: self.cache_version,
+            cache_text: self.cache_text,
             ..Self::default()
         }
     }
@@ -287,8 +470,114 @@ impl DiscussionState {
         self.conversation.is_some()
     }
 
+    /// Whether the conversation is what `viewer` sees of it.
+    pub(super) fn is_read_as(&self, viewer: &str) -> bool {
+        self.read_as.as_deref() == Some(viewer)
+    }
+
+    /// Has the drafts saved again if whose they are isn't saved with them.
+    /// Only once they can be: a draft that waits to be saved holds the review
+    /// open.
+    pub(super) fn save_claimed(&mut self) {
+        if std::mem::take(&mut self.drafts_claimed) {
+            self.drafts_saved = false;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn composer_revision(&self) -> u64 {
+        self.composer_revision
+    }
+
+    /// Whether a draft is saved as being sent, or is about to be.
+    pub(super) fn has_receipt(&self) -> bool {
+        self.receipt.is_some()
+    }
+
     pub(super) fn has_local_work(&self) -> bool {
-        self.composer.is_some() || !self.summary.text().is_empty()
+        self.composer.is_some()
+            || !self.summary.text().is_empty()
+            || !self.comment.text().is_empty()
+    }
+
+    /// Whether there is anything a save of the draft would keep.
+    fn has_draft(&self) -> bool {
+        self.has_local_work() || self.unknown.is_some()
+    }
+
+    fn composer_text(&self) -> Option<String> {
+        (self.composer.as_ref()).map(|composer| composer.content.text())
+    }
+
+    /// Settles the oldest save of the drafts not settled yet.
+    fn settle_save(&mut self, save: DraftSave, answer: DraftSaved) {
+        match answer {
+            // Nobody else has what never reached the disk. What is written
+            // here still comes from what it came from before.
+            DraftSaved::Failed => {
+                for later in &mut self.saving {
+                    if later.basis.as_ref() == Some(&save.version) {
+                        later.basis = save.basis.clone();
+                    }
+                }
+                for cancelled in &mut self.cancelled {
+                    if cancelled.basis.as_ref() == Some(&save.version) {
+                        cancelled.basis = None;
+                    }
+                }
+                if self.cache_version.as_ref() == Some(&save.version) {
+                    self.cache_version = save.basis;
+                }
+            }
+            // What was cancelled before then is in no saved draft from here
+            // any more, and is only here.
+            DraftSaved::Kept => {
+                for cancelled in &mut self.cancelled {
+                    if cancelled.number <= save.cancels {
+                        cancelled.basis = None;
+                    }
+                }
+                if save.drafted {
+                    self.cache_version = Some(save.version);
+                } else {
+                    for later in &mut self.saving {
+                        if later.basis == save.basis {
+                            later.basis = None;
+                        }
+                    }
+                    self.cache_version = None;
+                }
+                self.cache_text = save.text;
+            }
+            // Another window had saved over the drafts this cleared, and may
+            // have sent them. What was cancelled of them isn't offered back,
+            // and what was taken up again since can't be sent from here too.
+            DraftSaved::Overtaken => {
+                self.cancelled.retain(|cancelled| {
+                    cancelled.basis.is_none() || cancelled.number > save.cancels
+                });
+                let taken_up =
+                    (self.saving.iter()).any(|later| later.drafted && later.basis.is_some());
+                if !taken_up {
+                    self.cache_version = None;
+                    self.cache_text = None;
+                }
+            }
+        }
+    }
+
+    /// The version of the saved drafts that holds `text`, which another
+    /// window may have taken it from.
+    fn saved_as(&self, text: &str) -> Option<String> {
+        let same = |saved: &Option<String>| {
+            (saved.as_ref()).is_some_and(|saved| saved.trim() == text.trim())
+        };
+        if same(&self.cache_text) && self.cache_version.is_some() {
+            return self.cache_version.clone();
+        }
+        (self.saving.iter().rev())
+            .find(|save| same(&save.text))
+            .map(|save| save.version.clone())
     }
 }
 
@@ -300,34 +589,70 @@ impl State {
         !self.discussion.drafts_saved
     }
 
+    /// The version of the drafts this window's come from. Clearing them also
+    /// clears the ones still being saved.
     pub(super) fn draft_cache_basis(&self) -> Option<String> {
-        self.discussion.cache_version.clone()
+        let discussion = &self.discussion;
+        discussion.cache_version.clone().or_else(|| {
+            let save = discussion.saving.last()?;
+            (!discussion.has_draft()).then(|| save.version.clone())
+        })
     }
-    pub(super) fn drafts_cache_saved(&mut self, version: Option<String>) {
-        self.discussion.drafts_saved = true;
-        self.drop_unsaved_notice();
-        if version.is_some() {
-            self.discussion.cache_version = version;
+
+    /// Notes that the drafts are being saved at `version`, coming from `basis`.
+    pub(super) fn drafts_saving(&mut self, version: String, basis: Option<String>) {
+        let discussion = &mut self.discussion;
+        let save = DraftSave {
+            version,
+            drafted: discussion.has_draft(),
+            text: discussion.composer_text(),
+            cancels: discussion.cancels,
+            basis,
+            answer: None,
+        };
+        discussion.saving.push(save);
+    }
+
+    /// What became of the drafts saved at `version`. Answers are taken in the
+    /// order the saves were made, as what one means depends on those before it.
+    pub(super) fn draft_save_answered(&mut self, version: &str, answer: DraftSaved) {
+        let discussion = &mut self.discussion;
+        let Some(save) = (discussion.saving.iter_mut()).find(|save| save.version == version) else {
+            return;
+        };
+        save.answer = Some(answer);
+        while let Some(answer) = discussion.saving.first().and_then(|save| save.answer) {
+            let save = discussion.saving.remove(0);
+            discussion.settle_save(save, answer);
         }
     }
 
+    pub(super) fn drafts_cache_saved(&mut self) {
+        self.discussion.drafts_saved = true;
+        self.drop_unsaved_notice();
+    }
+
     pub(super) fn local_drafts(&self) -> Option<cache::Drafts> {
-        (self.discussion.has_local_work() || self.discussion.unknown.is_some()).then(|| {
-            cache::Drafts {
-                composer: self
-                    .discussion
-                    .composer
-                    .as_ref()
-                    .map(|composer| cache::Draft {
-                        context: composer.authority.context.clone(),
-                        range: composer.range.clone(),
-                        destination: composer.destination.clone(),
-                        body: composer.content.text(),
-                    }),
-                summary: self.discussion.summary.text(),
-                event: self.discussion.event,
-                unknown: self.discussion.unknown.clone(),
-            }
+        self.discussion.has_draft().then(|| cache::Drafts {
+            composer: self
+                .discussion
+                .composer
+                .as_ref()
+                .map(|composer| cache::Draft {
+                    context: composer.authority.context.clone(),
+                    range: composer.range.clone(),
+                    destination: composer.destination.clone(),
+                    body: composer.content.text(),
+                }),
+            summary: self.discussion.summary.text(),
+            event: self.discussion.event,
+            unknown: self.discussion.unknown.clone(),
+            sent: self.discussion.unknown.as_ref().and(self.discussion.sent),
+            comment: self.discussion.comment.text(),
+            summary_by: written_by(&self.discussion.summary, &self.discussion.summary_by)
+                .map(str::to_owned),
+            comment_by: written_by(&self.discussion.comment, &self.discussion.comment_by)
+                .map(str::to_owned),
         })
     }
     pub(super) fn restore_drafts(
@@ -338,13 +663,22 @@ impl State {
         if self.discussion.has_local_work() {
             return;
         }
-        self.discussion.cache_version = version;
+        self.discussion.cache_version = version.filter(|_| drafts.is_some());
         let (Some(drafts), Some(target)) = (drafts, self.target.clone()) else {
             return;
         };
         self.discussion.summary = text_editor::Content::with_text(&drafts.summary);
+        self.discussion.comment = text_editor::Content::with_text(&drafts.comment);
+        self.discussion.summary_by = drafts.summary_by;
+        self.discussion.comment_by = drafts.comment_by;
+        // What is written next goes on from it.
+        for draft in [&mut self.discussion.summary, &mut self.discussion.comment] {
+            draft.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        }
+        self.discussion.cache_text = drafts.composer.as_ref().map(|draft| draft.body.clone());
         self.discussion.event = drafts.event;
         self.discussion.unknown = drafts.unknown;
+        self.discussion.sent = drafts.sent;
         self.discussion.composer = drafts.composer.map(|draft| Composer {
             authority: Authority {
                 target,
@@ -354,10 +688,28 @@ impl State {
             range: draft.range,
             destination: draft.destination,
             content: text_editor::Content::with_text(&draft.body),
+            original: String::new(),
             preview: false,
             markdown: Arc::default(),
             fences: crate::code_fence::Fences::default(),
         });
+    }
+
+    /// Takes a summary or comment without an account for `viewer`'s, and has
+    /// that saved with it. Drafts saved before their account was kept come
+    /// without one.
+    pub(super) fn claim_drafts(&mut self, viewer: &str) {
+        let discussion = &mut self.discussion;
+        for (text, by) in [
+            (&discussion.summary, &mut discussion.summary_by),
+            (&discussion.comment, &mut discussion.comment_by),
+        ] {
+            if by.is_none() && !is_blank(text) {
+                *by = Some(viewer.to_owned());
+                discussion.drafts_claimed = true;
+            }
+        }
+        self.cache_dirty |= discussion.drafts_claimed;
     }
 
     /// Local review input and write receipts must survive until explicitly resolved.
@@ -369,7 +721,7 @@ impl State {
         } else if self.discussion.unknown.is_some() {
             Some(UNCONFIRMED)
         } else if (self.discussion.has_local_work() && self.cache.is_none())
-            || (!self.discussion.drafts_saved && self.cache.is_some())
+            || self.waits_for_draft()
             || self.parked_discussions.iter().any(|(_, discussion)| {
                 discussion.has_local_work() && (!discussion.drafts_saved || self.cache.is_none())
             })
@@ -391,11 +743,30 @@ impl State {
         }
     }
 
+    /// Whether leaving has to wait for the draft to be saved. The write that
+    /// takes a discarded one off this computer is waited for too, but holds
+    /// nothing once it failed: there is no text left to lose, and the next
+    /// save tries it again.
+    pub(super) fn waits_for_draft(&self) -> bool {
+        self.cache.is_some()
+            && self.drafts_need_save()
+            && (self.discussion.has_draft() || self.cache_save_error.is_none())
+    }
+
     /// What kept the draft from being saved, while it still isn't.
     pub(super) fn unsaved_draft_reason(&self) -> Option<&str> {
         self.cache_save_error
             .as_deref()
-            .filter(|_| self.drafts_need_save())
+            .filter(|_| self.drafts_need_save() && self.discussion.has_draft())
+    }
+
+    /// Forgets that a draft couldn't be saved once it is discarded, as its
+    /// removal is about to be written.
+    pub(super) fn forget_discarded_draft(&mut self) {
+        if !self.discussion.has_draft() {
+            self.cache_save_error = None;
+            self.drop_unsaved_notice();
+        }
     }
 
     /// Whether something was refused because the draft isn't saved.
@@ -419,7 +790,7 @@ impl State {
             Some(self.discussion.write.sending)
         } else if self.discussion.unknown.is_some() {
             Some(UNCONFIRMED)
-        } else if self.cache.is_some() && !self.discussion.drafts_saved {
+        } else if self.waits_for_draft() {
             Some(self.unsaved_draft())
         } else {
             None
@@ -443,6 +814,8 @@ impl State {
         let api = Arc::clone(&self.api);
         let cancellation = self.cancellation.clone();
         self.discussion.loading = true;
+        // Owed until it is read, however this one ends.
+        self.force_conversation = true;
         ActionTask::perform(
             async move {
                 let result = tokio::task::spawn_blocking(move || {
@@ -468,6 +841,83 @@ impl State {
             context: self.context.clone()?,
             merge_base: self.range.as_ref().map(|range| range.merge_base.clone()),
         })
+    }
+
+    /// A new draft at `destination` of the review as it is now.
+    fn compose(&self, destination: Destination, body: &str) -> Composer {
+        let mut content = text_editor::Content::with_text(body);
+        content.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        let original = match destination {
+            Destination::Edit(_) => body.to_owned(),
+            _ => String::new(),
+        };
+        Composer {
+            authority: self.authority().expect("loaded review authority"),
+            range: self.range.clone(),
+            destination,
+            content,
+            original,
+            preview: false,
+            markdown: Arc::default(),
+            fences: crate::code_fence::Fences::default(),
+        }
+    }
+
+    fn comment(
+        &self,
+        id: &str,
+    ) -> Option<(&PullRequestReviewThread, &crate::github::PullRequestComment)> {
+        let conversation = self.discussion.conversation.as_ref()?;
+        conversation.threads.iter().find_map(|thread| {
+            let comment =
+                (thread.comments.iter()).find(|comment| comment.id.as_deref() == Some(id))?;
+            Some((thread, comment))
+        })
+    }
+
+    /// The text of comment `id` as a new draft where the comment is.
+    fn redraft(&self, id: &str) -> Option<Composer> {
+        let (thread, comment) = self.comment(id)?;
+        let destination = if thread.comments.len() > 1 {
+            Destination::Reply(thread.id.clone())
+        } else {
+            thread_place(thread)
+        };
+        Some(self.compose(destination, &comment.body))
+    }
+
+    fn thread(&self, id: &str) -> Option<&PullRequestReviewThread> {
+        let conversation = self.discussion.conversation.as_ref()?;
+        conversation.threads.iter().find(|thread| thread.id == id)
+    }
+
+    /// The line or file `composer` is on.
+    fn place(&self, composer: &Composer) -> Option<Destination> {
+        let thread = match &composer.destination {
+            Destination::Reply(id) => self.thread(id)?,
+            Destination::Edit(id) => self.comment(id)?.0,
+            here => return Some(here.clone()),
+        };
+        // The thread's line is of a version the draft isn't of.
+        Some(if self.composer_stale(composer) {
+            Destination::File(thread.path.clone())
+        } else {
+            thread_place(thread)
+        })
+    }
+
+    /// Whether `composer` holds something GitHub doesn't.
+    fn is_written(&self, composer: &Composer) -> bool {
+        let text = composer.content.text();
+        let original = match &composer.destination {
+            Destination::Edit(id) => self
+                .comment(id)
+                .map_or(composer.original.as_str(), |(_, comment)| {
+                    comment.body.as_str()
+                }),
+            _ => "",
+        };
+        !text.trim().is_empty() && text.trim() != original.trim()
     }
 
     /// Whether this review was verified against GitHub, so a comment can be
@@ -508,8 +958,34 @@ impl State {
         self.discussion_write_blocker().is_none()
     }
 
+    /// Whether `draft` stays as it is: a write is on its way, or this is what
+    /// the last one carried and nobody knows yet whether GitHub has it.
+    fn holds(&self, draft: cache::Sent) -> bool {
+        self.discussion.busy
+            || (self.discussion.unknown.is_some() && self.discussion.sent == Some(draft))
+    }
+
     fn can_discard_draft(&self) -> bool {
         !self.discussion.busy && self.discussion.unknown.is_none()
+    }
+
+    /// What to save before a draft goes to GitHub, and where: the drafts as
+    /// they are, with the one being sent waiting for an answer. Whoever reads
+    /// it before GitHub's answer replaces it, in another window or after this
+    /// one died, can't send the draft again unwarned. A review too large to be
+    /// saved leaves no draft for them to read.
+    fn receipt(&self) -> Option<(Arc<dyn cache::Store>, cache::Snapshot)> {
+        if self.files.len() > cache::MAX_CACHED_FILES {
+            return None;
+        }
+        let cache = self.cache.clone()?;
+        let mut snapshot = self.snapshot()?;
+        let drafts = snapshot.drafts.as_mut()?;
+        drafts.unknown = Some("GitHub hadn't answered yet.".into());
+        drafts.sent = self.discussion.sent;
+        snapshot.drafts_changed = true;
+        snapshot.drafts_version = Some(uuid::Uuid::new_v4().to_string());
+        Some((cache, snapshot))
     }
 
     fn send_discussion(&mut self, authority: Authority, mutation: Mutation) -> ActionTask {
@@ -519,14 +995,29 @@ impl State {
         self.force_conversation = true;
         self.discussion.busy = true;
         self.discussion.submitting = matches!(mutation, Mutation::Submit { .. });
-        self.discussion.saving_composer = matches!(
-            mutation,
+        self.discussion.sent = match &mutation {
+            Mutation::OnPullRequest { .. } => Some(cache::Sent::Comment),
             Mutation::Comment { .. }
-                | Mutation::FileComment { .. }
-                | Mutation::Reply { .. }
-                | Mutation::Edit { .. }
+            | Mutation::FileComment { .. }
+            | Mutation::Reply { .. }
+            | Mutation::Edit { .. } => Some(cache::Sent::Composer),
+            // An approval needs no summary.
+            Mutation::Submit { request, .. } => {
+                (!request.body.trim().is_empty()).then_some(cache::Sent::Summary)
+            }
+            Mutation::Delete { .. } | Mutation::Discard { .. } | Mutation::Resolve { .. } => None,
+        };
+        let receipt = self.discussion.sent.and_then(|_| self.receipt());
+        if let Some((_, snapshot)) = &receipt {
+            self.discussion.receipt = snapshot.drafts_version.clone();
+            self.next_cache_order();
+        }
+        self.discussion.rewritten |= !matches!(
+            mutation,
+            Mutation::OnPullRequest { .. } | Mutation::Resolve { .. }
         );
         self.discussion.discarding = matches!(mutation, Mutation::Discard { .. });
+        self.discussion.delete_sent = matches!(mutation, Mutation::Delete { .. });
         self.discussion.write = Write::from(&mutation);
         // A load started before this write must not install an older pending count.
         self.load_generation = self.load_generation.wrapping_add(1);
@@ -541,6 +1032,14 @@ impl State {
         ActionTask::perform(
             async move {
                 let outcome = tokio::task::spawn_blocking(move || {
+                    // Ordered here, not when it was pressed: this window
+                    // saves nothing else meanwhile.
+                    if let Some((cache, snapshot)) = receipt
+                        && let Err(error) = cache::WriteOrder::capture()
+                            .and_then(|order| cache.save(&snapshot, &order))
+                    {
+                        return Outcome::Unsent(error);
+                    }
                     discussion::execute(
                         api.as_ref(),
                         git.as_ref(),
@@ -561,17 +1060,18 @@ impl State {
     }
 
     pub(super) fn update_discussion(&mut self, action: Action) -> ActionTask {
-        let text_edit = matches!(&action, Action::Composer(action) | Action::Summary(action) if action.is_edit());
+        let text_edit = matches!(&action, Action::Composer(action) | Action::Summary(action) | Action::CommentBox(action) if action.is_edit());
         self.discussion.revision = self.discussion.revision.wrapping_add(1);
         if matches!(
             &action,
             Action::Cancel
+                | Action::Undo
                 | Action::Begin(_)
                 | Action::BeginFile(_)
                 | Action::Reply(_)
                 | Action::Edit(_)
                 | Action::Reanchor
-                | Action::AcknowledgeUnknown
+                | Action::Settle { .. }
         ) {
             self.discussion.composer_revision = self.discussion.composer_revision.wrapping_add(1);
         }
@@ -579,8 +1079,10 @@ impl State {
             || matches!(
                 &action,
                 Action::Cancel
+                    | Action::Undo
+                    | Action::HandedOver(_)
                     | Action::Finished { .. }
-                    | Action::AcknowledgeUnknown
+                    | Action::Settle { .. }
                     | Action::Event(_)
                     | Action::Begin(_)
                     | Action::BeginFile(_)
@@ -613,6 +1115,15 @@ impl State {
                 self.discussion.loading = false;
                 match result {
                     Ok(conversation) => {
+                        self.force_conversation = false;
+                        self.discussion.rewritten = false;
+                        if let Some(error) = &mut self.discussion.submit_error
+                            && error.starts_with(UNREAD)
+                        {
+                            *error = "Nothing was submitted. Your pending comments have been read again: check them here, then submit again.".into();
+                        }
+                        let truncated = conversation.threads_truncated
+                            || conversation.threads.iter().any(|thread| thread.truncated);
                         self.discussion.threads.clear();
                         for (index, thread) in conversation.threads.iter().enumerate() {
                             let file = self
@@ -644,10 +1155,38 @@ impl State {
                         self.discussion
                             .fences
                             .sync(self.syntax_theme, self.discussion.markdown.values());
+                        self.discussion.read_as = (conversation.viewer.clone()).or_else(|| {
+                            (self.context.as_ref()).map(|context| context.viewer.clone())
+                        });
                         self.discussion.conversation = Some(conversation);
+                        let edited = (self.discussion.composer.as_ref())
+                            .and_then(|composer| match &composer.destination {
+                                Destination::Edit(id) => self.comment(id),
+                                _ => None,
+                            })
+                            .map(|(_, comment)| comment.body.clone());
+                        if let (Some(composer), Some(body)) =
+                            (&mut self.discussion.composer, edited)
+                        {
+                            composer.original = body;
+                        }
+                        // GitHub never said whether this one was deleted.
+                        if !self.discussion.busy
+                            && !truncated
+                            && let Some((id, deleted)) = self.discussion.deleting.take()
+                            && self.comment(&id).is_none()
+                        {
+                            self.discussion.cancelled.push(deleted);
+                        }
                     }
                     Err(error) => {
-                        self.notice = Some(format!("Could not load review discussion. {error}"))
+                        self.pending_still_unread(&error);
+                        // Why something pressed failed is said only once;
+                        // this read is owed, and says so again if it fails.
+                        if self.failed_press().is_none() {
+                            self.notice =
+                                Some(format!("Could not load review discussion. {error}"));
+                        }
                     }
                 }
             }
@@ -660,9 +1199,16 @@ impl State {
                 }
                 self.discussion.busy = false;
                 self.discussion.confirmation = None;
+                if let Some(saved) = self.discussion.receipt.take()
+                    && !matches!(outcome, Outcome::Unsent(_))
+                {
+                    self.discussion.cache_version = Some(saved);
+                    self.discussion.cache_text = self.discussion.composer_text();
+                    self.discussion.saving.clear();
+                }
                 match outcome {
                     Outcome::Applied => {
-                        if self.discussion.saving_composer {
+                        if self.discussion.sent == Some(cache::Sent::Composer) {
                             self.discussion.composer = None;
                         }
                         // Discarding is a detour, wherever it started; the
@@ -670,25 +1216,52 @@ impl State {
                         if self.discussion.discarding {
                             self.discussion.review_open = false;
                         }
-                        self.notice = Some(if self.discussion.submitting {
+                        if self.discussion.sent == Some(cache::Sent::Comment) {
+                            self.discussion.comment = text_editor::Content::new();
+                        }
+                        self.notice = if self.discussion.submitting {
                             self.discussion.summary = text_editor::Content::new();
                             self.discussion.event = ReviewEvent::Comment;
                             self.discussion.review_open = false;
-                            "Review submitted to GitHub.".into()
+                            Some("Review submitted to GitHub.".into())
+                        } else if self.discussion.delete_sent
+                            && let Some((_, deleted)) = self.discussion.deleting.take()
+                        {
+                            // The offer to undo it says so.
+                            self.discussion.cancelled.push(deleted);
+                            None
                         } else {
-                            self.discussion.write.applied.into()
-                        });
+                            Some(self.discussion.write.applied.into())
+                        };
                     }
                     // A refused submission is reported where it was made; the
                     // pane's notice would sit underneath the open popover.
-                    Outcome::Refused(message) if self.discussion.submitting => {
+                    Outcome::Declined(message) if self.discussion.submitting => {
                         self.discussion.submit_error =
                             Some(format!("GitHub didn’t accept the review. {message}"))
                     }
+                    Outcome::Refused(message) | Outcome::Unsent(message)
+                        if self.discussion.submitting =>
+                    {
+                        self.discussion.submit_error = Some(format!("Not sent. {message}"))
+                    }
+                    // Beside what was written, which is still there.
+                    Outcome::Refused(message)
+                    | Outcome::Declined(message)
+                    | Outcome::Unsent(message)
+                        if self.discussion.sent == Some(cache::Sent::Comment) =>
+                    {
+                        self.discussion.comment_error = Some(format!("Not posted. {message}"))
+                    }
                     // Out from under the popover, where its notice shows.
-                    Outcome::Refused(message) => {
+                    Outcome::Refused(message)
+                    | Outcome::Declined(message)
+                    | Outcome::Unsent(message) => {
                         if self.discussion.discarding {
                             self.discussion.review_open = false;
+                        }
+                        if self.discussion.delete_sent {
+                            self.discussion.deleting = None;
                         }
                         self.notice = Some(message)
                     }
@@ -711,9 +1284,19 @@ impl State {
                 self.refreshing = false;
                 self.load_started = None;
             }
-            Action::AcknowledgeUnknown if !self.discussion.busy => {
+            Action::Settle { arrived } if !self.discussion.busy => {
                 self.discussion.unknown = None;
-                self.discussion.composer = None;
+                // Only the draft that was sent can be on GitHub.
+                match self.discussion.sent.take().filter(|_| arrived) {
+                    Some(cache::Sent::Composer) => self.discussion.composer = None,
+                    Some(cache::Sent::Summary) => {
+                        self.discussion.summary = text_editor::Content::new();
+                    }
+                    Some(cache::Sent::Comment) => {
+                        self.discussion.comment = text_editor::Content::new();
+                    }
+                    None => {}
+                }
                 self.discussion.confirmation = None;
                 return self.refresh();
             }
@@ -758,11 +1341,12 @@ impl State {
             Action::BeginFile(path) if self.drafting_file(&path) => {
                 // The file's draft is already open: take the reader back to it.
                 self.effects.push(Effect::RevealFileDiscussion);
+                return self.focus_composer();
             }
             // Drafting is local until it is saved, so a background refresh
             // must not swallow keystrokes. Only an in-flight write, whose
             // completion replaces the draft, holds them back.
-            Action::Composer(action) if !self.discussion.busy => {
+            Action::Composer(action) if !self.holds(cache::Sent::Composer) => {
                 if let Some(composer) = &mut self.discussion.composer {
                     composer.content.perform(action);
                 }
@@ -778,13 +1362,111 @@ impl State {
                     }
                 }
             }
-            Action::Summary(action) if !self.discussion.busy => {
-                self.discussion.summary.perform(action)
+            Action::Summary(action) if !self.holds(cache::Sent::Summary) => {
+                let viewer = self.shown_viewer().map(str::to_owned);
+                let discussion = &mut self.discussion;
+                write_as(
+                    viewer,
+                    &mut discussion.summary,
+                    &mut discussion.summary_by,
+                    action,
+                );
+            }
+            Action::CommentBox(action) if self.can_write_comment() => {
+                let viewer = self.shown_viewer().map(str::to_owned);
+                let discussion = &mut self.discussion;
+                write_as(
+                    viewer,
+                    &mut discussion.comment,
+                    &mut discussion.comment_by,
+                    action,
+                );
+            }
+            Action::AskAgent => {
+                if !self.discussion.asking
+                    && !self.holds(cache::Sent::Comment)
+                    && let Some(target) = &self.target
+                {
+                    self.discussion.asking = true;
+                    self.effects.push(Effect::AskAgent(AgentAsk {
+                        target: target.clone(),
+                        text: self.discussion.comment.text(),
+                    }));
+                }
+            }
+            // What was written since stays.
+            Action::HandedOver(text) => {
+                self.discussion.asking = false;
+                if !self.holds(cache::Sent::Comment) && text == Some(self.discussion.comment.text())
+                {
+                    self.discussion.comment = text_editor::Content::new();
+                    self.discussion.comment_error = None;
+                }
             }
             // Discarding a draft sends nothing, so a refresh does not hold it.
             // A write whose outcome was lost does: the draft is what the
             // reader compares with GitHub.
-            Action::Cancel if self.can_discard_draft() => self.discussion.composer = None,
+            Action::Cancel if self.can_discard_draft() => {
+                if let Some(composer) = self.discussion.composer.take()
+                    && self.is_written(&composer)
+                {
+                    let what = match &composer.destination {
+                        Destination::Reply(_) => "Reply discarded",
+                        Destination::Edit(_) => "Edit discarded",
+                        Destination::Line(_) | Destination::File(_) => "Comment discarded",
+                    };
+                    let place = self.place(&composer);
+                    let basis = self.discussion.saved_as(&composer.content.text());
+                    self.discussion.cancels += 1;
+                    self.discussion.cancelled.push(Cancelled {
+                        basis,
+                        number: self.discussion.cancels,
+                        ..Cancelled::new(what, composer, place)
+                    });
+                }
+            }
+            // An answer still to come is about the comment that is open.
+            Action::Undo if !self.can_discard_draft() => {}
+            Action::Undo => {
+                if (self.discussion.composer.as_ref())
+                    .is_some_and(|composer| self.is_written(composer))
+                {
+                    self.notice = Some("Save or cancel the open comment first.".into());
+                    return ActionTask::none();
+                }
+                let Some(Cancelled {
+                    mut composer,
+                    place,
+                    basis,
+                    ..
+                }) = self.discussion.cancelled.pop()
+                else {
+                    return ActionTask::none();
+                };
+                if basis.is_some() {
+                    self.discussion.cache_version = basis;
+                }
+                if self.lost(&composer) == Some(Lost::Gone)
+                    && let Some(place) = &place
+                {
+                    composer.destination = place.clone();
+                }
+                self.discussion.composer = Some(composer);
+                return self.show_composer(place, None);
+            }
+            Action::ShowComposer => {
+                let place =
+                    (self.discussion.composer.as_ref()).and_then(|composer| self.place(composer));
+                return self.show_composer(place, None);
+            }
+            Action::ShowComposerOn(path) => return self.show_composer(None, Some(path)),
+            Action::CopyComposer => {
+                return self
+                    .discussion
+                    .composer_text()
+                    .map_or_else(ActionTask::none, iced::clipboard::write);
+            }
+            Action::Forget => drop(self.discussion.cancelled.pop()),
             Action::OpenLink(raw) => {
                 if let Ok(url) = Url::parse(&raw)
                     && matches!(url.scheme(), "https" | "http")
@@ -797,6 +1479,7 @@ impl State {
                 composer_revision,
                 context,
                 result,
+                away,
             } => {
                 if generation != self.generation
                     || composer_revision != self.discussion.composer_revision
@@ -808,16 +1491,30 @@ impl State {
                     return ActionTask::none();
                 }
                 match result {
+                    // Its lines can be found though the file changes no more.
+                    Ok(anchor) if !self.lists(&anchor.path) => {
+                        self.notice = Some(not_listed(&anchor.path));
+                    }
                     Ok(anchor) => {
                         if let Some(composer) = &mut self.discussion.composer {
                             composer.destination = Destination::Line(anchor);
-                            composer.authority.context = context;
+                            composer.authority.context = *context;
                             composer.authority.merge_base =
                                 self.range.as_ref().map(|range| range.merge_base.clone());
                             composer.range = self.range.clone();
                             self.cache_dirty = true;
                             self.discussion.drafts_saved = false;
-                            self.notice = Some("Draft re-anchored to the current head. Check its line before posting.".into());
+                            self.notice = Some(
+                                "Found its line in the latest changes. Check it before posting."
+                                    .into(),
+                            );
+                            // The person may be typing elsewhere by now, or
+                            // reading a file this must not take from them.
+                            if !away {
+                                let place = (self.discussion.composer.as_ref())
+                                    .and_then(|composer| self.place(composer));
+                                self.bring_composer(place, None);
+                            }
                         }
                     }
                     Err(error) => self.notice = Some(error),
@@ -845,7 +1542,17 @@ impl State {
                 }
                 let authority = self.authority().expect("loaded review authority");
                 if let Some(composer) = &mut self.discussion.composer {
-                    if matches!(composer.destination, Destination::Line(_))
+                    // What is written about one file can't become a comment
+                    // on another, unless a push took its file away.
+                    let gone = |path: &str| {
+                        self.files
+                            .iter()
+                            .all(|file| file.entry.path.display() != path)
+                    };
+                    if matches!(&composer.destination, Destination::Line(open)
+                        if open.path == anchor.path
+                            || composer.content.text().trim().is_empty()
+                            || gone(&open.path))
                         && discussion::same_identity(
                             &composer.authority.context,
                             &authority.context,
@@ -856,20 +1563,13 @@ impl State {
                         composer.authority = authority;
                         composer.range = self.range.clone();
                         self.cache_dirty = true;
-                    } else {
-                        self.notice = Some("Save or cancel the open comment first.".into());
+                        return self.focus_composer();
                     }
+                    self.notice = Some("Save or cancel the open comment first.".into());
                     return ActionTask::none();
                 }
-                self.discussion.composer = Some(Composer {
-                    authority,
-                    range: self.range.clone(),
-                    destination: Destination::Line(anchor),
-                    content: text_editor::Content::new(),
-                    preview: false,
-                    markdown: Arc::default(),
-                    fences: crate::code_fence::Fences::default(),
-                });
+                self.discussion.composer = Some(self.compose(Destination::Line(anchor), ""));
+                return self.focus_composer();
             }
             Action::BeginFile(path) => {
                 if self
@@ -883,17 +1583,10 @@ impl State {
                     self.notice = Some("Save or cancel the open comment first.".into());
                     return ActionTask::none();
                 }
-                self.discussion.composer = Some(Composer {
-                    authority: self.authority().expect("loaded review authority"),
-                    range: self.range.clone(),
-                    destination: Destination::File(path),
-                    content: text_editor::Content::new(),
-                    preview: false,
-                    markdown: Arc::default(),
-                    fences: crate::code_fence::Fences::default(),
-                });
+                self.discussion.composer = Some(self.compose(Destination::File(path), ""));
                 // File discussions sit above the first diff row.
                 self.effects.push(Effect::RevealFileDiscussion);
+                return self.focus_composer();
             }
             Action::Reply(id) => {
                 if self.discussion.composer.is_some() {
@@ -901,15 +1594,8 @@ impl State {
                     return ActionTask::none();
                 }
                 self.discussion.expanded.insert(id.clone());
-                self.discussion.composer = Some(Composer {
-                    authority: self.authority().expect("loaded review authority"),
-                    range: self.range.clone(),
-                    destination: Destination::Reply(id),
-                    content: text_editor::Content::new(),
-                    preview: false,
-                    markdown: Arc::default(),
-                    fences: crate::code_fence::Fences::default(),
-                });
+                self.discussion.composer = Some(self.compose(Destination::Reply(id), ""));
+                return self.focus_composer();
             }
             Action::Edit(id) => {
                 if self.discussion.composer.is_some() {
@@ -923,17 +1609,24 @@ impl State {
                 }) else {
                     return ActionTask::none();
                 };
-                self.discussion.composer = Some(Composer {
-                    authority: self.authority().expect("loaded review authority"),
-                    range: self.range.clone(),
-                    destination: Destination::Edit(id),
-                    content: text_editor::Content::with_text(&comment.body),
-                    preview: false,
-                    markdown: Arc::default(),
-                    fences: crate::code_fence::Fences::default(),
-                });
+                self.discussion.composer = Some(self.compose(Destination::Edit(id), &comment.body));
+                return self.focus_composer();
             }
-            Action::Composer(_) | Action::Preview | Action::Summary(_) | Action::Cancel => {}
+            Action::Composer(_)
+            | Action::Preview
+            | Action::Summary(_)
+            | Action::CommentBox(_)
+            | Action::Cancel => {}
+            Action::PostComment => {
+                let body = self.discussion.comment.text();
+                if body.trim().is_empty() || self.comment_of_another().is_some() {
+                    return ActionTask::none();
+                }
+                if let Some(authority) = self.authority() {
+                    self.discussion.comment_error = None;
+                    return self.send_discussion(authority, Mutation::OnPullRequest { body });
+                }
+            }
             Action::Event(event) => {
                 self.discussion.event = event;
                 self.discussion.confirmation = None;
@@ -957,7 +1650,7 @@ impl State {
                         .zip(self.range.as_ref())
                         .is_none_or(|(old, new)| old.merge_base != new.merge_base))
                 {
-                    self.notice = Some("The draft's diff changed. Re-anchor it to the current head, or select its new line in the gutter.".into());
+                    self.notice = Some(moved_draft(&composer.destination).0.into());
                     return ActionTask::none();
                 }
                 if !single
@@ -1029,13 +1722,20 @@ impl State {
                 let Some(authority) = self.authority() else {
                     return ActionTask::none();
                 };
+                if let Destination::File(path) | Destination::Line(Anchor { path, .. }) =
+                    &composer.destination
+                    && !self.lists(path)
+                {
+                    self.notice = Some(not_listed(path));
+                    return ActionTask::none();
+                }
                 if matches!(composer.destination, Destination::File(_)) {
                     let composer = self.discussion.composer.as_mut().unwrap();
                     composer.authority = authority;
                     composer.range = self.range.clone();
                     self.cache_dirty = true;
                     self.discussion.drafts_saved = false;
-                    return ActionTask::none();
+                    return self.update_discussion(Action::ShowComposer);
                 }
                 let Destination::Line(anchor) = &composer.destination else {
                     return ActionTask::none();
@@ -1049,7 +1749,7 @@ impl State {
                 let worktree = authority.target.worktree.clone();
                 let composer_revision = self.discussion.composer_revision;
                 let generation = self.generation;
-                let context = authority.context;
+                let context = Box::new(authority.context);
                 return ActionTask::perform(
                     async move {
                         let result = tokio::task::spawn_blocking(move || {
@@ -1069,6 +1769,7 @@ impl State {
                             composer_revision,
                             context,
                             result,
+                            away: false,
                         })
                     },
                     |action| action,
@@ -1076,6 +1777,11 @@ impl State {
             }
             Action::Delete(comment) => {
                 if let Some(authority) = self.authority() {
+                    self.discussion.deleting = self.redraft(&comment).map(|composer| {
+                        let place = self.place(&composer);
+                        let deleted = Cancelled::new("Comment deleted", composer, place);
+                        (comment.clone(), deleted)
+                    });
                     return self.send_discussion(authority, Mutation::Delete { comment });
                 }
             }
@@ -1085,6 +1791,9 @@ impl State {
                 }
             }
             Action::PrepareSubmit => {
+                if self.reading_pending() || self.summary_of_another().is_some() {
+                    return ActionTask::none();
+                }
                 self.discussion.submit_error = None;
                 if self.discussion.composer.is_some() {
                     self.notice = Some(
@@ -1092,12 +1801,8 @@ impl State {
                     );
                     return ActionTask::none();
                 }
-                if self.pending_on_old_head() {
-                    self.discussion.submit_error = Some(
-                        "This pending review is on an older commit. Discard it to review the current head."
-                            .into(),
-                    );
-                    return ActionTask::none();
+                if self.discussion.rewritten {
+                    return self.reread_pending("Nothing was submitted, because your pending comments have to be read again first. Check them here, then submit again.".into());
                 }
                 if self.discussion.event == ReviewEvent::Comment
                     && self.discussion.summary.text().trim().is_empty()
@@ -1110,7 +1815,7 @@ impl State {
                     let request = SubmitReviewRequest {
                         pull_request_id: authority.context.pull_request_id.clone(),
                         review_id: authority.context.pending.as_ref().map(|p| p.id.clone()),
-                        commit_oid: authority.context.head_oid.clone(),
+                        commit_oid: discussion::submitted_commit(&authority.context).to_owned(),
                         event: self.discussion.event,
                         body: self.discussion.summary.text(),
                     };
@@ -1121,9 +1826,13 @@ impl State {
                         authority.context.pending.as_ref(),
                     ) {
                         Ok(comments) => comments,
-                        Err(Outcome::Refused(message) | Outcome::Unknown(message)) => {
-                            self.notice = Some(message);
-                            return self.reload_keeping_notice();
+                        Err(
+                            Outcome::Refused(message)
+                            | Outcome::Declined(message)
+                            | Outcome::Unsent(message)
+                            | Outcome::Unknown(message),
+                        ) => {
+                            return self.reread_pending(message);
                         }
                         Err(Outcome::Applied) => unreachable!(),
                     };
@@ -1139,7 +1848,7 @@ impl State {
                     return self.send_discussion(authority, Mutation::Submit { request, comments });
                 }
             }
-            Action::AcknowledgeUnknown
+            Action::Settle { .. }
             | Action::ToggleReview
             | Action::CloseReview
             | Action::DismissReview(_)
@@ -1148,13 +1857,185 @@ impl State {
         ActionTask::none()
     }
 
+    /// Whether what the person wrote about `target` is still to go to an
+    /// agent: the page shows it, and asked for that since.
+    pub fn is_asking(&self, target: &ReviewTarget) -> bool {
+        self.discussion.asking
+            && self.target.as_ref().is_some_and(|shown| {
+                shown.repository == target.repository
+                    && shown.pull_request.number == target.pull_request.number
+            })
+    }
+
+    /// Whether nothing is written in the comment box.
+    pub fn answer_is_empty(&self) -> bool {
+        self.discussion.comment.is_empty()
+    }
+
+    /// What the comment box holds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn answer_text(&self) -> String {
+        self.discussion.comment.text()
+    }
+
+    /// Whether the popover that submits a review is open.
+    pub(super) fn is_submitting_review(&self) -> bool {
+        self.discussion.review_open
+    }
+
+    /// Whether the comment box takes text: not while what is in it is, or may
+    /// have been, posted, nor before the text kept from last time is back in it.
+    pub(super) fn can_write_comment(&self) -> bool {
+        self.load == LoadState::Ready && !self.holds(cache::Sent::Comment)
+    }
+
+    /// The account whose pull request is on screen.
+    fn shown_viewer(&self) -> Option<&str> {
+        (self.context.as_ref().map(|context| &context.viewer))
+            .or(self.cached_viewer.as_ref())
+            .map(String::as_str)
+    }
+
+    /// The account the review summary was written as, when that isn't the one
+    /// signed in, which can't submit it then.
+    fn summary_of_another(&self) -> Option<&str> {
+        self.another(written_by(
+            &self.discussion.summary,
+            &self.discussion.summary_by,
+        ))
+    }
+
+    /// The same of what is in the comment box.
+    fn comment_of_another(&self) -> Option<&str> {
+        self.another(written_by(
+            &self.discussion.comment,
+            &self.discussion.comment_by,
+        ))
+    }
+
+    /// What to do with a summary or comment written as `account`, which isn't
+    /// the one signed in. Emptying the box ends that account's claim to it.
+    fn another_wrote(&self, account: &str) -> String {
+        match &self.context {
+            Some(context) => format!(
+                "You wrote this as {account}. Switch back to that account to send it, or cut the text and paste it back to send it as {}.",
+                context.viewer
+            ),
+            None => written_as(account),
+        }
+    }
+
+    /// `account`, unless it is the one signed in as far as is known.
+    fn another<'a>(&self, account: Option<&'a str>) -> Option<&'a str> {
+        let context = self.context.as_ref()?;
+        account.filter(|account| *account != context.viewer)
+    }
+
+    /// One place to answer the pull request from, whether GitHub or an agent
+    /// is to have what is written.
+    pub(super) fn comment_box(&self, id: widget::Id) -> Option<Element<'_, super::Action>> {
+        let target = self.target.as_ref()?;
+        let ask = (!self.holds(cache::Sent::Comment) && !self.discussion.asking)
+            .then_some(Action::AskAgent);
+        let editor = crate::ui_controls::field::editor("Comment", &self.discussion.comment)
+            .id(id)
+            .placeholder("Write a comment, or what an agent should do")
+            .height(COMMENT_BOX_HEIGHT);
+        let mut editor = sends(editor, ask.clone());
+        if self.can_write_comment() {
+            editor = editor.on_action(Action::CommentBox);
+        }
+        let another = self.comment_of_another();
+        let written = !is_blank(&self.discussion.comment);
+        let post = crate::ui_controls::button::secondary("Comment on GitHub")
+            .instead(
+                "Posting…",
+                self.discussion.busy && self.discussion.sent == Some(cache::Sent::Comment),
+            )
+            .on_press_maybe(
+                (written && another.is_none() && self.can_mutate_discussion())
+                    .then_some(Action::PostComment),
+            );
+        let post: Element<'_, Action> = match &self.context {
+            Some(_) if another.is_some() => post.into(),
+            Some(context) if self.can_mutate_discussion() => crate::interaction::tooltip(
+                post,
+                format!(
+                    "Posts to {}/{} #{} as {}",
+                    target.repository.owner,
+                    target.repository.name,
+                    target.pull_request.number,
+                    context.viewer
+                ),
+            ),
+            _ => self.read_only_reason(post),
+        };
+        let ask = crate::interaction::tooltip(
+            crate::ui_controls::button::secondary("Ask an agent")
+                .instead("Opening…", self.discussion.asking)
+                .on_press_maybe(ask),
+            crate::interaction::RichTip::new("Puts this in a chat, where you send it")
+                .shortcut(SEND_KEYS),
+        );
+        let mut rows = widget::column::with_capacity(4)
+            .push(editor)
+            .spacing(space::S);
+        if let Some(another) = another {
+            rows = rows.push(warning(self.another_wrote(another)));
+        }
+        if let Some(error) = &self.discussion.comment_error {
+            rows = rows.push(warning(error.as_str()));
+        }
+        let element: Element<'_, Action> = rows.push(popup_actions(ask, post)).into();
+        Some(element.map(|action| self.review_action(action)))
+    }
+
     /// GitHub accepts no new comment into a pending review of an older head.
     fn pending_on_old_head(&self) -> bool {
-        self.context.as_ref().is_some_and(|context| {
-            context.pending.as_ref().is_some_and(|pending| {
-                pending.commit_oid.as_deref() != Some(context.head_oid.as_str())
-            })
-        })
+        self.context.as_ref().is_some_and(is_pending_on_old_head)
+    }
+
+    /// Whether the pending comments a submission would carry are still being
+    /// read. A read that finds them as they were holds nothing up.
+    fn reading_pending(&self) -> bool {
+        let empty = PullRequestConversation::default();
+        (self.refreshing || self.discussion.loading)
+            && (self.discussion.rewritten
+                || discussion::pending_snapshot(
+                    self.discussion.conversation.as_deref().unwrap_or(&empty),
+                    self.context
+                        .as_ref()
+                        .and_then(|context| context.pending.as_ref()),
+                )
+                .is_err())
+    }
+
+    /// Reads the pending comments again after a press on Submit that sent
+    /// nothing, and says `why` there, or until when GitHub won't be asked.
+    fn reread_pending(&mut self, why: String) -> ActionTask {
+        self.discussion.submit_error = Some(match self.read_limit() {
+            Some(limit) => {
+                self.arm_review_catch_up(Instant::now());
+                format!("{UNREAD} {limit}")
+            }
+            None => why,
+        });
+        self.reload_keeping_notice()
+    }
+
+    /// The rate limit that keeps the pull request from being read, if any.
+    fn read_limit(&self) -> Option<crate::github::polling::RateLimit> {
+        (self.target.as_ref())
+            .and_then(|target| self.api.polling_rate_limit(&target.repository.authority()))
+    }
+
+    /// Says why the pending comments a refused submission waits for couldn't
+    /// be read this time either, in place of a time that is over.
+    pub(super) fn pending_still_unread(&mut self, error: &str) {
+        if (self.discussion.submit_error.as_ref()).is_some_and(|said| said.starts_with(UNREAD)) {
+            let why = (self.read_limit()).map_or_else(|| error.into(), |limit| limit.to_string());
+            self.discussion.submit_error = Some(format!("{UNREAD} {why}"));
+        }
     }
 
     pub(super) fn pending_count(&self) -> u64 {
@@ -1246,11 +2127,16 @@ impl State {
             rows.push(design::heading(format!("{}?", request.event.label())).into());
             rows.push(
                 design::body(format!(
-                    "Submits to {}/{} #{} at commit {} with {comments}.",
+                    "Submits to {}/{} #{} at {} with {comments}.{}",
                     authority.target.repository.owner,
                     authority.target.repository.name,
                     authority.target.pull_request.number,
-                    request.commit_oid.get(..7).unwrap_or(&request.commit_oid),
+                    reviewed_commit(&authority.context),
+                    if is_pending_on_old_head(&authority.context) {
+                        NEWER_COMMITS
+                    } else {
+                        ""
+                    },
                 ))
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .into(),
@@ -1288,14 +2174,30 @@ impl State {
             ));
         } else {
             rows.push(design::heading("Finish your review").into());
-            let old_head = self.pending_on_old_head();
-            if let Some(pending) = self
-                .context
-                .as_ref()
-                .and_then(|context| context.pending.as_ref())
+            let reading = self.reading_pending();
+            // Changed, and not read since.
+            let unread = self.discussion.rewritten && !reading && !self.discussion.busy;
+            if let Some(context) = &self.context
+                && let Some(pending) = &context.pending
             {
-                let commit = pending.commit_oid.as_deref().unwrap_or("unknown");
-                rows.push(design::body(format!("You have a pending review with {} on {}.{}", comment_count(pending.comment_count), commit.get(..7).unwrap_or(commit), if old_head { " This review belongs to an old head. Discard it to start a review on the current head." } else { "" })).into());
+                rows.push(
+                    design::body(format!(
+                        "You have a pending review{} on {}.{}",
+                        if unread {
+                            String::new()
+                        } else {
+                            format!(" with {}", comment_count(pending.comment_count))
+                        },
+                        reviewed_commit(context),
+                        if self.pending_on_old_head() {
+                            NEWER_COMMITS
+                        } else {
+                            ""
+                        },
+                    ))
+                    .wrapping(iced::widget::text::Wrapping::Word)
+                    .into(),
+                );
                 rows.push(
                     crate::ui_controls::button::secondary("Discard pending review…")
                         .id(self.question_ids.discard_in_review.clone())
@@ -1303,11 +2205,10 @@ impl State {
                         .into(),
                 );
             }
-            // Its comments can't be published to this head, so promising
-            // them would contradict the explanation above.
-            if !old_head {
-                rows.push(
+            rows.push(
                 design::caption(match pending {
+                    _ if reading => "Reading your pending comments…".to_owned(),
+                    _ if unread => "Your pending comments changed and couldn’t be read again. Submit review tries once more.".to_owned(),
                     0 => "No pending comments. Comment on a line from the diff gutter, or on a whole file from its toolbar.".to_owned(),
                     1 => "1 pending comment will be published with this review.".to_owned(),
                     count => format!("{count} pending comments will be published with this review."),
@@ -1315,95 +2216,100 @@ impl State {
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .into(),
             );
-            }
             let own = self.context.as_ref().is_some_and(|c| c.viewer_is_author);
             let drafting = self.discussion.composer.is_some();
             let empty_comment = self.discussion.event == ReviewEvent::Comment
                 && self.discussion.summary.text().trim().is_empty()
-                && pending == 0;
-            // None of these can be used until the old review is discarded,
-            // which leaves Discard as the way forward.
-            if !old_head {
-                if own {
-                    rows.push(design::caption("GitHub allows comments on your own pull request, but not approval or requests for changes.").into());
-                }
-                let mut editor = text_editor::TextEditor::new(&self.discussion.summary)
-                    .placeholder("Leave a comment on the pull request (optional)")
-                    .padding(space::M)
+                && pending == 0
+                && !reading
+                && !unread;
+            let another = self.summary_of_another();
+            let submit = (enabled && !drafting && !empty_comment && !reading && another.is_none())
+                .then_some(Action::PrepareSubmit);
+            if own {
+                rows.push(design::caption("GitHub allows comments on your own pull request, but not approval or requests for changes.").into());
+            }
+            let editor =
+                crate::ui_controls::field::editor("Review summary", &self.discussion.summary)
+                    .id(self.question_ids.summary.clone())
+                    .placeholder("Write a review summary (optional)")
                     .height(96);
-                if !self.discussion.busy {
-                    editor = editor.on_action(Action::Summary);
-                }
-                rows.push(editor.into());
-                let mut choices: Vec<Element<'_, Action>> = [
-                    (
-                        ReviewEvent::Comment,
-                        "Submit general feedback without explicit approval.",
-                    ),
-                    (
-                        ReviewEvent::Approve,
-                        "Give your approval to merge these changes.",
-                    ),
-                    (
-                        ReviewEvent::RequestChanges,
-                        "Submit feedback that must be addressed before merging.",
-                    ),
-                ]
-                .into_iter()
-                .map(|(event, description)| {
-                    event_choice(
-                        event,
-                        description,
-                        event == self.discussion.event,
-                        enabled && (!own || event == ReviewEvent::Comment),
+            let mut editor = sends(editor, submit.clone());
+            if !self.holds(cache::Sent::Summary) {
+                editor = editor.on_action(Action::Summary);
+            }
+            rows.push(editor.into());
+            if let Some(another) = another {
+                rows.push(warning(self.another_wrote(another)));
+            }
+            let mut choices: Vec<Element<'_, Action>> = [
+                (
+                    ReviewEvent::Comment,
+                    "Submit general feedback without explicit approval.",
+                ),
+                (
+                    ReviewEvent::Approve,
+                    "Give your approval to merge these changes.",
+                ),
+                (
+                    ReviewEvent::RequestChanges,
+                    "Submit feedback that must be addressed before merging.",
+                ),
+            ]
+            .into_iter()
+            .map(|(event, description)| {
+                event_choice(
+                    event,
+                    description,
+                    event == self.discussion.event,
+                    enabled && (!own || event == ReviewEvent::Comment),
+                )
+            })
+            .collect();
+            if own {
+                choices.push(
+                    design::caption(
+                        "You can’t approve or request changes on your own pull request.",
                     )
-                })
-                .collect();
-                if own {
-                    choices.push(
-                        design::caption(
-                            "You can’t approve or request changes on your own pull request.",
-                        )
-                        .wrapping(iced::widget::text::Wrapping::Word)
-                        .into(),
+                    .wrapping(iced::widget::text::Wrapping::Word)
+                    .into(),
+                );
+            }
+            rows.push(
+                widget::column::with_children(choices)
+                    .spacing(space::XXS)
+                    .into(),
+            );
+            if drafting {
+                if let Some(composer) = &self.discussion.composer {
+                    let mut editor =
+                        crate::ui_controls::field::editor("Review comment", &composer.content)
+                            .placeholder("Leave a review comment…")
+                            .height(100);
+                    if !self.holds(cache::Sent::Composer) {
+                        editor = editor.on_action(Action::Composer);
+                    }
+                    rows.push(editor.into());
+                    rows.push(
+                        crate::ui_controls::button::quiet("Discard local comment")
+                            .on_press_maybe(self.can_discard_draft().then_some(Action::Cancel))
+                            .into(),
                     );
                 }
                 rows.push(
-                    widget::column::with_children(choices)
-                        .spacing(space::XXS)
-                        .into(),
-                );
-                if drafting {
-                    if let Some(composer) = &self.discussion.composer {
-                        let mut editor =
-                            text_editor::TextEditor::new(&composer.content).height(100);
-                        if !self.discussion.busy {
-                            editor = editor.on_action(Action::Composer);
-                        }
-                        rows.push(editor.into());
-                        rows.push(
-                            crate::ui_controls::button::quiet("Discard local comment")
-                                .on_press_maybe(self.can_discard_draft().then_some(Action::Cancel))
-                                .into(),
-                        );
-                    }
-                    rows.push(
-                        design::caption(
-                            "Save or cancel the comment you’re writing before submitting.",
-                        )
+                    design::caption("Save or cancel the comment you’re writing before submitting.")
                         .class(cosmic::theme::Text::Custom(design::warning_text))
                         .wrapping(iced::widget::text::Wrapping::Word)
                         .into(),
-                    );
-                }
-                if empty_comment {
-                    rows.push(
-                        design::caption(
-                            "Write a summary or add a pending comment to submit a Comment review.",
-                        )
-                        .into(),
-                    );
-                }
+                );
+            }
+            if empty_comment {
+                rows.push(
+                    design::caption(
+                        "Write a summary or add a pending comment to submit a Comment review.",
+                    )
+                    .into(),
+                );
             }
             rows.push(popup_actions(
                 crate::ui_controls::button::secondary("Cancel")
@@ -1412,16 +2318,14 @@ impl State {
                     crate::ui_controls::button::primary("Submit review")
                         .instead("Saving…", self.discussion.busy)
                         .id(self.question_ids.submit.clone())
-                        .on_press_maybe(
-                            (enabled && !drafting && !empty_comment && !old_head)
-                                .then_some(Action::PrepareSubmit),
-                        ),
-                    if old_head {
-                        "Discard the pending review on the older commit before submitting."
-                    } else if empty_comment {
-                        "Write a summary or add a pending comment to submit a Comment review."
+                        .on_press_maybe(submit),
+                    if empty_comment {
+                        crate::interaction::RichTip::new(
+                            "Write a summary or add a pending comment to submit a Comment review.",
+                        )
                     } else {
-                        "Confirm and submit this review"
+                        crate::interaction::RichTip::new("Confirm and submit this review")
+                            .shortcut(SEND_KEYS)
                     },
                 ),
             ));
@@ -1516,6 +2420,110 @@ impl State {
         )
     }
 
+    /// Goes to the comment being written, which is at `place`, and gives it the
+    /// keyboard. In another file than the one open it isn't there until that
+    /// file's changes are read, so the keyboard follows then.
+    fn show_composer(&mut self, place: Option<Destination>, on: Option<RepoPath>) -> ActionTask {
+        if self.discussion.composer.is_none() {
+            return ActionTask::none();
+        }
+        self.bring_composer(place, on);
+        let waits = self.discussion.focus_waits;
+        let focus = self.focus_composer();
+        self.discussion.focus_waits = waits;
+        focus
+    }
+
+    /// Brings the comment being written, which is at `place`, on screen, on
+    /// the file `on` if one is given. It gets the keyboard once the changes it
+    /// is on are read, if no other control has it.
+    fn bring_composer(&mut self, place: Option<Destination>, on: Option<RepoPath>) {
+        let Some(composer) = &self.discussion.composer else {
+            return;
+        };
+        let adrift = self.adrift(composer);
+        let reveal = match place {
+            _ if adrift => Some(Effect::RevealFileDiscussion),
+            Some(Destination::File(_)) => Some(Effect::RevealFileDiscussion),
+            Some(Destination::Line(anchor)) => {
+                u32::try_from(anchor.line)
+                    .ok()
+                    .map(|line| Effect::RevealLineDiscussion {
+                        side: anchor.side,
+                        line,
+                    })
+            }
+            _ => None,
+        };
+        let own = self
+            .draft_path()
+            .filter(|path| self.lists(path))
+            .and_then(|path| RepoPath::parse(path).ok());
+        // Any file shows a comment whose own is gone.
+        let any = || match &self.selected {
+            Some(selected) => Some(selected.clone()),
+            None => (self.files.first())
+                .filter(|_| adrift)
+                .map(|file| file.entry.path.clone()),
+        };
+        // A file that waits to be compared opens now that it is asked for, or
+        // this would scroll in the changes still on screen.
+        let opens = |path: &RepoPath| self.opening_waits || self.selected.as_ref() != Some(path);
+        if let Some(path) = on.or(own).or_else(any).filter(opens) {
+            self.select_file(path);
+        }
+        self.effects.extend(reveal);
+        if let Some(composer) = &mut self.discussion.composer {
+            composer.preview = false;
+        }
+        self.discussion.focus_waits = true;
+    }
+
+    /// Settles what waited for the changes `runtime` shows, to be called when
+    /// it has been updated: they may have been read by then. A comment gone to
+    /// gets the keyboard, unless the reader has put it somewhere else since.
+    pub fn changes_read(
+        &mut self,
+        runtime: &crate::repository_widget::RepositoryRuntime,
+    ) -> ActionTask {
+        // What kept the open file may be over, or be something else by now.
+        if matches!(
+            self.notice.as_deref(),
+            Some(super::UNSAVED_EDITS | super::EDITS_SAVING | super::SAVE_UNCONFIRMED)
+        ) {
+            self.notice = super::kept_open(runtime).map(Into::into);
+        }
+        if self.opening_waits || runtime.shows_earlier_rows() {
+            return ActionTask::none();
+        }
+        if self.notice.as_deref() == Some(super::viewed::STILL_READ) {
+            self.notice = None;
+        }
+        let shown = self.discussion.focus_waits
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|selected| runtime.selected_path() == Some(selected.as_path()))
+            && self.is_current(runtime.selected_diff_basis())
+            && runtime.can_show_file_discussion();
+        if !shown {
+            return ActionTask::none();
+        }
+        self.discussion.focus_waits = false;
+        crate::interaction::focus_if_free(self.question_ids.composer.clone())
+    }
+
+    /// Moves the keyboard to the comment being written beside the code, which
+    /// goes back from its preview to be written, and scrolls to it.
+    fn focus_composer(&mut self) -> ActionTask {
+        if let Some(composer) = &mut self.discussion.composer {
+            composer.preview = false;
+        }
+        self.discussion.focus_waits = false;
+        iced::widget::operation::focus(self.question_ids.composer.clone())
+            .chain(crate::interaction::reveal_focused())
+    }
+
     /// Moves the keyboard to where `question` opens.
     fn focus_question(&self, question: Question) -> ActionTask {
         question.focus_task(
@@ -1578,18 +2586,43 @@ impl State {
     /// pane's notices rather than inside a surface that may be closed.
     pub(super) fn discussion_notice(&self, modal_open: bool) -> Option<Element<'_, super::Action>> {
         let message = self.discussion.unknown.as_ref()?;
+        let what = match self.discussion.sent {
+            Some(cache::Sent::Comment) => "Your comment may have been posted. Is it on GitHub?",
+            Some(cache::Sent::Composer) => {
+                "Your review comment may have been posted. Is it on GitHub?"
+            }
+            Some(cache::Sent::Summary) => "Your review may have been submitted. Is it on GitHub?",
+            None => "Your last review change may have reached GitHub. Check there, then continue.",
+        };
+        // What isn't there stays here, to be sent again.
+        let answers: &[(&str, bool)] = match self.discussion.sent {
+            Some(_) => &[("It's there", true), ("It isn't there", false)],
+            None => &[("I checked GitHub; continue", true)],
+        };
+        let on_github = self.target.as_ref().map(|target| {
+            crate::ui_controls::button::quiet("Open on GitHub").on_press_maybe(
+                (!modal_open)
+                    .then(|| Action::OpenLink(target.pull_request.url.as_str().to_owned())),
+            )
+        });
         let element: Element<'_, Action> = widget::column::with_children(vec![
-            design::caption(format!(
-                "GitHub may have received the last review change. Check the discussion before continuing. {message}"
-            ))
-            .class(cosmic::theme::Text::Custom(design::warning_text))
-            .wrapping(iced::widget::text::Wrapping::Word)
-            .width(Length::Fill)
-            .into(),
-            crate::ui_controls::button::quiet(CHECKED_GITHUB)
-                .on_press_maybe(
-                    (!modal_open && !self.discussion.busy).then_some(Action::AcknowledgeUnknown),
-                )
+            design::caption(format!("{what}\n{message}"))
+                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .width(Length::Fill)
+                .into(),
+            widget::row::with_capacity(3)
+                .push_maybe(on_github)
+                .extend(answers.iter().map(|(label, arrived)| {
+                    crate::ui_controls::button::quiet(*label)
+                        .on_press_maybe(
+                            (!modal_open && !self.discussion.busy)
+                                .then_some(Action::Settle { arrived: *arrived }),
+                        )
+                        .into()
+                }))
+                .spacing(space::S)
+                .wrap()
                 .into(),
         ])
         .spacing(space::XS)
@@ -1597,6 +2630,149 @@ impl State {
         .into();
         Some(element.map(|action| self.review_action(action)))
     }
+
+    /// Offers the comment last cancelled or deleted back.
+    pub(super) fn cancelled_notice(&self, modal_open: bool) -> Option<Element<'_, super::Action>> {
+        let cancelled = self.discussion.cancelled.last()?;
+        let ready = |action| (!modal_open).then(|| self.review_action(action));
+        let ways_out: Element<'_, super::Action> = widget::row::with_children(vec![
+            crate::ui_controls::button::quiet("Undo")
+                .on_press_maybe(ready(Action::Undo).filter(|_| self.can_discard_draft()))
+                .into(),
+            icon_button(Icon::Close, "Dismiss")
+                .on_press_maybe(ready(Action::Forget))
+                .into(),
+        ])
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .into();
+        Some(Self::notice_row(cancelled.said.as_str().into(), ways_out))
+    }
+
+    /// Where the words are that were left half written on another file. It
+    /// comes and goes as files are chosen, so [`Self::file_list`] has it
+    /// beneath the files; a shell that hides those shows it beneath the diff.
+    /// `room` is the [`Self::draft_room`] there.
+    pub fn left_draft_notice(
+        &self,
+        modal_open: bool,
+        room: CommentRoom,
+    ) -> Option<Element<'_, super::Action>> {
+        let composer = self.discussion.composer.as_ref()?;
+        if !self.left_draft(room) {
+            return None;
+        }
+        let what = match composer.destination {
+            Destination::Reply(_) => "Your reply",
+            Destination::Edit(_) => "Your edited comment",
+            Destination::Line(_) | Destination::File(_) => "Your comment",
+        };
+        let path = self.draft_path();
+        let said = match path {
+            Some(path) => {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                format!("{what} on {name} isn’t sent yet.")
+            }
+            None => format!("{what} isn’t sent yet."),
+        };
+        let control = |label: &'static str, action: Option<Action>| {
+            crate::ui_controls::button::quiet(label).on_press_maybe(
+                action
+                    .filter(|_| !modal_open)
+                    .map(|action| self.review_action(action)),
+            )
+        };
+        let ways_out: Element<'_, super::Action> = match self.way_to_draft(room) {
+            Some(way) => control("Go to it", Some(way)).into(),
+            // No file is left that can show it.
+            None => widget::row::with_children(vec![
+                control("Copy", Some(Action::CopyComposer)).into(),
+                control("Cancel", self.can_discard_draft().then_some(Action::Cancel)).into(),
+            ])
+            .spacing(space::XS)
+            .into(),
+        };
+        let row = Self::notice_row(said.into(), ways_out);
+        Some(match path {
+            Some(path) => crate::interaction::tooltip_above(row, path),
+            None => row,
+        })
+    }
+
+    /// What goes to the words [`Self::left_draft`] tells of: to their own file,
+    /// or for ones above every file past an open one that can't show them.
+    /// `None` where no file can.
+    fn way_to_draft(&self, room: CommentRoom) -> Option<Action> {
+        if room != CommentRoom::Failed {
+            return (!self.files.is_empty()).then_some(Action::ShowComposer);
+        }
+        let composer = self.discussion.composer.as_ref()?;
+        let selected = self.selected.as_ref().filter(|_| self.adrift(composer))?;
+        let at = self
+            .files
+            .iter()
+            .position(|file| file.entry.path == *selected);
+        let (before, after) = self.files.split_at(at.map_or(0, |at| at + 1));
+        after
+            .iter()
+            .chain(before)
+            .map(|file| &file.entry.path)
+            .find(|path| *path != selected)
+            .map(|path| Action::ShowComposerOn(path.clone()))
+    }
+}
+
+/// The first line of `body` that says something, cut to a sentence's length.
+fn first_line(body: &str) -> Option<String> {
+    const LONGEST: usize = 80;
+    let line = body.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let mut rest = line.chars();
+    let mut cut: String = rest.by_ref().take(LONGEST).collect();
+    if rest.next().is_some() {
+        cut.push('…');
+    }
+    Some(cut)
+}
+
+fn is_blank(text: &text_editor::Content<cosmic::Renderer>) -> bool {
+    text.text().trim().is_empty()
+}
+
+/// Who wrote `text`, which was begun as `by`.
+fn written_by<'a>(
+    text: &text_editor::Content<cosmic::Renderer>,
+    by: &'a Option<String>,
+) -> Option<&'a str> {
+    by.as_deref().filter(|_| !is_blank(text))
+}
+
+/// Edits `text`, which is `viewer`'s from its first word until it is blank
+/// again.
+fn write_as(
+    viewer: Option<String>,
+    text: &mut text_editor::Content<cosmic::Renderer>,
+    by: &mut Option<String>,
+    action: text_editor::Action,
+) {
+    let begins = is_blank(text);
+    text.perform(action);
+    if begins {
+        *by = viewer;
+    }
+}
+
+/// Why a comment on the code that was written as `account` can't be sent while
+/// another is signed in. It stays that account's, whatever its text.
+fn written_as(account: &str) -> String {
+    format!("You wrote this as {account}. Switch back to that account to send it.")
+}
+
+/// What stands in the way of sending what is written above it.
+fn warning<'a>(why: impl Into<Cow<'a, str>>) -> Element<'a, Action> {
+    design::caption(why.into())
+        .class(cosmic::theme::Text::Custom(design::warning_text))
+        .wrapping(iced::widget::text::Wrapping::Word)
+        .into()
 }
 
 /// Why a cached review's thread controls are disabled, in the words of its
@@ -1605,6 +2781,46 @@ const READ_ONLY_UNTIL_ANSWERED: &str = "Read only until GitHub answers";
 /// Where the submission popover opens, below its anchor button.
 const REVIEW_POPUP_OFFSET: f32 = 30.0;
 const REVIEW_POPUP_WIDTH: f32 = 380.0;
+/// A few lines, for an answer in a sentence or two.
+const COMMENT_BOX_HEIGHT: f32 = 72.0;
+
+/// Why a comment can't be put on the latest changes.
+fn not_listed(path: &str) -> String {
+    format!("{path} isn’t in the latest changes. Copy your comment before you cancel it.")
+}
+
+/// Where a new comment beside `thread` goes.
+fn thread_place(thread: &PullRequestReviewThread) -> Destination {
+    match thread.line.filter(|_| !thread.outdated) {
+        Some(line) => Destination::Line(Anchor {
+            path: thread.path.clone(),
+            side: thread.side,
+            start_line: thread.start_line.unwrap_or(line),
+            line,
+        }),
+        None => Destination::File(thread.path.clone()),
+    }
+}
+
+fn is_pending_on_old_head(context: &ReviewContext) -> bool {
+    context
+        .pending
+        .as_ref()
+        .is_some_and(|pending| pending.commit_oid.as_deref() != Some(context.head_oid.as_str()))
+}
+
+/// The commit `context`'s review is for, as a person reads it.
+fn reviewed_commit(context: &ReviewContext) -> String {
+    match &context.pending {
+        Some(pending) if pending.commit_oid.is_none() => "an earlier commit".into(),
+        _ => {
+            let commit = discussion::submitted_commit(context);
+            format!("commit {}", commit.get(..7).unwrap_or(commit))
+        }
+    }
+}
+
+const NEWER_COMMITS: &str = " It doesn’t cover the commits pushed since.";
 
 fn comment_count(count: u64) -> String {
     match count {
@@ -1696,6 +2912,35 @@ fn unavailable_text(theme: &cosmic::Theme) -> iced::widget::text::Style {
     }
 }
 
+/// The keys that do what a comment's first button does; see [`sends`].
+const SEND_KEYS: &str = if cfg!(target_os = "macos") {
+    "Cmd+Enter"
+} else {
+    "Ctrl+Enter"
+};
+
+/// `editor`, in which [`SEND_KEYS`] ask for `action`, and do nothing while
+/// there is none.
+fn sends<'a>(
+    editor: crate::ui_controls::field::TextEditor<'a, Action>,
+    action: Option<Action>,
+) -> crate::ui_controls::field::TextEditor<'a, Action> {
+    use iced::keyboard::{Key, key::Named};
+    editor.key_binding(move |press| {
+        if matches!(press.key, Key::Named(Named::Enter))
+            && press.modifiers.command()
+            && !press.modifiers.shift()
+            && !press.modifiers.alt()
+        {
+            return Some(match &action {
+                Some(action) => text_editor::Binding::Custom(action.clone()),
+                None => text_editor::Binding::Sequence(Vec::new()),
+            });
+        }
+        text_editor::Binding::from_key_press(press)
+    })
+}
+
 /// A popover's dismissive and committing actions, the commit at the trailing
 /// edge where the eye finishes reading.
 fn popup_actions<'a>(
@@ -1753,6 +2998,168 @@ impl State {
         }
     }
 
+    /// The files with a discussion or a draft in them, for the comparison that
+    /// shows their lines.
+    pub(crate) fn discussed_files(&self) -> crate::repository_widget::DiscussedFiles {
+        crate::repository_widget::DiscussedFiles {
+            paths: self
+                .discussion
+                .threads
+                .keys()
+                .map(String::as_str)
+                .chain(self.draft_path())
+                .map(str::to_owned)
+                .collect(),
+            everywhere: (self.discussion.composer.as_ref())
+                .is_some_and(|composer| self.adrift(composer)),
+        }
+    }
+
+    /// The comment being written, when words in it wait to be sent. One with
+    /// nothing new in it has nothing to lose, and one that was sent waits for
+    /// GitHub, not for the reader.
+    fn written(&self) -> Option<&Composer> {
+        let composer = self.discussion.composer.as_ref()?;
+        let sent = self.discussion.sent == Some(cache::Sent::Composer) && !self.can_discard_draft();
+        (!sent && self.is_written(composer)).then_some(composer)
+    }
+
+    /// Whether the comment being written shows in `runtime`, and if not, why.
+    pub fn draft_room(&self, runtime: &crate::repository_widget::RepositoryRuntime) -> CommentRoom {
+        let on_it = (self.discussion.composer.as_ref())
+            .is_some_and(|composer| self.adrift(composer))
+            || (self.draft_path().map(Path::new))
+                .is_some_and(|path| runtime.selected_path() == Some(path));
+        match runtime.comment_room() {
+            CommentRoom::Shown if on_it => CommentRoom::Shown,
+            // The selected file may show it, unless that is the one on screen.
+            room if on_it
+                && self.selected.is_some()
+                && !self.opening_waits
+                && !self.is_left_in(runtime) =>
+            {
+                room
+            }
+            _ => CommentRoom::Elsewhere,
+        }
+    }
+
+    /// Whether the reader can still send words that aren't on screen, where
+    /// there is `room` for them.
+    fn left_draft(&self, room: CommentRoom) -> bool {
+        room != CommentRoom::Shown
+            && self.written().is_some_and(|composer| {
+                self.adrift(composer) || self.draft_path().is_some_and(|path| self.lists(path))
+            })
+    }
+
+    /// Whether `composer` has no place of its own in the changes any more, and
+    /// so shows above every file.
+    fn adrift(&self, composer: &Composer) -> bool {
+        match composer.destination {
+            Destination::Line(_) | Destination::File(_) => self.composer_stale(composer),
+            Destination::Reply(_) | Destination::Edit(_) => self.lost(composer).is_some(),
+        }
+    }
+
+    /// Why the discussion `composer` answers, or the comment it edits, has no
+    /// place in the changes. `None` while it has one, and until the discussions
+    /// are read.
+    fn lost(&self, composer: &Composer) -> Option<Lost> {
+        let conversation = self.discussion.conversation.as_ref()?;
+        let (thread, unread) = match &composer.destination {
+            Destination::Reply(id) => (self.thread(id), conversation.threads_truncated),
+            Destination::Edit(id) => (
+                self.comment(id).map(|(thread, _)| thread),
+                conversation.threads_truncated
+                    || conversation.threads.iter().any(|thread| thread.truncated),
+            ),
+            Destination::Line(_) | Destination::File(_) => return None,
+        };
+        if let Some(thread) = thread {
+            return (self.context.is_some() && !self.lists(&thread.path)).then_some(Lost::Unlisted);
+        }
+        // A pending review shows to the account that is writing it only. Back
+        // on that one, what the other was shown says nothing yet.
+        let wrote = &composer.authority.context.viewer;
+        Some(if self.written_as_another(composer) {
+            Lost::OtherAccount
+        } else if unread || self.discussion.read_as.as_ref() != Some(wrote) {
+            Lost::Unread
+        } else {
+            Lost::Gone
+        })
+    }
+
+    /// Whether `composer` was written with another account than the one signed
+    /// in, which can't send it.
+    fn written_as_another(&self, composer: &Composer) -> bool {
+        (self.context.as_ref())
+            .is_some_and(|context| context.viewer != composer.authority.context.viewer)
+    }
+
+    /// Why `composer` can't be sent, or shows above every file, for having
+    /// `lost` its place or its account.
+    fn lost_draft(&self, composer: &Composer, lost: Lost) -> String {
+        let edits = matches!(composer.destination, Destination::Edit(_));
+        match (lost, edits) {
+            (Lost::Unlisted, _) => {
+                let path = self.draft_path().unwrap_or_default();
+                let first = match &composer.destination {
+                    Destination::Reply(id) => self
+                        .thread(id)
+                        .and_then(|thread| thread.comments.first())
+                        .and_then(|comment| first_line(&comment.body)),
+                    _ => None,
+                };
+                match first {
+                    Some(first) => format!(
+                        "This answers “{first}” on {path}, which isn’t in the latest changes."
+                    ),
+                    None => format!("This is on {path}, which isn’t in the latest changes."),
+                }
+            }
+            (Lost::Unread, true) => {
+                "GitHub didn’t return the comment this edits, so your edit can’t be saved here. Copy it before you cancel it.".into()
+            }
+            (Lost::Unread, false) => {
+                "GitHub didn’t return the discussion this answers, so it can’t be shown here."
+                    .into()
+            }
+            (Lost::Gone, true) => {
+                "This comment is gone from GitHub, so your edit can’t be saved. Copy it before you cancel it.".into()
+            }
+            (Lost::Gone, false) => {
+                "The discussion this answers is gone from GitHub, so it can’t be sent. Copy it before you cancel it.".into()
+            }
+            (Lost::OtherAccount, _) => written_as(&composer.authority.context.viewer),
+        }
+    }
+
+    /// Whether the pull request changes the file at `path`.
+    fn lists(&self, path: &str) -> bool {
+        self.files
+            .iter()
+            .any(|file| file.entry.path.as_path() == Path::new(path))
+    }
+
+    /// Closes the open comment if nothing is written in it, so that it doesn't
+    /// keep the reader from writing one somewhere else.
+    pub(super) fn close_unwritten_comment(&mut self) {
+        if (self.discussion.composer.as_ref()).is_some_and(|composer| !self.is_written(composer)) {
+            drop(self.update_discussion(Action::Cancel));
+        }
+    }
+
+    /// Whether a comment is being written on a line `path` had before.
+    pub(super) fn writes_on_old_line_of(&self, path: &RepoPath) -> bool {
+        self.discussion.composer.as_ref().is_some_and(|composer| {
+            matches!(&composer.destination, Destination::Line(anchor)
+                if anchor.side == crate::github::ReviewDiffSide::Left
+                    && anchor.path == path.display())
+        })
+    }
+
     pub fn annotation_revision(&self) -> (u64, u64) {
         (self.generation, self.discussion.revision)
     }
@@ -1788,24 +3195,26 @@ impl State {
                 if self.composer_stale(composer) {
                     return leading;
                 }
-                !leading
-                    && anchor.path == path
-                    && match anchor.side {
-                        crate::github::ReviewDiffSide::Left => {
-                            old.map(u64::from) == Some(anchor.line)
-                        }
-                        crate::github::ReviewDiffSide::Right => {
-                            new.map(u64::from) == Some(anchor.line)
-                        }
+                let side = usize::from(anchor.side == crate::github::ReviewDiffSide::Right);
+                anchor.path == path
+                    && if leading {
+                        // Above a diff without its line, as threads are.
+                        bounds.is_some_and(|counts| anchor.line > counts[side] as u64)
+                    } else {
+                        [old, new][side].map(u64::from) == Some(anchor.line)
                     }
             }
             Destination::File(file) => leading && (file == path || self.composer_stale(composer)),
-            Destination::Reply(id) => self
-                .threads_at(path, old, new, leading, bounds)
-                .any(|t| &t.id == id),
-            Destination::Edit(id) => self
-                .threads_at(path, old, new, leading, bounds)
-                .any(|t| t.comments.iter().any(|c| c.id.as_ref() == Some(id))),
+            Destination::Reply(id) => {
+                self.threads_at(path, old, new, leading, bounds)
+                    .any(|t| &t.id == id)
+                    || (leading && self.lost(composer).is_some())
+            }
+            Destination::Edit(id) => {
+                self.threads_at(path, old, new, leading, bounds)
+                    .any(|t| t.comments.iter().any(|c| c.id.as_ref() == Some(id)))
+                    || (leading && self.lost(composer).is_some())
+            }
         }
     }
 
@@ -2089,6 +3498,7 @@ impl State {
                 Destination::Edit(_) => "Edit pending comment".into(),
             };
             rows.push(design::heading(label).into());
+            let written = !composer.content.text().trim().is_empty();
             let stale = matches!(
                 composer.destination,
                 Destination::Line(_) | Destination::File(_)
@@ -2100,14 +3510,57 @@ impl State {
                         .zip(self.range.as_ref())
                         .is_none_or(|(a, b)| a.merge_base != b.merge_base)
             });
+            let copy = || {
+                crate::ui_controls::button::secondary("Copy")
+                    .on_press_maybe(written.then_some(Action::CopyComposer))
+            };
+            let other = self.written_as_another(composer);
             if stale {
-                rows.push(design::caption("The draft is kept, but its diff changed. Re-anchor it automatically, or pick a new line in the gutter.").into());
+                let (explanation, update) = moved_draft(&composer.destination);
+                rows.push(design::caption(explanation).into());
                 rows.push(
-                    crate::ui_controls::button::secondary("Re-anchor to current head")
-                        .on_press_maybe(enabled.then_some(Action::Reanchor))
-                        .into(),
+                    widget::row::with_children(vec![
+                        crate::ui_controls::button::secondary(update)
+                            .on_press_maybe((enabled && !other).then_some(Action::Reanchor))
+                            .into(),
+                        copy().into(),
+                    ])
+                    .spacing(space::S)
+                    .wrap()
+                    .into(),
                 );
             }
+            let editing = matches!(composer.destination, Destination::Edit(_));
+            let lost = if other {
+                Some(Lost::OtherAccount)
+            } else {
+                self.lost(composer)
+            };
+            // GitHub still takes a reply on a file that isn't changed, or to a
+            // discussion it didn't return. An edit has to be known as one's own.
+            let gone = match lost {
+                Some(Lost::Gone | Lost::OtherAccount) => true,
+                Some(Lost::Unread) => editing,
+                Some(Lost::Unlisted) | None => false,
+            };
+            if let Some(lost) = lost {
+                rows.push(
+                    design::caption(self.lost_draft(composer, lost))
+                        .wrapping(iced::widget::text::Wrapping::Word)
+                        .into(),
+                );
+                if !stale {
+                    rows.push(copy().into());
+                }
+            }
+            let commit = if editing || has_pending_review {
+                Action::Save
+            } else {
+                Action::SaveNow
+            };
+            let commit =
+                (enabled && !stale && !gone && (editing || !pending_on_old_head) && written)
+                    .then_some(commit);
             if composer.preview {
                 rows.push(
                     crate::code_fence::view(
@@ -2121,18 +3574,19 @@ impl State {
                     .map(|uri| Action::OpenLink(uri.to_string())),
                 );
             } else {
-                let mut editor = text_editor::TextEditor::new(&composer.content)
+                let editor = crate::ui_controls::field::editor("Review comment", &composer.content)
+                    .id(self.question_ids.composer.clone())
                     .placeholder("Leave a review comment…")
                     .height(140);
-                if !self.discussion.busy {
+                let mut editor = sends(editor, commit.clone());
+                if !self.holds(cache::Sent::Composer) {
                     editor = editor.on_action(Action::Composer);
                 }
                 rows.push(editor.into());
             }
-            let editing = matches!(composer.destination, Destination::Edit(_));
             if pending_on_old_head && !editing {
                 rows.push(
-                    design::caption("Your pending review is on an older commit, so this can't be added to it. Discard that review to start one on this head, or comment now.")
+                    design::caption("Your pending review is on an older commit, so this can't be added to it. Submit or discard that review to start one on this head, or comment now.")
                         .wrapping(iced::widget::text::Wrapping::Word)
                         .into(),
                 );
@@ -2143,46 +3597,39 @@ impl State {
                         .into(),
                 );
             }
+            // Starting a review relabels this button; the controls beside it
+            // stay put.
+            let commit = crate::ui_controls::button::primary("Comment")
+                .instead("Save comment", editing)
+                .instead("Add to review", has_pending_review)
+                .on_press_maybe(commit);
             rows.push(
                 widget::row::with_children(vec![
-                    // Starting a review relabels this button; the
-                    // controls beside it stay put.
-                    self.read_only_reason(
-                        crate::ui_controls::button::primary("Comment")
-                            .instead(
-                                "Save comment",
-                                matches!(composer.destination, Destination::Edit(_)),
-                            )
-                            .instead("Add to review", has_pending_review)
-                            .on_press_maybe(
-                                (enabled
-                                    && !stale
-                                    && (editing || !pending_on_old_head)
-                                    && !composer.content.text().trim().is_empty())
-                                .then_some(
-                                    if matches!(composer.destination, Destination::Edit(_))
-                                        || has_pending_review
-                                    {
-                                        Action::Save
-                                    } else {
-                                        Action::SaveNow
-                                    },
-                                ),
-                            ),
-                    ),
+                    if enabled {
+                        let posts = !editing && !has_pending_review;
+                        let what = if posts {
+                            "Posts to GitHub now"
+                        } else {
+                            "Saves it in your pending review"
+                        };
+                        crate::interaction::tooltip(
+                            commit,
+                            crate::interaction::RichTip::new(what).shortcut(SEND_KEYS),
+                        )
+                    } else {
+                        self.read_only_reason(commit)
+                    },
                     self.read_only_reason(
                         crate::ui_controls::button::secondary("Add to review")
                             .instead("Comment now", has_pending_review)
                             .on_press_maybe(
-                                (enabled
-                                    && !stale
-                                    && !matches!(composer.destination, Destination::Edit(_))
-                                    && !composer.content.text().trim().is_empty())
-                                .then_some(if has_pending_review {
-                                    Action::SaveNow
-                                } else {
-                                    Action::Save
-                                }),
+                                (enabled && !stale && !gone && !editing && written).then_some(
+                                    if has_pending_review {
+                                        Action::SaveNow
+                                    } else {
+                                        Action::Save
+                                    },
+                                ),
                             ),
                     ),
                     // Local to the draft, so live through a background
@@ -2196,6 +3643,8 @@ impl State {
                         .into(),
                 ])
                 .spacing(space::S)
+                // Every one stays in reach in a narrow pane.
+                .wrap()
                 .into(),
             );
         }
@@ -2245,6 +3694,12 @@ pub mod test_support {
             commit_oid: Some("0".repeat(40)),
         });
         state.adopt(&next);
+    }
+
+    /// Leaves a comment sent without GitHub having confirmed it.
+    pub fn unconfirm(state: &mut State) {
+        state.discussion.sent = Some(cache::Sent::Comment);
+        state.discussion.unknown = Some("The connection was lost.".into());
     }
 }
 

@@ -1,6 +1,14 @@
 use super::*;
 use cagents::agent::Provider;
 
+/// The words of the refusal are what says that it may be on another device.
+#[test]
+fn an_unknown_handle_says_where_else_to_look() {
+    let mut message = resolve(&[], "tests").unwrap_err().message;
+    crate::control::device_handles::elsewhere(&mut message, &["studio".into()]);
+    assert!(message.contains("write `studio:` before it"), "{message}");
+}
+
 #[test]
 fn spawn_help_names_each_provider_s_own_permission_modes() {
     use clap::CommandFactory;
@@ -123,12 +131,11 @@ fn mailbox_requests_wait_for_store_replies_beyond_the_ordinary_socket_timeout() 
 fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
     use cagents::agent_execution::{
         State,
-        concurrency::{Holder, LimitReached, Scope},
+        concurrency::{Holder, LimitReached},
     };
     use cagents::terminal::ipc::ProtocolErrorCode;
     let (mine, theirs) = (AgentId::new(), AgentId::new());
     let refusal = LimitReached {
-        scope: Scope::Caller,
         running: 3,
         limit: 3,
         yours: 3,
@@ -156,7 +163,6 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
     assert_eq!(error.message, refusal.to_string());
     let details = error.details.unwrap();
     assert_eq!(details["retryable"], true);
-    assert_eq!(details["scope"], "caller");
     assert_eq!(details["running"], 3);
     assert_eq!(details["limit"], 3);
     assert_eq!(details["yours"], 3);
@@ -169,7 +175,7 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(
         lines[0],
-        "Agent limit reached: you have 3 agent runs active or unconfirmed, and may have 3 at once. Nothing was started."
+        "Agent limit reached: 3 agent runs are active or unconfirmed, and 3 may be at once. Nothing was started."
     );
     assert_eq!(lines[1], "Yours:");
     let handle = |id: AgentId| Handles::default().name(id);
@@ -177,11 +183,11 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
     assert_eq!(lines[3], format!("  {}  interrupted", handle(theirs)));
     assert_eq!(lines[4], "  and 1 more");
     assert!(lines[5].contains("agent close --interrupted"), "{text}");
-    assert!(lines[6].contains("agent limits --per-caller N"), "{text}");
+    // Nothing sends an agent to a person for a higher limit.
+    assert_eq!(lines.len(), 6, "{text}");
 
     // Another caller's runs are counted, never named.
     let global = LimitReached {
-        scope: Scope::Global,
         running: 32,
         limit: 32,
         yours: 0,
@@ -190,10 +196,9 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
     let text = limit_message(&global, Handles::default(), &names);
     assert!(!text.contains("Yours"), "{text}");
     assert!(
-        text.contains("32 agent runs are active or unconfirmed across all callers"),
+        text.contains("32 agent runs are active or unconfirmed, and 32 may be at once"),
         "{text}"
     );
-    assert!(text.contains("agent limits --total N"), "{text}");
 
     // A sentence that only looks like one, or a final refusal, is not.
     assert_eq!(protocol_error(remote(false)).kind, "protocol");
@@ -1578,21 +1583,61 @@ fn spawn_needs_only_a_prompt_and_keys_each_attempt() {
 }
 
 #[test]
-fn continuation_requires_a_full_run_id_and_cannot_interrupt() {
-    let interrupted = RunId::new();
-    let id = interrupted.to_string();
-    assert!(matches!(
-        parse(&["send", "1a2b", "Continue", "--acknowledge-interrupted", &id]),
-        AgentCommand::Send { acknowledge_interrupted: Some(run), .. } if run == interrupted
-    ));
+fn continuation_names_the_interrupted_run_and_cannot_interrupt() {
+    let id = RunId::new().to_string();
+    for given in [&id, &id[..8], &id.to_ascii_uppercase()[..12]] {
+        assert!(matches!(
+            parse(&["send", "1a2b", "Continue", "--acknowledge-interrupted", given]),
+            AgentCommand::Send { acknowledge_interrupted: Some(run), .. } if id.starts_with(&run)
+        ));
+    }
     for flags in [
-        vec!["--acknowledge-interrupted", &id[..8]],
+        // A prompt in the ID's place, or too little of it, is no ID.
+        vec!["--acknowledge-interrupted", "Go on"],
+        vec!["--acknowledge-interrupted", &id[..3]],
         vec!["--acknowledge-interrupted", &id, "--interrupt"],
     ] {
         let mut args = vec!["cagents", "agent", "send", "1a2b", "Continue"];
         args.extend(flags);
         assert!(Cli::try_parse_from(args).is_err());
     }
+}
+
+/// The start of a run's ID acknowledges only the interruption its agent
+/// stands at.
+#[test]
+fn a_shortened_run_id_acknowledges_only_the_agents_own_interruption() {
+    let mut mine = summary(
+        "abcdef00-0000-4000-8000-000000000001",
+        "12345678-0000-4000-8000-000000000001",
+    );
+    mine.state = cagents::agent_execution::State::Interrupted;
+    let mut other = summary(
+        "abcdef00-0000-4000-8000-000000000002",
+        "22345678-0000-4000-8000-000000000001",
+    );
+    other.state = cagents::agent_execution::State::Interrupted;
+    let mut session = Session::new(&ServiceRequestContext::capture());
+    session.summaries = Some(vec![mine.clone(), other.clone()]);
+    assert_eq!(
+        session.interrupted_run(mine.agent.id, "12345678").unwrap(),
+        mine.run
+    );
+    for given in ["22345678", "9999"] {
+        let error = session.interrupted_run(mine.agent.id, given).unwrap_err();
+        assert!(error.message.contains("no interrupted run"), "{given}");
+    }
+    // A whole ID goes to the daemon as it is.
+    assert_eq!(
+        session
+            .interrupted_run(mine.agent.id, &other.run.to_string())
+            .unwrap(),
+        other.run
+    );
+    mine.state = cagents::agent_execution::State::Succeeded;
+    let agent = mine.agent.id;
+    session.summaries = Some(vec![mine]);
+    assert!(session.interrupted_run(agent, "12345678").is_err());
 }
 
 #[test]
@@ -1611,23 +1656,107 @@ fn a_follow_up_says_whether_it_went_now_or_waits() {
     };
     assert!(interrupt);
 
+    let mut standing = Run {
+        id: cagents::model::RunId::new(),
+        agent: cagents::model::AgentId::new(),
+        state: State::Accepted,
+        revision: 1,
+        accepted_ms: 0,
+        started_ms: None,
+        finished_ms: None,
+        provider_key: None,
+        result: Default::default(),
+    };
     assert_eq!(
-        start_phrase(&Start::Sent { resumed: false }, Handles::default()),
+        start_phrase(
+            &Start::Sent { resumed: false },
+            &standing,
+            Handles::default()
+        ),
         "; sending it to the agent"
     );
-    assert!(start_phrase(&Start::Sent { resumed: true }, Handles::default()).contains("reopened"));
+    assert!(
+        start_phrase(
+            &Start::Sent { resumed: true },
+            &standing,
+            Handles::default()
+        )
+        .contains("reopened")
+    );
     let run = cagents::model::RunId::new();
     assert_eq!(
-        start_phrase(&Start::Queued { behind: Some(run) }, Handles::default()),
+        start_phrase(
+            &Start::Queued { behind: Some(run) },
+            &standing,
+            Handles::default()
+        ),
         format!(
             "; it waits, unsent, until run {} ends, then starts",
             Handles::default().name(run)
         )
     );
     assert_eq!(
-        start_phrase(&Start::Queued { behind: None }, Handles::default()),
+        start_phrase(
+            &Start::Queued { behind: None },
+            &standing,
+            Handles::default()
+        ),
         "; it waits, unsent, until the agent's current turn ends, then starts"
     );
+    standing.result.diagnostic = Some(cagents::agent_execution::WAITS_FOR_SLOT.into());
+    assert_eq!(
+        start_phrase(
+            &Start::Queued { behind: None },
+            &standing,
+            Handles::default()
+        ),
+        "; no agent slot is free, so it waits, unsent, and starts once one is"
+    );
+}
+
+#[test]
+fn an_interrupt_says_what_it_withdrew_and_what_runs_next() {
+    use cagents::{agent_execution::Interrupted, model::RunId};
+    let said = |withdrawn: &[RunId], next| {
+        interrupted_queue(
+            &Interrupted {
+                withdrawn: withdrawn.to_vec(),
+                next,
+            },
+            Handles::default(),
+        )
+    };
+    let [one, two, message] = [RunId::new(), RunId::new(), RunId::new()];
+    let name = |run| Handles::default().name(run);
+    assert_eq!(said(&[], None), "");
+    assert_eq!(
+        said(&[one], Some(message)),
+        format!(
+            "\nWithdrew your waiting prompt, never sent: run {}\nA message that was waiting runs next: run {}",
+            name(one),
+            name(message)
+        )
+    );
+    assert_eq!(
+        said(&[one, two], None),
+        format!(
+            "\nWithdrew your 2 waiting prompts, never sent: runs {}, {}",
+            name(one),
+            name(two)
+        )
+    );
+}
+
+#[test]
+fn an_interrupting_prompt_that_stopped_nothing_is_not_to_be_retried() {
+    let run = cagents::model::RunId::new();
+    let message = format!(
+        "Nothing was stopped: the reason. Run {run} {}",
+        cagents::agent_execution::WAITS_NEXT
+    );
+    let error = with_retry_key(AppError::new("daemon", message.clone()), "k1");
+    assert_eq!(error.message, message);
+    assert_eq!(error.details, Some(json!({ "run": run })));
 }
 
 #[test]
@@ -1655,6 +1784,25 @@ fn only_a_retry_that_can_still_start_the_work_names_its_key() {
         );
         assert!(error.details.is_none());
     }
+    let refused = |message: &str| {
+        with_retry_key(
+            protocol_error(ControlError::Remote {
+                code: ProtocolErrorCode::InvalidRequest,
+                message: message.into(),
+                retryable: false,
+            }),
+            "k1",
+        )
+    };
+    let taken = refused("You already have an open agent named three");
+    assert_eq!(taken.message, "You already have an open agent named three");
+    assert_eq!(taken.details.unwrap()["idempotency_key"], "k1");
+    assert!(
+        refused("Run 1a2b3c4d has not started: the reason")
+            .message
+            .contains("--idempotency-key k1"),
+        "an accepted run that waits can still be started"
+    );
 }
 
 #[test]
@@ -1880,14 +2028,14 @@ fn summary(agent: &str, run: &str) -> Summary {
 
 #[test]
 fn readable_agent_list_labels_waiting_and_uncertain_results_with_an_empty_state() {
-    assert_eq!(list_human(&[], &[], "cagents"), "No open agents");
+    assert_eq!(list_human(&[], &[], &[], "cagents"), "No open agents");
     let mut entry = summary(
         "abcdef00-0000-4000-8000-000000000001",
         "12345678-0000-4000-8000-000000000001",
     );
     entry.agent.name = Some("reviewer\nnext".into());
     entry.state = cagents::agent_execution::State::Waiting;
-    let human = list_human(std::slice::from_ref(&entry), &[], "cagents");
+    let human = list_human(std::slice::from_ref(&entry), &[], &[], "cagents");
     assert_eq!(
         human,
         "AGENT     NAME           PROVIDER  STATE              RUN\n\
@@ -1897,7 +2045,96 @@ fn readable_agent_list_labels_waiting_and_uncertain_results_with_an_empty_state(
              `cagents agent requests abcdef00` lists what it asks"
     );
     entry.state = cagents::agent_execution::State::Interrupted;
-    assert!(list_human(&[entry], &[], "cagents").contains("Outcome uncertain"));
+    assert!(list_human(&[entry], &[], &[], "cagents").contains("Outcome uncertain"));
+}
+
+/// What an agent lost when the computer stopped shows beside a run that
+/// succeeded, and not while a run of its own goes on.
+#[test]
+fn an_agent_cut_off_after_its_run_says_so() {
+    let mut entry = summary(
+        "abcdef00-0000-4000-8000-000000000001",
+        "12345678-0000-4000-8000-000000000001",
+    );
+    let why = "cut off; 1 command was still running: Run host tests";
+    let lost = |agent, name: Option<&str>| AgentLost {
+        agent,
+        why: why.to_owned(),
+        name: name.map(str::to_owned),
+    };
+    let stopped = [lost(entry.agent.id, None)];
+    entry.state = cagents::agent_execution::State::Succeeded;
+    let human = list_human(std::slice::from_ref(&entry), &[], &stopped, "cagents");
+    assert_eq!(
+        human,
+        "AGENT     PROVIDER  STATE      RUN       STOPPED\n\
+             abcdef00  claude    Succeeded  12345678  cut off; 1 command was still running: Run host tests\n\
+             (project at /repo)\n\
+             hint: `cagents agent status abcdef00` shows its latest result; \
+             `cagents agent send abcdef00 PROMPT` goes on with one that stopped"
+    );
+    let row = summary_row(&entry, &[], &stopped, false, Detail::Sparse);
+    assert_eq!(row["stopped"], why);
+    entry.state = cagents::agent_execution::State::Interrupted;
+    assert!(!list_human(std::slice::from_ref(&entry), &[], &stopped, "cagents").contains("send"));
+    entry.state = cagents::agent_execution::State::Running;
+    assert!(!list_human(&[entry], &[], &stopped, "cagents").contains("STOPPED"));
+    assert_eq!(
+        with_second_line("Agent a: Succeeded\nDone", "Stopped"),
+        "Agent a: Succeeded\nStopped\nDone"
+    );
+
+    // An uncertain run goes on only once its owner names it.
+    let (_, Reply::Status { agent, mut run }) = running() else {
+        unreachable!()
+    };
+    run.state = cagents::agent_execution::State::Interrupted;
+    assert_eq!(
+        go_on(&agent, &run, true, false, "cagents").unwrap(),
+        format!(
+            "cagents agent send {} --acknowledge-interrupted {} PROMPT",
+            agent.id, run.id
+        )
+    );
+    // Nobody else's agent, with no conversation to reopen.
+    assert_eq!(go_on(&agent, &run, false, false, "cagents"), None);
+
+    // One the caller didn't start has no row of its own to say it in.
+    let other = "00000000-0000-4000-8000-000000000009".parse().unwrap();
+    assert_eq!(
+        list_human(&[], &[], &[lost(other, Some("fixer"))], "cagents"),
+        format!(
+            "No open agents started from here\n\nOther agents that stopped:\n\
+             AGENT                                 NAME   STOPPED\n\
+             {other}  fixer  {why}\n\
+             hint: `cagents resume` lists the other conversations that can be reopened"
+        )
+    );
+}
+
+#[test]
+fn an_owner_is_told_whose_interrupted_work_a_person_may_have_gone_on_with() {
+    assert_eq!(taken_over_note(&[]), None);
+    let one = taken_over_note(&["abcdef00".into()]).unwrap();
+    assert!(one.contains("took over abcdef00 and may have had it carry on"));
+    let two = taken_over_note(&["abcdef00".into(), "12345678".into()]).unwrap();
+    assert!(two.contains("took over abcdef00, 12345678 and may have had them carry on"));
+
+    let entry = summary(
+        "abcdef00-0000-4000-8000-000000000001",
+        "12345678-0000-4000-8000-000000000001",
+    );
+    let row = |taken_over| summary_row(&entry, &[], &[], taken_over, Detail::Sparse);
+    assert_eq!(row(true)["taken_over"], true);
+    assert_eq!(row(false).get("taken_over"), None);
+
+    // `--fields` offers every field a row can carry.
+    let complete = summary_row(&entry, &[], &[], true, Detail::Complete);
+    let mut carried: Vec<_> = complete.as_object().unwrap().keys().collect();
+    let mut offered = LIST_FIELDS.to_vec();
+    carried.sort();
+    offered.sort();
+    assert_eq!(carried, offered);
 }
 
 /// Agents of one project are listed relative to it, under its name;
@@ -1923,7 +2160,7 @@ fn agent_rows_are_placed_by_project() {
         kind: Default::default(),
         ordinal: 0,
     }];
-    let human = list_human(&[first.clone(), second.clone()], &projects, "cagents");
+    let human = list_human(&[first.clone(), second.clone()], &projects, &[], "cagents");
     assert_eq!(
         human,
         "AGENT       PROVIDER  STATE      RUN         DIRECTORY\n\
@@ -1937,7 +2174,7 @@ fn agent_rows_are_placed_by_project() {
     let mut elsewhere = second;
     elsewhere.agent.spec.target.repository = "/other".into();
     elsewhere.agent.spec.target.directory = "/other/sub".into();
-    let human = list_human(&[first, elsewhere], &projects, "cagents");
+    let human = list_human(&[first, elsewhere], &projects, &[], "cagents");
     assert!(
         human.starts_with("AGENT       PROVIDER  STATE      RUN         PROJECT  DIRECTORY\n"),
         "{human}"
@@ -2032,6 +2269,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         context: None,
         request: None,
         background: None,
+        standing: None,
     };
     let members = [member];
     assert!(member_of(&members, AgentId::new()).is_none());
@@ -2046,6 +2284,87 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         let run = read_run(&human).unwrap();
         assert_eq!(run.state, Some(cagents::agent_execution::State::Failed));
         assert_eq!(run.result, "Actual result");
+    }
+    {
+        use cagents::agent::{
+            ActivityState,
+            standing::{Failure, Standing},
+        };
+        let mut agent = found.unwrap().clone();
+        (agent.limit, agent.account) = (None, None);
+        let status = "agent 1234 (claude) run 5678 Succeeded\n\nActual result";
+        for (reported, standing, says) in [
+            (ActivityState::Idle, Standing::Idle, None),
+            (
+                ActivityState::Working,
+                Standing::Stopping,
+                Some("It was told to stop, and its turn hasn't ended yet."),
+            ),
+            (
+                ActivityState::Idle,
+                Standing::Starting,
+                Some("The provider is starting."),
+            ),
+            (
+                ActivityState::Unknown,
+                Standing::NotConnected,
+                Some("The provider can't be reached. It may still be working."),
+            ),
+            (
+                ActivityState::Idle,
+                Standing::Failed(Failure::Failed),
+                Some("The agent failed and hasn't been tried again."),
+            ),
+        ] {
+            agent.session.state = reported;
+            agent.standing = Some(standing);
+            let human = with_standing(status.into(), Some(&agent), 0);
+            let expected = match says {
+                Some(says) => {
+                    format!("agent 1234 (claude) run 5678 Succeeded\n{says}\n\nActual result")
+                }
+                None => status.to_owned(),
+            };
+            assert_eq!(human, expected);
+            // Its run is what it was.
+            let run = read_run(&human).unwrap();
+            assert_eq!(run.state, Some(cagents::agent_execution::State::Succeeded));
+            let mut data = json!({});
+            standing_json(&mut data, Some(&agent), 0);
+            assert_eq!(data["standing"], standing.name());
+        }
+    }
+    {
+        use cagents::agent::{
+            ActivityState,
+            background::{Background, Task, Tasks},
+        };
+        let mut agent = found.unwrap().clone();
+        (agent.limit, agent.account) = (None, None);
+        agent.session.state = ActivityState::LeftRunning;
+        agent.background = Some(Background {
+            tasks: Tasks::new([Task::new(None, "npm run dev", true)]),
+            ..Default::default()
+        });
+        let says = "A background command is still running: npm run dev";
+        assert_eq!(
+            with_standing(status.into(), Some(&agent), 0),
+            format!("agent 1234 (claude) run 5678 Failed\n{says}\n\nActual result")
+        );
+        let mut data = json!({});
+        standing_json(&mut data, Some(&agent), 0);
+        assert_eq!(data["background"], says);
+        let mut waited = status_reply(running().1).unwrap();
+        waited.agent.id = agent.session.delegation.as_ref().unwrap().agent;
+        let waited = [waited];
+        let mut data = wait_data(&waited, false, false, "runs");
+        results_background(&mut data, &waited, std::slice::from_ref(&agent), 0);
+        assert_eq!(data["results"][0]["background"], says);
+        agent.limit = found.unwrap().limit.clone();
+        assert!(!with_standing(status.into(), Some(&agent), 0).contains(says));
+        agent.limit = None;
+        agent.exited = true;
+        assert_eq!(with_standing(status.into(), Some(&agent), 0), status);
     }
     let mut held = found.unwrap().clone();
     held.session.delegation.as_mut().unwrap().run_state =
@@ -2318,6 +2637,17 @@ fn handles_are_lengthened_until_they_are_unique() {
     ];
     let handles = Handles::among(&summaries, &[]);
     assert_eq!(handles.name(summaries[0].agent.id), "abcdef00-0");
+    // What a command prints about an agent, it takes back: a prefix of one the
+    // caller can list, and otherwise the whole ID.
+    let unlisted = AgentId::from(uuid::Uuid::from_u128(0xabcdef99 << 96));
+    for agent in [summaries[0].agent.id, unlisted] {
+        let name = handles.about(agent, Some(&summaries)).name(agent);
+        let read = resolve(&summaries, &name).unwrap();
+        assert!(
+            read == Some(Handle::Agent(agent)) || (read.is_none() && name == agent.to_string()),
+            "{name} was read as {read:?}"
+        );
+    }
     let alone = Handles::among(&[], &["abcdef00-0000-4000-8000-000000000001".into()]);
     assert_eq!(alone.name(summaries[0].agent.id), "abcdef00");
 }
@@ -2410,6 +2740,10 @@ fn a_shell_s_agent_starts_on_the_default_set_for_new_chats() {
         said.as_deref(),
         Some("Claude Code is signed out, so this chat starts on Codex.")
     );
+    // A default permission mode names no harness.
+    let mut mode = snapshot(json!({}));
+    mode["new_agents"]["made"] = json!({"permission_modes": ["claude"]});
+    assert_eq!(chosen_harness(&mode).unwrap_err().message, CHOOSE_PROVIDER);
     // What was used last is no default the person set for their commands, and
     // an older daemon doesn't say, so the provider has to be named.
     let mut last_used = snapshot(json!({}));
@@ -2461,6 +2795,15 @@ fn an_older_daemon_is_told_the_permission_mode_fixed_for_new_chats() {
             None
         );
     }
+    let mut one = snapshot("fixed", "yolo");
+    one["new_agents"]["made"] = json!({"permission_modes": ["claude"]});
+    assert_eq!(fixed_permission_mode(&one, Provider::Codex).unwrap(), None);
+    assert_eq!(
+        fixed_permission_mode(&one, Provider::Claude)
+            .unwrap()
+            .as_deref(),
+        Some("manual")
+    );
     // One that can't be named is never left for the provider to choose.
     let refused = fixed_permission_mode(&snapshot("fixed", "future"), Provider::Codex).unwrap_err();
     assert!(refused.message.contains("Choose --permission-mode"));
@@ -2781,4 +3124,27 @@ fn results_show_their_end_unless_asked_for_all() {
         tail: 2,
     };
     assert_eq!(full.result(&text), text);
+}
+
+#[test]
+fn a_results_end_still_names_the_pictures_before_it() {
+    let tail = ShowArgs {
+        full: false,
+        tail: 2,
+    };
+    let inline = format!("![Inline](data:image/png;base64,{})", "A".repeat(2_000));
+    let text = format!(
+        "The button is blue now.\n![Before](/a/before.png)\n![After](/a/after.png)\n{inline}\n\nNot checked:\nthe phone"
+    );
+    assert_eq!(
+        tail.result(&text),
+        "… 5 earlier lines (--full for all), with these pictures:\n\
+         ![Before](/a/before.png)\n![After](/a/after.png)\n\n\
+         Not checked:\nthe phone"
+    );
+    // One the end shows is not named twice.
+    assert_eq!(
+        tail.result("Done\n\n![After](/a/after.png)\nNot checked: the phone"),
+        "… 2 earlier lines (--full for all)\n![After](/a/after.png)\nNot checked: the phone"
+    );
 }

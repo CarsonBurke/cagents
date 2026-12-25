@@ -19,6 +19,15 @@ pub(super) enum LspRequestKind {
     References,
 }
 
+/// What an event leaves for the application to do.
+#[derive(Debug)]
+pub(super) enum LspEffect {
+    /// Go to where a symbol is defined.
+    Definition(CardId, Vec<crate::lsp::LspLocation>),
+    /// Send on the edits made to the card's buffer.
+    Edited(CardId),
+}
+
 /// A caret jump waiting for its target file to be the card's open buffer.
 #[derive(Debug, Clone)]
 pub(super) struct PendingLspJump {
@@ -521,7 +530,8 @@ impl Cagents {
                 }
             }
         };
-        self.move_lsp_caret(card, at)
+        // Opening the file was the jump; this is where it lands.
+        self.land_lsp_caret(card, at, RepositoryRuntime::arrive_at)
     }
 
     /// Convert only the destination buffer's text, without acquiring an LSP
@@ -539,10 +549,23 @@ impl Cagents {
     /// no caret at all, so a jump into a result would answer the user with a
     /// frame that looks exactly like the one they clicked in.
     pub(super) fn move_lsp_caret(&mut self, card: CardId, at: LspPosition) -> Task<Message> {
+        self.land_lsp_caret(card, at, RepositoryRuntime::reveal_position)
+    }
+
+    fn land_lsp_caret(
+        &mut self,
+        card: CardId,
+        at: LspPosition,
+        land: fn(
+            &mut RepositoryRuntime,
+            CardId,
+            LspPosition,
+        ) -> Result<iced::Task<RepositoryAction>, repository_widget::RevealRefusal>,
+    ) -> Task<Message> {
         // From Preview or Diff, the buffer comes on screen first: the reader
         // asked to see the line.
         let revealed = match self.cards.get_mut(&card) {
-            Some(CardRuntime::Repository(runtime)) => runtime.reveal_position(card, at),
+            Some(CardRuntime::Repository(runtime)) => land(runtime, card, at),
             _ => Err(repository_widget::RevealRefusal::NotInBuffer),
         };
         self.reconcile_completion_intent(card);
@@ -568,10 +591,7 @@ impl Cagents {
     }
 
     /// Routes one language-server event onto the card whose document it names.
-    pub(super) fn apply_lsp_event(
-        &mut self,
-        event: LspEvent,
-    ) -> Option<(CardId, Vec<crate::lsp::LspLocation>)> {
+    pub(super) fn apply_lsp_event(&mut self, event: LspEvent) -> Option<LspEffect> {
         let event = match editor_assistance::route_event(&mut self.lsp_ui.manager, event)? {
             RoutedEvent::Document(event) => event,
             RoutedEvent::Discovery { document, status } => {
@@ -632,7 +652,8 @@ impl Cagents {
             | RuntimeEventOutcome::Ignored => None,
             RuntimeEventOutcome::Locations {
                 definition_jump, ..
-            } => definition_jump.map(|items| (card, items)),
+            } => definition_jump.map(|items| LspEffect::Definition(card, items)),
+            RuntimeEventOutcome::Formatted => Some(LspEffect::Edited(card)),
             RuntimeEventOutcome::Status(status) => {
                 state.context.set_status(status);
                 None
@@ -642,6 +663,11 @@ impl Cagents {
                 // notice slot the surface already has and cleared on `done`
                 // rather than accumulating a log nobody dismisses.
                 state.progress = label;
+                state.refresh_notice();
+                None
+            }
+            RuntimeEventOutcome::ServerMessage(text) => {
+                state.failure = Some(text);
                 state.refresh_notice();
                 None
             }
@@ -985,6 +1011,19 @@ impl Cagents {
                         .context
                         .attachment
                         .request_definition_for(&mut self.lsp_ui.manager, doc, at);
+                }
+                Task::none()
+            }
+            Action::Format => {
+                self.reconcile_completion_intent(card);
+                if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card)
+                    && let Some(state) = self.lsp_ui.contexts.get_mut(&card)
+                {
+                    runtime.clear_context_menu_at();
+                    state
+                        .context
+                        .attachment
+                        .request_formatting_for(&mut self.lsp_ui.manager, runtime);
                 }
                 Task::none()
             }

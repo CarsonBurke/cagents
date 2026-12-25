@@ -15,6 +15,7 @@ pub(super) use capacity::open_saved_history;
 mod codex_owners;
 mod commands;
 mod publish;
+mod trust;
 use publish::*;
 mod account_recovery;
 #[cfg(all(test, target_os = "linux"))]
@@ -27,8 +28,10 @@ pub(in crate::host) use account_recovery::{
 #[cfg(test)]
 pub(in crate::host) use account_recovery::{REACHED, Reached};
 mod lost_execution;
-pub(in crate::host) use lost_execution::lost_processes;
 use lost_execution::*;
+pub(in crate::host) use lost_execution::{
+    fence_lost_automation, let_go_of_lost, lost_processes, nothing_runs,
+};
 mod upgrade;
 use commands::*;
 pub(in crate::host) use commands::{Begun, Unanswered, prepare_ordinary_pane_resume};
@@ -46,9 +49,12 @@ pub(super) use upgrade::{
 pub(super) mod codex_reconnect;
 mod console_relaunch;
 mod stopped_login;
-pub(super) use console_relaunch::{matched_cli, require_ended as require_console_ended};
+pub(super) use console_relaunch::{
+    checkpoint as console_checkpoint, end_unpaired as end_unpaired_console, matched_cli,
+    require_ended as require_console_ended,
+};
 #[cfg(test)]
-mod console_relaunch_tests;
+pub(super) mod console_relaunch_tests;
 #[cfg(test)]
 mod failed_upgrade_stop_tests;
 pub(super) mod floor_history;
@@ -74,7 +80,7 @@ pub(in crate::host) mod presentation;
 pub(super) mod queue_transfer;
 pub(super) mod retained_actor;
 #[cfg(test)]
-mod retained_actor_tests;
+pub(super) mod retained_actor_tests;
 #[cfg(test)]
 mod retained_admission_tests;
 #[cfg(test)]
@@ -92,7 +98,7 @@ mod retained_publication_tests;
 #[cfg(test)]
 mod retained_receipt_collection_tests;
 #[cfg(test)]
-mod retained_resolution_tests;
+pub(super) mod retained_resolution_tests;
 mod retained_resume;
 pub(super) use retained_resume::provider_ended;
 pub(super) mod settings_watch;
@@ -129,7 +135,7 @@ pub(super) use native_recovery::restore_orphaned_native_preserving;
 pub(super) use native_recovery::{AdoptionFailures, reconnect_held_agent};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -256,7 +262,19 @@ impl Record {
     }
 
     pub(in crate::host) fn set_returning_terminal(&mut self, value: bool) {
-        self.stream().returning_terminal = value;
+        let mut stream = self.stream();
+        stream.returning_terminal = value;
+        stream.returning_to = None;
+    }
+
+    /// The terminal this stopped chat still waits for, where that one started
+    /// and couldn't take the chat's place.
+    pub(in crate::host) fn returning_to(&self) -> Option<TerminalId> {
+        self.stream().returning_to
+    }
+
+    pub(in crate::host) fn wait_for_terminal(&mut self, terminal: TerminalId) {
+        self.stream().returning_to = Some(terminal);
     }
 
     /// The conversation as its actor now holds it: the source it started
@@ -641,6 +659,7 @@ fn launch_account_error(failure: crate::account::registry::LaunchAccountError) -
             provider,
             key,
             restorable_home,
+            ..
         } => ProtocolError::new(
             ProtocolErrorCode::ManagedAccountRemoved(crate::terminal_ipc::RemovedAccount {
                 provider,
@@ -835,7 +854,7 @@ fn changed_for_instance(
             return;
         }
         if let Update::TurnStarted { generation } = &update {
-            super::unfinished::turn_started(&host, id, *generation, &predecessors);
+            super::unfinished::turn_started(&host, id, *generation);
             if let Some(notifications) = host.services().notifications() {
                 notifications.session_started_turn(id, predecessors);
             }
@@ -913,7 +932,12 @@ fn changed_for_instance(
         }
         if matches!(
             update,
-            Update::Activity { .. } | Update::ConversationNameChanged | Update::FailureChanged
+            Update::Activity { .. }
+                | Update::ConversationNameChanged
+                | Update::FailureChanged
+                | Update::Ready
+                // The agent's own turn is over, though a subagent may work on.
+                | Update::PromptAvailable
         ) {
             host.watchers().mobile_sessions_changed();
         }
@@ -1073,7 +1097,9 @@ fn changed_for_instance(
         claude_settings.unwatch(id);
     }
     let released = completed && !record.handle().owns_work();
-    let mobile_ended = released && !record.returning_terminal();
+    // A phone goes on showing a conversation whose idle provider was let go,
+    // which its next message resumes.
+    let mobile_ended = released && !record.returning_terminal() && !handle.provider_parked();
     let queue_ended =
         (completed && !record.returning_terminal() && !record.handle().is_read_only_history())
             .then(|| record.current_session());
@@ -1150,6 +1176,7 @@ fn changed_for_instance(
         )
     {
         state.watchers_state.notifications_changed();
+        state.watchers_state.mobile_sessions_changed();
     }
     // The completion flag is published after the final Activity event.
     // An overview read triggered only by Activity can still see the old row.
@@ -1188,9 +1215,10 @@ fn changed_for_instance(
     if withdraw_deliberate_close {
         super::state::forget_deliberate_close(&host, id);
     }
-    if completed {
+    if completed || handle.lost_helper() {
         // A completed conversation leaves the live mailbox directory even
-        // when its failed owner still holds work for recovery.
+        // when its failed owner still holds work for recovery. One whose
+        // helper died is the courier's to settle.
         super::agent_execution::mailbox::wake(&host);
     }
     if instance.is_some() && released {
@@ -1403,15 +1431,18 @@ fn resolve_source(
         Provider::Codex => "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex and open the conversation from Resume conversation.",
         Provider::Claude => "Claude has not published an exact live conversation yet. Retry once its live session is available; the terminal has not been stopped.",
         Provider::Omp => "OMP has not published an exact live conversation or fresh-session boundary for this terminal. The terminal has not been stopped; no recent history will be selected.",
-        // Antigravity holds its conversation from the first message on, which
-        // only Linux lets the daemon see; elsewhere the command line must
-        // name it.
-        Provider::Antigravity if cfg!(target_os = "linux") => "Antigravity hasn't started a conversation in this terminal yet. Send it a message, then switch.",
-        Provider::Antigravity => "This terminal does not name its Antigravity conversation. Resume it with `agy --conversation ID` in the terminal, then switch.",
+        // Neither leaves anything but its command line to go by there, and
+        // that may name a conversation since left.
+        Provider::Antigravity | Provider::Muse if cfg!(target_os = "macos") => "On a Mac, cagents can't tell which conversation this agent is in, so its terminal can't switch to chat.",
+        // Antigravity holds its conversation from the first message on.
+        Provider::Antigravity => "Antigravity hasn't started a conversation in this terminal yet. Send it a message, then switch.",
         // Muse publishes no live conversation of its own.
         Provider::Muse => "This terminal does not name its conversation, so it cannot switch to chat. Resume a conversation by its ID in the terminal, then retry.",
         };
-        if provider == Provider::Codex { unavailable(message) } else { retryable_unavailable(message) }
+        let settled = provider == Provider::Codex
+            || cfg!(target_os = "macos")
+                && matches!(provider, Provider::Antigravity | Provider::Muse);
+        if settled { unavailable(message) } else { retryable_unavailable(message) }
     })?;
     let mut recipe = bind_session(&process.recovery, &id).ok_or_else(|| error(
         "The active launch contains options that cannot be safely preserved. Resume the exact conversation with supported account and permission options, then retry.",
@@ -2376,10 +2407,11 @@ pub(super) fn reopen_codex_terminal(
                 "The resumed Codex conversation has no shared server for its terminal",
             ));
         }
+        // The thread, which this resumes, holds the mode its chat is in.
         let recipe = session
             .launch
-            .terminal_recipe()
-            .expect("checked terminal recipe");
+            .terminal_recipe_with_permission_mode(None)
+            .map_err(unavailable)?;
         let owners = paired_close::Owners::capture(&state, record)?;
         let closing = capacity::Reservation::closing(host, &mut state, &session)?;
         (owners, closing, session, recipe)
@@ -2468,6 +2500,28 @@ pub(super) fn require_ended_resume_terminal(
     ))
 }
 
+/// The console the agent of `chat` still records although its thread has none:
+/// a view that was put away before the one meant to replace it could start.
+/// None while a holder may still run it, or where the agent has another's.
+pub(in crate::host) fn ended_codex_console(
+    registry: &Mutex<super::model::Registry>,
+    chat: TerminalId,
+) -> Result<Option<crate::model::TerminalSession>, String> {
+    let console = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_for_session(chat)?
+        .and_then(|agent| agent.console)
+        .filter(|console| console.id == chat);
+    if console.is_some()
+        && crate::close_proof::holder_of_kind(chat, crate::daemon::holder_registry::Kind::Terminal)?
+            .is_some()
+    {
+        return Ok(None);
+    }
+    Ok(console)
+}
+
 /// Attach a CLI view without stopping the server-owned thread or its native
 /// connection. Both descriptors retain the same daemon-owned session ID.
 fn codex_terminal_view(
@@ -2482,6 +2536,15 @@ fn codex_terminal_view(
     let chat_id = session.id;
     let handle = owners.target.handle.clone();
     let registry = super::agent_execution::registry(host).ok();
+    let previous_console = match session.terminal.clone() {
+        Some(console) => Some(*console),
+        None => registry
+            .as_deref()
+            .map(|registry| ended_codex_console(registry, chat_id))
+            .transpose()
+            .map_err(unavailable)?
+            .flatten(),
+    };
     let completed = {
         // The registry lock and its write turn precede the host lock.
         let mut store = registry
@@ -2565,7 +2628,6 @@ fn codex_terminal_view(
             .set_returning_terminal(true);
         completed
     };
-    let previous_console = session.terminal.clone();
     if let Some((source, terminal, proof)) = completed {
         let release = (|| {
             owners.require_current(host, closing)?;
@@ -2734,7 +2796,7 @@ fn codex_terminal_view(
             .map(|store| {
                 store.bind_handoff_console(
                     &before,
-                    previous_console.as_deref(),
+                    previous_console.as_ref(),
                     &descriptor.session,
                     switch_view,
                 )
@@ -2920,11 +2982,16 @@ impl RetainedStart {
         {
             action();
         }
+        let patience = if self.upgrade_restart {
+            OPENING_IN_UPDATE
+        } else {
+            opening_patience(host, self.source.id)
+        };
         let ready = confirm_saved_conversation(
             &self.handle,
             &self.expected,
             true,
-            Instant::now() + Duration::from_secs(15),
+            Instant::now() + patience,
             || {
                 crate::daemon::termination_requested()
                     || host
@@ -3092,6 +3159,29 @@ fn saved_conversation_status(
     None
 }
 
+/// How long a provider may take to open a saved conversation. A long one is
+/// read whole first, and the actor watches that: it fails a provider that says
+/// nothing for a while, and this wait ends with it. So this only has to end
+/// before the client that asked stops waiting for the reply; see
+/// `CHAT_ATTACH_TIMEOUT` in `chat::client`.
+const OPENING_SAVED: Duration = Duration::from_secs(55);
+/// The same for the successor of an automatic account switch, whose client has
+/// already waited up to `ACCOUNT_SWITCH_PATIENCE` for the original.
+const OPENING_MOVED: Duration = Duration::from_secs(25);
+/// The same while an update restores its conversations one after another. No
+/// window can connect meanwhile, and the update counts 30 seconds for each.
+const OPENING_IN_UPDATE: Duration = Duration::from_secs(15);
+
+/// How long to wait for conversation `id` to open, by who waits for it.
+fn opening_patience(host: &SharedHost, id: TerminalId) -> Duration {
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    if state.account_moves.values().any(|moved| *moved == id) {
+        OPENING_MOVED
+    } else {
+        OPENING_SAVED
+    }
+}
+
 /// With `require_ready`, confirmation also waits for the provider to answer
 /// initialize, for a caller that goes on to require a ready provider.
 fn confirm_saved_conversation(
@@ -3156,6 +3246,71 @@ pub(super) fn begin_admitted(
         }
         request => request,
     };
+    begin_claimed(
+        host,
+        client,
+        request,
+        |_| Ok(false),
+        |request| begin_inner(host, client, request),
+    )
+}
+
+/// Stops `chat_id` for a person who saw its publication `seen`, and says
+/// whether that came late. A Stop for a turn that has ended leaves the later
+/// one alone that has started since or is about to, and leaves no mark: that
+/// turn was not stopped, its agent keeps its owner, and what follows it still
+/// does. Between here and the provider a turn can still end; one the provider
+/// then starts is stopped, as by any Stop.
+pub(super) fn stop_seen(
+    host: &SharedHost,
+    client: ClientId,
+    chat_id: TerminalId,
+    seen: u64,
+) -> Result<bool, ProtocolError> {
+    let came_late = |next_waiting| {
+        let (handle, provider) = host
+            .chat_presentation()
+            .command_target(client, chat_id, false)?;
+        // OMP can report one prompt as several turns, and older versions
+        // don't say that they belong together.
+        Ok::<_, ProtocolError>(
+            provider != Provider::Omp && handle.stop_came_late(seen, next_waiting),
+        )
+    };
+    if came_late(false)? {
+        return Ok(true);
+    }
+    let request = ClientRequest::ChatCommand {
+        chat_id,
+        command: crate::chat::Command::Interrupt,
+    };
+    let mut late = false;
+    let begun = begin_claimed(
+        host,
+        client,
+        request,
+        |next_waiting| {
+            late = came_late(next_waiting)?;
+            Ok(late)
+        },
+        |request| begin_inner(host, client, request),
+    )?;
+    if let Begun::Unanswered(unanswered) = begun {
+        unanswered.settle()?;
+    }
+    Ok(late)
+}
+
+/// Runs `apply` once `request` holds what a person's request to an agent
+/// takes, unless `came_late`; see
+/// [`interactive_unless`](super::agent_execution::interactive_unless).
+fn begin_claimed(
+    host: &SharedHost,
+    client: ClientId,
+    request: ClientRequest,
+    came_late: impl FnOnce(bool) -> Result<bool, ProtocolError>,
+    apply: impl FnOnce(ClientRequest) -> Result<Begun, ProtocolError>,
+) -> Result<Begun, ProtocolError> {
     #[cfg(target_os = "linux")]
     if let ClientRequest::ChatCommand { chat_id, command }
     | ClientRequest::ChatDeliver {
@@ -3163,11 +3318,9 @@ pub(super) fn begin_admitted(
     } = &request
         && defer_interactive_claim(host, client, *chat_id, command)
     {
-        return begin_inner(host, client, request);
+        return apply(request);
     }
-    super::agent_execution::interactive(host, client, request, |request| {
-        begin_inner(host, client, request)
-    })
+    super::agent_execution::interactive_unless(host, client, request, came_late, apply)
 }
 
 fn begin_inner(
@@ -3485,6 +3638,15 @@ pub(super) fn settle_fresh_automation(
     };
     if !handle.is_completed() {
         return Err("The automation provider has not confirmed its stop".into());
+    }
+    if handle.awaits_close() {
+        // Its provider exited by itself. Only a close makes the helper publish
+        // the conversation's end, which its retirement and the transcript
+        // below are read from.
+        handle.decide_detached_work(super::agent_execution::detached_work_on_close(
+            host, source.id,
+        ));
+        handle.close_for_resume()?;
     }
     if handle.actor_identity().is_none() {
         // A completed local worker can still own a detached Codex app-server

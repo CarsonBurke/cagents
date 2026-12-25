@@ -70,7 +70,7 @@ impl DefaultChoice {
         let provider = Account::REPORTED
             .into_iter()
             .find(|known| provider_id(*known) == provider)
-            .ok_or_else(|| bad_request("This computer's cagents doesn't know that provider."))?;
+            .ok_or_else(|| bad_request("This computer's cagents doesn't know that agent."))?;
         let selection = match account {
             None => DefaultSelection::Automatic,
             Some(id) => DefaultSelection::Account(id.parse().map_err(|_| bad_request(CHANGED))?),
@@ -323,7 +323,7 @@ fn unconfirmed(error: ControlError) -> api::Error {
     unanswered(error, |lost| {
         format!(
             "The computer didn't say whether it did that ({lost}). Look at the \
-             conversation's last messages before you ask again."
+             chat's last messages before you ask again."
         )
     })
 }

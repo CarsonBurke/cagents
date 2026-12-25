@@ -1,7 +1,7 @@
 //! What a person's new agent starts with where the request leaves it out:
 //! the defaults they set for new chats ([`crate::new_agents`]), checked
-//! against the account it was given. While new chats start with what was
-//! used last, a request that leaves something out leaves it to the provider
+//! against the account it was given. What was only used last is no default:
+//! a request that leaves it out leaves it to the provider
 //! ([`Defaults::are_set`]).
 //!
 //! An agent's own requests never come here. A mode one omits is its own, or
@@ -11,9 +11,10 @@
 
 use crate::{
     account::{Account, observations::CatalogObservation},
+    agent::Provider,
     agent_execution::{Spec, valid_reasoning_effort},
-    chat::permission_mode,
-    new_agents::{self, Defaults, Replaced, Subject},
+    chat::{draft_model, permission_mode},
+    new_agents::{self, Defaults, Replaced},
     settings::AppSettings,
 };
 
@@ -59,8 +60,10 @@ impl Starting {
         if !model && !mode {
             return Ok(None);
         }
-        let defaults = Defaults::of(&settings()?);
-        Ok(defaults.are_set().then_some(Self {
+        let defaults = Defaults::elsewhere(&settings()?);
+        let model = model && defaults.sets_model(spec.provider);
+        let mode = mode && defaults.sets_permission_mode(spec.provider);
+        Ok((model || mode).then_some(Self {
             defaults,
             model,
             effort: model && spec.reasoning_effort.is_none(),
@@ -83,9 +86,10 @@ impl Starting {
         }
     }
 
-    /// Settles the rest for `account`, which lists `catalog`: what it no
-    /// longer offers gives way, and is returned to be said. Refused where
-    /// the chosen permission mode is gone and nothing stricter is left.
+    /// Settles the rest for `account`, which itself lists `catalog`, or has
+    /// no recent list: what it doesn't offer gives way, and is returned to
+    /// be said. Refused where the chosen permission mode is gone and nothing
+    /// stricter is left.
     pub(super) fn settle(
         &self,
         spec: &mut Spec,
@@ -98,16 +102,23 @@ impl Starting {
             let chosen = self.defaults.model(provider, catalog);
             spec.model = chosen.model.map(str::to_owned);
             if self.effort {
-                spec.reasoning_effort = chosen
+                let effort = chosen
                     .model
-                    .zip(chosen.reasoning)
-                    .filter(|(model, effort)| {
-                        valid_reasoning_effort(effort)
-                            && catalog.is_none_or(|catalog| {
-                                catalog.takes_reasoning(provider, model, effort)
-                            })
-                    })
-                    .map(|(_, effort)| effort.to_owned());
+                    .zip(self.defaults.model(provider, None).reasoning)
+                    .filter(|(_, effort)| valid_reasoning_effort(effort));
+                let taken = effort.filter(|(model, effort)| {
+                    catalog.is_none_or(|catalog| catalog.takes_reasoning(provider, model, effort))
+                });
+                spec.reasoning_effort = taken.map(|(_, effort)| effort.to_owned());
+                if taken.is_none()
+                    && let Some((model, effort)) = effort
+                {
+                    replaced.push(Replaced::Effort {
+                        provider,
+                        model: model.to_owned(),
+                        chosen: effort.to_owned(),
+                    });
+                }
             }
             if let Some(dropped) = chosen.dropped {
                 replaced.push(Replaced::Model {
@@ -131,7 +142,7 @@ impl Starting {
                     used: permission.mode.map(str::to_owned),
                 };
                 if permission.must_choose() {
-                    return Err(gone.sentence(Subject::ThisOne));
+                    return Err(gone.sentence());
                 }
                 replaced.push(gone);
             }
@@ -141,6 +152,60 @@ impl Starting {
         }
         Ok(replaced)
     }
+}
+
+/// Names Claude Code always takes, for whichever model each means now. Its
+/// list can have one of them only as its default's label.
+const CLAUDE_ALIASES: [&str; 6] = ["opus", "sonnet", "haiku", "fable", "best", "opusplan"];
+
+/// What to say of the model or effort that `asked`, a new agent's spec once
+/// its defaults are settled, names where the account's list, `catalog`,
+/// lacks it. It is passed on all the same: a provider can run what it doesn't
+/// list, such as a model named by its full identifier, but it can also refuse
+/// it or run another.
+/// Only Claude and Codex are spoken for: an ACP provider's chat refuses it
+/// itself, and Oh My Pi's names aren't compared.
+pub(super) fn unlisted(asked: &Spec, catalog: Option<&CatalogObservation>) -> Option<String> {
+    let (catalog, model) = (catalog?, asked.model.as_deref()?);
+    let provider = asked.provider;
+    let claude = provider == Provider::Claude;
+    if !claude && provider != Provider::Codex {
+        return None;
+    }
+    let listed = catalog
+        .models
+        .iter()
+        .find(|listed| listed.id == model)
+        // Claude Code takes more spellings than it lists.
+        .or_else(|| {
+            claude
+                .then(|| draft_model::listed(&catalog.models, model))
+                .flatten()
+        });
+    let Some(listed) = listed else {
+        let bare = model.split_once('[').map_or(model, |(bare, _)| bare);
+        if claude && (model.contains("claude") || CLAUDE_ALIASES.contains(&bare)) {
+            return None;
+        }
+        let ids: Vec<_> = catalog
+            .models
+            .iter()
+            .map(|listed| listed.id.as_str())
+            .collect();
+        return Some(format!(
+            "{} doesn't list {model} for this account, so the agent may stop or run on another model. It lists: {}.",
+            provider.label(),
+            ids.join(", ")
+        ));
+    };
+    let effort = asked.reasoning_effort.as_deref()?;
+    (!catalog.takes_reasoning(provider, &listed.id, effort)).then(|| {
+        format!(
+            "{} doesn't list {effort} effort for {model}, so the agent may run at another. It lists: {}.",
+            provider.label(),
+            listed.reasoning.join(", ")
+        )
+    })
 }
 
 #[cfg(test)]

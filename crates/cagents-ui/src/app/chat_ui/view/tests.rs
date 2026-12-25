@@ -1105,7 +1105,7 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
     use iced::advanced::widget::{Operation, operation::TextInput};
     use iced::advanced::{Layout, mouse};
     #[derive(Default)]
-    struct Inputs(Vec<String>);
+    struct Inputs(Vec<Option<widget::Id>>);
     impl Operation for Inputs {
         fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
             visit(self);
@@ -1116,7 +1116,7 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
             _: iced::Rectangle,
             _: &mut dyn TextInput,
         ) {
-            self.0.push(format!("{id:?}"));
+            self.0.push(id.cloned());
         }
     }
     let choice = |id: &str| chat::Choice {
@@ -1165,12 +1165,13 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
     let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
     let typed_into: Vec<&str> = ["closed", question, "plain"]
         .into_iter()
-        .filter(|field| {
+        .enumerate()
+        .filter(|(index, _)| {
             inputs
                 .0
-                .iter()
-                .any(|id| id.contains(&format!(".ask.{field}")))
+                .contains(&Some(question_text_id(target, &request, *index)))
         })
+        .map(|(_, field)| field)
         .collect();
     assert_eq!(typed_into, [question, "plain"], "{:?}", inputs.0);
     let nodes =
@@ -1654,11 +1655,103 @@ fn recorded_selected_child_actions_preserve_disclosure_of_colliding_parent() {
     assert!(inspect(runtime).contains("Distinct parent reasoning"));
 }
 
-/// A reply or prompt shorter than its Copy and time keeps that footer on
-/// one line beneath it, as wide as the footer drawn alone, rather than
-/// wrapping it into the message's own width over the message (#7686).
+/// Notices and more of the same words leave the agent's message its last;
+/// work and messages to the agent don't.
 #[test]
-fn a_message_shorter_than_its_actions_keeps_them_on_one_line_beneath_it() {
+fn a_conversation_goes_on_after_a_message_with_work_or_words_to_the_agent() {
+    let text = |id: &str, role, thinking| {
+        Arc::new(chat::Item {
+            id: id.into(),
+            role,
+            at: None,
+            started_at: None,
+            content: ItemContent::Text {
+                text: id.into(),
+                thinking,
+                phase: chat::Phase::Final,
+            },
+        })
+    };
+    let mut snapshot = Snapshot {
+        items: vec![
+            text("prompt", chat::Role::User, false),
+            text("answer", chat::Role::Assistant, false),
+            text("rest of it", chat::Role::Assistant, false),
+            text("notice", chat::Role::System, false),
+        ],
+        ..Snapshot::default()
+    };
+    assert_eq!(went_on_since(&snapshot, "elsewhere"), None);
+    assert_eq!(went_on_since(&snapshot, "answer"), Some(false));
+    for next in [
+        text("thought", chat::Role::Assistant, true),
+        text("reply", chat::Role::User, false),
+    ] {
+        snapshot.items.push(next);
+        assert_eq!(went_on_since(&snapshot, "answer"), Some(true));
+        snapshot.items.pop();
+    }
+    // Of what followed, only what came after they last saw it is new.
+    let seen = |last: &str| scroll::Seen {
+        last: last.into(),
+        token: ChangeToken::of(&text(last, chat::Role::Assistant, false).content),
+        later: 0,
+    };
+    assert!(arrived_since(&snapshot, &seen("answer")));
+    assert!(!arrived_since(&snapshot, &seen("rest of it")));
+    assert!(arrived_since(&snapshot, &seen("elsewhere")));
+    // It was arriving when they left, and has more to it now.
+    let begun = scroll::Seen {
+        token: seen("rest").token,
+        ..seen("rest of it")
+    };
+    assert!(arrived_since(&snapshot, &begun));
+    // The window was held for them, and stays behind what arrives.
+    snapshot.has_later = true;
+    assert!(arrived_since(&snapshot, &seen("notice")));
+}
+
+/// What was missed reaches a chat shown again only once the read made for
+/// showing it is answered. That takes a reader who rested along; what comes
+/// after an answer that nothing was missed comes while they read.
+#[test]
+fn a_chat_shown_again_catches_up_with_what_it_missed() {
+    for missed in [true, false] {
+        let long = "One line of a long answer.\n\n".repeat(80);
+        let mut reader = NativeReader::new(&[
+            said("prompt", chat::Role::User, "Why?"),
+            said("answer", chat::Role::Assistant, long),
+        ]);
+        reader.drain();
+        drop(reader.fresh_frame());
+        reader.lay_out();
+        let rest = reader.runtime().scroll_memory.resting();
+        assert_eq!(rest.expect("rests at its first line").message, "answer");
+
+        reader.runtime_mut().set_visible(false).unwrap();
+        reader.runtime_mut().set_visible(true).unwrap();
+        reader.runtime_mut().refresh();
+        assert!(reader.handle.is_behind());
+        if !missed {
+            reader.handle.deliver_unchanged_for_test();
+            reader.runtime_mut().refresh();
+        }
+        let mut next = (*reader.handle.snapshot()).clone();
+        next.generation += 1;
+        next.items
+            .push(Arc::new(said("reply", chat::Role::User, "And then?")));
+        reader.handle.deliver_snapshot_for_test(next);
+        reader.runtime_mut().refresh();
+        assert_eq!(reader.runtime().scroll_memory.catching_up(), missed);
+    }
+}
+
+/// A reply or prompt shorter than its Copy and time keeps those on one line,
+/// as wide as they are drawn alone, rather than wrapping them into the
+/// message's own width over the message (#7686): a prompt's beneath it, at
+/// the end of the row, and a reply's beside it.
+#[test]
+fn a_message_shorter_than_its_actions_keeps_them_on_one_line() {
     use iced::advanced::Layout;
     let at = (chat::now_ms().unwrap() - 3 * 86_400_000) / 60_000 * 60_000;
     let text = |id: &str, role, text: &str| chat::Item {
@@ -1776,8 +1869,12 @@ fn a_message_shorter_than_its_actions_keeps_them_on_one_line_beneath_it() {
             .next()
             .expect("the message's text is drawn");
             assert!(
-                copy.y0 as f32 >= body.y + body.height,
-                "{}: the footer stays beneath the message at {width}",
+                if item.role == chat::Role::User {
+                    copy.y0 as f32 >= body.y + body.height && placed.x > width / 2.0
+                } else {
+                    copy.x0 as f32 >= body.x + body.width && (copy.y0 as f32) < body.y + body.height
+                },
+                "{}: the actions stay off the message and what follows it at {width}",
                 item.id
             );
         }
@@ -3031,6 +3128,33 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
                 "Claude is compacting the chat".to_owned()
             ))
         );
+        // So does a request the provider makes again, as with no network.
+        let again = chat::trying_again("Can't reach Claude", 3, 10);
+        {
+            let snap = Arc::make_mut(&mut tool_rt.snapshot);
+            snap.compacting = false;
+            snap.detail = again.clone();
+        }
+        let (glyph, label) = tool_rt.timeline_activity(false, None).unwrap();
+        assert_eq!(
+            tool_rt.closing_line(glyph, label, false, None),
+            Some((TurnStateGlyph::WorkingDot, again.clone()))
+        );
+        // Also where the reply it was writing would read as "Responding".
+        let reply = item(
+            "reply",
+            chat::Role::Assistant,
+            ItemContent::Text {
+                text: "Half an".into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            },
+        );
+        Arc::make_mut(&mut tool_rt.snapshot)
+            .items
+            .push(Arc::new(reply));
+        let (_, label) = tool_rt.timeline_activity(false, None).unwrap();
+        assert_eq!(label, again);
     }
 
     // The command left running in the background while the agent goes
@@ -3609,7 +3733,9 @@ fn a_child_tab_describes_its_reported_model_and_waiting_state() {
     child.detail =
         r#"{"message":"You've hit your limit · resets 1:30pm","type":"rate_limit_error"}"#.into();
     let limited = describe(&runtime, &child);
-    assert!(limited.contains("Claude usage limit reached · resets 1:30pm"));
+    assert!(limited.contains("Claude usage limit reached"));
+    // Nothing says which day's 1:30pm it was.
+    assert!(!limited.contains("1:30pm"));
     assert!(!limited.contains("rate_limit_error"));
     // A finished child's own report is quoted, never read as a failure.
     child.waiting = false;
@@ -3639,7 +3765,8 @@ fn a_child_on_a_usage_limit_says_so_without_the_conversation_waiting_on_the_read
     Arc::make_mut(&mut runtime.snapshot)
         .subagents
         .push(child.clone());
-    let summary = chat::failure::summary(runtime.session.launch.provider, limit).into_owned();
+    // Its reset is part of them only while it is still to come.
+    let summary = runtime.child_failure_words(&child, limit);
     assert!(summary.contains("weekly limit reached"), "{summary}");
     assert_eq!(
         runtime.timeline_activity(false, Some(&child)),
@@ -5213,7 +5340,9 @@ fn a_conversation_opened_for_the_first_time_shows_its_messages_together() {
     redraw_at(&mut frame, opened + 2 * scroll::LOADING_LABEL_DELAY);
     let shown = reader_says(&frame);
     assert!(!shown.contains("Loading"), "{shown}");
-    assert!(shown.contains("Reading paragraph 0079"), "{shown}");
+    // It is longer than the pane, and is read from its beginning.
+    assert!(shown.contains("Reading paragraph 0000"), "{shown}");
+    assert!(!shown.contains("Reading paragraph 0079"), "{shown}");
 }
 
 #[test]
@@ -6499,7 +6628,7 @@ fn rendered_exact_tool_targets_keep_verb_prefixed_names() {
             at: None,
         };
         let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-        assert_eq!(runtime.cache[&item.id].preview.text, target);
+        assert_eq!(turn::step_label(&item.content), target);
         assert_eq!(runtime.turns[0].summary, name);
         for open in [false, true] {
             if open {
@@ -6704,6 +6833,28 @@ fn a_stop_marker_is_one_quiet_row_with_nothing_to_open() {
                 .all(|(role, label)| *role != Role::Button && !label.contains("0s")),
             "a stop has nothing to disclose and no time of its own: {labels:?}"
         );
+    }
+}
+
+/// A turn cagents ended is never put on the person.
+#[test]
+fn a_stop_marker_says_when_cagents_ended_the_turn() {
+    let mut item = chat::stopped_notice("turn:stopped".into());
+    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+    for (notice, earlier) in [
+        (
+            chat::STOPPED_BY_UPDATE_NOTICE,
+            "cagents stopped an earlier turn to update",
+        ),
+        (chat::CUT_OFF_NOTICE, "An earlier turn was cut off"),
+    ] {
+        assert!(chat::explain_stop(&mut item, notice));
+        for (compacting, caption) in [(false, notice), (true, earlier)] {
+            let snapshot = Arc::make_mut(&mut runtime.snapshot);
+            snapshot.busy = compacting;
+            snapshot.compacting = compacting;
+            assert_eq!(runtime.stopped_turn_caption(&item), Some(caption));
+        }
     }
 }
 
@@ -7571,16 +7722,20 @@ fn a_message_on_its_way_offers_no_turn_to_steer_and_stop_only_while_working() {
     assert!(laid.controls.contains_key("chat-submit-0"));
     assert!(!laid.controls.contains_key("chat-stop"));
     assert_eq!(
-        composer_placeholder(Some(PromptMode::Steer), false),
+        composer_placeholder(Some(PromptMode::Steer), false, false),
         "Message"
     );
     assert_eq!(
-        composer_placeholder(Some(PromptMode::Steer), true),
+        composer_placeholder(Some(PromptMode::Steer), true, false),
         "Send while it works"
     );
     assert_eq!(
-        composer_placeholder(Some(PromptMode::Queue), false),
+        composer_placeholder(Some(PromptMode::Queue), true, false),
         "Send when it's done"
+    );
+    assert_eq!(
+        composer_placeholder(Some(PromptMode::Queue), true, true),
+        "Send once it has stopped"
     );
     Arc::make_mut(&mut runtime.snapshot).busy = true;
     let laid = lay_out(&runtime, 900.0, None, &roles);
@@ -7696,6 +7851,12 @@ fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
         // What a narrow pane hides from sight stays in what a screen
         // reader is told.
         let names = laid.footer_names.join(" | ");
+        for choice in [
+            "Choose a model, now Claude Sonnet 4.5",
+            "Choose permissions, now Auto-accept edits",
+        ] {
+            assert!(names.contains(choice), "{choice:?} at {width}: {names}");
+        }
         assert_eq!(
             names.contains("Account: Synthetic account with a long name"),
             fit != FooterFit::Wide,
@@ -7731,6 +7892,7 @@ fn composer_status_bar_hides_branch_cost_and_schedule_by_default_and_toggles_eve
         works_in: None,
         branch: Some("feat/status-bar".into()),
         scope: None,
+        fitted: false,
     };
     let (mut runtime, _handle) = furnished_runtime();
     // A chat on a loop, every half hour.
@@ -7981,6 +8143,7 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
     let gauge = crate::app::account_ui::AccountGauge {
         fraction: 0.05,
         tone: crate::app::account_ui::ChipTone::Exhausted,
+        out: false,
         label: "Session usage: 5% left".into(),
         rows: Vec::new(),
         notes: Vec::new(),
@@ -8003,9 +8166,8 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
             let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
             let names = laid.footer_names.join(" | ");
             let expected = match (fit == FooterFit::Wide, choosable) {
-                (true, true) => format!("Choose an account, {}", gauge.label),
+                (_, true) => format!("Choose an account, now {name}, {}", gauge.label),
                 (true, false) => gauge.label.clone(),
-                (false, true) => format!("Choose an account, now {name}, {}", gauge.label),
                 (false, false) => format!("Account: {name}, {}", gauge.label),
             };
             let (bounds, _) = laid
@@ -10738,6 +10900,69 @@ fn an_opened_quote_redraws_its_message() {
     }
 }
 
+/// The mark of a match in a question is drawn, and goes with the search.
+#[test]
+fn a_match_in_a_quoted_question_redraws_its_message() {
+    let asked = "About src/a.rs:3, in the staged changes:\n\n```rs\nlet a = 1;\n```\n\nWhy one?";
+    let sent = message("sent", chat::Role::User, asked, false, 1_000);
+    let (runtime, _handle) = prepared_runtime_for_test(&[sent]);
+    let target = runtime.target;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+    let mut drawn = Vec::new();
+    for query in ["", "why", "one", "let a"] {
+        drop(find_navigation::find_for_test(
+            &mut app,
+            target,
+            query.into(),
+        ));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let now = fingerprints(runtime, true);
+        assert!(!drawn.contains(&now), "{query}");
+        drawn.push(now);
+    }
+}
+
+/// The lines of an opened quote are selected like the text around them, and
+/// copy as just the lines. What Copy message gives is the text as it was sent.
+#[test]
+fn an_opened_quote_is_part_of_what_a_selection_copies() {
+    let question = format!("{}Why both?", "One line of a long question.\n".repeat(20));
+    let long = " let c = 3;\n".repeat(400);
+    for code in ["+let a = 1;\n-let b = 2;", long.trim_end()] {
+        let asked = format!(
+            "About src/a.rs:3-4, in the staged changes:\n\n```diff\n{code}\n```\n\n{question}"
+        );
+        let sent = message("sent", chat::Role::User, &asked, false, 1_000);
+        let answer = message("answer", chat::Role::Assistant, "Because.", false, 2_000);
+        let (mut runtime, _handle) = prepared_runtime_for_test(&[sent, answer]);
+        let item = runtime.snapshot.items[0].clone();
+        let copied = |runtime: &Runtime| {
+            let (catalog, _) = runtime.selection_document();
+            let (start, end) = catalog.endpoints().unwrap();
+            catalog.copy(start, end).unwrap()
+        };
+        let short = prompt::preview(&question).0;
+        assert_eq!(copied(&runtime), format!("{short}\n\nBecause."));
+
+        runtime.toggle_quote(&item, 0);
+        assert_eq!(copied(&runtime), format!("{code}\n\n{short}\n\nBecause."));
+        runtime.expanded.edit().insert("sent".into());
+        assert_eq!(
+            copied(&runtime),
+            format!("{code}\n\n{question}\n\nBecause.")
+        );
+        let (catalog, _) = runtime.selection_document();
+        let quoted = selection::logical_identity("sent", &prompt::quote_path(0));
+        assert_eq!(catalog.text(quoted).as_deref(), Some(code));
+        assert_eq!(item.logical_copy_body(), Some(asked.as_str()));
+
+        runtime.toggle_quote(&item, 0);
+        assert_eq!(copied(&runtime), format!("{question}\n\nBecause."));
+    }
+}
+
 #[test]
 fn reasoning_own_end_changes_invalidate_parent_and_mounted_child_rows() {
     use iced::advanced::{Layout, layout, widget::Tree};
@@ -12213,7 +12438,7 @@ fn up_reaches_the_queue_from_an_empty_draft_and_alt_up_from_anywhere() {
     assert!(!queue_key(&unfocused, true));
 }
 
-/// Ctrl+Up takes every waiting message back, with or without a draft;
+/// Ctrl+Up, Cmd+Up on macOS, takes every waiting message back, with or without a draft;
 /// with Shift it stays the editor's selection, and other arrows and
 /// modifiers keep what they do.
 #[test]
@@ -12221,13 +12446,13 @@ fn ctrl_up_takes_back_the_whole_queue() {
     use keyboard::Modifiers;
     use keyboard::key::Named;
     for (named, modifiers, expected) in [
-        (Named::ArrowUp, Modifiers::CTRL, true),
-        (Named::ArrowUp, Modifiers::CTRL | Modifiers::SHIFT, false),
-        (Named::ArrowUp, Modifiers::CTRL | Modifiers::ALT, false),
+        (Named::ArrowUp, Modifiers::COMMAND, true),
+        (Named::ArrowUp, Modifiers::COMMAND | Modifiers::SHIFT, false),
+        (Named::ArrowUp, Modifiers::COMMAND | Modifiers::ALT, false),
         (Named::ArrowUp, Modifiers::CTRL | Modifiers::LOGO, false),
         (Named::ArrowUp, Modifiers::ALT, false),
         (Named::ArrowUp, Modifiers::empty(), false),
-        (Named::ArrowDown, Modifiers::CTRL, false),
+        (Named::ArrowDown, Modifiers::COMMAND, false),
     ] {
         assert_eq!(
             queue_all_key(&key(named, modifiers)),
@@ -12235,7 +12460,7 @@ fn ctrl_up_takes_back_the_whole_queue() {
             "{named:?} {modifiers:?}"
         );
     }
-    let mut unfocused = key(Named::ArrowUp, Modifiers::CTRL);
+    let mut unfocused = key(Named::ArrowUp, Modifiers::COMMAND);
     unfocused.status = text_editor::Status::Active;
     assert!(!queue_all_key(&unfocused));
 }
@@ -12593,7 +12818,7 @@ fn submit_tooltips_name_the_chord_the_preference_bound() {
         ),
         (PromptMode::Queue, None, true, "Enter".to_owned(), None),
     ] {
-        let (_, tip) = submit_control(mode, alternate, enter_sends, None);
+        let (_, tip) = submit_control(mode, alternate, enter_sends, false, None);
         assert_eq!(
             tip.shortcut_chord(),
             Some(&crate::interaction::KeyChord::new(chord.as_str())),
@@ -12638,28 +12863,49 @@ fn an_empty_refused_composer_says_why_it_cannot_send() {
     ] {
         let unsendable = Some(reopen.unsendable(fresh));
         assert_eq!(
-            composer_hint(false, unsendable, false, Some(PromptMode::Send), false),
+            composer_hint(
+                false,
+                unsendable,
+                false,
+                Some(PromptMode::Send),
+                false,
+                false
+            ),
             expected,
             "{reopen:?}"
         );
         // The main agent's own label doesn't hide the refusal either.
         assert_eq!(
-            composer_hint(false, unsendable, true, Some(PromptMode::Send), false),
+            composer_hint(
+                false,
+                unsendable,
+                true,
+                Some(PromptMode::Send),
+                false,
+                false
+            ),
             expected,
             "{reopen:?}"
         );
         assert_eq!(
-            composer_hint(true, unsendable, false, Some(PromptMode::Send), false),
+            composer_hint(
+                true,
+                unsendable,
+                false,
+                Some(PromptMode::Send),
+                false,
+                false
+            ),
             "",
             "{reopen:?}"
         );
     }
     assert_eq!(
-        composer_hint(false, None, false, Some(PromptMode::Send), false),
+        composer_hint(false, None, false, Some(PromptMode::Send), false, false),
         "Message"
     );
     assert_eq!(
-        composer_hint(false, None, true, Some(PromptMode::Send), false),
+        composer_hint(false, None, true, Some(PromptMode::Send), false, false),
         "Message main agent"
     );
 }
@@ -15772,7 +16018,9 @@ fn a_held_queue_row_has_its_own_glyph() {
 fn queued_rows_follow_a_send_now_under_way() {
     use chat::QueueDelivery::{NextStep, NextTurn, WithAgent};
     use chat::SendNow::{Declined, Delivering, Requested, Stopped};
-    let timing = QueueTiming::of_provider_message;
+    let timing = |delivery, recalling, held, send_now, compacting| {
+        QueueTiming::of_provider_message(delivery, recalling, held, send_now, compacting, None)
+    };
     for delivery in [NextStep, NextTurn] {
         assert_eq!(
             timing(delivery, false, false, Some(Delivering), false),
@@ -15826,6 +16074,23 @@ fn queued_rows_follow_a_send_now_under_way() {
         timing(WithAgent, false, false, Some(Delivering), true),
         QueueTiming::WithAgent
     );
+    // A stop decides what happens to the rest, whatever else is under way.
+    for after_stop in [QueueTiming::AfterStop, QueueTiming::HeldByStop] {
+        let stopping = |delivery, recalling| {
+            QueueTiming::of_provider_message(
+                delivery,
+                recalling,
+                false,
+                Some(Delivering),
+                true,
+                Some(after_stop),
+            )
+        };
+        assert_eq!(stopping(NextStep, false), after_stop);
+        assert_eq!(stopping(NextTurn, false), after_stop);
+        assert_eq!(stopping(NextTurn, true), QueueTiming::Returning);
+        assert_eq!(stopping(WithAgent, false), QueueTiming::WithAgent);
+    }
 }
 
 /// While a Send now is under way, which a compaction can make last minutes,
@@ -15912,10 +16177,7 @@ fn a_send_now_under_way_says_how_it_stands() {
 
     // A stop under way says that instead: the turn takes nothing more.
     Arc::make_mut(&mut runtime.snapshot).detail = chat::TURN_STOPPING.into();
-    assert_eq!(
-        runtime.queue_title(1),
-        "Queued · 1 · waiting for the turn to stop"
-    );
+    assert_eq!(runtime.queue_title(1), "Queued · 1 · goes after the stop");
 
     // Once the compaction is over, the heading is as before.
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
@@ -15988,6 +16250,46 @@ fn a_single_queued_message_is_one_line() {
         names.iter().any(|name| name == "Copy queued message"),
         "the keyboard still reaches a sent message's copy: {names:?}"
     );
+}
+
+/// While a turn is being stopped, a queued message says what follows the
+/// stop: it waits for the reader, or, once they have written since, it goes.
+#[test]
+fn a_queued_message_says_what_follows_a_stop() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.detail = chat::TURN_STOPPING.into();
+    snapshot.capabilities.queue = true;
+    let mut message = chat::QueuedMessage::new("a".into(), "Check the build".into());
+    message.delivery = chat::QueueDelivery::NextTurn;
+    snapshot.queued_messages = vec![message];
+    for (holds, says, title) in [
+        (
+            true,
+            "Waits for you after the stop. Goes with your next message, even one you write \
+             now, or with Send now once this turn has stopped",
+            "Queued · 1 · waits for you after the stop",
+        ),
+        (
+            false,
+            "Goes after the stop. Sent once this turn has stopped",
+            "Queued · 1 · goes after the stop",
+        ),
+    ] {
+        Arc::make_mut(&mut runtime.snapshot)
+            .capabilities
+            .queue_holds = holds;
+        assert_eq!(runtime.queue_title(1), title);
+        for width in [320.0, 900.0] {
+            let (_, names) = queue_shown(&runtime, width);
+            assert!(names.iter().any(|name| name == says), "{names:?}");
+            assert!(
+                !names.iter().any(|name| name.contains("Next turn")),
+                "{names:?}"
+            );
+        }
+    }
 }
 
 /// A waiting message shows its own words, with a mark for the lines it
@@ -16414,11 +16716,14 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     assert!(runtime.send_now_control(false, 2, 900.0).is_none());
     assert_eq!(
         runtime.send_now_waits().as_deref(),
-        Some("Claude Code is stopping this turn; send them once it has stopped.")
+        Some(
+            "Claude Code is stopping this turn. They go with your next message, even one you \
+             write now, or with Send now once it has stopped."
+        )
     );
     assert_eq!(
         runtime.queue_title(1),
-        "Queued · 1 · waiting for the turn to stop"
+        "Queued · 1 · waits for you after the stop"
     );
     assert_eq!(runtime.submit_modes(), [PromptMode::Queue]);
     assert_eq!(
@@ -17793,12 +18098,12 @@ fn the_step_in_hand_spins_only_while_the_agent_works_on_it() {
     assert_eq!(PlanMarker::of(Pending, true), PlanMarker::None);
 
     let mut snapshot = chat::Snapshot::default();
-    assert!(!works_on_plan(&snapshot), "an idle agent works on nothing");
+    assert!(!snapshot.works_on_plan(), "an idle agent works on nothing");
     snapshot.busy = true;
-    assert!(works_on_plan(&snapshot));
+    assert!(snapshot.works_on_plan());
     // A turn waiting on the reader is not at work on the step.
     snapshot.waiting = true;
-    assert!(!works_on_plan(&snapshot));
+    assert!(!snapshot.works_on_plan());
     snapshot.waiting = false;
     snapshot.requests.push(chat::Request {
         kind: chat::RequestKind::Approval,
@@ -17809,11 +18114,11 @@ fn the_step_in_hand_spins_only_while_the_agent_works_on_it() {
         actions: vec![],
         subject: None,
     });
-    assert!(!works_on_plan(&snapshot));
+    assert!(!snapshot.works_on_plan());
     snapshot.requests.clear();
     // Nor is a turn kept open only by its background commands.
     snapshot.detail = chat::WAITING_ON_BACKGROUND_WORK.into();
-    assert!(!works_on_plan(&snapshot));
+    assert!(!snapshot.works_on_plan());
 }
 
 #[test]
@@ -18767,4 +19072,44 @@ fn only_a_cagents_sender_opens_as_a_session() {
         delivery_sender_session(Message, "1a2b3c4d on nvidia desktop"),
         None
     );
+}
+
+/// The × is white on its dark disc whatever the theme's own icon color is.
+#[test]
+fn an_attachments_close_shows_in_every_theme() {
+    use iced::advanced::renderer::Headless;
+    use iced::runtime::user_interface::{Cache, UserInterface};
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    for theme in [cosmic::Theme::light(), cosmic::Theme::dark()] {
+        let mut renderer = crate::app::tests::headless_renderer();
+        let side = ATTACHMENT_CLOSE as u32;
+        let close = attachment_close(Some(action(Action::RemoveAttachment(
+            target,
+            0,
+            Removal::Pointer,
+        ))));
+        let mut ui = UserInterface::build(
+            close,
+            iced::Size::new(ATTACHMENT_CLOSE, ATTACHMENT_CLOSE),
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.draw(
+            &mut renderer,
+            &theme,
+            &iced::advanced::renderer::Style::default(),
+            iced::mouse::Cursor::Unavailable,
+        );
+        let pixels = renderer.screenshot(iced::Size::new(side, side), 1.0, iced::Color::BLACK);
+        assert!(
+            pixels
+                .chunks(4)
+                .any(|pixel| pixel[..3].iter().all(|part| *part > 160)),
+            "the × can't be seen, in a dark theme: {}",
+            theme.cosmic().is_dark
+        );
+    }
 }

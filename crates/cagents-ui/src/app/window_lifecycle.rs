@@ -423,7 +423,7 @@ impl Cagents {
     pub(super) fn resolve_terminal_notices(&mut self, card: CardId) {
         self.resolve_notice(NoticeKey::TerminalStart(card));
         self.resolve_close_kept_if(card, CloseKeptCondition::TerminalStarting);
-        for topic in TerminalTopic::ALL {
+        for topic in TerminalTopic::RECOVERABLE {
             self.resolve_notice(NoticeKey::Terminal(card, topic));
         }
         self.clear_refused_terminal_theme(card);
@@ -451,7 +451,8 @@ impl Cagents {
             .collect::<HashSet<_>>();
         let mut failures = Vec::new();
         for (id, runtime) in &mut self.cards {
-            let visible = workspace_visible && visible_cards.contains(id);
+            let visible = (workspace_visible && visible_cards.contains(id))
+                || self.quick_chat.shown_card() == Some(*id);
             if let Err(error) = runtime.set_visible(visible) {
                 failures.push((*id, visible, error));
             }
@@ -498,13 +499,24 @@ impl Cagents {
         );
     }
 
-    /// The focused file pane when it shows text Find can search, its buffer
-    /// or a document's rendered preview: the only context in which the
-    /// search chord means "find in this file" rather than "find a project".
+    /// The focused pane when it shows a file's text Find can search, its
+    /// buffer, a document's rendered preview or a comparison, a pull
+    /// request's included: the only context in which the search chord means
+    /// "find in this file" rather than "find a project".
     pub(super) fn focused_findable_repository_card(&self) -> Option<CardId> {
         let card = self.workspace.focused()?;
-        match self.cards.get(&card) {
-            Some(CardRuntime::Repository(runtime)) if runtime.find_available() => Some(card),
+        let file = self.file_on_screen(card)?;
+        (file.find_available() || file.find_is_shown()).then_some(card)
+    }
+
+    /// The file `card` shows, if it isn't a pull request's description or
+    /// list.
+    fn file_on_screen(&self, card: CardId) -> Option<&RepositoryRuntime> {
+        match self.cards.get(&card)? {
+            CardRuntime::Repository(runtime) => Some(runtime),
+            CardRuntime::PullRequests(pane) => {
+                pane.review.selected().is_some().then_some(&pane.runtime)
+            }
             _ => None,
         }
     }
@@ -516,10 +528,7 @@ impl Cagents {
         if self.pane_content_inputs_blocked(card) {
             return None;
         }
-        match self.cards.get(&card) {
-            Some(CardRuntime::Repository(runtime)) if runtime.find_is_open() => Some(card),
-            _ => None,
-        }
+        self.file_on_screen(card)?.find_is_shown().then_some(card)
     }
 
     pub(super) fn projects_sidebar_mode(&self) -> SidebarMode {
@@ -541,7 +550,15 @@ impl Cagents {
         }
     }
 
+    /// Whether something over the workspace, the message box included, has
+    /// its input.
     pub(super) fn workspace_inputs_blocked(&self) -> bool {
+        self.quick_chat.is_shown() || self.inputs_blocked_over_quick_chat()
+    }
+
+    /// Whether something drawn over the message box, or in its place, has
+    /// the window's input.
+    pub(super) fn inputs_blocked_over_quick_chat(&self) -> bool {
         self.modal_is_open() || self.chrome_ui.is_open() || self.palette.is_open()
     }
 
@@ -681,12 +698,16 @@ impl Cagents {
         modal_in_window
             || overlay_in_window
             || popup_in_window
+            || self.quick_chat.is_shown()
             || self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
     }
 
     /// A pane's overlay takes input from its covered content, while the other
     /// panes and the inspector's own controls remain usable.
     pub(super) fn pane_content_inputs_blocked(&self, card: CardId) -> bool {
+        if self.quick_chat.shown_card() == Some(card) {
+            return self.inputs_blocked_over_quick_chat();
+        }
         self.workspace_inputs_blocked()
             || self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
     }
@@ -729,6 +750,15 @@ impl Cagents {
         focused_save_in_flight(self.workspace.focused(), |card| {
             self.cards.get(&card).is_some_and(CardRuntime::is_saving)
         })
+    }
+
+    /// Says that a command was turned away because the focused file is being
+    /// written, which takes long enough to notice only on a slow disk.
+    pub(super) fn report_command_awaits_save(&mut self) {
+        self.status = Some(TransientNotice::warning(
+            Raised::Asked,
+            "Wait for the file to finish saving, then try again.",
+        ));
     }
 
     /// Whether a completion that moves the window, such as a repository open,
@@ -779,9 +809,13 @@ impl Cagents {
 
     pub(super) fn request_window_close(&mut self, window: window::Id) -> Task<Message> {
         let _ = crate::operation_recovery::note_close_blocked_shared(&self.operation_recovery);
-        if self.window_close_transient_blocker().is_some() {
+        self.dialogs.close_save_error = None;
+        if self.window_close_transient_blocker().is_some()
+            || self.unsent_changes_at_close().is_some()
+        {
             self.dialogs.automation_close_generation =
                 self.dialogs.automation_close_generation.wrapping_add(1);
+            self.dialogs.update_losing_changes = None;
             self.dialogs.transient_work_close = Some(window);
             return dialog_ui::Question::CloseWithUnsavedWork.focus(
                 widget::Id::new(TRANSIENT_CLOSE_CANCEL),
@@ -791,6 +825,24 @@ impl Cagents {
         self.dialogs.transient_work_close = None;
         let dirty = self.dirty_window_editors().collect();
         self.begin_dirty_close(DirtyCloseIntent::Application(window), dirty)
+    }
+
+    /// Asks whether `update`, which closes this window, may lose changes the
+    /// background service hasn't taken. `None` when it loses none.
+    pub(super) fn ask_before_update_loses_changes(
+        &mut self,
+        update: update_ui::Action,
+    ) -> Option<Task<Message>> {
+        self.unsent_changes_lost_by(LeavingBy::Update)?;
+        self.dialogs.automation_close_generation =
+            self.dialogs.automation_close_generation.wrapping_add(1);
+        self.dialogs.transient_work_close = Some(self.core.main_window_id()?);
+        self.dialogs.close_save_error = None;
+        self.dialogs.update_losing_changes = Some(update);
+        Some(dialog_ui::Question::CloseWithUnsavedWork.focus(
+            widget::Id::new(TRANSIENT_CLOSE_CANCEL),
+            widget::Id::new(TRANSIENT_CLOSE_DISCARD),
+        ))
     }
 
     pub(super) fn dirty_window_editors(&self) -> impl Iterator<Item = CardId> + '_ {
@@ -829,19 +881,22 @@ impl Cagents {
             if *workspace == empty {
                 return self.close_application(None);
             }
-            self.report_window_close_save_error("Workspace storage is unavailable.".into());
-            return Task::none();
+            return self.report_window_close_save_error(
+                window,
+                "cagents can't reach its saved data.".into(),
+            );
         }
         let snapshot = self.persist_workspace();
         let (Some(snapshot), Some(writer)) = (snapshot, self.session.as_ref()) else {
-            self.report_window_close_save_error("Workspace storage is unavailable.".into());
-            return Task::none();
+            return self.report_window_close_save_error(
+                window,
+                "cagents can't reach its saved data.".into(),
+            );
         };
         let flush = match writer.request_flush() {
             Ok(flush) => flush,
             Err(error) => {
-                self.report_window_close_save_error(error);
-                return Task::none();
+                return self.report_window_close_save_error(window, error);
             }
         };
         let attempt = self.window_exit.next_window_close_attempt();
@@ -856,15 +911,27 @@ impl Cagents {
             let result = tokio::task::spawn_blocking(move || {
                 flush
                     .recv_timeout(Duration::from_secs(20))
-                    .map_err(|error| format!("Workspace save did not complete: {error}"))?
+                    .map_err(|error| match error {
+                        std::sync::mpsc::RecvTimeoutError::Timeout => {
+                            "The disk didn't answer in time.".to_owned()
+                        }
+                        std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                            "Saving stopped before it finished.".to_owned()
+                        }
+                    })?
             })
             .await
-            .unwrap_or_else(|error| Err(format!("Workspace save did not complete: {error}")));
+            .unwrap_or_else(|error| Err(format!("Saving didn't finish: {error}")));
             Message::WindowCloseSaved { attempt, result }
         })
     }
 
-    pub(super) fn report_window_close_save_error(&mut self, error: String) {
+    /// Asks whether to close `window`, which couldn't be saved, all the same.
+    fn report_window_close_save_error(
+        &mut self,
+        window: window::Id,
+        error: String,
+    ) -> Task<Message> {
         let next = if self.session.is_some() {
             "Your work is still open. Close the window again to retry."
         } else {
@@ -873,20 +940,30 @@ impl Cagents {
         self.report_notice(
             TransientNotice::error(
                 Raised::Asked,
-                "Window could not close because the workspace could not be saved.",
+                "The window stayed open because its panes and drafts couldn't be saved.",
             )
             .with_details(format!("{error} {next}"))
             .with_key(NoticeKey::WindowCloseSave),
         );
-        self.open_chrome_popup_by_itself(chrome_ui::Popup::Notices);
+        self.dialogs.transient_work_close = Some(window);
+        self.dialogs.update_losing_changes = None;
+        self.dialogs.close_save_error = Some(error);
+        dialog_ui::Question::CloseWithUnsavedWork.focus(
+            widget::Id::new(TRANSIENT_CLOSE_CANCEL),
+            widget::Id::new(TRANSIENT_CLOSE_DISCARD),
+        )
     }
 
-    pub(super) fn window_close_saved(&mut self, attempt: u64, result: Result<(), String>) {
+    pub(super) fn window_close_saved(
+        &mut self,
+        attempt: u64,
+        result: Result<(), String>,
+    ) -> Task<Message> {
         let Some(save) = self.window_exit.window_close_save.as_mut() else {
-            return;
+            return Task::none();
         };
         if self.window_exit.window_close_attempt != attempt {
-            return;
+            return Task::none();
         }
         if self.core.main_window_id() != Some(save.window)
             || !self
@@ -896,13 +973,17 @@ impl Cagents {
             || self.durable.id != save.snapshot.id
         {
             self.window_exit.window_close_save = None;
-            return;
+            return Task::none();
         }
         match result {
-            Ok(()) => save.ready = true,
+            Ok(()) => {
+                save.ready = true;
+                Task::none()
+            }
             Err(error) => {
+                let window = save.window;
                 self.window_exit.window_close_save = None;
-                self.report_window_close_save_error(error);
+                self.report_window_close_save_error(window, error)
             }
         }
     }
@@ -921,6 +1002,7 @@ impl Cagents {
             return Task::none();
         }
         if self.window_close_transient_blocker().is_some()
+            || self.unsent_changes_at_close().is_some()
             || self.dirty_window_editors().next().is_some()
         {
             return self.request_window_close(save.window);
@@ -979,6 +1061,7 @@ impl Cagents {
         // launcher waits for this process to release the window lease and
         // starts a fresh window.
         self.activation_rx.close();
+        self.external_opens.end_fetches();
         let reaped = self.lsp_ui.manager.begin_shutdown();
         let reap = cosmic::task::future(async move {
             reaped.await;
@@ -1192,6 +1275,7 @@ impl Cagents {
                 DirtyCloseIntent::Card(card) => self.dispatch(Message::CloseCard(card)),
                 DirtyCloseIntent::Application(window) => self.begin_window_close_save(window),
                 DirtyCloseIntent::Channel(channel) => self.resume_channel_deletion(channel),
+                DirtyCloseIntent::SelectedChannels => self.resume_sidebar_group_delete(),
             };
         };
         // Keep a stable workspace fallback even when another modal is
@@ -1348,6 +1432,7 @@ impl Cagents {
             DirtyCloseIntent::Card(card) => self.dispatch(Message::CloseCard(card)),
             DirtyCloseIntent::Application(window) => self.begin_window_close_save(window),
             DirtyCloseIntent::Channel(channel) => self.resume_channel_deletion(channel),
+            DirtyCloseIntent::SelectedChannels => self.resume_sidebar_group_delete(),
         }
     }
 
@@ -1370,6 +1455,7 @@ impl Cagents {
         match close.intent {
             DirtyCloseIntent::PaneGroup => self.chrome_ui.closing_group.clear(),
             DirtyCloseIntent::Channel(channel) => self.cancel_channel_deletion(channel),
+            DirtyCloseIntent::SelectedChannels => self.sidebar_selection_ui.resolving = None,
             DirtyCloseIntent::Card(_) | DirtyCloseIntent::Application(_) => {}
         }
         let restore_focus = self.nested_modal_focus_target().unwrap_or_else(|| {
@@ -1396,7 +1482,7 @@ impl Cagents {
 
     pub(super) fn restore_pull_request_dialog(
         &mut self,
-        dialog: PullRequestDialog,
+        dialog: Box<PullRequestDialog>,
         generation: u64,
     ) -> Task<Message> {
         if generation != self.dialogs.pull_request_generation || self.dialogs.pull_request.is_some()
@@ -1412,7 +1498,7 @@ impl Cagents {
         }
         let covered = self.pull_request_restore_covered();
         let close_chrome = self.update_chrome(chrome_ui::Action::Close);
-        self.dialogs.pull_request = Some(dialog);
+        self.dialogs.pull_request = Some(*dialog);
         if covered {
             return close_chrome;
         }

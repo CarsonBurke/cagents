@@ -32,6 +32,7 @@ use std::{
 use std::{os::unix::process::CommandExt, process::Command as Process};
 mod change_file;
 mod child_diagnostics;
+mod child_excerpt;
 mod child_text_copy;
 #[cfg(any(test, feature = "test-support"))]
 pub mod courier_tests;
@@ -44,6 +45,7 @@ mod execution;
 mod handle;
 mod local_handle;
 mod process;
+pub(super) use execution::STDERR_KEPT;
 use process::{
     ChildGuard, DetachedDecision, QueuedPromptWrite, QueuedWrite, REMAINING_OUTPUT_WAIT,
     limit_to_buffered_pipe_bytes, next_newline, nonblocking, spawn_provider,
@@ -52,8 +54,9 @@ mod projection;
 #[cfg(test)]
 pub(crate) use projection::project_events_for_test;
 use projection::{
-    MAX_SUBAGENT_HISTORY_BYTES, Retired, apply_projected_event, record_turn_outcome,
-    recover_history_error, recover_login_error, stop_snapshot_steps, stop_snapshot_subagents,
+    MAX_SUBAGENT_HISTORY_BYTES, Retired, apply_projected_event, end_confirmed_turn,
+    record_turn_outcome, recover_history_error, recover_login_error, stop_snapshot_steps,
+    stop_snapshot_subagents,
 };
 #[cfg(test)]
 use projection::{apply_event, subagent, trim_subagents};
@@ -102,11 +105,28 @@ pub(crate) use store::history_test;
 /// from a provider that would not stop.
 pub const RUN_NO_LONGER_ACTIVE: &str = "The requested run is no longer the provider's active turn";
 
+/// The refusal to stop a turn that ended while another began, which goes on.
+pub const ANOTHER_TURN: &str = "the turn to stop had ended, and another one began";
+
 /// The refusal of a conditional idle close whose actor was idle at a newer
 /// generation. Nothing closed, so the caller may take a new snapshot and
 /// retry. A retained helper reports it as this exact text.
 pub(crate) const IDLE_CLOSE_CHANGED: &str = "Provider state changed before conditional idle close";
 pub(crate) const IDLE_CLOSE_UNREADY: &str = "The conversation's provider still has work in flight, so it was left open. Try again in a moment.";
+
+/// How [`idle_close_refusal`] says that a turn holds the conversation, and how
+/// it ends when only subagents do. A retained helper reports both as this
+/// exact text.
+const IDLE_CLOSE_BUSY: &str =
+    "The conversation is busy or waiting for an answer, so it was left open.";
+const IDLE_CLOSE_HELD: &str = " to let it close.";
+
+/// Whether a conditional idle close failed because the conversation had work
+/// under way. Nothing closed then. Any other failure may have come partway
+/// through closing.
+pub fn idle_close_left_open(failure: &str) -> bool {
+    failure == IDLE_CLOSE_BUSY || failure.ends_with(IDLE_CLOSE_HELD)
+}
 
 /// Outcome of an actor's conditional idle-close claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,7 +183,13 @@ fn diagnostic_copy_item<'a>(
     child_diagnostics::marked(item).then_some(item.as_ref())
 }
 
+/// The most one frame written to a provider may hold.
 const FRAME_LIMIT: usize = 32 * 1024 * 1024;
+/// The most one frame read from a provider may hold. A page of a saved
+/// conversation is one frame with every screenshot in it, and refusing it
+/// ends the chat each time it opens. The buffer grows only as far as a frame
+/// needs.
+const READ_LIMIT: usize = 128 * 1024 * 1024;
 /// A settled provider has no partial frame to preserve. Keep enough space for
 /// ordinary protocol lines, but do not make every retained actor keep the
 /// largest tool result it has ever received.
@@ -749,6 +775,7 @@ struct Inner {
     antigravity_transcript_home: Option<super::protocol::AntigravityTranscriptHome>,
     agent_addresses: AgentAddresses,
     prompt_cache: PromptCache,
+    /// Also set while a stop is unconfirmed: either way no turn may start yet.
     compaction_pending: Arc<AtomicBool>,
     /// Whether the courier may steer messages into the running turn, as the
     /// actor last published it; see [`Actor::publish_activity`].
@@ -1267,6 +1294,35 @@ fn exit_report(child: &ChildGuard, status: std::process::ExitStatus) -> String {
     }
 }
 
+/// A server its holder kept that ended without being asked to. `error` is what
+/// the connection to it said meanwhile, which only the details need.
+pub(super) fn native_exit_report(
+    status: Option<std::process::ExitStatus>,
+    error: Option<&str>,
+) -> String {
+    let mut report = match status {
+        Some(status) => format!("{}{status}", super::failure::PROVIDER_EXITED),
+        None => format!("{}no recorded status", super::failure::PROVIDER_EXITED),
+    };
+    if let Some(error) = error {
+        report.push('\n');
+        // The connection was lost because it ended: that is said already.
+        let detail = error
+            .strip_prefix(super::failure::CONNECTION_LOST)
+            .unwrap_or(error);
+        report.push_str(detail.trim_start());
+    }
+    report
+}
+
+/// `report` with the end of what the provider printed as errors.
+pub(super) fn with_printed_errors(report: String, stderr: &[u8]) -> String {
+    match execution::printed_errors(stderr) {
+        Some(printed) => format!("{report}{}{printed}", super::failure::PRINTED_ERRORS),
+        None => report,
+    }
+}
+
 fn memory_exit_report(
     killer: crate::daemon::process_scope::Killer,
     shared_scope: bool,
@@ -1433,14 +1489,12 @@ fn idle_close_refusal(readiness: UpdateReadiness, state: &Snapshot) -> String {
         UpdateReadiness::Busy if !hold.turn && !hold.subagents.is_empty() => {
             let held = hold.subagents();
             format!(
-                "{} Stop {} to let it close.",
+                "{} Stop {}{IDLE_CLOSE_HELD}",
                 held.detail(),
                 held.where_to_stop()
             )
         }
-        UpdateReadiness::Busy => {
-            "The conversation is busy or waiting for an answer, so it was left open.".into()
-        }
+        UpdateReadiness::Busy => IDLE_CLOSE_BUSY.into(),
         UpdateReadiness::Unready | UpdateReadiness::Idle => IDLE_CLOSE_UNREADY.into(),
     }
 }
@@ -1453,6 +1507,37 @@ fn active_parent_turn(state: &Snapshot) -> Option<u64> {
 /// Parent admission deliberately excludes aggregate background-child activity.
 fn accepts_prompt(state: &Snapshot) -> bool {
     state.ready && !state.busy && !state.waiting && !state.exited && state.requests.is_empty()
+}
+
+/// The person's `command` as it goes now. A message written for an idle
+/// conversation asks for a turn of its own. When another turn began before it
+/// arrived, by itself or for another window, it waits for the next one. A
+/// slash command may only mean something between turns, so it is refused.
+/// While `stopping`, as [`Adapter::stop_unconfirmed`] says, a message for the
+/// turn being stopped waits too.
+fn meets_turn(state: &Snapshot, stopping: bool, command: Command) -> Command {
+    match command {
+        Command::Prompt {
+            text,
+            attachments,
+            mode,
+        } if state.capabilities.queue
+            && match mode {
+                super::PromptMode::Send => {
+                    (state.busy || stopping) && !text.trim_start().starts_with('/')
+                }
+                super::PromptMode::Steer => stopping,
+                super::PromptMode::Queue => false,
+            } =>
+        {
+            Command::Prompt {
+                text,
+                attachments,
+                mode: super::PromptMode::Queue,
+            }
+        }
+        command => command,
+    }
 }
 
 /// Whether the courier may start a turn: the conversation takes a prompt,
@@ -1579,11 +1664,11 @@ fn reserve_frame(bytes: &mut Vec<u8>, additional: usize) -> Result<(), String> {
         .len()
         .checked_add(additional)
         .ok_or("Provider frame length overflow")?;
-    if required > FRAME_LIMIT + 1 {
-        return Err("Provider frame exceeds 32 MiB".into());
+    if required > READ_LIMIT + 1 {
+        return Err("Provider frame exceeds 128 MiB".into());
     }
     if required > bytes.capacity() {
-        let capacity = required.next_power_of_two().min(FRAME_LIMIT + 1);
+        let capacity = required.next_power_of_two().min(READ_LIMIT + 1);
         bytes
             .try_reserve_exact(capacity - bytes.len())
             .map_err(|error| error.to_string())?;

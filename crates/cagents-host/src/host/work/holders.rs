@@ -6,8 +6,8 @@
 //! pull requests and branches were created, pushed, edited, checked out,
 //! updated or reviewed, and when. Subagents count as the conversation. Where
 //! reading stopped is saved with what it found, so a restarted daemon reads
-//! on from there. None of it asks GitHub, runs Git or holds the host's lock
-//! while it reads.
+//! on from there. None of it asks GitHub or holds the host's lock while it
+//! reads, and all it asks Git is which of the edited files a checkout ignores.
 
 use super::{
     super::{
@@ -33,6 +33,7 @@ use std::{
 };
 
 pub(super) use lookup::Sessions;
+pub(super) use touches::branch as on_branch;
 
 mod lookup;
 mod reading;
@@ -179,8 +180,9 @@ impl Handle {
         else {
             return;
         };
-        let touches = touches::of(found, &recipe.working_directory);
-        let (false, Some(lineage)) = (touches.is_empty(), lineage(host, session)) else {
+        let touches = touches::of(found, &recipe.working_directory, &self.0.cancellation)
+            .filter(|touches| !touches.is_empty());
+        let (Some(touches), Some(lineage)) = (touches, lineage(host, session)) else {
             return;
         };
         let live = agent_execution::live_session(host, session);
@@ -308,9 +310,57 @@ impl Observer {
                 self.queue(followed);
             }
         }
+        self.queue_unlisted(work, oldest);
         self.backlog
             .sort_by_key(|followed| followed.written_at_unix_ms);
         Ok(())
+    }
+
+    /// Queues what was written to conversations that no session is in any
+    /// more, and that an earlier daemon stopped before reading: the last
+    /// thing an agent did before it ended is often a push.
+    fn queue_unlisted(&mut self, work: &Handle, oldest_unix_ms: u64) {
+        let listed = self
+            .backlog
+            .iter()
+            .map(|followed| followed.row)
+            .collect::<BTreeSet<_>>();
+        let left = work.store(|store| store.conversations_left());
+        for left in left.into_iter().flatten() {
+            if listed.contains(&left.row) {
+                continue;
+            }
+            let unread = std::fs::metadata(&left.source.transcript)
+                .ok()
+                .filter(|metadata| metadata.len() != left.read_to)
+                .and_then(|metadata| modified_unix_ms(&metadata))
+                .is_some_and(|written| written >= oldest_unix_ms);
+            if !unread {
+                continue;
+            }
+            let store::Conversation {
+                provider,
+                id,
+                session,
+                lineage,
+                title,
+                ..
+            } = left.conversation;
+            let store::Source {
+                transcript,
+                home,
+                directory,
+            } = left.source;
+            let conversation = Conversation {
+                provider,
+                id,
+                transcript,
+                home,
+                directory,
+            };
+            let followed = keep(work, session, (lineage, title), false, conversation);
+            self.backlog.extend(followed);
+        }
     }
 
     /// Reads on in the conversation `session` is in and plans its next read.
@@ -394,7 +444,14 @@ impl Observer {
         if reading.positions.is_empty() {
             return reading.more;
         }
-        let touches = touches::of(&reading.found, &conversation.directory);
+        let Some(touches) = touches::of(
+            &reading.found,
+            &conversation.directory,
+            &work.0.cancellation,
+        ) else {
+            // The daemon is stopping. The next one reads this again.
+            return false;
+        };
         match work.store(|store| store.save_work(*row, &reading.positions, &touches)) {
             Some(changed) => {
                 if changed {
@@ -443,7 +500,16 @@ fn keep(
         title,
         written_at_unix_ms,
     };
-    let (row, taken_over) = work.store(|store| store.keep_conversation(&kept, running))?;
+    let source = store::Source {
+        transcript: conversation.transcript.clone(),
+        home: conversation.home.clone(),
+        directory: conversation.directory.clone(),
+    };
+    let (row, taken_over) = work.store(|store| {
+        let kept = store.keep_conversation(&kept, running)?;
+        store.keep_source(kept.0, &source)?;
+        Ok(kept)
+    })?;
     if taken_over {
         work.0.holders.changed.store(true, Ordering::Release);
     }

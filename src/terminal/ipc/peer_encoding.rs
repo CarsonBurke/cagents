@@ -319,6 +319,12 @@ pub const AUTOMATION_MERGES: u16 = 313;
 /// a firing as one started by hand. No daemon starts one since.
 pub const AUTOMATION_STEWARD: u16 = 318;
 
+/// A firing may say that an item of the steward queue started it
+/// (`Trigger::StewardQueue`). A client from before it is sent such a firing as
+/// one started by hand, and is refused, or not listed, the automation, as one
+/// before [`AUTOMATION_MERGES`] is an automation a merge starts.
+pub const STEWARD_QUEUE: u16 = 329;
+
 /// `TerminalSpawnOptions` and `ClientRequest::SetTheme` carry the user's
 /// `minimum_contrast` setting so the terminal host enforces Off, 3:1, or 4.5:1.
 pub const TERMINAL_MINIMUM_CONTRAST: u16 = 310;
@@ -354,6 +360,18 @@ pub const REQUEST_SUBJECTS: u16 = 326;
 pub fn before_request_subjects<T>(_: &T) -> bool {
     encoding_before(REQUEST_SUBJECTS)
 }
+
+/// The first protocol whose snapshots say how many rows the history has
+/// dropped, and whose search results and copies name rows counting those.
+pub const TERMINAL_PRUNED_ROWS: u16 = 328;
+
+pub fn before_pruned_rows<T>(_: &T) -> bool {
+    encoding_before(TERMINAL_PRUNED_ROWS)
+}
+
+/// The first protocol that passes on what a terminal's program writes to the
+/// clipboard. A client from before it is never sent one.
+pub const TERMINAL_CLIPBOARD_WRITES: u16 = 328;
 
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
@@ -685,6 +703,7 @@ mod tests {
             plan_display_name: Some("Ultra".into()),
             rate_limit_tier: Some("default_claude_max_20x".into()),
             detail: Some("Fable limit".into()),
+            resets_explained: false,
         };
         // Two in a row: a misaligned first reading would corrupt the second.
         let readings = vec![reading(1), reading(2)];
@@ -1018,6 +1037,7 @@ mod tests {
                 subagents: 1,
                 wakes_at: Some(5),
             }),
+            standing: None,
         };
         // With what follows each, which a misread field would shift.
         let encode = || postcard::to_stdvec(&(&session, 7_u32)).unwrap();

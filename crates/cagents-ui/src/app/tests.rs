@@ -299,7 +299,7 @@ fn attached_pr_overrides_reused_branch_without_hiding_unpushed_open_work() {
             "repo".into(),
             "/repo".into(),
             vec![row],
-            vec![SidebarPullRequest::from_github(project_id, &open, &[])],
+            vec![SidebarPullRequest::from_github(project_id, &open)],
         );
         project.github_ready = true;
         project
@@ -671,24 +671,19 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
         &superseded_success,
         &superseded_failure,
     ] {
-        app.terminal_recovery
-            .pending_handoffs
-            .insert(terminal.id, terminal.clone());
-    }
-    for terminal in [&superseded_success, &superseded_failure] {
-        app.terminal_recovery
-            .pending_handoffs
-            .get_mut(&terminal.id)
-            .unwrap()
-            .resume_hint = Some("new descriptor".into());
+        app.terminal_recovery.owe_handoff(terminal);
     }
     app.terminal_recovery.handoff_commit_inflight = true;
+    // Recorded again by the same daemon, so only the time tells them apart.
+    for terminal in [&superseded_success, &superseded_failure] {
+        app.terminal_recovery.owe_handoff(terminal);
+    }
     let _ = app.update(Message::TerminalHandoffsCommitted {
         result: Ok(vec![
-            (accepted.clone(), Ok(())),
-            (refused.clone(), Err("receipt refused".into())),
-            (superseded_success.clone(), Ok(())),
-            (superseded_failure.clone(), Err("obsolete failure".into())),
+            (accepted.id, Ok(())),
+            (refused.id, Err("receipt refused".into())),
+            (superseded_success.id, Ok(())),
+            (superseded_failure.id, Err("obsolete failure".into())),
         ]),
     });
     assert!(!app.terminal_recovery.handoff_commit_inflight);
@@ -717,10 +712,10 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
             .all(|notice| !notice.contains("obsolete failure"))
     );
 
-    // A successful retry removes only the previously failed descriptor;
-    // newer receipts that arrived during the batch still need a save.
+    // A successful retry removes only the previously failed receipt;
+    // newer ones that arrived during the batch still need a save.
     let _ = app.update(Message::TerminalHandoffsCommitted {
-        result: Ok(vec![(refused.clone(), Ok(()))]),
+        result: Ok(vec![(refused.id, Ok(()))]),
     });
     assert!(
         !app.terminal_recovery
@@ -728,6 +723,15 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
             .contains_key(&refused.id)
     );
     assert_eq!(app.terminal_recovery.pending_handoffs.len(), 2);
+
+    // The next acknowledgement covers those, and settles them.
+    let _ = app.update(Message::TerminalHandoffsCommitted {
+        result: Ok(vec![
+            (superseded_success.id, Ok(())),
+            (superseded_failure.id, Ok(())),
+        ]),
+    });
+    assert!(app.terminal_recovery.pending_handoffs.is_empty());
 }
 
 #[test]
@@ -751,9 +755,7 @@ fn only_an_unsaved_return_to_terminal_is_reported_as_one() {
         unreachable!()
     };
     Arc::make_mut(&mut app.durable).cards.push(card.clone());
-    app.terminal_recovery
-        .pending_handoffs
-        .insert(terminal.id, terminal.clone());
+    app.terminal_recovery.owe_handoff(&terminal);
     let _ = app.update(flush_failed());
     assert_eq!(reports(&app), 0);
     assert!(app.notices.entries.iter().any(|entry| {
@@ -780,7 +782,7 @@ fn only_an_unsaved_return_to_terminal_is_reported_as_one() {
         .unwrap();
     assert!(!details.contains("flush") && !details.contains(&card.id.to_string()));
     let _ = app.update(Message::TerminalHandoffsCommitted {
-        result: Ok(vec![(terminal.clone(), Err("receipt refused".into()))]),
+        result: Ok(vec![(terminal.id, Err("receipt refused".into()))]),
     });
     assert_eq!(reports(&app), 0);
     assert!(app.terminal_recovery.unsaved_chat_returns.is_empty());
@@ -813,18 +815,56 @@ fn terminal_handoff_flush_failure_keeps_all_receipts_pending() {
     let CardKind::Terminal(terminal) = terminal_card_state().kind else {
         unreachable!()
     };
-    app.terminal_recovery
-        .pending_handoffs
-        .insert(terminal.id, terminal.clone());
+    app.terminal_recovery.owe_handoff(&terminal);
     app.terminal_recovery.handoff_commit_inflight = true;
+    app.terminal_recovery.owe_handoff(&terminal);
     let _ = app.update(Message::TerminalHandoffsCommitted {
         result: Err("session flush: unavailable".into()),
     });
     assert!(!app.terminal_recovery.handoff_commit_inflight);
-    assert_eq!(
-        app.terminal_recovery.pending_handoffs.get(&terminal.id),
-        Some(&terminal)
+    assert!(
+        app.terminal_recovery
+            .pending_handoffs
+            .contains_key(&terminal.id)
     );
+
+    // The next flush covers what was recorded during the failed one.
+    assert!(app.terminal_recovery.handoffs_since_commit.is_empty());
+    let _ = app.update(Message::TerminalHandoffsCommitted {
+        result: Ok(vec![(terminal.id, Ok(()))]),
+    });
+    assert!(app.terminal_recovery.pending_handoffs.is_empty());
+}
+
+// The flush behind an acknowledgement may predate a return to terminal made
+// while it was under way, so the return isn't saved yet.
+#[test]
+fn a_return_to_terminal_during_an_acknowledgement_stays_unsaved() {
+    let mut app = context_inspector_test_app(false);
+    let card = terminal_card_state();
+    let CardKind::Terminal(terminal) = card.kind else {
+        unreachable!()
+    };
+    app.terminal_recovery.owe_handoff(&terminal);
+    app.terminal_recovery.handoff_commit_inflight = true;
+    app.terminal_recovery.owe_handoff(&terminal);
+    app.terminal_recovery
+        .unsaved_chat_returns
+        .insert(terminal.id, card.id);
+    let acknowledged = || Message::TerminalHandoffsCommitted {
+        result: Ok(vec![(terminal.id, Ok(()))]),
+    };
+
+    let _ = app.update(acknowledged());
+    assert!(
+        app.terminal_recovery
+            .unsaved_chat_returns
+            .contains_key(&terminal.id)
+    );
+
+    let _ = app.update(acknowledged());
+    assert!(app.terminal_recovery.unsaved_chat_returns.is_empty());
+    assert!(app.terminal_recovery.pending_handoffs.is_empty());
 }
 
 #[test]
@@ -913,20 +953,29 @@ fn a_refused_card_is_named_with_its_remedy() {
         line.starts_with("Window layout and panes (pane “build” was refused)"),
         "{line}"
     );
-    assert!(line.contains("closing the pane clears it"), "{line}");
+    assert!(
+        line.contains("closing the pane clears this, without saving"),
+        "{line}"
+    );
     let line = quarantined_write_line(&snapshot, &untitled);
     assert!(line.contains("(one pane was refused)"), "{line}");
 
     let pane = write(WriteSubject::Pane { card });
     let line = quarantined_write_line(&pane, &titled);
     assert!(
-        line.starts_with("Latest changes to pane “build” (storage keeps its last saved state) —"),
+        line.starts_with("Latest changes to pane “build” (its last saved state is kept) —"),
         "{line}"
     );
-    assert!(line.contains("closing the pane clears it"), "{line}");
+    assert!(
+        line.contains("closing the pane clears this, without saving"),
+        "{line}"
+    );
     let line = quarantined_write_line(&pane, &untitled);
     assert!(line.starts_with("Latest changes to a pane ("), "{line}");
-    assert!(line.contains("— saved state is invalid · since"), "{line}");
+    assert!(
+        line.contains("— storage refused the change · since"),
+        "{line}"
+    );
     assert!(
         line.ends_with("\nRule: chat card … changed conversation identity (identity)"),
         "the rule storage refused it for is named on its own line: {line}"
@@ -938,7 +987,10 @@ fn a_refused_card_is_named_with_its_remedy() {
     });
     let line = quarantined_write_line(&relaunch, &titled);
     assert!(line.starts_with("Relaunched terminal “build”"), "{line}");
-    assert!(line.contains("closing the pane clears it"), "{line}");
+    assert!(
+        line.contains("closing the pane clears this, without saving"),
+        "{line}"
+    );
 
     let line = quarantined_write_line(&write(WriteSubject::Workspace { card: None }), &titled);
     assert!(line.starts_with("Window layout and panes —"), "{line}");
@@ -1164,6 +1216,18 @@ fn the_browser_answers_the_chords_its_toolbar_shows() {
         ),
         Some(Message::BrowserReload(_))
     ));
+    for (key, modifiers) in [
+        (keyboard::Key::Character("R".into()), primary),
+        (
+            keyboard::Key::Named(Named::F5),
+            keyboard::Modifiers::empty(),
+        ),
+    ] {
+        assert!(matches!(
+            browser_shortcut(card, &press(key, modifiers | keyboard::Modifiers::SHIFT)),
+            Some(Message::BrowserReloadPastCache(_))
+        ));
+    }
     assert!(matches!(
         browser_shortcut(card, &press(keyboard::Key::Character("l".into()), primary)),
         Some(Message::FocusBrowserAddress(_))
@@ -1763,6 +1827,7 @@ fn committed_exit_stops_accepting_activations() {
             .send_blocking(instance::UiActivation {
                 token: None,
                 session: None,
+                notice: None,
                 update: None,
             })
             .is_err()
@@ -1928,7 +1993,7 @@ pub(super) fn install_panel(app: &mut Cagents) -> ActiveWorktreeKey {
 }
 
 /// The sidebar's source-control model, which must be bound.
-fn source_control(app: &Cagents) -> &SourceControlModel {
+pub(in crate::app) fn source_control(app: &Cagents) -> &SourceControlModel {
     app.sidebar_model.source_control.as_ref().unwrap()
 }
 
@@ -2054,6 +2119,19 @@ impl KeyPress {
             text: None,
             repeat: self.repeat,
         }
+    }
+
+    /// The press of a character key with the text it types.
+    pub(in crate::app) fn typing_event(self) -> keyboard::Event {
+        let typed = match &self.modified_key {
+            keyboard::Key::Character(character) => Some(character.clone()),
+            _ => None,
+        };
+        let mut event = self.event();
+        if let keyboard::Event::KeyPressed { text, .. } = &mut event {
+            *text = typed;
+        }
+        event
     }
 
     pub(in crate::app) fn message(self, captured: bool) -> Message {
@@ -2827,13 +2905,21 @@ fn shared_channel_edges_leave_every_channel_id_naming_one_node() {
 
 pub(super) fn settle_settings_task(app: &mut Cagents, task: Task<Message>) {
     current_thread_runtime().block_on(async {
-        if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+        let mut pending = VecDeque::from([task]);
+        while let Some(task) = pending.pop_front() {
+            let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                continue;
+            };
             while let Some(action) = stream.next().await {
-                if let iced::runtime::Action::Output(cosmic::Action::App(
-                    message @ Message::SettingsSaved { .. },
-                )) = action
-                {
-                    let _ = app.update(message);
+                match action {
+                    iced::runtime::Action::Output(cosmic::Action::App(
+                        message @ Message::SettingsSaved { .. },
+                    )) => drop(app.update(message)),
+                    // A reset goes on from here to its own save.
+                    iced::runtime::Action::Output(cosmic::Action::App(
+                        message @ Message::SettingsCopyKept(_),
+                    )) => pending.push_back(app.update(message)),
+                    _ => {}
                 }
             }
         }
@@ -3150,6 +3236,45 @@ fn a_restored_snapshot_keeps_one_settings_pane() {
     assert_eq!(state.focused, Some(first));
 }
 
+/// Only a change the person made is reported as saved, until they turn to
+/// another page.
+#[test]
+fn settings_report_a_save_after_a_change_and_not_before() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    writable_settings(&mut app, directory.path());
+    let task = app.save_settings_task(false);
+    settle_settings_task(&mut app, task);
+    assert!(app.settings_ui.feedback.is_none(), "window state was saved");
+
+    let task = app.apply_setting_input(SettingsField::TerminalFontSize, "18".into());
+    assert!(matches!(
+        app.settings_ui.feedback,
+        Some(SettingsFeedback::Pending)
+    ));
+    settle_settings_task(&mut app, task);
+    assert!(matches!(
+        app.settings_ui.feedback,
+        Some(SettingsFeedback::Saved)
+    ));
+
+    drop(app.update(Message::SelectSettingsCategory(
+        SettingsCategory::Appearance,
+    )));
+    assert!(app.settings_ui.feedback.is_none());
+
+    // An answer about a project is a change like any other.
+    let task = app.update(Message::TrustProject {
+        project: "/cagents-fixture/project".into(),
+        trusted: true,
+    });
+    settle_settings_task(&mut app, task);
+    assert!(matches!(
+        app.settings_ui.feedback,
+        Some(SettingsFeedback::Saved)
+    ));
+}
+
 #[test]
 fn restored_settings_pane_is_live_without_a_lifecycle_slot() {
     let mut app = context_inspector_test_app(false);
@@ -3193,6 +3318,420 @@ fn corrupt_settings_protection_retains_save_error_and_reset_cancels_pending_draf
     settle_settings_task(&mut app, task);
     let _ = app.autosave_setting(SettingsField::TerminalFontFamily, stale);
     assert_eq!(settings::load(&path).unwrap(), AppSettings::default());
+    let copy = settings_copies(directory.path());
+    assert_eq!(copy.len(), 1, "{copy:?}");
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join(&copy[0])).unwrap(),
+        "not valid toml"
+    );
+}
+
+/// The names of the copies of settings.toml kept in `directory`.
+fn settings_copies(directory: &Path) -> Vec<String> {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("settings.toml.bak-"))
+        .collect()
+}
+
+#[test]
+fn a_reset_says_where_the_replaced_settings_are_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    let written = "schema_version = 3\nui_scale = 1.25\n# mine\n";
+    std::fs::write(&path, written).unwrap();
+    let task = app.reset_settings();
+    settle_settings_task(&mut app, task);
+
+    let copies = settings_copies(directory.path());
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join(&copies[0])).unwrap(),
+        written
+    );
+    assert!(app.notices.has(NoticeKey::SettingsReset));
+    assert!(
+        app.notices
+            .recent()
+            .any(|logged| logged.notice.message.contains(&copies[0])),
+        "the notice names the copy"
+    );
+}
+
+#[test]
+fn a_reset_that_cannot_keep_a_copy_changes_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.settings.terminal_font_size = 20.0;
+    // A directory in the file's place can be neither copied nor replaced.
+    std::fs::create_dir(&path).unwrap();
+    let task = app.reset_settings();
+    settle_settings_task(&mut app, task);
+    assert_eq!(app.settings.terminal_font_size, 20.0);
+    assert_eq!(app.settings_persistence.save_generation, 0);
+    assert!(app.notices.has(NoticeKey::SettingsReset));
+    assert!(path.is_dir());
+}
+
+/// Delivers what the window's watch reads from its settings file.
+fn read_settings_file(app: &mut Cagents) -> Task<Message> {
+    let read = settings::read_file(app.settings_path.as_ref().unwrap());
+    let generation = app.settings_persistence.ack_generation;
+    drop(app.update(Message::SettingsFileChecked {
+        generation,
+        problem: read.problem,
+    }));
+    read.settings.map_or_else(Task::none, |settings| {
+        app.update(Message::SharedPreferencesObserved {
+            generation,
+            settings: Box::new(settings),
+        })
+    })
+}
+
+#[test]
+fn a_hand_edit_reaches_an_open_window_and_survives_its_next_save() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.save_settings_now().unwrap();
+    // Text waiting in the pane is not lost to the file.
+    drop(app.queue_setting_input(SettingsField::TerminalFontFamily, "Half ty".into()));
+
+    let mut edited = settings::load(&path).unwrap();
+    edited.terminal_font_size = 18.0;
+    edited.keyboard_shortcuts.new_terminal = vec!["Ctrl+Alt+T".into()];
+    settings::save(&path, &edited).unwrap();
+    let saves = app.settings_persistence.save_generation;
+    drop(read_settings_file(&mut app));
+    assert_eq!(app.settings.terminal_font_size, 18.0);
+    assert_eq!(
+        app.settings_persistence.save_generation, saves,
+        "taking the file's settings saves nothing back"
+    );
+    assert_eq!(
+        app.settings_ui
+            .draft
+            .shortcut_value(workspace_widget::GlobalShortcut::NewTerminal),
+        Some("Ctrl+Alt+T")
+    );
+    assert!(
+        app.settings_ui
+            .pending
+            .contains_key(&SettingsField::TerminalFontFamily)
+    );
+
+    let task = app.apply_setting_input(SettingsField::PanesSideBySide, "4".into());
+    settle_settings_task(&mut app, task);
+    let saved = settings::load(&path).unwrap();
+    assert_eq!(saved.terminal_font_size, 18.0);
+    assert_eq!(saved.panes_side_by_side, 4);
+    assert_eq!(
+        saved.keyboard_shortcuts.new_terminal,
+        edited.keyboard_shortcuts.new_terminal
+    );
+}
+
+#[test]
+fn a_broken_hand_edit_changes_nothing_is_said_once_and_clears_when_mended() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.settings.terminal_font_size = 20.0;
+    app.save_settings_now().unwrap();
+    let before = app.settings.clone();
+    let good = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{good}\nbroken =\n")).unwrap();
+    drop(read_settings_file(&mut app));
+    assert_eq!(app.settings, before);
+    let line = format!("Line {}: ", good.lines().count() + 2);
+    let standing: Vec<_> = app
+        .notices
+        .recent()
+        .filter(|logged| logged.notice.key == Some(NoticeKey::SettingsFile))
+        .map(|logged| logged.notice.details.clone().unwrap())
+        .collect();
+    assert_eq!(standing.len(), 1);
+    assert!(standing[0].starts_with(&line), "{standing:?}");
+
+    // Read again unchanged, it is not said again to someone who put it away.
+    app.notices.resolve(NoticeKey::SettingsFile);
+    drop(read_settings_file(&mut app));
+    assert!(!app.notice_stands(NoticeKey::SettingsFile));
+
+    // A change made meanwhile can't be saved, and is once the file is mended.
+    let task = app.apply_setting_input(SettingsField::PanesSideBySide, "4".into());
+    settle_settings_task(&mut app, task);
+    assert!(app.settings_ui.save_error.is_some());
+    let mended = settings::AppSettings {
+        ui_scale: 1.25,
+        ..Default::default()
+    };
+    std::fs::remove_file(&path).unwrap();
+    settings::save(&path, &mended).unwrap();
+    let task = read_settings_file(&mut app);
+    settle_settings_task(&mut app, task);
+    assert!(app.settings_ui.save_error.is_none());
+    assert_eq!(app.settings.ui_scale, 1.25);
+    assert_eq!(app.settings.panes_side_by_side, 4);
+    let saved = settings::load(&path).unwrap();
+    assert_eq!(saved.ui_scale, 1.25);
+    assert_eq!(saved.panes_side_by_side, 4);
+}
+
+/// A window that started on a file it could not read shows defaults and saves
+/// nothing, until the file is mended.
+#[test]
+fn mending_the_file_a_window_could_not_start_from_brings_its_settings_back() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.settings_write_blocked = true;
+    std::fs::write(&path, "broken").unwrap();
+    drop(read_settings_file(&mut app));
+    assert!(app.settings_write_blocked);
+    assert!(app.notice_stands(NoticeKey::SettingsFile));
+    std::fs::write(&path, "schema_version = 3\nterminal_font_size = 18.0\n").unwrap();
+    drop(read_settings_file(&mut app));
+    assert!(!app.settings_write_blocked);
+    assert!(!app.notice_stands(NoticeKey::SettingsFile));
+    assert_eq!(app.settings.terminal_font_size, 18.0);
+}
+
+/// One value that can't be used costs that setting alone, which keeps what
+/// the window had rather than falling to its default.
+#[test]
+fn a_value_that_cannot_be_used_leaves_that_setting_as_the_window_has_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.settings.panes_side_by_side = 4;
+    app.save_settings_now().unwrap();
+    std::fs::write(
+        &path,
+        "schema_version = 3\npanes_side_by_side = 12\nterminal_font_size = 18.0\n",
+    )
+    .unwrap();
+    drop(read_settings_file(&mut app));
+    assert_eq!(app.settings.panes_side_by_side, 4);
+    assert_eq!(app.settings.terminal_font_size, 18.0);
+    assert!(app.notice_stands(NoticeKey::SettingsFile));
+}
+
+/// What agents may do reaches a window from the file exactly as a window
+/// started on it would read it, and opens no way around a refused value.
+#[test]
+fn a_reload_gives_agents_no_more_than_a_start_does() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.save_settings_now().unwrap();
+    std::fs::write(
+        &path,
+        "schema_version = 3\n\n[chat_permission_modes]\nclaude = \"bypassPermissions\"\n\n\
+         [new_agents.permission_modes]\nclaude = \"bypassPermissions\"\n",
+    )
+    .unwrap();
+    drop(read_settings_file(&mut app));
+    let started = settings::load(&path).unwrap();
+    assert_eq!(
+        app.settings.chat_permission_modes,
+        started.chat_permission_modes
+    );
+    assert_eq!(app.settings.new_agents, started.new_agents);
+
+    // A mode no agent has is refused by both, and grants nothing.
+    std::fs::write(
+        &path,
+        "schema_version = 3\n\n[chat_permission_modes]\nclaude = 7\n",
+    )
+    .unwrap();
+    let held = app.settings.chat_permission_modes.clone();
+    drop(read_settings_file(&mut app));
+    assert_eq!(app.settings.chat_permission_modes, held);
+    assert!(app.notice_stands(NoticeKey::SettingsFile));
+    assert!(
+        settings::load(&path)
+            .unwrap()
+            .chat_permission_modes
+            .is_empty()
+    );
+}
+
+/// A default that skips approvals and was made at the desk is for this
+/// computer's windows alone. Read from the file, taken into another window
+/// with changes of its own and saved again, it reaches no further.
+#[test]
+fn a_reload_keeps_a_default_that_skips_approvals_with_this_computers_windows() {
+    use crate::agent::Provider;
+    use cagents::new_agents::Defaults;
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.save_settings_now().unwrap();
+    let mut other = settings::load(&path).unwrap();
+    other.make_default_permission_mode(Provider::Claude, "bypassPermissions");
+    other.sidebar_titles = settings::SidebarTitles::OneLine;
+    settings::save(&path, &other).unwrap();
+
+    // Not saved yet when the file is read.
+    app.settings.make_default_model(Provider::Codex, None, None);
+    app.settings
+        .make_default_permission_mode(Provider::Codex, "readOnly");
+    drop(read_settings_file(&mut app));
+    assert_eq!(
+        app.settings.sidebar_titles,
+        settings::SidebarTitles::OneLine
+    );
+    app.save_settings_now().unwrap();
+    for settings in [&app.settings, &settings::load(&path).unwrap()] {
+        assert_eq!(
+            Defaults::of(settings).chosen_permission_mode(Provider::Claude),
+            Some("bypassPermissions")
+        );
+        let elsewhere = Defaults::elsewhere(settings);
+        assert_eq!(elsewhere.chosen_permission_mode(Provider::Claude), None);
+        assert!(!elsewhere.sets_permission_mode(Provider::Claude));
+        assert_eq!(
+            elsewhere.chosen_permission_mode(Provider::Codex),
+            Some("readOnly")
+        );
+    }
+}
+
+/// Saves asked for by a new window or an update report elsewhere than a
+/// changed setting does, and their failure must not stop the window from
+/// following its file.
+#[test]
+fn a_failed_save_leaves_the_window_following_its_file_and_drops_its_reset() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.save_settings_now().unwrap();
+    std::fs::write(&path, "broken").unwrap();
+    assert!(app.capture_settings_save().unwrap().run().is_err());
+    drop(read_settings_file(&mut app));
+    assert!(app.notice_stands(NoticeKey::SettingsFile));
+
+    // A reset that could not be written is over; what is saved next goes into
+    // the mended file rather than replacing it.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    app.settings.terminal_font_size = 20.0;
+    let task = app.reset_settings_keeping(None);
+    settle_settings_task(&mut app, task);
+    assert_eq!(app.settings.terminal_font_size, 20.0, "nothing was reset");
+    app.settings.terminal_font_size = AppSettings::default().terminal_font_size;
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, "schema_version = 3\nterminal_font_size = 18.0\n").unwrap();
+    app.settings.ui_scale = 1.25;
+    app.save_settings_now().unwrap();
+    let saved = settings::load(&path).unwrap();
+    assert_eq!(saved.terminal_font_size, 18.0);
+    assert_eq!(saved.ui_scale, 1.25);
+    assert!(settings_copies(directory.path()).is_empty());
+}
+
+/// A setting changed after a reset failed, but before the window heard so, is
+/// saved among the settings the person had, not among defaults.
+#[test]
+fn a_save_that_overtakes_a_failed_reset_writes_no_defaults() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.settings.terminal_font_size = 20.0;
+    app.save_settings_now().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    drop(app.reset_settings_keeping(None));
+    // The reset's own save, whose answer the window has yet to hear.
+    app.settings_persistence.mark_reset_pending();
+    let reset = app.capture_settings_save().unwrap();
+    let generation = reset.generation;
+    let failed = reset.run();
+    assert!(failed.is_err());
+
+    std::fs::remove_dir(&path).unwrap();
+    app.settings.ui_scale = 1.25;
+    let overtaking = app.capture_settings_save().unwrap();
+    let overtaking = Message::SettingsSaved {
+        generation: overtaking.generation,
+        result: overtaking.run(),
+    };
+    let saved = settings::load(&path).unwrap();
+    assert_eq!((saved.terminal_font_size, saved.ui_scale), (20.0, 1.25));
+
+    drop(app.update(overtaking));
+    drop(app.update(Message::SettingsSaved {
+        generation,
+        result: failed,
+    }));
+    assert_eq!(app.settings.terminal_font_size, 20.0);
+    assert_eq!(app.settings.ui_scale, 1.25);
+    app.save_settings_now().unwrap();
+    assert_eq!(settings::load(&path).unwrap().terminal_font_size, 20.0);
+}
+
+#[test]
+fn a_reset_that_was_made_is_not_undone_when_the_save_after_it_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.settings.terminal_font_size = 20.0;
+    app.save_settings_now().unwrap();
+    let default = AppSettings::default().terminal_font_size;
+    drop(app.reset_settings_keeping(None));
+    app.settings_persistence.mark_reset_pending();
+    let reset = app.capture_settings_save().unwrap();
+    app.settings.ui_scale = 1.25;
+    let later = app.capture_settings_save().unwrap();
+    let reset = Message::SettingsSaved {
+        generation: reset.generation,
+        result: reset.run(),
+    };
+    assert_eq!(settings::load(&path).unwrap().terminal_font_size, default);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let later = Message::SettingsSaved {
+        generation: later.generation,
+        result: later.run(),
+    };
+
+    // Both answers reach the window only now.
+    drop(app.update(reset));
+    let said = app
+        .status
+        .iter()
+        .chain(app.notices.recent().map(|entry| &entry.notice))
+        .map(|notice| notice.message.to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        said.iter().any(|said| said.starts_with("Settings reset.")),
+        "{said:?}"
+    );
+    drop(app.update(later));
+    assert_eq!(app.settings.terminal_font_size, default);
+    assert_eq!(app.settings.ui_scale, 1.25);
+}
+
+#[test]
+fn a_custom_terminal_theme_added_by_hand_can_be_chosen_without_a_restart() {
+    use crate::terminal::TerminalTheme;
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.save_settings_now().unwrap();
+    let palette = TerminalTheme::Dracula.palette();
+    let mut edited = settings::load(&path).unwrap();
+    edited.custom_terminal_theme = Some(palette);
+    settings::save(&path, &edited).unwrap();
+    drop(read_settings_file(&mut app));
+    drop(app.apply_setting_input(SettingsField::TerminalTheme, "custom".into()));
+    assert!(app.settings_ui.invalid.is_empty());
+    assert_eq!(app.settings.terminal_theme, TerminalTheme::Custom(palette));
 }
 
 #[test]
@@ -3229,7 +3768,7 @@ fn resetting_unchanged_notification_preferences_sends_nothing() {
     assert_eq!(app.settings, AppSettings::default());
 }
 
-/// A palette or font family change drops comparisons styled the old
+/// A palette, font family or whitespace change drops comparisons built the old
 /// way; whichever settings path makes it must request them again, or
 /// the diff on screen reads "Nothing to compare".
 #[test]
@@ -3237,6 +3776,7 @@ fn presentation_settings_request_the_comparison_on_screen_again() {
     let fields = [
         (SettingsField::EditorSyntaxTheme, "mocha"),
         (SettingsField::EditorFontFamily, "DejaVu Serif"),
+        (SettingsField::DiffIgnoreWhitespace, "true"),
     ];
     for (field, value) in fields {
         let mut app = context_inspector_test_app(false);
@@ -3253,6 +3793,37 @@ fn presentation_settings_request_the_comparison_on_screen_again() {
         drop(app.apply_setting_input(field, value.into()));
         let runtime = repository_runtime(&app, card);
         assert!(runtime.requests_shown_diff(), "{field:?}");
+    }
+}
+
+/// A diff's own button is the setting: it is kept, and every open diff
+/// follows it.
+#[test]
+fn ignoring_whitespace_in_one_diff_is_remembered_for_them_all() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    app.settings_path = Some(directory.path().join("settings.toml"));
+    app.settings_write_blocked = false;
+    let cards = [CardId::new(), CardId::new()];
+    for card in cards {
+        app.cards.insert(
+            card,
+            CardRuntime::Repository(Box::new(RepositoryRuntime::shown_diff_fixture(card))),
+        );
+    }
+    let saves = app.settings_persistence.save_generation;
+    drop(app.update(Message::Repository(
+        RepositoryAction::SetDiffIgnoreWhitespace {
+            card: cards[0],
+            ignore: true,
+        },
+    )));
+    assert!(app.settings.diff_ignore_whitespace);
+    assert!(app.settings_persistence.save_generation > saves);
+    for card in cards {
+        let runtime = repository_runtime(&app, card);
+        assert!(runtime.diff_ignore_whitespace());
+        assert!(runtime.requests_shown_diff());
     }
 }
 
@@ -3363,6 +3934,9 @@ fn resetting_settings_restores_autosave_for_an_already_open_editor() {
                             outcome.outcome(),
                             outcome.recovery_authority().is_some(),
                         ),
+                        Err(crate::editor::retained_save::RetainedSaveError::Missing(error)) => {
+                            format!("Err(Missing({error:?})), recovery_present=false")
+                        }
                         Err(crate::editor::retained_save::RetainedSaveError::Io(error)) => {
                             format!("Err(Io({error:?})), recovery_present=false")
                         }
@@ -3371,6 +3945,9 @@ fn resetting_settings_restores_autosave_for_an_already_open_editor() {
                             ..
                         }) => {
                             format!("Err(Recovery({message:?})), recovery_present=true")
+                        }
+                        Err(crate::editor::retained_save::RetainedSaveError::WriteProtected) => {
+                            "Err(WriteProtected), recovery_present=false".into()
                         }
                     };
                     Some(format!(
@@ -3414,7 +3991,9 @@ fn resetting_settings_restores_autosave_for_an_already_open_editor() {
             };
             while let Some(action) = stream.next().await {
                 if let iced::runtime::Action::Output(cosmic::Action::App(
-                    message @ (Message::Repository(_) | Message::SettingsSaved { .. }),
+                    message @ (Message::Repository(_)
+                    | Message::SettingsCopyKept(_)
+                    | Message::SettingsSaved { .. }),
                 )) = action
                 {
                     diagnostics.before_message(app, card, phase, &message);
@@ -3837,12 +4416,12 @@ fn handler_failures_lead_with_what_happened_not_the_raw_error() {
     }));
     assert_eq!(
         latest_notice(&app).message,
-        "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings > About to start over."
+        "Couldn't read your settings, so changes aren't saved until settings.toml is fixed. Reset all settings in Settings > About starts over."
     );
     assert_eq!(
         app.settings_ui.save_error.as_deref(),
         Some(
-            "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings > About to start over."
+            "Couldn't read your settings, so changes aren't saved until settings.toml is fixed. Reset all settings in Settings > About starts over."
         )
     );
 
@@ -4392,7 +4971,7 @@ impl CloseSaveFixture {
         std::fs::remove_file(&self.path).unwrap();
         let completed = task_app_message(task);
         let Message::Repository(RepositoryAction::RetainedSaveFinished {
-            result: Err(error @ crate::editor::retained_save::RetainedSaveError::Io(_)),
+            result: Err(error @ crate::editor::retained_save::RetainedSaveError::Missing(_)),
             ..
         }) = &completed
         else {
@@ -4856,7 +5435,7 @@ fn a_failed_save_repaints_the_dirty_close_dialog() {
     assert!(matches!(
         &failed,
         Message::Repository(RepositoryAction::RetainedSaveFinished {
-            result: Err(crate::editor::retained_save::RetainedSaveError::Io(_)),
+            result: Err(crate::editor::retained_save::RetainedSaveError::Missing(_)),
             ..
         })
     ));
@@ -5095,18 +5674,9 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
             .all(workspace_navigation_blocked_during_save)
     );
 
-    let repository = GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap();
-    let key = crate::github::PullRequestKey::new(repository, 45).unwrap();
-    assert!(completion_navigates(&Message::PullRequestCreated {
-        dialog: Box::new(pull_request_test_dialog()),
-        generation: 0,
-        result: Ok(PullRequestCreationOutcome::Created {
-            key,
-            url: Url::parse("https://github.com/owner/repo/pull/45").unwrap(),
-            pull_request: None,
-            normalization_warning: None,
-        }),
-    }));
+    assert!(completion_navigates(&Message::OpenCreatedPullRequest(
+        Url::parse("https://github.com/owner/repo/pull/45").unwrap(),
+    )));
     assert!(!completion_navigates(&Message::ExternalLinkOpened(Ok(()))));
 }
 
@@ -5206,6 +5776,12 @@ fn a_deferred_local_open_waits_only_for_a_dialog_or_a_save() {
     };
     let feature = PathBuf::from("/srv/demo-feature");
 
+    // A read of the repository can list the worktree before it is announced.
+    let (mut app, _) = app_with(RepositoryRuntime::dirty_fixture);
+    drop(app.update(created(&feature)));
+    drop(app.update(created(&feature)));
+    assert_eq!(app.sidebar_model.projects[0].worktrees.len(), 1);
+
     // Under a dialog the open waits, and the window stays where it is.
     let (mut app, card) = app_with(RepositoryRuntime::dirty_fixture);
     let workspace_before = app.active_workspace.clone();
@@ -5273,7 +5849,7 @@ fn submitted_pull_request(app: &mut Cagents) -> PullRequestDialog {
 }
 
 /// The current submission of `dialog` completing with `result`.
-fn pull_request_completion(
+pub(super) fn pull_request_completion(
     app: &Cagents,
     dialog: &PullRequestDialog,
     result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
@@ -5285,22 +5861,24 @@ fn pull_request_completion(
     }
 }
 
-fn pull_request_test_dialog() -> PullRequestDialog {
+pub(super) fn pull_request_test_dialog() -> PullRequestDialog {
     PullRequestDialog {
         project_id: ProjectId::new(),
         repository: GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),
         worktree: None,
         base: "release".into(),
         head: "topic/authored-change".into(),
+        branch: "topic/authored-change".into(),
         title: "Keep the authored title".into(),
         body: "A carefully authored description.\n\nWith details for reviewers.".into(),
         draft: true,
         retry_confirmation: None,
         candidate: None,
+        edited: false,
     }
 }
 
-fn authorize_pull_request_test(app: &mut Cagents, dialog: &PullRequestDialog) {
+pub(super) fn authorize_pull_request_test(app: &mut Cagents, dialog: &PullRequestDialog) {
     app.repository_load.github_availability.insert(
         dialog.project_id,
         GitHubAvailability::Ready {
@@ -5431,6 +6009,141 @@ fn pull_request_local_rejection_preserves_authored_draft() {
     let _ = app.update(Message::SubmitPullRequest);
 
     assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
+}
+
+/// What a person wrote for a pull request is saved as they write it, comes
+/// back when they create one from the same branch, and goes once it exists.
+#[test]
+fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
+    fn open(app: &mut Cagents, dialog: &PullRequestDialog) -> PullRequestDialog {
+        drop(app.open_pull_request_dialog(PullRequestDialog {
+            title: String::new(),
+            body: String::new().into(),
+            draft: false,
+            ..dialog.clone()
+        }));
+        app.dialogs.pull_request.clone().unwrap()
+    }
+    let blank = PullRequestDialog {
+        body: "Why.\n\nHow.".into(),
+        ..pull_request_test_dialog()
+    };
+    let mut app = context_inspector_test_app(false);
+    authorize_pull_request_test(&mut app, &blank);
+    open(&mut app, &blank);
+    assert!(app.unsent_text().is_empty(), "nothing is written yet");
+    app.navigation_save = None;
+    drop(app.update(Message::PullRequestTitleChanged("Fix startup".into())));
+    assert!(app.navigation_save.is_some(), "typing alone saves it");
+    drop(app.update(Message::PullRequestBodyChanged(
+        iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(
+            std::sync::Arc::new(blank.body.0.text()),
+        )),
+    )));
+    let saved = app.persistent_workspace().unsent_text.clone();
+    assert_eq!(saved.pull_requests.len(), 1);
+
+    // After a crash, or a dismissed dialog, for that branch only.
+    drop(app.update(Message::CancelDialog));
+    let mut restarted = context_inspector_test_app(false);
+    authorize_pull_request_test(&mut restarted, &blank);
+    restarted.restore_unsent_text(saved.clone());
+    assert_eq!(restarted.unsent_text(), saved);
+    for app in [&mut app, &mut restarted] {
+        let other = PullRequestDialog {
+            branch: "other".into(),
+            ..blank.clone()
+        };
+        assert_eq!(open(app, &other).title, "");
+        let back = open(app, &blank);
+        assert_eq!(back.title, "Fix startup");
+        assert_eq!(back.body, blank.body);
+        assert_eq!(back.retry_confirmation, None);
+    }
+
+    // Cut off while GitHub is asked, it may exist: it asks before a second.
+    let dialog = app.dialogs.pull_request.clone().unwrap();
+    drop(app.update(Message::SubmitPullRequest));
+    let sent = app.durable.unsent_text.clone();
+    assert!(sent.pull_requests[0].sent, "saved before gh runs");
+    restarted.restore_unsent_text(sent);
+    assert_eq!(open(&mut restarted, &blank).retry_confirmation, Some(false));
+
+    // Refused, it is only text again; created, it is gone.
+    let refused = Err(PullRequestNotSent::Refused("rate limited".into()));
+    drop(app.update(pull_request_completion(&app, &dialog, refused)));
+    assert!(!app.unsent_text().pull_requests[0].sent);
+    let created = || {
+        Ok(PullRequestCreationOutcome::Created {
+            key: crate::github::PullRequestKey::new(blank.repository.clone(), 1).unwrap(),
+            url: Url::parse("https://github.com/owner/repo/pull/1").unwrap(),
+            pull_request: None,
+            normalization_warning: None,
+        })
+    };
+    // Changed in a dialog opened again meanwhile, it stays, and no longer asks.
+    drop(app.update(Message::SubmitPullRequest));
+    assert_eq!(open(&mut app, &blank).retry_confirmation, Some(false));
+    drop(app.update(Message::PullRequestTitleChanged("Follow up".into())));
+    drop(app.update(pull_request_completion(&app, &dialog, created())));
+    assert!(
+        app.deferred_navigation.is_empty(),
+        "the answer doesn't wait"
+    );
+    let changed = app.dialogs.pull_request.clone().unwrap();
+    assert_eq!(changed.title, "Follow up");
+    let url = Url::parse("https://github.com/owner/repo/pull/1").unwrap();
+    drop(app.update(Message::OpenCreatedPullRequest(url)));
+    assert_eq!(app.deferred_navigation.len(), 1, "its page does");
+    assert_eq!(changed.retry_confirmation, None);
+    assert!(!app.unsent_text().pull_requests[0].sent);
+    // Opened again and left as it was sent, it goes with its dialog.
+    drop(app.update(Message::SubmitPullRequest));
+    open(&mut app, &blank);
+    drop(app.update(pull_request_completion(&app, &changed, created())));
+    assert!(app.dialogs.pull_request.is_none());
+    assert!(app.persistent_workspace().unsent_text.is_empty());
+
+    // Cleared by hand, nothing is kept either.
+    open(&mut app, &blank);
+    drop(app.update(Message::PullRequestTitleChanged("Again".into())));
+    drop(app.update(Message::PullRequestTitleChanged(String::new())));
+    assert!(app.unsent_text().is_empty());
+}
+
+/// Escape, Cancel and a click outside all leave what was written for the
+/// next time.
+#[test]
+fn a_pull_request_form_closed_any_way_comes_back_as_it_was() {
+    let ways_out: [fn(&mut Cagents); 3] = [
+        |app| Keyboard::new(app).press(keyboard::key::Named::Escape),
+        |app| drop(app.update(Message::CancelDialog)),
+        |app| {
+            click_at(app, iced::Point::new(60.0, 600.0));
+        },
+    ];
+    for (way, close) in ways_out.into_iter().enumerate() {
+        let mut app = context_inspector_test_app(false);
+        let blank = PullRequestDialog {
+            title: String::new(),
+            body: String::new().into(),
+            ..pull_request_test_dialog()
+        };
+        drop(app.open_pull_request_dialog(blank.clone()));
+        drop(app.update(Message::PullRequestTitleChanged("Fix startup".into())));
+        drop(app.update(Message::PullRequestBodyChanged(
+            iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(
+                Arc::new("Why.\n\nHow.".into()),
+            )),
+        )));
+        let written = app.dialogs.pull_request.clone().unwrap();
+        close(&mut app);
+        assert!(app.dialogs.pull_request.is_none(), "way {way}");
+        drop(app.open_pull_request_dialog(blank));
+        let back = app.dialogs.pull_request.as_ref().unwrap();
+        assert_eq!(back.title, "Fix startup", "way {way}");
+        assert_eq!(back.body, written.body, "way {way}");
+    }
 }
 
 #[test]
@@ -6065,6 +6778,43 @@ impl AppFrames {
     }
 }
 
+/// The palette, a rename and a dialog each open over a control outside the
+/// panes and give the keyboard back to it, not to the pane in front.
+#[test]
+fn what_opened_over_a_control_gives_the_keyboard_back_to_it() {
+    use keyboard::key::Named;
+
+    let toolbar = widget::Id::new(TOOLBAR_FOCUS_ID);
+    let focus = |id: &widget::Id| -> Task<Message> {
+        iced::widget::operation::focus(id.clone()).map(cosmic::Action::App)
+    };
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let mut frames = AppFrames::new();
+    frames.settle(&mut app, focus(&toolbar));
+    assert_eq!(frames.focused, Some(toolbar.clone()));
+
+    let open = app.update(Message::Palette(palette_ui::Action::Open));
+    frames.settle(&mut app, open);
+    assert_eq!(frames.focused, Some(widget::Id::new("palette.query")));
+    frames.press(&mut app, Named::Escape);
+    assert!(!app.palette.is_open());
+    assert_eq!(frames.focused, Some(toolbar.clone()), "the palette");
+
+    let open = app.update(Message::ChromeUi(chrome_ui::Action::Rename(card)));
+    frames.settle(&mut app, open);
+    assert_ne!(frames.focused, Some(toolbar.clone()));
+    frames.press(&mut app, Named::Escape);
+    assert_eq!(frames.focused, Some(toolbar.clone()), "a rename");
+
+    app.resume_ui.open = true;
+    frames.settle(&mut app, focus(&resume_ui::focus_id()));
+    assert_eq!(frames.focused, Some(resume_ui::focus_id()));
+    frames.press(&mut app, Named::Escape);
+    assert!(!app.resume_ui.open);
+    assert_eq!(frames.focused, Some(toolbar), "a dialog");
+}
+
 #[test]
 fn pull_request_failure_refocuses_the_form_when_nothing_covers_it() {
     for result in pull_request_failures() {
@@ -6107,6 +6857,7 @@ fn pull_request_unknown_outcome_keeps_edits_but_requires_reconciliation() {
     ));
     let _ = app.update(Message::SubmitPullRequest);
     expected.body = revised_body.into();
+    expected.edited = true;
     assert_eq!(app.dialogs.pull_request.as_ref(), Some(&expected));
 
     let _ = app.update(Message::PullRequestRetryConfirmed(true));
@@ -6555,6 +7306,7 @@ fn pending_browser_navigation_waits_for_the_queued_file_list_refresh() {
             card,
             path: PathBuf::from("tracked.rs"),
             ignored,
+            found: None,
         };
         app.pending_panel_open = Some(pending.clone());
         let completion = |generation| {
@@ -7375,11 +8127,13 @@ fn dirty_close_restores_the_actual_underlying_modal_focus_target() {
         worktree: None,
         base: "main".into(),
         head: "topic".into(),
+        branch: "topic".into(),
         title: String::new(),
         body: String::new().into(),
         draft: false,
         retry_confirmation: None,
         candidate: None,
+        edited: false,
     });
     assert_eq!(
         app.nested_modal_focus_target().unwrap().to_string(),
@@ -9527,6 +10281,136 @@ fn project_search_shortcut_does_not_redirect_to_focused_settings_find() {
     assert_eq!(app.workspace.focused(), Some(card));
 }
 
+/// Ctrl+F in a pane with nothing to find in searches projects, and the
+/// palette, which offers Find only where it finds, still leaves it out.
+#[test]
+fn find_in_a_pane_without_find_searches_projects() {
+    let mut app = context_inspector_test_app(true);
+    app.sidebar_model.projects.push(restored_sidebar_project(
+        ProjectId::new(),
+        "Fixture",
+        Path::new("/fixture"),
+    ));
+    let card = app.workspace.focused().unwrap();
+    app.cards.remove(&card);
+    assert!(!app.sidebar_state.controls_expanded());
+    drop(app.run_workspace_command(
+        workspace_widget::GlobalShortcut::FindInPane,
+        keyboard::Modifiers::empty(),
+    ));
+    assert!(app.sidebar_state.controls_expanded());
+    assert_eq!(app.workspace.focused(), Some(card));
+}
+
+/// Whether a focused terminal keeps the keys shells use follows the setting,
+/// except while the terminal's own find field has the keyboard.
+#[test]
+fn a_focused_terminal_keeps_shell_keys_as_the_setting_says() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.cards.insert(
+        card,
+        CardRuntime::Terminal(unconnected_surface(directory.path(), TerminalId::new())),
+    );
+    let terminal = |keeps_shell_keys| workspace_widget::FocusedPane::Terminal { keeps_shell_keys };
+    assert_eq!(app.focused_pane(), terminal(true));
+
+    // The press closes the pane from the setting's other side only.
+    #[cfg(target_os = "linux")]
+    {
+        let close = KeyPress::character("w")
+            .code(keyboard::key::Code::KeyW)
+            .modifiers(keyboard::Modifiers::CTRL)
+            .event();
+        assert_eq!(app.offered_global_shortcut(&close), None);
+        app.settings.terminal_keeps_shell_keys = false;
+        assert_eq!(
+            app.offered_global_shortcut(&close),
+            Some(workspace_widget::GlobalShortcut::CloseFocusedCard)
+        );
+        app.settings.terminal_keeps_shell_keys = true;
+    }
+
+    drop(app.update(Message::TerminalFind(terminal_ui::Action::Open(card))));
+    drop(app.update(Message::TerminalFind(terminal_ui::Action::Focus(
+        card, true,
+    ))));
+    assert_eq!(app.focused_pane(), terminal(false), "its find field");
+    // The chord that opened the field finds there again.
+    #[cfg(target_os = "linux")]
+    for (character, code, modifiers, runs) in [
+        (
+            "f",
+            keyboard::key::Code::KeyF,
+            keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+            workspace_widget::GlobalShortcut::FindInPane,
+        ),
+        (
+            "w",
+            keyboard::key::Code::KeyW,
+            keyboard::Modifiers::CTRL,
+            workspace_widget::GlobalShortcut::CloseFocusedCard,
+        ),
+    ] {
+        let press = KeyPress::character(character)
+            .code(code)
+            .modifiers(modifiers)
+            .event();
+        assert_eq!(app.offered_global_shortcut(&press), Some(runs));
+    }
+}
+
+/// A shell that ends takes its chords with it only a moment later or once
+/// something is pressed: Ctrl+W typed for it closes no pane, and Ctrl+P opens
+/// no saved commands for the Enter that follows to run.
+#[test]
+fn a_terminal_that_has_just_ended_keeps_the_keys_its_shell_had() {
+    use keyboard::{Modifiers, key::Named};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.set_residency(card, Residency::Hot);
+    app.cards.insert(
+        card,
+        CardRuntime::Terminal(unconnected_surface(directory.path(), TerminalId::new())),
+    );
+    let press = |app: &mut Cagents, key: KeyPress| drop(app.update(key.message(false)));
+    let control = |character| KeyPress::character(character).modifiers(Modifiers::CTRL);
+    press(&mut app, KeyPress::named(Named::Shift));
+    assert!(!app.shell_just_ended());
+
+    let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!("a terminal");
+    };
+    session.continuity = TerminalContinuity::Exited {
+        last_exit: TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    press(&mut app, KeyPress::named(Named::Shift));
+    assert!(app.shell_just_ended());
+    let until = app.ended_shell_until();
+    for character in ["w", "p"] {
+        press(&mut app, control(character));
+        assert!(!app.pane_close_owned(card), "Ctrl+{character}");
+        assert!(!app.palette.is_open(), "Ctrl+{character}");
+    }
+    assert_eq!(
+        app.ended_shell_until(),
+        until,
+        "pressing again doesn't put off the close"
+    );
+
+    drop(app.update(Message::Landing(keyboard_focus::LandingEvent::Pressed)));
+    assert!(!app.shell_just_ended());
+    press(&mut app, control("p"));
+    assert!(app.palette.is_open(), "it is the window's again");
+}
+
 #[test]
 fn find_in_pane_opens_the_focused_work_boards_card_filter() {
     let mut app = context_inspector_test_app(true);
@@ -9639,6 +10523,7 @@ fn one_unreadable_project_keeps_every_other_project_listed() {
             worktree_root: Some(healthy_path.clone()),
             is_bare: false,
         }),
+        primary: None,
         worktrees: Vec::new(),
         canonical_paths: HashMap::new(),
         github: GitHubAvailability::NotAssociated,
@@ -9774,6 +10659,18 @@ pub(super) fn terminal_card_state() -> CardState {
             },
         }),
     }
+}
+
+/// An older version could save a title with nothing to read in it.
+#[test]
+fn a_pane_with_an_unreadable_saved_title_can_be_duplicated() {
+    let mut app = context_inspector_test_app(true);
+    let source = app.durable.cards[0].id;
+    app.card_state_mut(source).unwrap().title = "\u{7}".into();
+    let _unpolled = app.clone_focused_pane();
+    let cloned = app.workspace.focused().unwrap();
+    assert_ne!(cloned, source);
+    assert_eq!(app.workspace.cards()[1].accessible_name, "Pane");
 }
 
 #[test]
@@ -9933,7 +10830,10 @@ mod repository_clone_navigation {
                 };
                 while let Some(action) = stream.next().await {
                     if let iced::runtime::Action::Output(cosmic::Action::App(
-                        message @ Message::Repository(_),
+                        message @ (Message::Repository(_)
+                        | Message::FileSearch(..)
+                        | Message::BranchUi(_)
+                        | Message::CommitUi(_)),
                     )) = action
                     {
                         pending.push_back(app.update(message));
@@ -10158,10 +11058,8 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         assert_eq!(app.workspace.focused(), Some(card), "the same pane steps");
         assert_shows(&app, card, "other.txt", &unstaged);
-        for _ in 0..2 {
-            let task = step(&mut app, true);
-            settle(&mut app, task).await;
-        }
+        let task = step(&mut app, true);
+        settle(&mut app, task).await;
         assert_shows(&app, card, "z.txt", &unstaged);
         let position = app.review_position(card).unwrap().2;
         assert_eq!(
@@ -10170,6 +11068,12 @@ mod repository_clone_navigation {
             "the last unstaged file, untracked apart"
         );
         assert!(position.neighbor(true).is_none());
+        // New files come after the changed ones.
+        for (forward, shows) in [(true, "new.txt"), (true, "new.txt"), (false, "z.txt")] {
+            let task = step(&mut app, forward);
+            settle(&mut app, task).await;
+            assert_shows(&app, card, shows, &unstaged);
+        }
 
         // m.txt is staged from elsewhere while the pane still shows it.
         for _ in 0..2 {
@@ -10200,6 +11104,395 @@ mod repository_clone_navigation {
             app.review_position(card).unwrap().1,
             crate::sidebar::ReviewScope::Changes(ChangeArea::Untracked)
         );
+    }
+
+    fn git(fixture: &Fixture, arguments: &[&str]) -> String {
+        let output = std::process::Command::new("/usr/bin/git")
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(&fixture.root)
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn snapshot(fixture: &Fixture) -> crate::repository::RepositorySnapshot {
+        RepositoryService::system("git")
+            .snapshot_with_options(
+                &fixture.root,
+                crate::repository::SnapshotOptions::default(),
+                &CancellationToken::default(),
+            )
+            .unwrap()
+    }
+
+    /// What the panel and the pane each read by themselves once Git has moved.
+    async fn read_again(
+        app: &mut Cagents,
+        fixture: &Fixture,
+        key: &ActiveWorktreeKey,
+        card: CardId,
+    ) {
+        let snapshot = snapshot(fixture);
+        let mut source = SourceControlModel::ready(key.clone(), &snapshot);
+        if let Some(previous) = &app.sidebar_model.source_control {
+            previous.carry_mutation_into(&mut source);
+        }
+        app.sidebar_model.source_control = Some(source);
+        let task = app.refresh_branch_changes(&snapshot);
+        settle(app, task).await;
+        let task = repository_runtime_mut(app, card).refresh_visible(card);
+        settle(app, repository_task(task)).await;
+    }
+
+    /// `text` of the fixture with other words on `lines`, counted from one.
+    fn changed_lines(fixture: &Fixture, lines: &[usize]) -> String {
+        (fixture.text.lines().enumerate())
+            .map(|(index, line)| {
+                if lines.contains(&(index + 1)) {
+                    format!("changed {line}\n")
+                } else {
+                    format!("{line}\n")
+                }
+            })
+            .collect()
+    }
+
+    fn position(app: &Cagents, card: CardId) -> String {
+        let chords = crate::shortcut_hints::EditorChords::default();
+        app.diff_review(card, &chords).stepper.unwrap().position
+    }
+
+    /// An agent stages and commits the file being read. The pane says so, stays
+    /// on the line, and steps on through the list the file was opened from. The
+    /// button that staged the file doesn't become one that unstages it.
+    #[tokio::test]
+    async fn a_file_an_agent_commits_stays_on_screen_and_in_its_list() {
+        use crate::repository_widget::test_support::{read_line, top_line};
+
+        let fixture = Fixture::new().await;
+        for name in ["a.txt", "z.txt"] {
+            std::fs::write(fixture.root.join(name), "committed\n").unwrap();
+        }
+        git(&fixture, &["add", "."]);
+        git(&fixture, &["commit", "-qm", "more"]);
+        let (mut app, first) = fixture.app(false, false).await;
+        for name in ["a.txt", "other.txt", "z.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let text = changed_lines(&fixture, &[20, 50, 80]);
+        std::fs::write(fixture.root.join("current.txt"), text).unwrap();
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let task = open_change(&mut app, &key, "current.txt", ChangeArea::Unstaged);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        read_line(repository_runtime_mut(&mut app, card), card, 50);
+        assert_eq!(position(&app, card), "2 of 4 unstaged");
+
+        git(&fixture, &["add", "current.txt"]);
+        read_again(&mut app, &fixture, &key, card).await;
+        assert_shows(&app, card, "current.txt", &DiffBasis::HeadToIndex);
+        assert_eq!(top_line(runtime(&app, card)), Some(50));
+        assert_eq!(position(&app, card), "Staged · 3 unstaged");
+        let chords = crate::shortcut_hints::EditorChords::default();
+        let action = app.diff_review(card, &chords).action.unwrap();
+        assert_eq!(action.label, "Stage file");
+        assert!(action.message.is_none());
+        let task = app.update(Message::ReviewFinishFile { card });
+        settle(&mut app, task).await;
+        assert_eq!(
+            git(&fixture, &["diff", "--cached", "--name-only"]),
+            "current.txt"
+        );
+
+        git(&fixture, &["commit", "-qm", "an agent's"]);
+        read_again(&mut app, &fixture, &key, card).await;
+        let committed = DiffBasis::CommitToParent {
+            oid: crate::repository::Oid::parse(git(&fixture, &["rev-parse", "HEAD"])).unwrap(),
+            parent: crate::repository::Oid::parse(git(&fixture, &["rev-parse", "HEAD~1"])).ok(),
+        };
+        assert_shows(&app, card, "current.txt", &committed);
+        assert_eq!(top_line(runtime(&app, card)), Some(50));
+        assert_eq!(position(&app, card), "Committed · 3 unstaged");
+        assert!(app.diff_review(card, &chords).action.is_none());
+
+        let task = app.step_review_file(card, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
+        assert_eq!(position(&app, card), "2 of 3 unstaged");
+
+        // Back is still in that list, and so is a commit `HEAD` has left.
+        let task = app.travel(repository_widget::Travel::Back);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "current.txt", &committed);
+        assert_eq!(position(&app, card), "Committed · 3 unstaged");
+        git(&fixture, &["checkout", "-q", "--detach", "HEAD~1"]);
+        read_again(&mut app, &fixture, &key, card).await;
+        assert_shows(&app, card, "current.txt", &committed);
+        assert_eq!(position(&app, card), "Not on this branch · 3 unstaged");
+        let task = app.step_review_file(card, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
+    }
+
+    /// A new file an agent commits is still among the new ones, also when it is
+    /// gone back to.
+    #[tokio::test]
+    async fn back_to_a_new_file_an_agent_committed_goes_on_through_the_new_files() {
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        for name in ["new-a.txt", "new-b.txt", "other.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let task = open_change(&mut app, &key, "new-a.txt", ChangeArea::Untracked);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        git(&fixture, &["add", "new-a.txt"]);
+        git(&fixture, &["commit", "-qm", "an agent's"]);
+        read_again(&mut app, &fixture, &key, card).await;
+        assert_eq!(position(&app, card), "Committed · 1 untracked");
+
+        let task = app.step_review_file(card, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "new-b.txt", &DiffBasis::IndexToWorktree);
+        let task = app.travel(repository_widget::Travel::Back);
+        settle(&mut app, task).await;
+        assert_eq!(
+            runtime(&app, card).selected_path(),
+            Some(Path::new("new-a.txt"))
+        );
+        assert_eq!(position(&app, card), "Committed · 1 untracked");
+    }
+
+    /// A file of the branch goes on to the branch's new commits, on its line.
+    /// Another branch checked out doesn't take its place.
+    #[tokio::test]
+    async fn a_file_of_the_branch_follows_its_new_commits() {
+        use crate::repository_widget::test_support::{read_line, top_line};
+
+        let fixture = Fixture::new().await;
+        git(&fixture, &["remote", "add", "origin", "/nowhere"]);
+        git(
+            &fixture,
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        );
+        git(
+            &fixture,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        for branch in ["elsewhere", "topic"] {
+            git(
+                &fixture,
+                &["checkout", "-q", "--no-track", "-b", branch, "origin/main"],
+            );
+            let text = changed_lines(&fixture, &[20, 50, 80]);
+            std::fs::write(fixture.root.join("current.txt"), text).unwrap();
+            std::fs::write(fixture.root.join("other.txt"), branch).unwrap();
+            git(&fixture, &["commit", "-qam", branch]);
+        }
+        let (mut app, first) = fixture.app(false, false).await;
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let task = app.open_first_review_file(first);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        let head = |app: &Cagents| match runtime(app, card).selected_diff_basis() {
+            DiffBasis::MergeBaseToHead { head, .. } => head.to_string(),
+            other => panic!("the branch is compared, not {other:?}"),
+        };
+        assert_eq!(
+            runtime(&app, card).selected_path(),
+            Some(Path::new("current.txt"))
+        );
+        assert_eq!(position(&app, card), "1 of 2 on branch");
+        read_line(repository_runtime_mut(&mut app, card), card, 50);
+
+        let text = changed_lines(&fixture, &[20, 50, 80]);
+        std::fs::write(fixture.root.join("current.txt"), format!("top\n{text}")).unwrap();
+        git(&fixture, &["commit", "-qam", "an agent's"]);
+        read_again(&mut app, &fixture, &key, card).await;
+        assert_eq!(head(&app), git(&fixture, &["rev-parse", "topic"]));
+        assert_eq!(top_line(runtime(&app, card)), Some(51));
+        assert_eq!(position(&app, card), "1 of 2 on branch");
+
+        git(&fixture, &["checkout", "-q", "elsewhere"]);
+        read_again(&mut app, &fixture, &key, card).await;
+        assert_eq!(head(&app), git(&fixture, &["rev-parse", "topic"]));
+        assert_eq!(position(&app, card), "Not the latest · 1 of 2 on branch");
+        let task = app.step_review_file(card, true);
+        settle(&mut app, task).await;
+        assert_eq!(
+            runtime(&app, card).selected_path(),
+            Some(Path::new("other.txt"))
+        );
+        assert_eq!(head(&app), git(&fixture, &["rev-parse", "elsewhere"]));
+        assert_eq!(position(&app, card), "2 of 2 on branch");
+    }
+
+    /// The files of a commit are stepped through once the panel has gone back
+    /// to the history, too.
+    #[tokio::test]
+    async fn a_commits_files_are_stepped_through_after_the_panel_leaves_it() {
+        let fixture = Fixture::new().await;
+        for name in ["current.txt", "other.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        git(&fixture, &["commit", "-qam", "two"]);
+        let (mut app, first) = fixture.app(false, false).await;
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let history = RepositoryService::system("git")
+            .history(
+                &HistoryRequest {
+                    worktree: fixture.root.clone(),
+                    revision: HistoryRevision::Head,
+                    page: 0,
+                    path: None,
+                },
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        let oid = history[0].oid.clone();
+        let basis = DiffBasis::CommitToParent {
+            oid: oid.clone(),
+            parent: history[0].parents.first().cloned(),
+        };
+        let source = app.sidebar_model.source_control.as_mut().unwrap();
+        source.append_history(&history);
+
+        let task = app.open_history_commit(key.clone(), oid.clone());
+        settle(&mut app, task).await;
+        let path = RepoPath::parse("current.txt").unwrap();
+        let task = app.open_commit_file(key.clone(), oid, path);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        assert_shows(&app, card, "current.txt", &basis);
+        let task = app.update(Message::Sidebar(SidebarAction::CloseCommit {
+            key: key.clone(),
+        }));
+        settle(&mut app, task).await;
+        let source = app.sidebar_model.source_control.as_ref().unwrap();
+        assert!(source.commit_changes.is_none(), "the panel is back");
+        read_again(&mut app, &fixture, &key, card).await;
+
+        for (forward, shows, at) in [
+            (true, "other.txt", "2 of 2 in commit"),
+            (true, "other.txt", "2 of 2 in commit"),
+            (false, "current.txt", "1 of 2 in commit"),
+        ] {
+            let task = app.step_review_file(card, forward);
+            settle(&mut app, task).await;
+            assert_shows(&app, card, shows, &basis);
+            assert_eq!(position(&app, card), at);
+        }
+    }
+
+    /// Past the last change of a file is the first of the next, and before its
+    /// first the last of the one before. Holding the key stops at each file's
+    /// end, and nothing moves at the list's.
+    #[tokio::test]
+    async fn a_step_past_a_files_changes_goes_to_the_next_file() {
+        use crate::repository_widget::test_support::current_change;
+
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        let text = changed_lines(&fixture, &[10, 90]);
+        std::fs::write(fixture.root.join("current.txt"), text).unwrap();
+        std::fs::write(fixture.root.join("other.txt"), "changed\n").unwrap();
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let unstaged = DiffBasis::IndexToWorktree;
+
+        // With no file open the next one is the first there is.
+        let task =
+            app.navigate_local_diff(first, workspace_widget::GlobalShortcut::ReviewPreviousFile);
+        settle(&mut app, task).await;
+        assert!(runtime(&app, first).selected_path().is_none());
+        let task = app.navigate_local_diff(first, workspace_widget::GlobalShortcut::ReviewNextFile);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        assert_shows(&app, card, "current.txt", &unstaged);
+        assert_eq!(current_change(runtime(&app, card)), 0);
+
+        let press = |character: &str, repeat: bool| {
+            KeyPress::character(character)
+                .modifiers(keyboard::Modifiers::ALT)
+                .repeat(repeat)
+                .message(false)
+        };
+        for (key, repeat, shows, change) in [
+            ("k", false, "current.txt", 0),
+            ("j", true, "current.txt", 1),
+            ("j", true, "current.txt", 1),
+            ("j", false, "other.txt", 0),
+            ("j", false, "other.txt", 0),
+            ("k", true, "other.txt", 0),
+            ("k", false, "current.txt", 1),
+        ] {
+            let task = app.update(press(key, repeat));
+            settle(&mut app, task).await;
+            assert_shows(&app, card, shows, &unstaged);
+            assert_eq!(
+                current_change(runtime(&app, card)),
+                change,
+                "{key} {repeat}"
+            );
+        }
+
+        // A file open to edit is in no list, though it held a comparison.
+        let task = open_file(&mut app, &key, "other.txt");
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        assert!(!runtime(&app, card).shows_diff());
+        assert!(app.review_position(card).is_none());
+    }
+
+    /// A chat's edit opens the file's diff at that edit.
+    #[tokio::test]
+    async fn an_edit_opens_its_files_diff_at_its_line() {
+        use crate::repository_widget::test_support::current_change;
+
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        let text = changed_lines(&fixture, &[10, 50, 90]);
+        std::fs::write(fixture.root.join("current.txt"), text).unwrap();
+        std::fs::write(fixture.root.join("other.txt"), "changed\n").unwrap();
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        for (line, change) in [(None, 0), (Some(90), 2), (Some(50), 1)] {
+            let path = fixture.root.join("current.txt");
+            let task = app.try_open_worktree_diff(first, &path, line).unwrap();
+            settle(&mut app, task).await;
+            let card = app.workspace.focused().unwrap();
+            assert_shows(&app, card, "current.txt", &DiffBasis::IndexToWorktree);
+            assert_eq!(current_change(runtime(&app, card)), change, "{line:?}");
+            let task = open_change(&mut app, &key, "other.txt", ChangeArea::Unstaged);
+            settle(&mut app, task).await;
+        }
     }
 
     /// The file whose row in `card`'s inspector has the keyboard once `task`
@@ -10347,6 +11640,69 @@ mod repository_clone_navigation {
         );
     }
 
+    /// A search of the worktree's files from a pane's inspector, a match gone
+    /// to, and Escape, or asking for the search again, back at the list and
+    /// the place in it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn escape_in_a_match_returns_to_the_search_it_was_found_by() {
+        use crate::project_search_ui::Action;
+
+        let fixture = Fixture::new().await;
+        let (mut app, ids, key) = four_panes_first_focused(&fixture);
+        let from = ids[0];
+        let CardKind::Terminal(session) = &mut app.card_state_mut(from).unwrap().kind else {
+            unreachable!("the fixture's panes are terminals")
+        };
+        session.launch.working_directory = fixture.root.clone();
+        app.open_pane_inspector_now(from);
+        assert_eq!(app.sidebar_state.active_worktree(), Some(&key));
+        std::fs::write(fixture.root.join("tide.txt"), "low tide\nhigh tide\n").unwrap();
+
+        let task = app.search_files();
+        settle(&mut app, task).await;
+        let task = app.update(Message::FileSearch(from, Action::Query("tide".into())));
+        settle(&mut app, task).await;
+        let search = app.file_search_state(from);
+        assert_eq!(search.query(), "tide");
+        assert_eq!(search.found(1).unwrap().path, Path::new("tide.txt"));
+        assert!(search.found(2).is_none() && !search.is_searching());
+
+        let escape = || KeyPress::named(keyboard::key::Named::Escape).message(false);
+        for asked in [false, true] {
+            let task = app.update(Message::FileSearch(from, Action::Open(1)));
+            settle(&mut app, task).await;
+            let editor = app.workspace.focused().unwrap();
+            assert!(!ids.contains(&editor), "it opened beside the pane");
+            let shown = repository_runtime(&app, editor);
+            assert_eq!(shown.selected_text().as_deref(), Some("tide"));
+
+            let task = if asked {
+                app.search_files()
+            } else {
+                app.update(escape())
+            };
+            assert_eq!(app.workspace.focused(), Some(from));
+            settle(&mut app, task).await;
+            let search = app.file_search_state(from);
+            assert_eq!(search.query(), "tide");
+            assert!(search.found(1).is_some() && search.chose("tide"));
+        }
+
+        let task = app.update(Message::FileSearch(from, Action::Open(1)));
+        settle(&mut app, task).await;
+        let editor = app.workspace.focused().unwrap();
+        for action in [
+            palette_ui::Action::OpenGoToLine,
+            palette_ui::Action::Query(":1:3".into()),
+            palette_ui::Action::Submit,
+        ] {
+            let task = app.update(Message::Palette(action));
+            settle(&mut app, task).await;
+        }
+        let shown = repository_runtime(&app, editor);
+        assert_eq!(shown.caret_status().unwrap().label(), "Ln 1, Col 3");
+    }
+
     /// Escape goes back to the pane a comparison was opened from, but not
     /// into an inspector closed since.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -10461,6 +11817,359 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
         assert!(app.return_to_review_row().is_none(), "opened from a chat");
+    }
+
+    /// Lines of a comparison opened from a chat's Changes panel go to whoever
+    /// worked there, and with no one known back to that chat, also after
+    /// stepping to the next file. Opened from a change the chat reported, they
+    /// go to it at once. A file of an old commit isn't that review.
+    #[tokio::test]
+    async fn lines_of_a_comparison_go_to_the_chat_it_was_opened_from() {
+        use crate::agent::Provider;
+        use crate::app::chat_ui::tests::{chat_runtime_mut, live_chat_in};
+
+        const LINES: &str = "About other.txt:1, in the unstaged changes:\n\n```\nchanged\n```\n\n";
+        let fixture = Fixture::new().await;
+        let (mut app, card) = fixture.app(false, false).await;
+        for name in ["current.txt", "other.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let [opener, other] = ["opener", "other"]
+            .map(|id| live_chat_in(&mut app, Provider::Claude, &fixture.root, Some(id)));
+        let key = bind_sidebar(&mut app, &fixture, card);
+        let snapshot = RepositoryService::system("git")
+            .snapshot_with_options(
+                &fixture.root,
+                crate::repository::SnapshotOptions::default(),
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key.clone(), &snapshot));
+        let path = |name: &str| RepoPath::parse(name).unwrap();
+        let area = ChangeArea::Unstaged;
+
+        let task = app.open_working_change(key.clone(), path("current.txt"), area, Some(opener));
+        let diff = app.workspace.focused().unwrap();
+        settle(&mut app, task).await;
+        assert_shows(&app, diff, "current.txt", &DiffBasis::IndexToWorktree);
+        assert_eq!(
+            runtime(&app, diff).opened_from,
+            Some(repository_widget::OpenedFrom {
+                file: "current.txt".into(),
+                chat: opener,
+                reported: false,
+            })
+        );
+        let task = app.step_review_file(diff, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, diff, "other.txt", &DiffBasis::IndexToWorktree);
+        let writer = chat_runtime_mut(&mut app, other).session.id;
+        let answer = |app: &mut Cagents, lines: &str, workers: &[TerminalId]| {
+            let (lines, root) = (lines.to_owned(), fixture.root.clone());
+            drop(app.put_diff_lines_in_agents_chat(diff, Some(diff), lines, root, workers));
+        };
+        drop(app.ask_about_lines(diff, LINES.into()));
+        assert_eq!(runtime(&app, diff).asking_about[0].opener, Some(opener));
+        let more = LINES.replace(":1", ":2");
+        drop(app.ask_about_lines(diff, more.clone()));
+        let draft = |app: &mut Cagents, chat| chat_runtime_mut(app, chat).unsent_text();
+        for chat in [opener, other] {
+            assert_eq!(draft(&mut app, chat).trim(), "", "who to ask isn't known");
+        }
+        answer(&mut app, LINES, &[]);
+        assert_eq!(draft(&mut app, opener).trim_end(), LINES.trim_end());
+        assert_eq!(draft(&mut app, other).trim(), "");
+        answer(&mut app, &more, &[writer]);
+        assert_eq!(draft(&mut app, opener).trim_end(), LINES.trim_end());
+        assert_eq!(draft(&mut app, other).trim_end(), more.trim_end());
+        assert!(runtime(&app, diff).asking_about.is_empty());
+
+        // Another file shown here since says nothing of who to ask.
+        let shown = super::repository_runtime_mut(&mut app, diff);
+        shown.opened_from.as_mut().unwrap().file = "current.txt".into();
+        let third = LINES.replace(":1", ":3");
+        drop(app.ask_about_lines(diff, third.clone()));
+        assert_eq!(runtime(&app, diff).asking_about[0].opener, None);
+        answer(&mut app, &third, &[writer]);
+
+        let file = fixture.root.join("other.txt");
+        let task = app.try_open_worktree_diff(opener, &file, None).unwrap();
+        let diff = app.workspace.focused().unwrap();
+        settle(&mut app, task).await;
+        assert_shows(&app, diff, "other.txt", &DiffBasis::IndexToWorktree);
+        let fourth = LINES.replace(":1", ":4");
+        drop(app.ask_about_lines(diff, fourth.clone()));
+        assert!(runtime(&app, diff).asking_about.is_empty());
+        assert!(draft(&mut app, opener).contains(fourth.trim_end()));
+
+        // The pane's own panel can go back through the history.
+        let commit = DiffBasis::CommitToParent {
+            oid: crate::repository::Oid::parse("a".repeat(40)).unwrap(),
+            parent: None,
+        };
+        drop(app.open_committed_file(key.clone(), path("other.txt"), None, commit, Some(diff)));
+        assert_eq!(runtime(&app, diff).opened_from, None);
+
+        let task = app.open_working_change(key, path("other.txt"), area, None);
+        settle(&mut app, task).await;
+        assert_eq!(runtime(&app, diff).opened_from, None);
+    }
+
+    /// A diff's header says where its file is among its group's, and its
+    /// primary action stages the file and goes on to the next one. After the
+    /// last one the pane stays. A file with unsaved edits is saved first,
+    /// then staged.
+    #[tokio::test]
+    async fn the_diff_header_stages_a_file_and_goes_on_to_the_next() {
+        let fixture = Fixture::new().await;
+        let git = |arguments: &[&str]| {
+            let output = std::process::Command::new("/usr/bin/git")
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .current_dir(&fixture.root)
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                ])
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        for name in ["a.txt", "z.txt"] {
+            std::fs::write(fixture.root.join(name), "committed\n").unwrap();
+        }
+        git(&["add", "a.txt", "z.txt"]);
+        git(&["commit", "-qm", "more"]);
+        let (mut app, first) = fixture.app(false, false).await;
+        for name in ["a.txt", "current.txt", "other.txt", "z.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let key = bind_sidebar(&mut app, &fixture, first);
+        let read = |app: &mut Cagents| {
+            let snapshot = RepositoryService::system("git")
+                .snapshot_with_options(
+                    &fixture.root,
+                    crate::repository::SnapshotOptions::default(),
+                    &CancellationToken::default(),
+                )
+                .unwrap();
+            app.sidebar_model.source_control =
+                Some(SourceControlModel::ready(key.clone(), &snapshot));
+        };
+        read(&mut app);
+        // `settle`, also finishing the Git mutations the header starts.
+        async fn finish(app: &mut Cagents, task: Task<Message>) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut pending = VecDeque::from([task]);
+                while let Some(task) = pending.pop_front() {
+                    let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                        continue;
+                    };
+                    while let Some(action) = stream.next().await {
+                        if let iced::runtime::Action::Output(cosmic::Action::App(
+                            message @ (Message::Repository(_)
+                            | Message::SourceControlMutated { .. }),
+                        )) = action
+                        {
+                            pending.push_back(app.update(message));
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the stage and the loads it starts finish");
+        }
+        let staged = || git(&["diff", "--cached", "--name-only"]);
+        let unstaged = DiffBasis::IndexToWorktree;
+
+        let task = open_change(&mut app, &key, "current.txt", ChangeArea::Unstaged);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        let chords = crate::shortcut_hints::EditorChords::default();
+        let review = app.diff_review(card, &chords);
+        let stepper = review.stepper.unwrap();
+        assert_eq!(stepper.position, "2 of 4 unstaged");
+        assert!(stepper.previous.is_some() && stepper.next.is_some());
+        let action = review.action.unwrap();
+        assert_eq!(action.label, "Stage file");
+        assert!(action.message.is_some(), "{:?}", action.disabled_reason);
+
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert_eq!(staged(), "current.txt\n");
+        assert_eq!(app.workspace.focused(), Some(card), "the same pane goes on");
+        assert_shows(&app, card, "other.txt", &unstaged);
+        read(&mut app);
+        assert_eq!(
+            app.diff_review(card, &chords).stepper.unwrap().position,
+            "2 of 3 unstaged"
+        );
+        // The second press of a double click is not one for the next file.
+        app.review_advanced = Some(Instant::now());
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert_eq!(staged(), "current.txt\n");
+
+        // After the last file the pane stays on it, with nothing to unstage
+        // where the person has just pressed, and the skipped ones behind it.
+        let task = app.update(Message::ReviewStepFile {
+            card,
+            forward: true,
+        });
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "z.txt", &unstaged);
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert_eq!(staged(), "current.txt\nz.txt\n");
+        read(&mut app);
+        assert_shows(&app, card, "z.txt", &unstaged);
+        let review = app.diff_review(card, &chords);
+        let stepper = review.stepper.unwrap();
+        assert_eq!(stepper.position, "2 unstaged");
+        assert!(stepper.next.is_none() && stepper.previous.is_some());
+        let action = review.action.unwrap();
+        assert_eq!(action.label, "Stage file");
+        assert!(action.message.is_none());
+        let task = app.update(Message::ReviewStepFile {
+            card,
+            forward: false,
+        });
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "other.txt", &unstaged);
+
+        // Unsaved edits are saved, then staged.
+        edit_in_editor(&mut app, card).await;
+        let task = app.update(Message::Repository(RepositoryAction::ApplySourceSurface {
+            card,
+            diff: true,
+        }));
+        settle(&mut app, task).await;
+        let review = app.diff_review(card, &chords);
+        assert!(
+            review.stepper.unwrap().next.is_none(),
+            "unsaved edits keep the pane on its file"
+        );
+        let action = review.action.unwrap();
+        assert_eq!(action.label, "Save and stage");
+        assert!(action.message.is_some(), "{:?}", action.disabled_reason);
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert!(!runtime(&app, card).is_dirty());
+        assert_eq!(staged(), "current.txt\nother.txt\nz.txt\n");
+        assert_eq!(
+            git(&["show", ":other.txt"]),
+            std::fs::read_to_string(fixture.root.join("other.txt")).unwrap(),
+            "the saved edits are what is staged"
+        );
+        assert_shows(&app, card, "other.txt", &unstaged);
+
+        // Nothing is staged before its comparison is on screen.
+        read(&mut app);
+        let load = app.update(Message::ReviewStepFile {
+            card,
+            forward: false,
+        });
+        assert!(
+            app.diff_review(card, &chords)
+                .action
+                .unwrap()
+                .message
+                .is_none()
+        );
+        drop(app.update(Message::ReviewFinishFile { card }));
+        settle(&mut app, load).await;
+        assert_shows(&app, card, "a.txt", &unstaged);
+        assert!(!staged().contains("a.txt"));
+        assert!(
+            app.diff_review(card, &chords)
+                .action
+                .unwrap()
+                .message
+                .is_some()
+        );
+
+        // After the last changed file come the new ones. Held down, the
+        // chord goes through none of them.
+        std::fs::write(fixture.root.join("new.txt"), "new\n").unwrap();
+        read(&mut app);
+        let mut chord = KeyPress::character("S")
+            .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT);
+        chord.repeat = true;
+        let task = app.update(chord.message(false));
+        finish(&mut app, task).await;
+        assert!(!staged().contains("a.txt"));
+        app.review_advanced = None;
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert!(staged().contains("a.txt"));
+        assert_shows(&app, card, "new.txt", &unstaged);
+        read(&mut app);
+        let stepper = app.diff_review(card, &chords).stepper.unwrap();
+        assert_eq!(stepper.position, "1 of 1 untracked");
+
+        // A save refused because an agent has rewritten the file doesn't
+        // stage what the agent wrote.
+        edit_in_editor(&mut app, card).await;
+        let task = app.update(Message::Repository(RepositoryAction::ApplySourceSurface {
+            card,
+            diff: true,
+        }));
+        settle(&mut app, task).await;
+        std::fs::write(fixture.root.join("new.txt"), "an agent's\n").unwrap();
+        app.review_advanced = None;
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert!(runtime(&app, card).has_save_conflict());
+        assert!(runtime(&app, card).is_dirty());
+        assert!(!staged().contains("new.txt"));
+        let action = app.diff_review(card, &chords).action.unwrap();
+        assert_eq!(action.label, "Save and stage");
+        assert!(action.message.is_none());
+    }
+
+    /// The palette goes to the line a query names, and back undoes it.
+    #[tokio::test]
+    async fn a_line_named_in_the_palette_is_gone_to_and_back_from() {
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        let key = bind_sidebar(&mut app, &fixture, first);
+        let task = open_file(&mut app, &key, "current.txt");
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        let caret = |app: &Cagents| runtime(app, card).caret_status().unwrap().label();
+        assert!(!app.can_travel(repository_widget::Travel::Back));
+        for action in [
+            palette_ui::Action::OpenGoToLine,
+            palette_ui::Action::Query(":42:3".into()),
+            palette_ui::Action::Submit,
+        ] {
+            let task = app.update(Message::Palette(action));
+            settle(&mut app, task).await;
+        }
+        assert_eq!(caret(&app), "Ln 42, Col 3");
+        let task = app.travel(repository_widget::Travel::Back);
+        settle(&mut app, task).await;
+        assert_eq!(caret(&app), "Ln 1, Col 1");
+        // As the mouse's forward button does.
+        let task = app.update(Message::Travel(repository_widget::Travel::Forward));
+        settle(&mut app, task).await;
+        assert_eq!(caret(&app), "Ln 42, Col 3");
+        // A compiler's line names the file, and no other file's does.
+        assert!(app.palette_line_result("./current.txt:7:2:").is_some());
+        assert!(app.palette_line_result("other.txt:7").is_none());
     }
 
     /// Four panes, none of them a repository browser, with the first focused
@@ -11082,6 +12791,91 @@ fn reopening_a_renamed_pane_keeps_its_title_override() {
     assert_eq!(
         app.card_display_title(app.card_state(reopened).unwrap()),
         "Release logs"
+    );
+}
+
+#[test]
+fn reopening_an_agent_terminal_returns_to_its_conversation() {
+    use crate::model::agent_recovery::{
+        hint_from_launch, observed_hint_from_launch, picker_recipe,
+    };
+    let conversation = "a1b2c3d4-1111-4111-8111-123456789abc";
+    let agent = |arguments: &[&str]| {
+        let mut recipe = launch_recipe("/var/tmp");
+        recipe.program = "claude".into();
+        recipe.arguments = arguments.iter().map(|value| (*value).to_owned()).collect();
+        recipe
+    };
+    let named = agent(&["--resume", conversation]);
+    let prompted = agent(&["Fix the build"]);
+    let unnamed = agent(&["--model", "opus"]);
+    let shell = launch_recipe("/var/tmp");
+    for (launch, hint, expected, kept) in [
+        // Started afresh with a prompt, then observed in a conversation.
+        (&prompted, hint_from_launch(&named), named.clone(), true),
+        // The same, inside a shell.
+        (&shell, hint_from_launch(&named), named.clone(), true),
+        // Never observed in one: the person chooses.
+        (
+            &unnamed,
+            observed_hint_from_launch(&unnamed),
+            picker_recipe(&unnamed).unwrap(),
+            false,
+        ),
+        (&shell, None, shell.clone(), false),
+    ] {
+        let mut app = context_inspector_test_app(true);
+        let source = app.workspace.focused().unwrap();
+        // Where the shell had got to, which isn't where a conversation began.
+        if hint.is_some() {
+            app.terminal_ui
+                .working_directories
+                .insert(source, "/usr".into());
+        }
+        let CardKind::Terminal(session) = &mut app.card_state_mut(source).unwrap().kind else {
+            panic!("the fixture is a terminal");
+        };
+        session.launch = launch.clone();
+        session.resume_hint = hint.clone();
+        let closed = session.id;
+        app.recently_closed.push((
+            app.card_state(source).unwrap().clone(),
+            app.active_workspace_destination(),
+        ));
+        let _ = app.run_workspace_command(
+            workspace_widget::GlobalShortcut::ReopenPane,
+            keyboard::Modifiers::empty(),
+        );
+        let reopened = app.workspace.focused().unwrap();
+        assert_ne!(reopened, source);
+        let CardKind::Terminal(session) = &app.card_state(reopened).unwrap().kind else {
+            panic!("a terminal reopens as one");
+        };
+        assert_ne!(session.id, closed);
+        assert_eq!(session.launch, expected);
+        assert_eq!(session.resume_hint, hint.filter(|_| kept));
+    }
+
+    // A prompt whose conversation was never observed isn't sent again.
+    let mut app = context_inspector_test_app(true);
+    let source = app.workspace.focused().unwrap();
+    let CardKind::Terminal(session) = &mut app.card_state_mut(source).unwrap().kind else {
+        panic!("the fixture is a terminal");
+    };
+    session.launch = prompted;
+    app.recently_closed.push((
+        app.card_state(source).unwrap().clone(),
+        app.active_workspace_destination(),
+    ));
+    let _ = app.run_workspace_command(
+        workspace_widget::GlobalShortcut::ReopenPane,
+        keyboard::Modifiers::empty(),
+    );
+    assert_eq!(app.workspace.focused(), Some(source));
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|notice| notice.message.starts_with("Can't reopen this agent"))
     );
 }
 
@@ -13817,6 +15611,7 @@ async fn cancelling_from_the_panel_stops_the_running_hook() {
             },
             amend: false,
             amends: None,
+            shown: None,
         },
         |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
     );
@@ -14109,6 +15904,100 @@ pub(super) fn focused_element(
     run_over(element, task).0
 }
 
+/// Presses a key with `id` holding the keyboard in what `app` draws, as the
+/// window does: the widgets see it first, and then the application.
+fn press_at(app: &mut Cagents, id: widget::Id, event: keyboard::Event) -> Task<Message> {
+    use cosmic::iced::advanced::widget::{Tree, operation::focusable};
+    use cosmic::iced::advanced::{Layout, Shell, clipboard, layout};
+
+    let captured = {
+        let renderer = headless_renderer();
+        let viewport = iced::Rectangle::with_size(iced::Size::new(1600.0, 1200.0));
+        let mut window = cosmic::Application::view(app);
+        let mut tree = Tree::new(&window);
+        let node = window.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+        );
+        window.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut focusable::focus::<()>(id),
+        );
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        window.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Keyboard(event.clone()),
+            Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+        shell.is_event_captured()
+    };
+    app.update(Message::KeyEvent { event, captured })
+}
+
+/// In the sidebar's search, Ctrl+Shift+Z reopens no pane and Ctrl+F leaves
+/// the terminal behind it alone; from the terminal both still act on panes.
+#[test]
+fn shortcuts_in_the_sidebar_search_leave_the_pane_behind_it_alone() {
+    use workspace_widget::GlobalShortcut;
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(true);
+    app.sidebar_model.projects.push(restored_sidebar_project(
+        ProjectId::new(),
+        "Fixture",
+        Path::new("/fixture"),
+    ));
+    let card = app.workspace.focused().unwrap();
+    app.cards.insert(
+        card,
+        CardRuntime::Terminal(unconnected_surface(directory.path(), TerminalId::new())),
+    );
+    app.settings.terminal_keeps_shell_keys = false;
+    let mut closed = app.card_state(card).unwrap().clone();
+    closed.id = CardId::new();
+    app.recently_closed.push((closed, None));
+    drop(app.update(Message::FocusProjectSearch));
+
+    let press = |character: &str, code, shift: bool| {
+        let mut modifiers = keyboard::Modifiers::COMMAND;
+        if shift {
+            modifiers |= keyboard::Modifiers::SHIFT;
+        }
+        KeyPress::character(character)
+            .code(code)
+            .modifiers(modifiers)
+            .event()
+    };
+    let redo = press("z", keyboard::key::Code::KeyZ, true);
+    let find = press("f", keyboard::key::Code::KeyF, false);
+    let search = sidebar::search_focus_id();
+    assert_eq!(
+        app.offered_global_shortcut(&redo),
+        Some(GlobalShortcut::ReopenPane)
+    );
+
+    drop(press_at(&mut app, search.clone(), redo.clone()));
+    assert_eq!(app.recently_closed.len(), 1, "redo is the field's");
+    let task = press_at(&mut app, search.clone(), find.clone());
+    assert!(!app.terminal_ui.find.contains_key(&card));
+    assert_eq!(focused(&app, task), Some(search));
+
+    let terminal = workspace_widget::card_focus_id(card);
+    drop(press_at(&mut app, terminal.clone(), find));
+    assert!(app.terminal_ui.find[&card].open);
+    drop(app.update(Message::TerminalFind(terminal_ui::Action::Close(card))));
+    drop(press_at(&mut app, terminal, redo));
+    assert!(app.recently_closed.is_empty(), "the closed pane is back");
+}
+
 /// The messages `task` sends once its widget operations have run over what
 /// `app` draws.
 fn messages_over(app: &Cagents, task: Task<Message>) -> Vec<Message> {
@@ -14216,24 +16105,89 @@ impl<'a> Keyboard<'a> {
     /// Presses `key` on what is drawn, and returns the messages of the
     /// control that took it and the one the window hears of the key by.
     pub(super) fn deliver(&mut self, key: keyboard::key::Named) -> (Vec<Message>, Message) {
-        let event = KeyPress::named(key).event();
-        let (messages, captured) = self.events(
-            &[iced::Event::Keyboard(event.clone())],
-            iced::mouse::Cursor::Unavailable,
+        self.deliver_event(KeyPress::named(key).event())
+    }
+
+    /// As [`Self::press`], for any key press.
+    pub(super) fn press_key(&mut self, key: KeyPress) {
+        let (messages, heard) = self.deliver_event(key.event());
+        for message in messages.into_iter().chain([heard]) {
+            self.update(message);
+        }
+    }
+
+    /// Types `letter`, and answers what the control that took it published.
+    pub(super) fn deliver_letter(&mut self, letter: &str) -> (Vec<Message>, Message) {
+        self.deliver_event(KeyPress::character(letter).typing_event())
+    }
+
+    /// As [`Self::deliver`], for any key press.
+    pub(super) fn deliver_event(&mut self, event: keyboard::Event) -> (Vec<Message>, Message) {
+        let (messages, mut heard) = self.deliver_together(vec![event]);
+        (messages, heard.remove(0))
+    }
+
+    /// As [`Self::deliver_event`], for keys that come before the window has
+    /// answered the first of them.
+    pub(super) fn deliver_together(
+        &mut self,
+        events: Vec<keyboard::Event>,
+    ) -> (Vec<Message>, Vec<Message>) {
+        let delivered: Vec<_> = events.iter().cloned().map(iced::Event::Keyboard).collect();
+        let (messages, statuses) = self.events(&delivered, iced::mouse::Cursor::Unavailable);
+        let heard = events
+            .into_iter()
+            .zip(statuses)
+            .map(|(event, status)| Message::KeyEvent {
+                event,
+                captured: status == iced::event::Status::Captured,
+            })
+            .collect();
+        (messages, heard)
+    }
+
+    fn center_of(&mut self, control: &widget::Id) -> iced::Point {
+        let mut bounds = FocusableBounds(HashMap::new());
+        self.window(|ui, renderer| ui.operate(renderer, &mut bounds));
+        bounds
+            .0
+            .get(&control.to_string())
+            .unwrap_or_else(|| panic!("{control} is in the window"))
+            .center()
+    }
+
+    /// Drags `control` right by `by`, doing `held` before letting go.
+    pub(super) fn drag(&mut self, control: &widget::Id, by: f32, held: impl FnOnce(&mut Self)) {
+        use cosmic::iced::mouse;
+        let at = self.center_of(control);
+        let to = iced::Point::new(at.x + by, at.y);
+        for (event, at) in [
+            (mouse::Event::CursorMoved { position: at }, at),
+            (mouse::Event::ButtonPressed(mouse::Button::Left), at),
+            (mouse::Event::CursorMoved { position: to }, to),
+        ] {
+            self.point(event, at);
+        }
+        held(self);
+        self.point(mouse::Event::ButtonReleased(mouse::Button::Left), to);
+    }
+
+    /// Delivers `event` with the pointer at `at`, and applies what comes of it.
+    fn point(&mut self, event: iced::mouse::Event, at: iced::Point) {
+        let (messages, _) = self.events(
+            &[iced::Event::Mouse(event)],
+            iced::mouse::Cursor::Available(at),
         );
-        (messages, Message::KeyEvent { event, captured })
+        for message in messages {
+            self.update(message);
+        }
     }
 
     /// Clicks `control`.
     pub(super) fn click(&mut self, control: &widget::Id) {
         use cosmic::iced::mouse;
-        let mut bounds = FocusableBounds(HashMap::new());
-        self.window(|ui, renderer| ui.operate(renderer, &mut bounds));
-        let at = bounds
-            .0
-            .get(&control.to_string())
-            .unwrap_or_else(|| panic!("{control} is in the window"))
-            .center();
+        let at = self.center_of(control);
+        let landing = self.app.has_landing();
         let (messages, _) = self.events(
             &[
                 iced::Event::Mouse(mouse::Event::CursorMoved { position: at }),
@@ -14242,7 +16196,9 @@ impl<'a> Keyboard<'a> {
             ],
             mouse::Cursor::Available(at),
         );
-        for message in messages {
+        // The window hears of a press as well while the keyboard waits.
+        let heard = landing.then_some(Message::Landing(keyboard_focus::LandingEvent::Pressed));
+        for message in messages.into_iter().chain(heard) {
             self.update(message);
         }
     }
@@ -14265,6 +16221,16 @@ impl<'a> Keyboard<'a> {
     /// Runs what `task` does at once to the window, and applies what it
     /// answers at once. What it waits for is left out.
     pub(super) fn run(&mut self, task: Task<Message>) {
+        self.run_task(task, true);
+    }
+
+    /// As [`Self::run`], without applying what the task answers, which may
+    /// start a session or a page.
+    pub(super) fn run_operations(&mut self, task: Task<Message>) {
+        self.run_task(task, false);
+    }
+
+    fn run_task(&mut self, task: Task<Message>, answers: bool) {
         use cosmic::iced::advanced::widget::operation::Outcome;
         use cosmic::iced::futures::FutureExt;
         use cosmic::iced::runtime::Action;
@@ -14274,7 +16240,9 @@ impl<'a> Keyboard<'a> {
         let executor = self.executor.handle().clone();
         let mut ready = || {
             let _entered = executor.enter();
-            stream.next().now_or_never().flatten()
+            // Iced answers a mapped widget result one turn after its
+            // operation has run.
+            (0..4).find_map(|_| stream.next().now_or_never().flatten())
         };
         while let Some(action) = ready() {
             match action {
@@ -14287,7 +16255,7 @@ impl<'a> Keyboard<'a> {
                         }
                     }
                 }),
-                Action::Output(cosmic::Action::App(message)) => self.update(message),
+                Action::Output(cosmic::Action::App(message)) if answers => self.update(message),
                 _ => {}
             }
         }
@@ -14309,10 +16277,10 @@ impl<'a> Keyboard<'a> {
         &mut self,
         events: &[iced::Event],
         cursor: iced::mouse::Cursor,
-    ) -> (Vec<Message>, bool) {
+    ) -> (Vec<Message>, Vec<iced::event::Status>) {
         use cosmic::iced::advanced::clipboard;
         let mut published = Vec::new();
-        let captured = self.window(|ui, renderer| {
+        let statuses = self.window(|ui, renderer| {
             let (_, statuses) = ui.update(
                 events,
                 cursor,
@@ -14320,7 +16288,7 @@ impl<'a> Keyboard<'a> {
                 &mut clipboard::Null,
                 &mut published,
             );
-            statuses.contains(&iced::event::Status::Captured)
+            statuses
         });
         let messages = published
             .into_iter()
@@ -14329,7 +16297,7 @@ impl<'a> Keyboard<'a> {
                 _ => None,
             })
             .collect();
-        (messages, captured)
+        (messages, statuses)
     }
 
     /// Does `work` in the frame `app` draws now, over what the last one left.
@@ -14620,16 +16588,84 @@ fn pane_navigation_past_an_end_preserves_editor_and_find_focus() {
         repository_widget::editor_focus_id(pane),
         repository_widget::find_focus_id(pane),
     ] {
-        for direction in [
-            crate::workspace::FocusDirection::Left,
-            crate::workspace::FocusDirection::Right,
+        for step in [
+            Message::FocusAdjacent(crate::workspace::FocusDirection::Left),
+            Message::FocusAdjacent(crate::workspace::FocusDirection::Right),
+            KeyPress::named(keyboard::key::Named::Tab)
+                .code(keyboard::key::Code::Tab)
+                .modifiers(keyboard::Modifiers::CTRL)
+                .message(false),
         ] {
-            let navigation = app.update(Message::FocusAdjacent(direction));
+            let navigation = app.update(step);
             let task = iced::widget::operation::focus(target.clone())
                 .map(cosmic::Action::App)
                 .chain(navigation);
             assert_eq!(focused(&app, task), Some(target.clone()));
             assert_eq!(app.workspace.focused(), Some(pane));
+        }
+    }
+}
+
+/// Closing a pane hands the keyboard to the next one, or to the toolbar while
+/// that one is out of view. A field chosen before the close has landed keeps
+/// what is typed into it; going to a pane afterwards still moves the keyboard.
+#[test]
+fn a_close_leaves_the_keyboard_where_it_was_put_meanwhile() {
+    use crate::workspace::FocusTarget;
+    for (width, in_view) in [(320.0, true), (1920.0, false)] {
+        for (search, navigate) in [(false, false), (true, false), (true, true)] {
+            let mut app = context_inspector_test_app(false);
+            app.sidebar_model.projects.push(restored_sidebar_project(
+                ProjectId::new(),
+                "Fixture",
+                Path::new("/fixture"),
+            ));
+            let mut settings = terminal_card_state();
+            settings.kind = CardKind::Settings;
+            let (closing, next) = (settings.id, terminal_card_state());
+            let survivor = next.id;
+            install_workspace(&mut app, [settings, next], Some(closing));
+            app.cards.insert(closing, CardRuntime::Settings);
+            app.cards.insert(survivor, CardRuntime::Loading);
+            for card in [closing, survivor] {
+                let _ = app
+                    .workspace
+                    .set_card_width(card, crate::workspace::CardWidth::Fixed(width));
+            }
+            let update = app.workspace.resize_viewport(640.0);
+            drop(app.apply_viewport(update, false, DurableChange::None));
+
+            let request = app.request_card_removal(closing);
+            assert_eq!(
+                app.workspace.pending_close().unwrap().target,
+                if in_view {
+                    FocusTarget::Card(survivor)
+                } else {
+                    FocusTarget::WorkspaceToolbar
+                }
+            );
+            let choice = if search {
+                app.update(Message::FocusProjectSearch)
+            } else {
+                Task::none()
+            };
+            let commit = app.update(Message::CommitClose(closing));
+            assert_eq!(app.workspace.focused(), Some(survivor));
+            let navigation = if navigate {
+                app.focus_workspace_card(survivor)
+            } else {
+                Task::none()
+            };
+            let expected = if search && !navigate {
+                sidebar::search_focus_id()
+            } else {
+                app.card_keyboard_focus(survivor)
+            };
+            assert_eq!(
+                focused(&app, request.chain(choice).chain(commit).chain(navigation)),
+                Some(expected),
+                "in view: {in_view}, search: {search}, navigate: {navigate}"
+            );
         }
     }
 }
@@ -15291,6 +17327,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         card_indices: card_index::CardIndex::default(),
         place_index: inspector_place::PlaceIndex::default(),
         palette: palette_ui::State::default(),
+        quick_chat: Default::default(),
         commands: command_ui::Commands::default(),
         recently_closed: Vec::new(),
         presence: HashMap::new(),
@@ -15304,6 +17341,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         replica_capture: ReplicaCapture::default(),
         navigation_save_generation: 0,
         pending_repository_reconciliation: Vec::new(),
+        shared_projection: projection_state::SharedProjection::for_window(),
         observed_run: None,
         released_repository_navigation: HashMap::new(),
         input_focus: keyboard_focus::State::default(),
@@ -15389,6 +17427,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         sidebar_selection_ui: sidebar_selection_ui::State::default(),
         candidates_selection_ui: super::candidates_selection_ui::State::default(),
         merge_pull_request: super::merge_pull_request::State::default(),
+        steward: super::steward_ui::State::default(),
         chat_ui: chat_ui::State::default(),
         resume_ui: resume_ui::State::default(),
         update_ui: update_ui::State::default(),
@@ -15414,13 +17453,13 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         account_ui: account_ui::Accounts::default(),
         sign_ins: account_ui::SignIns::default(),
         automation_ui: crate::automation_ui::State::default(),
+        automation_accounts: 0,
         automation_reads_ahead: Default::default(),
         prompt_answering: crate::prompt_answering_ui::State::default(),
         work_ui: crate::work_ui::State::default(),
         worktrees_ui: crate::worktrees_ui::State::default(),
         candidates_ui: crate::candidates_ui::State::default(),
         window_comes_back: true,
-        agents_ui: crate::agents_ui::State::default(),
         automation_approval: automation_approval::State::default(),
         active_workspace: None,
         read_only_history_workspace: None,
@@ -15446,6 +17485,9 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         preparing_pr_checkouts: HashMap::new(),
         tab_moves_focus: false,
         pending_panel_open: None,
+        stage_after_save: HashMap::new(),
+        review_advanced: None,
+        file_searches: file_search::Searches::default(),
         deferred_navigation: VecDeque::new(),
         owed_projection: None,
         attention_scope_changed: false,
@@ -15536,6 +17578,35 @@ fn pane_attention_tracks_semantic_events_and_a_hover_never_reads_a_pane() {
     });
     assert_eq!(app.workspace.focused(), Some(first));
     assert!(app.sidebar_state.has_card_update(third_id));
+}
+
+/// The frame around a pane says its agent needs the person. News of a
+/// finished run is unread all the same, and only its tab and row say so.
+#[test]
+fn only_a_pane_that_waits_for_you_or_failed_is_framed() {
+    use crate::agent::{Activity, ActivityState, Provider, standing::Failure};
+    let (mut app, ids) = four_terminals();
+    let activity = |state| Some(Activity::new(Provider::Omp, state));
+
+    app.observe_agent_activity_for_card(ids[1], activity(ActivityState::Working));
+    assert!(!app.pane_needs_you(ids[1], false));
+    app.observe_agent_activity_for_card(ids[1], activity(ActivityState::Idle));
+    assert!(app.sidebar_state.has_card_update(ids[1]));
+    assert!(!app.pane_needs_you(ids[1], false), "a finished run is news");
+
+    app.observe_agent_activity_for_card(ids[2], activity(ActivityState::Waiting));
+    assert!(app.pane_needs_you(ids[2], false));
+    assert!(
+        !app.pane_needs_you(ids[2], true),
+        "the chosen pane does not mark itself"
+    );
+
+    app.sidebar_state
+        .set_failures(std::collections::BTreeMap::from([(
+            ids[3],
+            Failure::Failed,
+        )]));
+    assert!(app.pane_needs_you(ids[3], false));
 }
 
 /// Focusing a pane is enough to read it, by any choice: a press, typing in
@@ -16431,6 +18502,11 @@ fn folding_in_progress_moves_focus_from_its_rows_to_its_header() {
     assert!(
         attention_lists(&app, card_row),
         "the working pane is in progress"
+    );
+    assert_eq!(
+        app.sidebar_row_heading(card_row),
+        Some(sidebar::in_progress_focus_id()),
+        "Left goes to the section's heading, not to a project above it"
     );
 
     for (focus, refocus) in [(Some(card_row), true), (None, false)] {
@@ -17886,6 +19962,52 @@ fn an_application_page_closes_back_to_where_the_user_last_came_from() {
     assert_eq!(app.workspace.focused(), Some(ids[2]));
 }
 
+/// A pull request or a file closes back to the pane the user last came to it
+/// from, as a page does, whichever pane it was first opened from. A strip built
+/// again on it, as after a restart, has no such pane, so it closes to its
+/// neighbour.
+#[test]
+fn a_pane_to_read_in_closes_back_to_where_the_user_last_came_from() {
+    let close = |app: &mut Cagents, card| {
+        drop(app.update(Message::CloseCard(card)));
+        drop(app.update(Message::CommitClose(card)));
+        assert!(!app.card_state(card).unwrap().existence.is_open());
+    };
+    let (mut app, ids) = four_terminals();
+    drop(app.update(Message::FocusCard(ids[1])));
+    drop(app.add_pull_requests_card("/repo".into()));
+    let review = app.workspace.focused().unwrap();
+    assert_eq!(
+        app.workspace.order().collect::<Vec<_>>(),
+        [ids[0], ids[1], review, ids[2], ids[3]]
+    );
+    drop(app.update(Message::FocusCard(ids[3])));
+    drop(app.update(Message::FocusCard(review)));
+    close(&mut app, review);
+    assert_eq!(app.workspace.focused(), Some(ids[3]));
+
+    let folder = PathBuf::from("/repo");
+    let open = |app: &mut Cagents, opener| {
+        drop(app.add_repository_card(
+            ProjectId::new(),
+            folder.clone(),
+            folder.clone(),
+            Some(opener),
+        ));
+        app.workspace.focused().unwrap()
+    };
+    let file = open(&mut app, ids[0]);
+    close(&mut app, file);
+    assert_eq!(app.workspace.focused(), Some(ids[3]));
+
+    let file = open(&mut app, ids[1]);
+    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    app.workspace.resize_viewport(1_000.0);
+    assert_eq!(app.workspace.focused(), Some(file));
+    close(&mut app, file);
+    assert_eq!(app.workspace.focused(), Some(ids[2]));
+}
+
 /// With focus following the mouse, the pointer crosses other panes on its
 /// way to open a page. Closing the page goes back to the pane the user was
 /// working in, not one the pointer passed over.
@@ -17930,6 +20052,7 @@ fn closing_a_chain_of_pages_steps_back_to_where_it_began() {
             drop(app.update(Message::CommitClose(page)));
             assert!(!app.card_state(page).unwrap().existence.is_open());
             assert_eq!(app.workspace.focused(), Some(back));
+            assert!(!app.has_landing(), "the next chord closes the next one");
         }
         assert_eq!(app.workspace.order().collect::<Vec<_>>(), ids);
     }
@@ -18360,6 +20483,77 @@ fn staging_shortcut_works_on_a_non_latin_layout() {
 }
 
 #[test]
+fn a_diffs_stage_acts_on_its_own_worktree_whatever_the_panel_shows() {
+    let sibling = Path::new("/repo/fix-sidebar");
+    let staged = |act: &dyn Fn(CardId, &RepositoryRuntime) -> RepositoryAction, worktree: &Path| {
+        let mut app = context_inspector_test_app(true);
+        let shown = install_panel(&mut app);
+        let card = app.workspace.focused().unwrap();
+        let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+        runtime.descriptor.worktree = worktree.to_path_buf();
+        drop(runtime.working_diff_task(card));
+        let action = act(card, &runtime);
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime)));
+        assert!(app.source_control_is_bound(&shown));
+        drop(app.update(Message::Repository(action)));
+        assert!(
+            !app.source_control_mutations
+                .contains_key(&shown.canonical_path)
+        );
+        (
+            app.source_control_mutations
+                .get(worktree)
+                .map(|mutation| mutation.kind),
+            app.status.is_some(),
+        )
+    };
+    let hunk = |card, runtime: &RepositoryRuntime| RepositoryAction::StageHunk {
+        card,
+        hunk: runtime.shown_hunk(0).unwrap(),
+        stage: true,
+    };
+    let file = |card, _: &RepositoryRuntime| RepositoryAction::StageSelected { card, stage: true };
+    assert_eq!(staged(&hunk, sibling), (Some(MutationKind::Stage), false));
+    assert_eq!(staged(&file, sibling), (Some(MutationKind::Stage), false));
+    // No open project lists this one, and the press is answered.
+    assert_eq!(staged(&hunk, Path::new("/gone")), (None, true));
+}
+
+#[test]
+fn undo_in_a_diff_brings_back_the_change_reverted_there() {
+    let mut app = context_inspector_test_app(true);
+    install_panel(&mut app);
+    let card = app.workspace.focused().unwrap();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    drop(runtime.working_diff_task(card));
+    let hunk = runtime.shown_hunk(0).unwrap();
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    let text = |app: &Cagents| match &app.cards[&card] {
+        CardRuntime::Repository(runtime) => runtime.editor_text().unwrap(),
+        _ => panic!("the diff's pane"),
+    };
+    drop(
+        app.update(Message::Repository(RepositoryAction::RevertHunk {
+            card,
+            hunk,
+        })),
+    );
+    assert_eq!(text(&app), "removed\nkept\n");
+    let undo = || {
+        KeyPress::character("z")
+            .code(keyboard::key::Code::KeyZ)
+            .modifiers(keyboard::Modifiers::COMMAND)
+    };
+    // A field that took the chord keeps it.
+    drop(app.update(undo().message(true)));
+    assert_eq!(text(&app), "removed\nkept\n");
+    drop(app.update(undo().message(false)));
+    assert_eq!(text(&app), "added\nkept\n");
+}
+
+#[test]
 fn configured_command_takes_priority_over_the_editor_staging_shortcut() {
     let mut app = context_inspector_test_app(true);
     let worktree = install_panel(&mut app);
@@ -18497,6 +20691,22 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
     }));
     assert_eq!(app.settings.account_usage_display, Used);
     assert_eq!(app.settings_ui.draft.sidebar_worktrees(), Grouped);
+}
+
+/// A window that works with a device passes these on for the device's notices,
+/// so one that kept its own would turn away what the others still want.
+#[test]
+fn notification_settings_changed_in_another_window_reach_this_one() {
+    let mut app = context_inspector_test_app(false);
+    let mut settings = AppSettings::clone(&app.settings);
+    settings.notifications.success = false;
+    let wanted = settings.notifications;
+    drop(app.update(Message::SharedPreferencesObserved {
+        generation: app.settings_persistence.ack_generation,
+        settings: Box::new(settings),
+    }));
+    assert_eq!(app.settings.notifications, wanted);
+    assert_eq!(app.notification_ui.pending_preferences(), Some(wanted));
 }
 
 #[test]
@@ -18753,6 +20963,36 @@ fn a_restored_title_is_normalised_before_it_reaches_any_surface() {
     assert_eq!(state.cards[2].title, "Repository");
 }
 
+/// A window seeds the daemon with what it restored, so a title an earlier
+/// build saved must be gone before that.
+#[test]
+fn a_restored_browser_card_is_named_by_its_site() {
+    let mut state = WorkspaceState {
+        cards: vec![CardState {
+            id: CardId::new(),
+            generation: 1,
+            title: "Reset code 4711".into(),
+            width_fraction: 0.7,
+            existence: Existence::Open,
+            kind: CardKind::Browser(crate::model::BrowserSession {
+                id: crate::model::BrowserId::new(),
+                current_url: "https://www.example.test/mail?token=s".parse().unwrap(),
+                history: vec![],
+                history_index: 0,
+                scroll_x: 0.,
+                scroll_y: 0.,
+                fidelity: crate::model::BrowserRestoreFidelity::UrlOnly,
+            }),
+        }]
+        .into(),
+        ..WorkspaceState::default()
+    };
+
+    normalize_restored_titles(&mut state);
+
+    assert_eq!(state.cards[0].title, "example.test");
+}
+
 #[test]
 fn a_path_outside_the_home_directory_is_shown_in_full() {
     // `~` is only an abbreviation when the prefix is actually the home
@@ -18964,6 +21204,46 @@ pub(super) fn deletable_worktree_app() -> (Cagents, tempfile::TempDir, ProjectId
         Vec::new(),
     ));
     (app, directory, project, worktree)
+}
+
+/// The question about a worktree says what stops: a terminal's program does,
+/// while a chat that is at rest only closes and isn't worth a line.
+#[test]
+fn deleting_a_worktree_says_what_closes_only_when_a_terminal_would() {
+    use crate::worktree_deletion::{Session, SessionKind};
+    use worktree_deletion::Answer;
+    let renderer = headless_renderer();
+    for (kind, line) in [
+        (SessionKind::Chat, None),
+        (
+            SessionKind::Terminal,
+            Some("This closes 1 terminal in this worktree."),
+        ),
+    ] {
+        let (mut app, _directory, project_id, worktree_id) = deletable_worktree_app();
+        let _ = app.update(Message::Sidebar(SidebarAction::ProjectCommand {
+            project_id,
+            worktree_id: Some(worktree_id),
+            command: sidebar::ProjectCommand::Delete,
+        }));
+        let Answer::Reviewed(review) = Answer::clean() else {
+            unreachable!()
+        };
+        let mut review = std::sync::Arc::unwrap_or_clone(review);
+        review.sessions = vec![Session {
+            id: crate::model::TerminalId::new(),
+            kind,
+            working: false,
+        }];
+        app.project_ui
+            .answer_deletion_check(worktree_id, Answer::Reviewed(std::sync::Arc::new(review)));
+        let labels = dialog_labels(&app, &renderer);
+        assert_eq!(
+            labels.iter().find(|label| label.starts_with("This closes")),
+            line.map(str::to_owned).as_ref(),
+            "{labels:?}"
+        );
+    }
 }
 
 /// "Delete worktree…" is a request for a confirmation, and a confirmation
@@ -19513,7 +21793,7 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
     );
     assert_eq!(
         err.summary,
-        "Could not read Git metadata for the checkout at /tmp/broken"
+        "Git couldn't read the project at /tmp/broken. Run git status there in a terminal to see why."
     );
     assert_eq!(err.cause.as_deref(), Some(raw));
 
@@ -19540,7 +21820,7 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
     );
     assert_eq!(
         inspect.summary,
-        "Permission denied inspecting Git metadata for /tmp/broken"
+        "Your account isn't allowed to read all of /tmp/broken. Change its permissions, then try again."
     );
     assert!(!inspect.summary.contains("HEAD"));
     assert!(!inspect.summary.contains(".git"));
@@ -19549,6 +21829,91 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
             .cause
             .as_deref()
             .is_some_and(|cause| cause.contains("/tmp/parent/HEAD"))
+    );
+}
+
+#[test]
+fn a_folder_another_user_owns_says_how_to_trust_it() {
+    let diagnostic = "fatal: detected dubious ownership in repository at '/srv/their app'\n\
+                      To add an exception for this directory, call:\n\n\
+                      \tgit config --global --add safe.directory '/srv/their app'";
+    let error = repository_load::discover_checkout_error(
+        Path::new("/srv/their app"),
+        crate::project_location::DiscoverError::GitDiscoveryFailed {
+            directory: PathBuf::from("/srv/their app"),
+            diagnostic: diagnostic.into(),
+        },
+    );
+    assert_eq!(
+        error.summary,
+        "Another user owns /srv/their app, so Git won't read it. If you trust it, run git config --global --add safe.directory '/srv/their app' in a terminal, then try again."
+    );
+    assert!(error.cause.unwrap().contains(diagnostic));
+}
+
+/// Whoever owns the folder chose its name, which Git repeats.
+#[test]
+fn a_folder_name_cannot_pass_a_command_off_as_gits() {
+    let forged = "/srv/x\ngit config --global --add safe.directory x; touch PWNED #";
+    for (folder, diagnostic) in [
+        (
+            forged,
+            format!(
+                "fatal: detected dubious ownership in repository at '{forged}'\n\
+                 To add an exception for this directory, call:\n\n\
+                 \tgit config --global --add safe.directory '{forged}'"
+            ),
+        ),
+        // Git prints other control characters as question marks.
+        (
+            "/srv/a\rb",
+            "fatal: detected dubious ownership in repository at '/srv/a?b'\n\
+             To add an exception for this directory, call:\n\n\
+             \tgit config --global --add safe.directory '/srv/a?b'"
+                .to_owned(),
+        ),
+    ] {
+        let error = repository_load::discover_checkout_error(
+            Path::new(folder),
+            crate::project_location::DiscoverError::GitDiscoveryFailed {
+                directory: PathBuf::from(folder),
+                diagnostic,
+            },
+        );
+        assert_eq!(
+            error.summary,
+            format!(
+                "Git couldn't read the project at {folder}. Run git status there in a terminal to see why."
+            )
+        );
+    }
+}
+
+#[test]
+fn a_failed_read_names_its_project_and_a_picked_folder_that_has_none() {
+    let mut app = context_inspector_test_app(false);
+    let picked = ProjectId::new();
+    app.repository_load.generations.insert(picked, 1);
+    drop(app.update(Message::RepositoryLoaded {
+        open_cards: true,
+        project_id: picked,
+        generation: 1,
+        result: Err("not readable".into()),
+    }));
+    assert_eq!(latest_notice(&app).message, "Couldn't open the folder.");
+
+    let mut app = context_inspector_test_app(false);
+    let listed = ProjectId::new();
+    *app.sidebar_model.projects = vec![restored_sidebar_project(
+        listed,
+        "notes",
+        Path::new("/tmp/notes"),
+    )];
+    app.repository_load.generations.insert(listed, 1);
+    drop(app.update(repository_load_result(listed, Err("not readable".into()))));
+    assert_eq!(
+        latest_notice(&app).message,
+        "Couldn't read notes. It stays in the sidebar."
     );
 }
 
@@ -19987,6 +22352,8 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
                 number: 20,
                 title: github_pr.title.clone(),
                 url: pr_url.parse().unwrap(),
+                author: None,
+                is_draft: false,
                 viewer_latest_review_request: Some(current),
             }],
             next_cursor: None,
@@ -20156,6 +22523,7 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
                 &app.sidebar_model.external_editors,
                 None,
                 None,
+                false,
                 false,
                 &app.settings.keyboard_shortcuts,
             ),
@@ -20343,6 +22711,45 @@ fn a_sidebar_pull_request_opens_one_review_pane_per_repository() {
     assert_eq!(reviewed_number(&app, card), Some(8));
 }
 
+/// The panel that holds a review's files holds the pull requests to choose
+/// from once it closes, so hiding the files doesn't leave those hidden.
+#[test]
+fn closing_a_review_shows_the_pull_requests_its_hidden_files_covered() {
+    let (mut app, project) = pull_request_test_app(&[7, 8]);
+    drop(app.update(open_pull_request(project, 7)));
+    let card = pull_request_cards(&app)[0].0;
+    drop(app.update(Message::ReviewFilePanelToggle {
+        card,
+        collapsed: true,
+    }));
+    let choice = |app: &Cagents| {
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+            panic!("a pull request pane")
+        };
+        let saved = app.durable.cards.iter().find(|state| state.id == card);
+        let Some(CardKind::PullRequests(view)) = saved.map(|state| &state.kind) else {
+            panic!("a saved pull request pane")
+        };
+        assert_eq!(pane.file_panel_collapsed, view.file_panel_collapsed);
+        pane.file_panel_collapsed
+    };
+
+    drop(app.update(open_pull_request(project, 8)));
+    assert_eq!(reviewed_number(&app, card), Some(8));
+    assert_eq!(
+        choice(&app),
+        Some(true),
+        "the next review keeps its files hidden"
+    );
+
+    drop(app.update(Message::PullRequestReview {
+        card,
+        action: crate::pull_request_review::Action::Close,
+    }));
+    assert_eq!(reviewed_number(&app, card), None);
+    assert_eq!(choice(&app), None);
+}
+
 #[test]
 fn the_link_setting_keeps_pull_requests_in_the_browser() {
     let (mut app, project) = pull_request_test_app(&[7]);
@@ -20354,6 +22761,41 @@ fn the_link_setting_keeps_pull_requests_in_the_browser() {
         pull_request_cards(&app).is_empty(),
         "a link setting opens no review pane"
     );
+}
+
+/// "Open pull request" in a worktree's menu goes where its pull request
+/// opens from anywhere else.
+#[test]
+fn a_worktrees_menu_opens_its_pull_request_for_review() {
+    for (opens_in, reviewed) in [
+        (PullRequestOpenTarget::Review, Some(7)),
+        (PullRequestOpenTarget::Link, None),
+    ] {
+        let (mut app, project) = pull_request_test_app(&[7, 8]);
+        app.settings.pull_request_open_target = opens_in;
+        let availability = &app.repository_load.github_availability[&project];
+        let GitHubAvailability::Ready { pull_requests, .. } = availability else {
+            unreachable!()
+        };
+        let row = sidebar::SidebarPullRequest::from_github(project, &pull_requests[0].0);
+        let worktree = &mut app.sidebar_model.projects[0].worktrees[0];
+        worktree.set_pull_request(row);
+        let worktree_id = Some(worktree.id);
+
+        drop(app.update(Message::Sidebar(SidebarAction::ProjectCommand {
+            project_id: project,
+            worktree_id,
+            command: sidebar::ProjectCommand::PullRequest,
+        })));
+
+        assert_eq!(
+            pull_request_cards(&app)
+                .into_iter()
+                .map(|(_, number)| number)
+                .collect::<Vec<_>>(),
+            reviewed.map(Some).into_iter().collect::<Vec<_>>(),
+        );
+    }
 }
 
 #[test]
@@ -20518,6 +22960,51 @@ fn a_restored_review_can_read_its_cache_when_the_sidebar_list_is_offline() {
             .repository_key()
             .is_none(),
         "local read identity never grants sidebar mutation authority"
+    );
+}
+
+/// A fork's checkout names the fork until gh says whose pull requests it
+/// shows, and the fork hasn't the one the pane was left on.
+#[test]
+fn a_restored_review_opens_once_a_forks_parent_is_known() {
+    let (mut app, project) = pull_request_test_app(&[7]);
+    let answered = app
+        .repository_load
+        .github_availability
+        .remove(&project)
+        .unwrap();
+    app.repository_load.review_watches.remove(&project);
+    let fork = GitHubRepoKey::new("github.com", None, "me", "r").unwrap();
+    app.repository_load
+        .review_repositories
+        .insert(project, fork.clone());
+    let (card, _) = app.add_pull_requests_card("/repo".into());
+    if let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) {
+        pane.pending_number = Some(7);
+    }
+    drop(app.open_pending_pull_requests(project));
+    let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+        panic!("missing review")
+    };
+    assert_eq!(pane.review.unfound(), Some(7), "looked up in the fork");
+
+    app.repository_load
+        .github_availability
+        .insert(project, answered);
+    drop(app.open_pending_pull_requests(project));
+
+    assert_eq!(reviewed_number(&app, card), Some(7));
+    let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+        panic!("missing review")
+    };
+    assert_eq!(pane.pending_number, None);
+    assert!(
+        !pane
+            .review
+            .source()
+            .unwrap()
+            .repository
+            .same_repository(&fork)
     );
 }
 

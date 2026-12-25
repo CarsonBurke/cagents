@@ -55,6 +55,7 @@ pub enum Capability {
     Arrange,
     WorktreeDeletion,
     CandidateItems,
+    StewardQueue,
     WorktreeClearing,
     PhoneAccess,
     ChatUnfinished,
@@ -62,7 +63,9 @@ pub enum Capability {
     SessionListingV2,
     ChatLatest,
     DeviceAccountModels,
+    AccountCheck,
     UsageReport,
+    AccountReport,
     ChatRunningCommands,
     LimitWaits,
     ChatSent,
@@ -72,7 +75,25 @@ pub enum Capability {
     StartAgent,
     ChatSettle,
     ChatFind,
+    ChatStop,
     PullRequestMerge,
+    InterruptAgent,
+    StartAttached,
+    CheckoutChannel,
+    ChatContinueOn,
+    ChatClaudeSettings,
+    HostedChat,
+    DeviceFileReplace,
+    WorktreeRestore,
+    AgentsLost,
+    PresentNotices,
+    ShowDeviceNotices,
+    AttendedSide,
+    WorktreeCreation,
+    AgentStandings,
+    WatchFiles,
+    SearchFiles,
+    SendOnce,
 }
 
 impl Capability {
@@ -119,6 +140,7 @@ impl Capability {
         Self::Arrange,
         Self::WorktreeDeletion,
         Self::CandidateItems,
+        Self::StewardQueue,
         Self::WorktreeClearing,
         Self::PhoneAccess,
         Self::ChatUnfinished,
@@ -126,7 +148,9 @@ impl Capability {
         Self::SessionListingV2,
         Self::ChatLatest,
         Self::DeviceAccountModels,
+        Self::AccountCheck,
         Self::UsageReport,
+        Self::AccountReport,
         Self::ChatRunningCommands,
         Self::LimitWaits,
         Self::ChatSent,
@@ -136,7 +160,25 @@ impl Capability {
         Self::StartAgent,
         Self::ChatSettle,
         Self::ChatFind,
+        Self::ChatStop,
         Self::PullRequestMerge,
+        Self::InterruptAgent,
+        Self::StartAttached,
+        Self::CheckoutChannel,
+        Self::ChatContinueOn,
+        Self::ChatClaudeSettings,
+        Self::HostedChat,
+        Self::DeviceFileReplace,
+        Self::WorktreeRestore,
+        Self::AgentsLost,
+        Self::PresentNotices,
+        Self::ShowDeviceNotices,
+        Self::AttendedSide,
+        Self::WorktreeCreation,
+        Self::AgentStandings,
+        Self::WatchFiles,
+        Self::SearchFiles,
+        Self::SendOnce,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -183,6 +225,7 @@ impl Capability {
             Self::Arrange => "workspace.arrange.v1",
             Self::WorktreeDeletion => "worktree.deletion.v1",
             Self::CandidateItems => "candidate.items.v1",
+            Self::StewardQueue => "steward.queue.v1",
             Self::WorktreeClearing => "worktree.clearing.v1",
             Self::PhoneAccess => "mobile.phone_access.v1",
             Self::ChatUnfinished => "chat.unfinished.v1",
@@ -190,7 +233,9 @@ impl Capability {
             Self::SessionListingV2 => "agent.session_listing.v2",
             Self::ChatLatest => "chat.latest.v1",
             Self::DeviceAccountModels => "device.accounts.models.v1",
+            Self::AccountCheck => "device.accounts.check.v1",
             Self::UsageReport => "usage.report.v1",
+            Self::AccountReport => "account.report.v1",
             Self::ChatRunningCommands => "chat.running_commands.v1",
             Self::LimitWaits => "chat.limit_waits.v1",
             Self::ChatSent => "chat.sent.v1",
@@ -200,7 +245,27 @@ impl Capability {
             Self::StartAgent => "agent.start.v1",
             Self::ChatSettle => "chat.settle.v1",
             Self::ChatFind => "chat.find.v1",
+            Self::ChatStop => "chat.stop.v1",
             Self::PullRequestMerge => "pull_request.merge.v1",
+            Self::InterruptAgent => "agent.interrupt.v1",
+            Self::StartAttached => "agent.start_attached.v1",
+            Self::CheckoutChannel => "workspace.checkout_channel.v1",
+            Self::ChatContinueOn => "chat.continue_on.v1",
+            // No request: the daemon takes a chat whose execution environment
+            // names one of `agent_recovery::documented_claude_setting`.
+            Self::ChatClaudeSettings => "chat.claude_settings.v1",
+            Self::HostedChat => "chat.hosted.v1",
+            Self::DeviceFileReplace => "device.file.replace.v1",
+            Self::WorktreeRestore => "worktree.restore.v1",
+            Self::AgentsLost => "agent.lost.v1",
+            Self::PresentNotices => "notifications.presenter.v1",
+            Self::ShowDeviceNotices => "notifications.device.v1",
+            Self::AttendedSide => "notifications.attended.v1",
+            Self::WorktreeCreation => "device.worktree.creation.v1",
+            Self::AgentStandings => "agent.standing.v1",
+            Self::WatchFiles => "device.files.watch.v1",
+            Self::SearchFiles => "device.files.search.v1",
+            Self::SendOnce => "agent.send_once.v1",
         }
     }
 
@@ -208,14 +273,18 @@ impl Capability {
         Self::ALL.iter().copied().find(|entry| entry.name() == name)
     }
 
-    fn bit(self) -> u64 {
+    fn bit(self) -> u128 {
         1 << self as u8
     }
 }
 
 /// The locally understood feature names from a single hello.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Capabilities(u64);
+pub struct Capabilities(u128);
+
+/// A bit past the last would wrap around in a release build and stand for
+/// another capability.
+const _: () = assert!(Capability::ALL.len() <= u128::BITS as usize);
 
 impl Capabilities {
     /// The control connection does not handle streaming terminal replay.
@@ -446,6 +515,25 @@ mod tests {
             .unwrap();
         assert_eq!(hello.envelope, 273);
         assert_eq!(hello.capabilities.unwrap(), None);
+    }
+
+    /// Every released reader refuses a longer list, and with it every name.
+    #[test]
+    fn every_capability_has_its_own_bit_and_all_fit_in_one_hello() {
+        let mut bits = 0;
+        for capability in Capability::ALL {
+            assert_eq!(bits & capability.bit(), 0, "{capability:?}");
+            bits |= capability.bit();
+        }
+        assert_eq!(bits, Capabilities::supported().0);
+        let device: DeviceId = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
+        let mut frame = Vec::new();
+        write_frame(
+            &mut frame,
+            &Capabilities::supported().with_device_id((), Some(device)),
+        )
+        .unwrap();
+        assert!(frame.len() <= MAX_NAMES_BYTES, "{} bytes", frame.len());
     }
 
     #[test]

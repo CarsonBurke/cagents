@@ -30,6 +30,8 @@ object DesktopMark {
     val Question: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_question)
     val Waiting: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_waiting)
     val Error: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_error)
+    val UsageLimit: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_usage_limit)
+    val Background: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_background)
     val Channel: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_channel)
     val Folder: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_folder)
     val Terminal: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_terminal)
@@ -81,12 +83,15 @@ fun rowStateLabel(state: RowState): String = when (state) {
     RowState.Question -> "Waiting for your answer"
     RowState.Waiting -> "Waiting for your input"
     RowState.Failed -> "Failed"
+    RowState.Limited -> "Out of usage"
     RowState.Working -> "Working"
+    RowState.Background -> "Running something in the background"
 }
 
 /**
  * A row's state by the desktop's mark: what a waiting agent asks by its
- * kind's glyph, a failure by its own, and work by a spinner.
+ * kind's glyph, a failure, a usage limit and what goes on in the background
+ * by their own, and work by a spinner.
  */
 @Composable
 fun RowStateMark(state: RowState, modifier: Modifier = Modifier, size: Dp = 20.dp) {
@@ -97,7 +102,9 @@ fun RowStateMark(state: RowState, modifier: Modifier = Modifier, size: Dp = 20.d
         RowState.Question -> DesktopMark.Question
         RowState.Waiting -> DesktopMark.Waiting
         RowState.Failed -> DesktopMark.Error
+        RowState.Limited -> DesktopMark.UsageLimit
         RowState.Working -> null
+        RowState.Background -> DesktopMark.Background
     }
     Box(modifier.size(size), contentAlignment = Alignment.Center) {
         when (glyph) {
@@ -106,7 +113,11 @@ fun RowStateMark(state: RowState, modifier: Modifier = Modifier, size: Dp = 20.d
                 glyph,
                 null,
                 Modifier.size(size),
-                tint = if (state == RowState.Failed) MaterialTheme.colorScheme.error else status.attention,
+                tint = when (state) {
+                    RowState.Failed -> MaterialTheme.colorScheme.error
+                    RowState.Background -> status.working
+                    else -> status.attention
+                },
             )
         }
     }

@@ -12,11 +12,16 @@ use std::{
     os::unix::fs::{FileExt, OpenOptionsExt},
 };
 
+/// How large a Claude transcript is looked through for its turns. It is read
+/// a record at a time, so its length costs time rather than memory.
 #[cfg(any(feature = "ui", feature = "host"))]
-const CLAUDE_HISTORY_BYTES: u64 = 8 * 1024 * 1024;
-/// How large a file is read whole to find the last turn in it.
+const CLAUDE_HISTORY_BYTES: u64 = 1024 * 1024 * 1024;
+/// The longest of its records held.
 #[cfg(any(feature = "ui", feature = "host"))]
-const SAVED_CLAUDE_BYTES: u64 = 64 * 1024 * 1024;
+const CLAUDE_RECORD_BYTES: u64 = 64 * 1024 * 1024;
+/// How much of the end of a rollout is read to find its last turns.
+#[cfg(any(feature = "ui", feature = "host"))]
+const CODEX_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 
 #[cfg(any(feature = "ui", feature = "host"))]
 pub(super) fn open_native_history(launch: &crate::chat::Launch) -> Option<(File, u64)> {
@@ -31,6 +36,19 @@ pub(super) fn open_native_history(launch: &crate::chat::Launch) -> Option<(File,
     metadata.is_file().then_some((file, metadata.len()))
 }
 
+/// The next record of a Claude transcript, with the newline a whole one ends
+/// in, or nothing at the end. None for one that can't be read or held.
+#[cfg(any(feature = "ui", feature = "host"))]
+fn read_record(history: &mut impl BufRead, line: &mut Vec<u8>) -> Option<()> {
+    line.clear();
+    let read = history
+        .by_ref()
+        .take(CLAUDE_RECORD_BYTES)
+        .read_until(b'\n', line)
+        .ok()?;
+    (read < CLAUDE_RECORD_BYTES as usize || line.ends_with(b"\n")).then_some(())
+}
+
 /// Codex names turns directly. Claude names its root user input, which is
 /// stable across the live stream and a reload of the provider's transcript.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +56,29 @@ pub struct ResumePoint {
     provider: Provider,
     session: String,
     turn: String,
+}
+
+/// Shows `found` the whole records at the end of a provider's file of `len`
+/// bytes, the latest first, until it returns true.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub(super) fn latest_records(
+    file: &File,
+    len: u64,
+    found: impl FnMut(&[u8]) -> bool,
+) -> Option<()> {
+    let start = len.saturating_sub(CODEX_TAIL_BYTES);
+    let mut bytes = vec![0; (len - start) as usize];
+    file.read_exact_at(&mut bytes, start).ok()?;
+
+    // A writer can be in the middle of appending its next record.
+    let end = bytes.iter().rposition(|byte| *byte == b'\n')?;
+    let first = if start == 0 {
+        0
+    } else {
+        bytes[..end].iter().position(|byte| *byte == b'\n')? + 1
+    };
+    bytes[first..end].rsplit(|byte| *byte == b'\n').any(found);
+    Some(())
 }
 
 impl ResumePoint {
@@ -49,6 +90,33 @@ impl ResumePoint {
             session: session.clone(),
             turn: turn.to_owned(),
         })
+    }
+
+    /// The turn that `item`, a message of the reader's in `snapshot`, began
+    /// or was sent into.
+    pub fn of_message(provider: Provider, snapshot: &Snapshot, item: &Item) -> Option<Self> {
+        Some(Self {
+            provider,
+            session: snapshot.session_id.clone()?,
+            turn: Self::message_id(provider, item)?.to_owned(),
+        })
+    }
+
+    /// What names the message that `item` is part of, in every process of its
+    /// conversation. Codex names the turn it is in.
+    pub fn message_id(provider: Provider, item: &Item) -> Option<&str> {
+        item.reader_message()
+            .then(|| Self::item_turn(provider, item))?
+    }
+
+    /// The turn it stands for, as [`Self::message_id`] names it.
+    pub fn turn(&self) -> &str {
+        &self.turn
+    }
+
+    #[cfg(feature = "host")]
+    pub(super) fn session(&self) -> &str {
+        &self.session
     }
 
     pub fn matches_launch(&self, launch: &crate::chat::Launch) -> bool {
@@ -168,8 +236,7 @@ impl ResumePoint {
         let mut turns = HashSet::new();
         let mut line = Vec::new();
         loop {
-            line.clear();
-            history.read_until(b'\n', &mut line).ok()?;
+            read_record(&mut history, &mut line)?;
             // The writer or the read budget may leave a partial record.
             if line.last() != Some(&b'\n') {
                 return Some(false);
@@ -213,7 +280,7 @@ impl ResumePoint {
         let session = launch.session_id.clone()?;
         let (file, len) = open_native_history(launch)?;
         let turn = match launch.provider {
-            Provider::Claude if len <= SAVED_CLAUDE_BYTES => {
+            Provider::Claude if len <= CLAUDE_HISTORY_BYTES => {
                 let mut last = None;
                 Self::new_claude_turns(&session, BufReader::new(file.take(len)), |turn| {
                     last = Some(turn.to_owned());
@@ -238,6 +305,69 @@ impl ResumePoint {
         })
     }
 
+    /// Whether the provider's own file has this turn, also as a message that
+    /// was sent into one already under way. None where the file doesn't tell:
+    /// it can't be read, or is too large to look through.
+    pub fn is_saved(&self, launch: &crate::chat::Launch) -> Option<bool> {
+        if !self.matches_launch(launch) {
+            return None;
+        }
+        let (file, len) = open_native_history(launch)?;
+        match self.provider {
+            Provider::Claude if len <= CLAUDE_HISTORY_BYTES => {
+                self.claude_history_holds(BufReader::new(file.take(len)))
+            }
+            Provider::Codex => {
+                let mut saved = false;
+                Self::latest_codex_turns(&self.session, &file, len, |turn| {
+                    saved = turn == self.turn;
+                    saved
+                })?;
+                (saved || len <= CODEX_TAIL_BYTES).then_some(saved)
+            }
+            _ => None,
+        }
+    }
+
+    fn claude_history_holds(&self, mut history: impl BufRead) -> Option<bool> {
+        let mut line = Vec::new();
+        loop {
+            read_record(&mut history, &mut line)?;
+            if line.is_empty() {
+                return Some(false);
+            }
+            let text = std::str::from_utf8(&line).ok()?;
+            // Few records name the turn, so only those are parsed. One that
+            // is still being written may be the turn's own.
+            if !text.contains(&self.turn) {
+                if !text.ends_with('\n') {
+                    return None;
+                }
+                continue;
+            }
+            let row = serde_json::from_str::<serde_json::Value>(text).ok()?;
+            if row["sessionId"]
+                .as_str()
+                .is_some_and(|session| session != self.session)
+            {
+                continue;
+            }
+            let attachment = &row["attachment"];
+            let turn = if row["type"] == "user" {
+                row["message"]["id"].as_str().or(row["uuid"].as_str())
+            } else if row["type"] == "attachment" && attachment["type"] == "queued_command" {
+                // A message Claude took into a running turn, by the ID it was
+                // sent with. It has no record of its own.
+                attachment["source_uuid"].as_str()
+            } else {
+                None
+            };
+            if turn == Some(self.turn.as_str()) {
+                return Some(true);
+            }
+        }
+    }
+
     fn codex_history_advanced(&self, file: &File, len: u64) -> Option<bool> {
         let mut advanced = None;
         let mut seen_later = false;
@@ -259,7 +389,6 @@ impl ResumePoint {
         len: u64,
         mut found: impl FnMut(&str) -> bool,
     ) -> Option<()> {
-        const TAIL_BYTES: u64 = 4 * 1024 * 1024;
         let mut header = Vec::new();
         BufReader::new(file.take(64 * 1024))
             .read_until(b'\n', &mut header)
@@ -268,23 +397,9 @@ impl ResumePoint {
         if header["type"] != "session_meta" || header["payload"]["id"] != session {
             return None;
         }
-        let start = len.saturating_sub(TAIL_BYTES);
-        let mut bytes = vec![0; (len - start) as usize];
-        file.read_exact_at(&mut bytes, start).ok()?;
-
-        // A writer can be in the middle of appending its next record.
-        let end = bytes.iter().rposition(|byte| *byte == b'\n')?;
-        let first = if start == 0 {
-            0
-        } else {
-            bytes[..end].iter().position(|byte| *byte == b'\n')? + 1
-        };
-        for line in bytes[first..end].rsplit(|byte| *byte == b'\n') {
-            if Self::saved_codex_turn(line).is_some_and(|turn| found(&turn)) {
-                break;
-            }
-        }
-        Some(())
+        latest_records(file, len, |line| {
+            Self::saved_codex_turn(line).is_some_and(|turn| found(&turn))
+        })
     }
 
     fn saved_codex_turn(line: &[u8]) -> Option<String> {
@@ -514,15 +629,44 @@ mod tests {
         writeln!(file, "{older}").unwrap();
         assert!(!point.advanced_on_disk(&launch));
 
-        // Place a new prompt beyond the bounded prefix.
+        // A record too long to hold may be the one that tells.
         std::io::copy(
-            &mut std::io::repeat(b' ').take(CLAUDE_HISTORY_BYTES),
+            &mut std::io::repeat(b' ').take(CLAUDE_RECORD_BYTES),
             &mut file,
         )
         .unwrap();
         let later = claude_user(AFTER, "a new question");
         writeln!(file, "\n{stopped}\n{later}").unwrap();
         assert!(!point.advanced_on_disk(&launch));
+        assert_eq!(ResumePoint::saved(&launch), None);
+    }
+
+    /// A person can have gone on, in a terminal say, with a conversation far
+    /// longer than its first few megabytes.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_long_claude_conversation_that_went_on_is_known_to_have() {
+        use std::io::Write;
+
+        let home = crate::test_fixture::tempdir().unwrap();
+        let (launch, mut file, point) = claude_history(&home.path().canonicalize().unwrap());
+        let reply = serde_json::json!({
+            "type": "assistant", "sessionId": SESSION, "uuid": OLDER,
+            "message": {"role": "assistant", "content": "x".repeat(1024 * 1024)},
+        });
+        let fill = |file: &mut File| {
+            for _ in 0..9 {
+                writeln!(file, "{reply}").unwrap();
+            }
+        };
+        fill(&mut file);
+        writeln!(file, "{}", claude_user(BEFORE, "the interrupted question")).unwrap();
+        fill(&mut file);
+        assert!(!point.advanced_on_disk(&launch));
+        writeln!(file, "{}", claude_user(AFTER, "continued from the CLI")).unwrap();
+        assert!(point.advanced_on_disk(&launch));
+        assert_eq!(ResumePoint::saved(&launch).unwrap().turn, AFTER);
+        assert_eq!(point.is_saved(&launch), Some(true));
     }
 
     #[cfg(feature = "ui")]
@@ -556,5 +700,66 @@ mod tests {
         writeln!(file, "{}", event("task_started", AFTER)).unwrap();
         assert!(point.advanced_on_disk(&launch));
         assert_eq!(ResumePoint::saved(&launch).unwrap().turn, AFTER);
+    }
+    /// Claude keeps a message it took into a running turn only as an
+    /// attachment to that turn.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_claude_message_is_saved_alone_or_within_a_running_turn() {
+        use std::io::Write;
+
+        let home = crate::test_fixture::tempdir().unwrap();
+        let (launch, mut file, point) = claude_history(&home.path().canonicalize().unwrap());
+        writeln!(file, "{}", claude_user(OLDER, "an earlier question")).unwrap();
+        let mut reply = claude_user(AFTER, "an answer");
+        reply["parentUuid"] = BEFORE.into();
+        writeln!(file, "{reply}").unwrap();
+        assert_eq!(point.is_saved(&launch), Some(false));
+        assert!(!point.advanced_on_disk(&launch));
+
+        let queued = serde_json::json!({
+            "type": "attachment", "sessionId": SESSION, "uuid": AFTER,
+            "attachment": {
+                "type": "queued_command", "prompt": "the question", "source_uuid": BEFORE,
+            },
+        });
+        write!(file, "{}", &queued.to_string()[..40]).unwrap();
+        assert_eq!(point.is_saved(&launch), None, "it is being written");
+        writeln!(file, "{}", &queued.to_string()[40..]).unwrap();
+        assert_eq!(point.is_saved(&launch), Some(true));
+
+        // A file of its own, with the message on its own.
+        let (launch, mut file, point) = claude_history(&home.path().canonicalize().unwrap());
+        writeln!(file, "{}", claude_user(BEFORE, "the question")).unwrap();
+        assert_eq!(point.is_saved(&launch), Some(true));
+        let elsewhere = crate::test_fixture::tempdir().unwrap();
+        let unread = self::launch(Provider::Claude, elsewhere.path());
+        assert_eq!(point.is_saved(&unread), None);
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_codex_message_is_saved_once_its_turn_has_begun() {
+        use serde_json::json;
+        use std::io::Write;
+
+        let home = crate::test_fixture::tempdir().unwrap();
+        let launch = launch(Provider::Codex, home.path());
+        let day = home.path().join(".codex/sessions/2026/11/28");
+        std::fs::create_dir_all(&day).unwrap();
+        let path = day.join(format!("rollout-2026-11-28T00-00-00-{SESSION}.jsonl"));
+        let mut file = std::fs::File::create(path).unwrap();
+        let point = ResumePoint::capture(
+            Provider::Codex,
+            &snapshot(&[&format!("{BEFORE}/item/input/0")]),
+        )
+        .unwrap();
+        let begun =
+            |turn| json!({"type":"event_msg", "payload":{"type":"task_started", "turn_id":turn}});
+        let header = json!({"type":"session_meta", "payload":{"id":SESSION, "source":"cli"}});
+        writeln!(file, "{header}\n{}", begun(OLDER)).unwrap();
+        assert_eq!(point.is_saved(&launch), Some(false));
+        writeln!(file, "{}\n{}", begun(BEFORE), begun(AFTER)).unwrap();
+        assert_eq!(point.is_saved(&launch), Some(true));
     }
 }

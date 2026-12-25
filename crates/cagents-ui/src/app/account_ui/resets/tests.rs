@@ -1702,7 +1702,8 @@ fn actual_account_scope_controls_support_tab_arrows_enter_and_cancel_without_spe
     assert!(
         matches!(messages.as_slice(), [Message::AccountUi(Action::ResetStart(account, reset, surface, choose_scope))] if account == &id && reset == &fable.id && surface == "accounts" && *choose_scope)
     );
-    for _ in 0..3 {
+    // The other scope, then Cancel: Tab meets it before Use reset.
+    for _ in 0..2 {
         perform(
             &mut element,
             &mut tree,
@@ -1723,7 +1724,7 @@ fn actual_account_scope_controls_support_tab_arrows_enter_and_cancel_without_spe
     );
     assert!(
         matches!(messages.last(), Some(Message::AccountUi(Action::ResetCancel(account))) if account == &id),
-        "Tab also reaches Cancel"
+        "Tab reaches Cancel before Use reset"
     );
     assert!(
         !messages

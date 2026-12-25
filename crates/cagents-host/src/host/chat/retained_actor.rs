@@ -26,10 +26,13 @@ pub(in crate::host) use reconciliation::{
 };
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::host) use startup::startup_install_fixture;
-pub(super) use startup::{ClosedStartup, OwnedCodexStartup, local_startup_conflicts};
+pub(super) use startup::{
+    ClosedStartup, OwnedCodexStartup, killed_startup_owners, local_startup_conflicts,
+    settle_ended_startups,
+};
 pub(in crate::host) use startup::{
-    Startup, cancel_startups_for_exit, reconcile_startup_cleanup, settle_startups_for_exit,
-    startups_settled_for_exit,
+    Startup, cancel_startups_for_exit, reconcile_startup_cleanup, release_abandoned_startups,
+    release_ended_startups, settle_startups_for_exit, startups_settled_for_exit,
 };
 
 /// Unit-only HostState fixtures intentionally exercise local transports without
@@ -111,7 +114,6 @@ fn capture_execution_owner<'a>(
 
 /// The descriptor `persist_confirmed_identity` publishes for this attachment:
 /// its resident source with the conversation the helper itself confirmed.
-/// Read it before taking the Registry lock.
 fn confirmed_projection(handle: &Handle, source: &Session) -> Option<Session> {
     Some(projection(source, handle.confirmed_session_id()?))
 }
@@ -123,17 +125,32 @@ fn projection(source: &Session, confirmed: String) -> Session {
     projected
 }
 
+/// Locks the Registry for `require_execution_owner` and what it permits.
+fn lock_for_owner_check(
+    registry: &super::super::agent_execution::SharedRegistry,
+) -> std::sync::MutexGuard<'_, super::super::model::Registry> {
+    #[cfg(test)]
+    owner_check_fence::pass();
+    registry.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// Recheck the exact captured row under the same Registry mutex as settlement.
 /// Revocation, mutation or retirement after helper recognition cannot authorize
 /// a durable run transition or the helper ACK that follows it. The single
 /// accepted change is a concurrent identity confirmation: it keeps every
 /// authority field and publishes exactly `confirmed`, the attachment's
 /// resident source with the conversation its helper confirmed.
+///
+/// `confirmed` is read after the row, under the caller's Registry lock. The
+/// attachment learns its conversation before that is published, so a row that
+/// just gained it always finds it here. Read before the lock, it could still
+/// be missing. It takes only the attachment's own state lock, under which
+/// nothing waits for the Registry.
 fn require_execution_owner(
     registry: &super::super::model::Registry,
     captured: Option<&ExecutionOwner>,
     execution: bool,
-    confirmed: Option<&Session>,
+    confirmed: impl FnOnce() -> Option<Session>,
 ) -> Result<(), String> {
     if !execution {
         return Ok(());
@@ -143,7 +160,7 @@ fn require_execution_owner(
         .native_actor_ownership(captured.0.actor())?
         .ok_or("Retained execution lost its durable ownership registration")?;
     let current = owner == captured.0
-        || confirmed.is_some_and(|confirmed| owner == captured.0.with_source(confirmed));
+        || confirmed().is_some_and(|confirmed| owner == captured.0.with_source(&confirmed));
     if !current || owner.is_pending() {
         return Err("Retained execution ownership changed after source authentication; evidence remains unacknowledged".into());
     }
@@ -315,19 +332,19 @@ impl AnswerSync {
 
     fn require_current(&self, host: &SharedHost) -> Result<(), String> {
         self.target.require_current(host)?;
-        let confirmed = self.target.confirmed_projection();
         require_execution_owner(
-            &self.registry.lock().unwrap_or_else(|p| p.into_inner()),
+            &lock_for_owner_check(&self.registry),
             self.owner.as_ref(),
             true,
-            confirmed.as_ref(),
+            || self.target.confirmed_projection(),
         )
     }
 
     fn require_committed_through(&self, through: u64) -> Result<(), String> {
-        let confirmed = self.target.confirmed_projection();
-        let registry = self.registry.lock().unwrap_or_else(|p| p.into_inner());
-        require_execution_owner(&registry, self.owner.as_ref(), true, confirmed.as_ref())?;
+        let registry = lock_for_owner_check(&self.registry);
+        require_execution_owner(&registry, self.owner.as_ref(), true, || {
+            self.target.confirmed_projection()
+        })?;
         let committed = registry.native_actor_committed_through(
             self.target.identity.instance,
             &self.target.identity.record,
@@ -464,10 +481,10 @@ fn persist_identity(
         .map(crate::agent_execution::HostedSession::Chat)
         .collect::<Vec<_>>();
     let (changed, registered) = {
-        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let mut registry = lock_for_owner_check(registry);
         // Publication replaces exactly the authenticated row. A concurrent
         // drain or close may already have published this same projection.
-        require_execution_owner(&registry, Some(&owner), true, Some(&projected))?;
+        require_execution_owner(&registry, Some(&owner), true, || Some(projected.clone()))?;
         let changed = registry.adopt_authenticated_agent_session(
             &aliases,
             &crate::agent_execution::HostedSession::Chat(projected.clone()),
@@ -531,11 +548,12 @@ fn drain(host: &SharedHost, id: TerminalId) -> Result<bool, String> {
             execution,
             &mut execution_owner,
         )?;
-        let confirmed = target.confirmed_projection();
         let required = target.required_identity(execution, None);
         let changed = {
-            let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            require_execution_owner(&registry, owner, execution, confirmed.as_ref())?;
+            let mut registry = lock_for_owner_check(&registry);
+            require_execution_owner(&registry, owner, execution, || {
+                target.confirmed_projection()
+            })?;
             require_published_identity(&registry, identity.instance, required.as_deref())?;
             registry.commit_native_actor_loss(
                 identity.instance,
@@ -650,6 +668,37 @@ pub(in crate::host) mod drain_fence {
     }
 }
 
+/// Test-only: runs an action on the thread about to lock the Registry for an
+/// owner check, so a test can publish between what came before and the lock.
+#[cfg(test)]
+mod owner_check_fence {
+    use std::cell::RefCell;
+
+    type Armed = (usize, Box<dyn FnOnce()>);
+    thread_local! {
+        static ARMED: RefCell<Option<Armed>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `action` before this thread's next owner check but `skipped`.
+    pub(super) fn arm(skipped: usize, action: impl FnOnce() + 'static) {
+        ARMED.set(Some((skipped, Box::new(action))));
+    }
+
+    /// Whether the action never ran. Either way none is armed after this.
+    pub(super) fn disarm() -> bool {
+        ARMED.take().is_some()
+    }
+
+    pub(super) fn pass() {
+        match ARMED.take() {
+            // The action may itself check an owner; it finds none armed.
+            Some((0, action)) => action(),
+            Some((skipped, action)) => ARMED.set(Some((skipped - 1, action))),
+            None => {}
+        }
+    }
+}
+
 /// Read the actor's latest activity under the same ownership lock that
 /// queues its resolution. A delayed retained outbox entry cannot bring
 /// back a waiting notice after that resolution.
@@ -706,7 +755,6 @@ fn enqueue_retained_turn(
         return Ok(None);
     };
     let (weak, id) = (Arc::downgrade(host), target.source.id);
-    let earlier = predecessors.clone();
     notifications
         .commit_retained_turn(
             id,
@@ -716,7 +764,7 @@ fn enqueue_retained_turn(
             predecessors,
             move || {
                 if let Some(host) = weak.upgrade() {
-                    super::super::unfinished::turn_started(&host, id, generation, &earlier);
+                    super::super::unfinished::turn_started(&host, id, generation);
                 }
             },
         )
@@ -845,15 +893,11 @@ fn commit_semantic_entry(
         execution_owner,
     )?;
     let authenticated = execution || execution_owner.is_some();
-    let confirmed = target.required_projection(required.as_ref());
     let (changed, automation) = {
-        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        require_execution_owner(
-            &registry,
-            execution_owner.as_ref(),
-            authenticated,
-            confirmed.as_ref(),
-        )?;
+        let mut registry = lock_for_owner_check(registry);
+        require_execution_owner(&registry, execution_owner.as_ref(), authenticated, || {
+            target.required_projection(required.as_ref())
+        })?;
         require_published_identity(&registry, target.identity.instance, required.as_deref())?;
         let changed = registry.commit_native_actor_event(
             target.identity.instance,
@@ -916,12 +960,11 @@ fn commit_semantic_entry(
         remember_failure(host, target, kind, sequence)?;
     }
     target.require_current(host)?;
-    let confirmed = target.confirmed_projection();
     require_execution_owner(
-        &registry.lock().unwrap_or_else(|p| p.into_inner()),
+        &lock_for_owner_check(registry),
         execution_owner.as_ref(),
         authenticated,
-        confirmed.as_ref(),
+        || target.confirmed_projection(),
     )?;
     target
         .handle
@@ -1534,7 +1577,11 @@ mod startup_retryability_tests {
         let approvals = host.services().sandbox_approvals();
         let approval = begin_sandbox_approval(&host, target.source.id);
         let first = format!("sandbox:{approval}");
-        notifications.record(waiting_notice(&target.source, &first));
+        crate::host::sandbox_approvals::notify_chat_changed(
+            &host,
+            target.source.id,
+            Some(&approval),
+        );
         let request = waiting_notice(&target.source, "request");
         assert!(
             queue_attention(&host, &target, request.clone(), 3)
@@ -1556,6 +1603,84 @@ mod startup_retryability_tests {
         // Settling again announces nothing more.
         approvals.settle_provider_waiting(&target.source, &notifications);
         assert_eq!(queued(), [again]);
+    }
+
+    #[test]
+    fn a_question_is_announced_again_after_the_sandbox_approval_that_took_its_notice() {
+        use crate::chat::{Field, Request, RequestKind};
+        use crate::host::sandbox_approvals::notify_chat_changed;
+        use crate::notifications::RequestType;
+
+        let root = crate::fixture_tempdir().unwrap();
+        let field = |label: &str, secret| Field {
+            id: label.into(),
+            label: label.into(),
+            description: String::new(),
+            choices: Vec::new(),
+            multiple: false,
+            secret,
+            initial: String::new(),
+            choices_only: false,
+        };
+        let question = Request {
+            id: "question".into(),
+            title: "Which one?".into(),
+            description: crate::chat::QUESTION_WAITING[0].into(),
+            kind: RequestKind::Question,
+            fields: vec![field("Which region?", false), field("Access token", true)],
+            actions: Vec::new(),
+            subject: None,
+        };
+        let (host, target, queued) =
+            attention_target(root.path(), Handle::fixture_asking_remote(vec![question]));
+        let chat = target.source.id;
+        let approvals = host.services().sandbox_approvals();
+        let approval = begin_sandbox_approval(&host, chat);
+        notify_chat_changed(&host, chat, Some(&approval));
+        let asked = |event: &crate::notifications::Event| {
+            event.content.as_ref().and_then(|content| content.request)
+        };
+        let [taken] = <[_; 1]>::try_from(queued()).unwrap();
+        assert_eq!(asked(&taken), Some(RequestType::Approval));
+
+        approvals.finish_wait(chat, &approval);
+        notify_chat_changed(&host, chat, None);
+        let [again] = <[_; 1]>::try_from(queued()).unwrap();
+        assert_eq!(again.evidence.kind, crate::notifications::Kind::Waiting);
+        assert_eq!(asked(&again), Some(RequestType::Question));
+        assert_eq!(again.content.as_ref().unwrap().preview, "Which region?");
+
+        // Nothing more is said of it, however often the chat changes.
+        notify_chat_changed(&host, chat, None);
+        assert_eq!(queued(), [again]);
+    }
+
+    #[test]
+    fn a_sandbox_approval_is_announced_again_after_the_one_that_took_its_notice() {
+        use crate::host::sandbox_approvals::notify_chat_changed;
+
+        let root = crate::fixture_tempdir().unwrap();
+        let (host, target, queued) =
+            attention_target(root.path(), Handle::fixture_asking_remote(Vec::new()));
+        let chat = target.source.id;
+        let approvals = host.services().sandbox_approvals();
+        let [first, second] = [(); 2].map(|()| {
+            let approval = begin_sandbox_approval(&host, chat);
+            notify_chat_changed(&host, chat, Some(&approval));
+            approval
+        });
+
+        approvals.finish_wait(chat, &second);
+        // One that has yet to be announced is left to the thread that began it.
+        let third = begin_sandbox_approval(&host, chat);
+        notify_chat_changed(&host, chat, None);
+        approvals.finish_wait(chat, &third);
+        let [again] = <[_; 1]>::try_from(queued()).unwrap();
+        assert!(again.evidence.key.starts_with(&format!("sandbox:{first}:")));
+
+        approvals.finish_wait(chat, &first);
+        notify_chat_changed(&host, chat, None);
+        assert!(queued().is_empty());
     }
 
     #[test]
@@ -1921,6 +2046,7 @@ pub(super) fn publish_authenticated_source_for_start(
     {
         return Err("Installed retained actor did not prove retained ownership".into());
     }
+    let console_released = source.terminal.is_none() && console.is_none() && pair.is_none();
     handle
         .update_native_source(source.clone(), console, pair)
         .map_err(SetupError::Unavailable)?;
@@ -1940,9 +2066,16 @@ pub(super) fn publish_authenticated_source_for_start(
                 Publication::Console(intent) => registry
                     .adopt_authenticated_console_session(retained, &successor, intent)
                     .map_err(SetupError::Unavailable)?,
-                _ => registry
-                    .adopt_authenticated_agent_session(retained, &successor)
-                    .map_err(SetupError::Unavailable)?,
+                _ => {
+                    let released = console_released
+                        && registry
+                            .drop_released_console(retained, &source)
+                            .map_err(SetupError::Unavailable)?;
+                    registry
+                        .adopt_authenticated_agent_session(retained, &successor)
+                        .map_err(SetupError::Unavailable)?
+                        || released
+                }
             }
         };
         // Census promotion follows the exact helper ACK and precedes input.
@@ -2098,6 +2231,9 @@ pub(in crate::host) fn finish_interrupted_exit_of_for_start(
 /// The verified retirement this leaves is what lets a resume prepare a
 /// successor on the same conversation; nothing the actor held is resubmitted.
 ///
+/// An actor whose helper died is settled the same way once nothing it ran is
+/// left, and refused until then.
+///
 /// Returns false, changing nothing, unless `source` names this daemon's
 /// attachment, its actor is retained and its provider has exited. A provider
 /// that is still running is never ended here. An exit the provider did not
@@ -2115,7 +2251,7 @@ pub(in crate::host) fn finish_exited_attachment_for_start(
         if !chat::runtime::supports_retained_json_lines(source.launch.provider)
             || source.proof.as_ref() != Some(state.proof())
             || record.handle().actor_identity().is_none()
-            || !record.handle().is_completed()
+            || !(record.handle().is_completed() || record.handle().lost_helper())
             || record.handle().is_close_only()
             || record.returning_terminal()
         {
@@ -2128,7 +2264,9 @@ pub(in crate::host) fn finish_exited_attachment_for_start(
         }
         (
             super::CloseTarget::from_record(record),
-            if record.handle().provider_parked() {
+            if record.handle().lost_helper() {
+                Ending::Lost
+            } else if record.handle().provider_parked() {
                 Ending::ReopeningParked
             } else {
                 Ending::Stopped
@@ -2148,29 +2286,78 @@ pub(in crate::host) fn finish_exited_attachment_for_start(
     Ok(true)
 }
 
+/// Settles each chat whose helper process died while this daemon kept
+/// running, as a daemon that starts after a crash finds one: its agent goes on
+/// by itself where it can, and a window that shows it opens it again. Returns
+/// whether one is left to look at later, as while something its provider
+/// started still runs.
+pub(in crate::host) fn settle_lost_helpers(host: &SharedHost) -> bool {
+    let mut left = false;
+    for id in host.chat_presentation().lost_helpers() {
+        let found = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            state
+                .chats
+                .get(&id)
+                .and_then(|record| Some((record.session(), record.handle().actor_identity()?)))
+        };
+        let Some((source, identity)) = found else {
+            continue;
+        };
+        let owner = &identity.record;
+        let settled = chat::runtime::retained_actor_abandoned(&owner.holder, &owner.root)
+            .and_then(|gone| {
+                if !gone {
+                    return Ok(false);
+                }
+                // One being handed to its console is left as it is, and that
+                // can still fail.
+                let ended = finish_exited_attachment_for_start(host, &source)
+                    .map_err(|failure| failure.to_string())?;
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                Ok(ended || !state.chats.contains_key(&id))
+            })
+            .unwrap_or_else(|error| {
+                tracing::warn!(chat = %id, %error, "cannot settle a chat whose helper died");
+                false
+            });
+        left |= !settled;
+    }
+    left
+}
+
 /// [`finish_exited_attachment_for_start`] for the agent in `id` and the console
 /// this daemon paired it with, which its close ends too: the agent's record may
-/// not name that console on its conversation. Returns the conversation without
-/// it, or `None`, changing nothing, where the provider runs or has no console.
+/// not name that console on its conversation. An agent whose console was put
+/// away has none, and what still names one, `named`, must have ended. Returns
+/// the conversation without a console, or `None`, changing nothing, where the
+/// provider runs or another terminal shares it.
 pub(in crate::host) fn finish_exited_with_console(
     host: &SharedHost,
     id: TerminalId,
+    named: &crate::model::TerminalSession,
 ) -> Result<Option<Session>, String> {
-    let (source, alone) = {
+    let (source, alone, put_away) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(record) = state
-            .chats
-            .get(&id)
-            .filter(|record| record.owns_execution_console())
-        else {
+        let Some(record) = state.chats.get(&id) else {
             return Ok(None);
         };
+        let current = record.current_session();
+        let put_away = current.terminal.is_none() && record.paired_terminal.is_none();
+        let ended = record.handle().is_completed() || record.handle().lost_helper();
+        let has_other_terminal = !put_away && !record.owns_execution_console();
+        if !ended || has_other_terminal {
+            return Ok(None);
+        }
         let alone = Session {
             terminal: None,
-            ..record.current_session()
+            ..current
         };
-        (record.session(), alone)
+        (record.session(), alone, put_away)
     };
+    if put_away {
+        super::require_console_ended(host, named)?;
+    }
     let finished =
         finish_exited_attachment_for_start(host, &source).map_err(|failure| failure.to_string())?;
     Ok(finished.then_some(alone))
@@ -3058,6 +3245,9 @@ enum Ending {
     /// A daemon stop ended it: the agent keeps its pane and channel, and its
     /// final attention stays, so the conversation resumes in place.
     Stopped,
+    /// Its helper died and nothing it ran is left. As [`Self::Stopped`], but
+    /// nobody asked for it, so what its agent was doing goes on.
+    Lost,
     /// The already parked resident remains the conversation's logical
     /// attachment until a successor commits its adoption.
     ReopeningParked,
@@ -3067,13 +3257,14 @@ impl Ending {
     fn preflight(self, host: &SharedHost, source: &Session) -> Result<(), String> {
         match self {
             Self::Closed => super::super::agent_execution::preflight_retirement(host, source),
-            Self::Stopped | Self::ReopeningParked => Ok(()),
+            Self::Stopped | Self::Lost | Self::ReopeningParked => Ok(()),
         }
     }
 
     fn end(self, host: &SharedHost, source: &Session) -> Result<(), String> {
         match self {
             Self::Closed => super::super::agent_execution::retired(host, source),
+            Self::Lost => super::super::agent_execution::lost(host, source),
             Self::Stopped | Self::ReopeningParked => {
                 super::super::agent_execution::stopped(host, source)
             }
@@ -3324,7 +3515,7 @@ fn close_with_target_inner(
                 }
                 Some(owner) if !chat::native_holder::retire_abandoned(owner)? => {}
                 _ => {
-                    let console = settle_lost_actor(host, requested, &proof, || {
+                    let console = settle_lost_actor(host, requested, &proof, ending, || {
                         super::console_relaunch::close_orphaned(host, requested, &proof)
                     })?;
                     if let Some(console) = console {
@@ -3470,8 +3661,9 @@ fn close_with_target_inner(
             RetirementInspection::ExitedUnproved => {
                 // The resident's actor died without its retirement. As with
                 // no resident, a person's Close settles once nothing of it
-                // can still run, and then the resident goes too.
-                if ending != Ending::Closed {
+                // can still run, and then the resident goes too. So does one
+                // found lost, whose agent stays open.
+                if !matches!(ending, Ending::Closed | Ending::Lost) {
                     return Err(RETIREMENT_UNPROVED.into());
                 }
                 if !chat::native_holder::retire_abandoned(&identity.record)? {
@@ -3480,8 +3672,11 @@ fn close_with_target_inner(
                     let holds = super::Holds::Running;
                     return Err(super::lost_execution_refusal(&source, holds));
                 }
-                let console = settle_lost_actor(host, &source, &proof, || {
+                let console = settle_lost_actor(host, &source, &proof, ending, || {
                     let Some((terminal, worker)) = &paired else {
+                        if ending == Ending::Lost {
+                            return Ok(None);
+                        }
                         return super::console_relaunch::close_attached(host, source.id, &proof);
                     };
                     target
@@ -3625,18 +3820,38 @@ fn settle_lost_actor<T>(
     host: &SharedHost,
     source: &Session,
     proof: &HostSessionProof,
+    ending: Ending,
     close_console: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
     let actor = Session {
         terminal: None,
         ..source.clone()
     };
-    super::refuse_scheduled_agent(host, &actor)?;
+    if ending == Ending::Closed {
+        super::refuse_scheduled_agent(host, &actor)?;
+    }
     if let Some(holds) = super::what_holds(host, &actor, proof)? {
         return Err(super::lost_execution_refusal(source, holds));
     }
     let console = close_console()?;
-    super::settle_lost_execution(host, &actor, proof)?;
+    if ending == Ending::Closed {
+        super::settle_lost_execution(host, &actor, proof)?;
+    } else {
+        ending.end(host, source)?;
+        // An agent held since the last daemon is still bound to the
+        // descriptor that one issued.
+        let bound = super::super::agent_execution::registry(host)?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retained_agent_sources(source.id)?;
+        for bound in bound {
+            if let crate::agent_execution::HostedSession::Chat(bound) = bound
+                && !crate::agent_execution::same_chat_process(&bound, source)
+            {
+                ending.end(host, &bound)?;
+            }
+        }
+    }
     Ok(console)
 }
 
@@ -3728,6 +3943,17 @@ fn remove_closed_resident(
             state.retire_terminal(terminal.id);
         }
         let removed = state.remove_chat(source.id);
+        // A window left with it would show a conversation nothing runs any
+        // more. One that loses its connection opens the conversation again.
+        if ending == Ending::Lost
+            && let Some(record) = &removed
+        {
+            for client in record.stream().subscribers.keys() {
+                if let Some(delivery) = state.clients.get(client) {
+                    delivery.close_after_drain();
+                }
+            }
+        }
         // Ordinary Close may finish a previously failed initialization too.
         // Clear only the startup captured by this fully retired attachment;
         // a replacement owner or an unproved teardown retains its reservation.
@@ -3750,7 +3976,7 @@ fn remove_closed_resident(
         if let Some(notifications) = state.services.notifications() {
             match ending {
                 Ending::Closed => notifications.retire(source.id),
-                Ending::Stopped | Ending::ReopeningParked => {
+                Ending::Stopped | Ending::Lost | Ending::ReopeningParked => {
                     notifications.clear_session_waiting(source.id)
                 }
             }
@@ -3984,7 +4210,7 @@ fn close_verified_unattached(
         if let Some(notifications) = state.services.notifications() {
             match ending {
                 Ending::Closed => notifications.retire(requested.id),
-                Ending::Stopped | Ending::ReopeningParked => {
+                Ending::Stopped | Ending::Lost | Ending::ReopeningParked => {
                     notifications.clear_session_waiting(requested.id)
                 }
             }
@@ -4142,11 +4368,12 @@ fn finish_close_inner(
             execution,
             &mut execution_owner,
         )?;
-        let confirmed = target.confirmed_projection();
         let required = target.required_identity(execution, None);
         let changed = {
-            let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            require_execution_owner(&registry, owner, execution, confirmed.as_ref())?;
+            let mut registry = lock_for_owner_check(&registry);
+            require_execution_owner(&registry, owner, execution, || {
+                target.confirmed_projection()
+            })?;
             require_published_identity(&registry, identity.instance, required.as_deref())?;
             registry.commit_native_actor_loss(
                 identity.instance,
@@ -4208,10 +4435,11 @@ fn finish_close_inner(
                 execution,
                 &mut execution_owner,
             )?;
-            let confirmed = target.required_projection(required.as_ref());
             let (changed, automation) = {
-                let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-                require_execution_owner(&registry, owner, execution, confirmed.as_ref())?;
+                let mut registry = lock_for_owner_check(&registry);
+                require_execution_owner(&registry, owner, execution, || {
+                    target.required_projection(required.as_ref())
+                })?;
                 require_published_identity(&registry, identity.instance, required.as_deref())?;
                 let changed = registry.commit_native_actor_event(
                     identity.instance,

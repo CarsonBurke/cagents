@@ -9,6 +9,7 @@ use crate::{
     automations::{
         Definition, DirectoryIdentity, Occurrence, Proposal, ProposalState, ProposalSummary,
     },
+    model::TerminalId,
 };
 
 pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
@@ -60,6 +61,58 @@ impl Registry {
         owner: Option<&Origin>,
     ) -> Result<Option<Proposal>, String> {
         read(&self.db, id, owner)
+    }
+
+    /// The latest request to schedule work or save a command that the
+    /// conversation of `session` made and nobody has decided, and what it asks.
+    pub(in crate::host) fn undecided_request(
+        &self,
+        session: TerminalId,
+    ) -> Result<Option<(Uuid, String)>, String> {
+        let asker = self.chat_lineage(session)?;
+        let owner = encode(&Origin::Child { parent: asker })?;
+        let scheduled = self
+            .db
+            .prepare_cached(
+                "SELECT json_extract(record,'$.created_ms'), summary FROM automation_proposals
+                WHERE owner=?1 AND pending=1 ORDER BY 1 DESC, id DESC LIMIT 1",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_row([&owner], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .optional()
+            })
+            .map_err(|error| error.to_string())?
+            .map(|(created, summary)| {
+                serde_json::from_str::<ProposalSummary>(&summary)
+                    .map(|asks| {
+                        (
+                            created,
+                            asks.id,
+                            format!("Run “{}” on a schedule", asks.name),
+                        )
+                    })
+                    .map_err(|error| error.to_string())
+            })
+            .transpose()?;
+        let command = self.undecided_command(asker)?.map(|(created, asks)| {
+            let does = match asks.change {
+                crate::commands::Change::Create => "Save",
+                crate::commands::Change::Edit { .. } => "Change",
+            };
+            (
+                created,
+                asks.id,
+                format!("{does} the command “{}”", asks.name),
+            )
+        });
+        Ok(scheduled
+            .into_iter()
+            .chain(command)
+            .max_by_key(|(created, ..)| *created)
+            .map(|(_, id, asks)| (id, asks)))
     }
 
     /// Oldest first, a page at a time: `after` is the last proposal of the
@@ -140,6 +193,7 @@ impl Registry {
             .visibility
             .get_or_insert(crate::automations::Visibility::Headfull);
         definition.visibility = requested.visibility;
+        definition.settle_account(None);
         let proposal = Proposal {
             id,
             revision: 1,
@@ -202,9 +256,13 @@ impl Registry {
                 Origin::Child { parent } => Some(parent),
                 Origin::User | Origin::Automation { .. } | Origin::Browser => None,
             };
+            // An older daemon filled in the default account where the request
+            // named none, which nobody chose.
+            let mut definition = current.definition.clone();
+            definition.account_chosen = current.requested.agent.account.is_some();
             let automation = create_requested_automation_in(
                 &tx,
-                current.definition.clone(),
+                definition,
                 now_ms,
                 identity,
                 Some(next),
@@ -414,6 +472,7 @@ mod tests {
             visibility: None,
             session_mode: SessionMode::Fresh,
             reuse_minutes: None,
+            account_chosen: false,
             precheck: None,
         };
         let proposal = registry
@@ -433,6 +492,56 @@ mod tests {
             )
             .unwrap();
         (root, registry, proposal)
+    }
+
+    #[test]
+    fn a_conversations_latest_undecided_request_is_what_it_waits_for() {
+        let (_root, mut registry, scheduled) = fixture();
+        let Origin::Child { parent } = scheduled.owner else {
+            unreachable!()
+        };
+        let asked = |registry: &Registry| registry.undecided_request(parent.0).unwrap();
+        let schedule = (
+            scheduled.id,
+            format!("Run “{}” on a schedule", scheduled.definition.name),
+        );
+        assert_eq!(asked(&registry), Some(schedule.clone()));
+        assert_eq!(registry.undecided_request(TerminalId::new()), Ok(None));
+
+        let command = Uuid::new_v4();
+        registry
+            .db
+            .execute(
+                "INSERT INTO command_proposals(id,owner,pending,record,summary) VALUES(?1,?2,1,?3,?4)",
+                params![
+                    command.to_string(),
+                    parent.to_string(),
+                    r#"{"proposal":{"created_ms":101}}"#,
+                    encode(&crate::commands::ProposalSummary {
+                        id: command,
+                        revision: 1,
+                        owner: parent,
+                        change: crate::commands::Change::Create,
+                        name: "Release notes".into(),
+                        state: crate::commands::ProposalState::Pending,
+                    })
+                    .unwrap(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            asked(&registry),
+            Some((command, "Save the command “Release notes”".into()))
+        );
+        registry
+            .db
+            .execute("UPDATE command_proposals SET pending=0", [])
+            .unwrap();
+        assert_eq!(asked(&registry), Some(schedule));
+        registry
+            .resolve_automation_proposal(&scheduled, None, 200)
+            .unwrap();
+        assert_eq!(asked(&registry), None);
     }
 
     #[test]
@@ -549,6 +658,41 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// The account a pending request names was filled in by an older daemon
+    /// where the conversation that asked had named none.
+    #[test]
+    fn approving_an_older_request_makes_no_choice_of_account() {
+        for named in [true, false] {
+            let (_root, mut registry, proposal) = fixture();
+            let mut older = serde_json::to_value(&proposal).unwrap();
+            let definition = older["definition"].as_object_mut().unwrap();
+            definition.remove("account_chosen").unwrap();
+            if !named {
+                older["requested"]["agent"]["account"] = serde_json::Value::Null;
+            }
+            registry
+                .db
+                .execute(
+                    "UPDATE automation_proposals SET record=?2 WHERE id=?1",
+                    params![proposal.id.to_string(), older.to_string()],
+                )
+                .unwrap();
+            let older = registry
+                .automation_proposal(proposal.id, None)
+                .unwrap()
+                .unwrap();
+            let receipt = registry
+                .resolve_automation_proposal(&older, approval(&older), 200)
+                .unwrap();
+            let ProposalState::Approved { target, .. } = receipt.state else {
+                panic!("approval receipt")
+            };
+            let saved = registry.automation(target).unwrap().definition;
+            assert_eq!(saved.agent.account, proposal.definition.agent.account);
+            assert_eq!(saved.account_chosen, named);
+        }
     }
 
     #[test]

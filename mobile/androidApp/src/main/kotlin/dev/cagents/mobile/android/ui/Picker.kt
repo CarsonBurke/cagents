@@ -46,7 +46,16 @@ internal class PickerOption(
 internal class PickerSearch(val placeholder: String, val nothing: String)
 
 /** How many rows a list has before a search helps more than it takes up. */
-private const val SEARCH_FROM = 9
+internal const val SEARCH_FROM = 9
+
+/** The [title] of a page in a sheet's place, and the way back to the sheet. */
+@Composable
+internal fun PageTitle(title: String, onBack: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 16.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") }
+        Text(title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(start = 4.dp).semantics { heading() })
+    }
+}
 
 /**
  * The list one of a sheet's choices opens, in the sheet's place: choosing one goes
@@ -60,22 +69,10 @@ internal fun PickerPage(title: String, options: List<PickerOption>, search: Pick
     val shown = if (words.isEmpty()) options else options.filter { option ->
         listOfNotNull(option.title, option.detail, option.key).any { it.contains(words, ignoreCase = true) }
     }
-    val focus = LocalFocusManager.current
     Column(modifier) {
-        Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 16.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") }
-            Text(title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(start = 4.dp).semantics { heading() })
-        }
+        PageTitle(title, onBack)
         if (search != null && options.size >= SEARCH_FROM) {
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                placeholder = { Text(search.placeholder) },
-                leadingIcon = { Icon(Icons.Outlined.Search, null) },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Search),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).escapeLeavesField(focus),
-            )
+            PickerSearchField(query, search.placeholder) { query = it }
             if (shown.isEmpty()) SheetHint(search.nothing)
         }
         // The one before stays in view, to say there is more above.
@@ -89,4 +86,18 @@ internal fun PickerPage(title: String, options: List<PickerOption>, search: Pick
             }
         }
     }
+}
+
+/** Narrows a list to what the person types. */
+@Composable
+internal fun PickerSearchField(query: String, placeholder: String, onQuery: (String) -> Unit) {
+    OutlinedTextField(
+        value = query,
+        onValueChange = onQuery,
+        placeholder = { Text(placeholder) },
+        leadingIcon = { Icon(Icons.Outlined.Search, null) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Search),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).escapeLeavesField(LocalFocusManager.current),
+    )
 }

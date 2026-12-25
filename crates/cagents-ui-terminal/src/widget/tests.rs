@@ -17,6 +17,7 @@ fn scrollbar_requires_history_and_drag_clamps_to_real_offsets() {
         alternate_screen: false,
         mouse_tracking: false,
         bracketed_paste: false,
+        pruned: 0,
     };
     assert!(
         TerminalScrollbar::new(
@@ -99,9 +100,23 @@ fn shifted_paging_keys_move_the_viewport_and_nothing_else_does() {
     assert_eq!(
         viewport_scroll(
             &named(keyboard::key::Named::PageUp),
-            shift | keyboard::Modifiers::CTRL,
+            shift | keyboard::Modifiers::ALT,
             24
         ),
+        None
+    );
+    // With Ctrl they go from prompt to prompt.
+    let prompts = shift | keyboard::Modifiers::CTRL;
+    assert_eq!(
+        viewport_scroll(&named(keyboard::key::Named::PageUp), prompts, 24),
+        Some(ViewportScroll::Prompts(-1))
+    );
+    assert_eq!(
+        viewport_scroll(&named(keyboard::key::Named::PageDown), prompts, 24),
+        Some(ViewportScroll::Prompts(1))
+    );
+    assert_eq!(
+        viewport_scroll(&named(keyboard::key::Named::Home), prompts, 24),
         None
     );
     assert_eq!(
@@ -125,9 +140,15 @@ fn a_key_hands_over_what_it_types_without_ctrl() {
         ("\t", keyboard::key::Named::Tab),
         ("\u{1b}", keyboard::key::Named::Escape),
         ("\u{8}", keyboard::key::Named::Backspace),
+        // As macOS types it, and Linux types Delete.
+        ("\u{7f}", keyboard::key::Named::Backspace),
+        ("\u{7f}", keyboard::key::Named::Delete),
     ] {
         assert_eq!(key_text(Some(text), &named(key)), None, "{key:?}");
     }
+    // Ctrl+8 on Linux, and a C1 control, which no key types.
+    assert_eq!(key_text(Some("\u{7f}"), &key("8")).as_deref(), Some("8"));
+    assert_eq!(key_text(Some("\u{9b}"), &key("a")).as_deref(), Some("a"));
     // Text without a control character is the key's own.
     assert_eq!(key_text(Some("a"), &key("a")).as_deref(), Some("a"));
     assert_eq!(key_text(Some("é"), &key("é")).as_deref(), Some("é"));
@@ -142,11 +163,180 @@ fn a_key_hands_over_what_it_types_without_ctrl() {
         keyboard::Modifiers::CTRL,
         Some("\u{3}"),
         false,
+        false,
     );
     assert_eq!(press.key, TerminalKey::Character('c'));
     assert!(press.modifiers.control);
     assert_eq!(press.text.as_deref(), Some("c"));
     assert_eq!(press.unshifted_codepoint, Some('c'));
+}
+
+/// macOS types U+007F for Backspace. Handed over as text, it would be what
+/// Option typed, and the program would delete a character instead of a word.
+#[test]
+fn backspace_is_a_key_and_never_text() {
+    use keyboard::key::{Code, Named, Physical};
+    let backspace = keyboard::Key::Named(Named::Backspace);
+    for modifiers in [
+        keyboard::Modifiers::empty(),
+        keyboard::Modifiers::ALT,
+        keyboard::Modifiers::SHIFT,
+    ] {
+        let press = key_press(
+            &backspace,
+            &backspace,
+            Physical::Code(Code::Backspace),
+            modifiers,
+            Some("\u{7f}"),
+            false,
+            true,
+        );
+        assert_eq!(press.key, TerminalKey::Backspace);
+        assert_eq!(press.text, None, "{modifiers:?}");
+        assert_eq!(press.modifiers, map_iced_modifiers(modifiers));
+    }
+}
+
+/// `Option` held over the 8, which types `{` on a German Mac, and over the P.
+/// The window's keyboard decides what it is: a terminal's device never enters
+/// into it.
+#[test]
+fn option_types_or_is_alt_as_the_keyboard_has_it() {
+    use keyboard::{
+        Modifiers,
+        key::{Code, Named, Physical},
+    };
+    let character = |text: &str| keyboard::Key::Character(text.into());
+    let press = |key: &str, typed: &str, code, modifiers, option_types| {
+        key_press(
+            &character(key),
+            &character(typed),
+            Physical::Code(code),
+            modifiers,
+            Some(typed),
+            false,
+            option_types,
+        )
+    };
+    let shift = Modifiers::ALT | Modifiers::SHIFT;
+
+    // A German Mac: the character, with nothing left of the keys behind it.
+    for (key, typed, code, modifiers) in [
+        ("8", "{", Code::Digit8, Modifiers::ALT),
+        ("7", "\\", Code::Digit7, shift),
+    ] {
+        let press = press(key, typed, code, modifiers, true);
+        assert_eq!(press.text.as_deref(), Some(typed));
+        assert_eq!(press.modifiers, KeyModifiers::default(), "{typed}");
+        assert_eq!(press.unshifted_codepoint, key.chars().next());
+        let release = key_release(
+            &character(key),
+            &character(typed),
+            Physical::Code(code),
+            modifiers,
+            true,
+        );
+        assert_eq!(release.modifiers, press.modifiers, "{typed}");
+    }
+
+    // A Linux window, and a Mac with a US layout: Alt and what the key types
+    // without it.
+    for (typed, modifiers) in [("p", Modifiers::ALT), ("P", shift)] {
+        let press = press("p", typed, Code::KeyP, modifiers, false);
+        assert_eq!(press.key, TerminalKey::Character('p'));
+        assert_eq!(press.text.as_deref(), Some(typed));
+        assert_eq!(press.modifiers, map_iced_modifiers(modifiers));
+    }
+
+    // Control makes a chord of it on every layout, and a key that types
+    // nothing has Alt.
+    let control = Modifiers::ALT | Modifiers::CTRL;
+    assert_eq!(
+        press("8", "{", Code::Digit8, control, true).modifiers,
+        map_iced_modifiers(control)
+    );
+    let left = keyboard::Key::Named(Named::ArrowLeft);
+    let arrow = key_press(
+        &left,
+        &left,
+        Physical::Code(Code::ArrowLeft),
+        Modifiers::ALT,
+        None,
+        false,
+        true,
+    );
+    assert!(arrow.modifiers.alt);
+}
+
+/// Alt is Alt in a window on Linux, whatever device its terminal is on.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linux_windows_alt_is_never_an_option_that_types() {
+    assert!(!option_types());
+}
+
+/// Num Lock is a modifier to the toolkit, so a keypad key's unmodified name is
+/// always its movement: 1 is End, and typed one (#1151).
+#[test]
+fn a_keypad_key_is_what_num_lock_makes_it() {
+    use keyboard::key::{Code, Named, Physical};
+    let character = |text: &str| keyboard::Key::Character(text.into());
+    let named = keyboard::Key::Named;
+    let press = |key: keyboard::Key, modified: keyboard::Key, code, text| {
+        key_press(
+            &key,
+            &modified,
+            Physical::Code(code),
+            keyboard::Modifiers::empty(),
+            text,
+            false,
+            false,
+        )
+    };
+
+    let one = press(named(Named::End), character("1"), Code::Numpad1, Some("1"));
+    assert_eq!(one.key, TerminalKey::Keypad(KeypadKey::Digit(1)));
+    assert_eq!(one.text.as_deref(), Some("1"));
+    let end = press(named(Named::End), named(Named::End), Code::Numpad1, None);
+    assert_eq!(end.key, TerminalKey::Keypad(KeypadKey::End));
+    let begin = press(
+        keyboard::Key::Unidentified,
+        keyboard::Key::Unidentified,
+        Code::Numpad5,
+        None,
+    );
+    assert_eq!(begin.key, TerminalKey::Keypad(KeypadKey::Begin));
+    // A German keypad types a comma, not the full stop its place suggests.
+    let comma = press(
+        named(Named::Delete),
+        character(","),
+        Code::NumpadDecimal,
+        Some(","),
+    );
+    assert_eq!(comma.key, TerminalKey::Keypad(KeypadKey::Separator));
+    // The main keyboard's own keys stay themselves.
+    let end = press(named(Named::End), named(Named::End), Code::End, None);
+    assert_eq!(end.key, TerminalKey::End);
+
+    let right = press(
+        named(Named::Control),
+        named(Named::Control),
+        Code::ControlRight,
+        None,
+    );
+    assert_eq!(right.key, TerminalKey::Modifier(ModifierKey::ControlRight));
+    assert!(!produces_input(&right));
+    // Caps Lock made a Control is a Control.
+    let remapped = press(
+        named(Named::Control),
+        named(Named::Control),
+        Code::CapsLock,
+        None,
+    );
+    assert_eq!(
+        remapped.key,
+        TerminalKey::Modifier(ModifierKey::ControlLeft)
+    );
 }
 
 #[test]
@@ -163,6 +353,7 @@ fn a_non_latin_layout_names_the_latin_key_in_its_place() {
         keyboard::Modifiers::CTRL,
         Some("с"),
         false,
+        false,
     );
     assert_eq!(press.key, TerminalKey::Character('c'));
     assert_eq!(press.text.as_deref(), Some("с"));
@@ -171,8 +362,10 @@ fn a_non_latin_layout_names_the_latin_key_in_its_place() {
     // see one key go down and another come up.
     let release = key_release(
         &key("с"),
+        &key("с"),
         physical(keyboard::key::Code::KeyC),
         keyboard::Modifiers::CTRL,
+        false,
     );
     assert_eq!(release.action, KeyAction::Release);
     assert_eq!(release.key, press.key);
@@ -180,25 +373,41 @@ fn a_non_latin_layout_names_the_latin_key_in_its_place() {
     assert_eq!(release.text, None);
     // Punctuation positions too: Ctrl+Ъ is Ctrl+] and Ctrl+Ж is Ctrl+;.
     assert_eq!(
-        map_iced_key(&key("ъ"), physical(keyboard::key::Code::BracketRight)),
+        map_iced_key(
+            &key("ъ"),
+            &key("ъ"),
+            physical(keyboard::key::Code::BracketRight)
+        ),
         TerminalKey::Character(']')
     );
     assert_eq!(
-        map_iced_key(&key("ж"), physical(keyboard::key::Code::Semicolon)),
+        map_iced_key(
+            &key("ж"),
+            &key("ж"),
+            physical(keyboard::key::Code::Semicolon)
+        ),
         TerminalKey::Character(';')
     );
     // A Latin layout's key is its own, wherever it sits.
     assert_eq!(
-        map_iced_key(&key("q"), physical(keyboard::key::Code::KeyA)),
+        map_iced_key(&key("q"), &key("q"), physical(keyboard::key::Code::KeyA)),
         TerminalKey::Character('q')
     );
     assert_eq!(
-        map_iced_key(&key("ü"), physical(keyboard::key::Code::BracketLeft)),
+        map_iced_key(
+            &key("ü"),
+            &key("ü"),
+            physical(keyboard::key::Code::BracketLeft)
+        ),
         TerminalKey::Character('ü')
     );
     // A non-Latin key with no US key in its place stays itself.
     assert_eq!(
-        map_iced_key(&key("ё"), physical(keyboard::key::Code::IntlBackslash)),
+        map_iced_key(
+            &key("ё"),
+            &key("ё"),
+            physical(keyboard::key::Code::IntlBackslash)
+        ),
         TerminalKey::Character('ё')
     );
 
@@ -521,6 +730,11 @@ fn drag_uses_translated_cursor_coordinates_and_clamps_outside_the_grid() {
         )),
         (0, 2)
     );
+    // A scrollable that the pointer has left still translates the cursor.
+    assert_eq!(
+        drag_position(mouse::Cursor::Levitating(translated), raw),
+        translated
+    );
     assert_eq!(drag_position(mouse::Cursor::Unavailable, raw), raw);
 }
 
@@ -614,6 +828,7 @@ fn scrollbar_gutter_never_overlaps_drawn_or_addressable_cells() {
                 alternate_screen: false,
                 mouse_tracking: false,
                 bracketed_paste: false,
+                pruned: 0,
             };
             let bar = TerminalScrollbar::new(bounds, scroll).unwrap();
             assert!(geometry.content_bounds.x + geometry.content_bounds.width <= bar.track.x);
@@ -658,6 +873,7 @@ fn scrollbar_tiny_viewport_keeps_thumb_and_drag_inside_track() {
         alternate_screen: false,
         mouse_tracking: false,
         bracketed_paste: false,
+        pruned: 0,
     };
     for width in [1.0, 4.0, 14.0] {
         let bounds = Rectangle {
@@ -1154,7 +1370,11 @@ fn startup_leaves_the_font_database_only_faces_that_can_be_shaped() {
         "checked {} faces, dropped {dropped}, in {elapsed:?}",
         faces + dropped
     );
-    assert_eq!(drop_faces_without_advances(), 0);
+    assert_eq!(
+        drop_faces_without_advances(),
+        dropped,
+        "startup's second call reports the first one's work"
+    );
 }
 
 /// Every installed family whose faces `fontdb` flags as `monospaced` or
@@ -1480,7 +1700,6 @@ fn faint_text_reaches_the_renderer_with_translucent_foreground_only() {
             blue: 60,
         };
         cell.style.faint = index != 0;
-        cell.selected = index == 2;
         cell
     });
     let mut content = String::new();
@@ -1506,7 +1725,7 @@ fn faint_text_reaches_the_renderer_with_translucent_foreground_only() {
         [
             cosmic_text::Color::rgba(200, 100, 50, 255),
             cosmic_text::Color::rgba(200, 100, 50, 128),
-            cosmic_text::Color::rgba(20, 40, 60, 128),
+            cosmic_text::Color::rgba(200, 100, 50, 128),
         ]
     );
 }
@@ -2203,12 +2422,9 @@ fn a_selection_covers_the_same_span_whichever_way_it_was_dragged() {
     let rows = vec![row("first row"), row("second row"), row("third row")];
     let grid = selection_grid(&rows, 12);
     let dragged = |anchor, head| {
-        Selection {
-            anchor,
-            head,
-            mode: SelectionMode::Character,
-        }
-        .span(grid)
+        Selection::new(anchor, SelectionMode::Character, grid)
+            .extended_to(head, grid)
+            .span()
     };
 
     let (top, bottom) = (at(7, 4), at(9, 2));
@@ -2287,6 +2503,49 @@ fn copying_cursor_addressed_output_preserves_unwritten_spaces() {
         selection_text(selection_grid(&rows, 6), (at(7, 0), at(7, 5))),
         "a 日 b"
     );
+}
+
+#[test]
+fn a_word_stays_whole_once_the_drag_scrolls_it_out_of_view() {
+    let rows = vec![row("open filename now")];
+    let pressed = Selection::new(at(7, 8), SelectionMode::Word, selection_grid(&rows, 17));
+    // Its row is gone from the view by the time the drag ends.
+    let rows = vec![row("last words here")];
+    let view = SelectionGrid {
+        rows: &rows,
+        offset: 40,
+        columns: 17,
+    };
+    assert_eq!(
+        pressed.extended_to(at(40, 6), view).span(),
+        (at(7, 5), at(40, 9))
+    );
+    let rows = vec![row("very first words")];
+    let view = SelectionGrid {
+        rows: &rows,
+        offset: 2,
+        columns: 17,
+    };
+    assert_eq!(
+        pressed.extended_to(at(2, 6), view).span(),
+        (at(2, 5), at(7, 12))
+    );
+}
+
+#[test]
+fn a_selection_keeps_what_is_left_of_it_as_the_history_drops_rows() {
+    let selection = |anchor, head| Selection {
+        anchor: (anchor, anchor),
+        head: (head, head),
+        mode: SelectionMode::Character,
+    };
+    let dragged_up = selection(at(9, 3), at(6, 4));
+    assert_eq!(dragged_up.among_kept(6), Some(dragged_up));
+    assert_eq!(
+        dragged_up.among_kept(8),
+        Some(selection(at(9, 3), at(8, 0)))
+    );
+    assert_eq!(dragged_up.among_kept(10), None);
 }
 
 #[test]
@@ -2372,13 +2631,13 @@ fn selections_cover_whole_wide_and_combining_graphemes() {
     assert_eq!(selection_text(grid, (at(7, 0), at(7, 3))), "e\u{301}日");
     let mut drag = WidgetState::default();
     drag.begin_selection(grid, at(7, 2), Point::new(20.0, 0.0), false);
-    drag.extend_selection(at(7, 1));
+    drag.extend_selection(grid, at(7, 1));
     let selection = drag.selection.unwrap();
     assert_ne!(
         selection.anchor, selection.head,
         "dragging left over one wide glyph is not a click"
     );
-    assert_eq!(selection_text(grid, selection.span(grid)), "日");
+    assert_eq!(selection_text(grid, selection.span()), "日");
 }
 
 #[test]
@@ -2396,14 +2655,14 @@ fn agent_clicks_are_deferred_but_drags_never_reach_the_child() {
     );
     let mut dragged = WidgetState::default();
     dragged.begin_selection(grid, at(7, 2), position, true);
-    dragged.extend_selection(at(7, 6));
+    dragged.extend_selection(grid, at(7, 6));
     assert_eq!(
         dragged.selection_click.take(),
         None,
         "a text drag cannot also click the application"
     );
     assert_eq!(
-        selection_text(grid, dragged.selection.unwrap().span(grid)),
+        selection_text(grid, dragged.selection.unwrap().span()),
         "ent o"
     );
     let mut blank = WidgetState::default();
@@ -2481,7 +2740,7 @@ fn a_double_click_takes_the_whole_token_and_a_blank_run_whole_too() {
     let token = "src/app/chat_ui.rs:488";
     let rows = vec![row(&format!("see {token}   next"))];
     let grid = selection_grid(&rows, 40);
-    let clicked = |column, mode| Selection::new(at(7, column), mode).span(grid);
+    let clicked = |column, mode| Selection::new(at(7, column), mode, grid).span();
 
     // A path with a line number in it is one thing the user meant to
     // grab, not five tokens separated by punctuation.
@@ -2498,6 +2757,93 @@ fn a_double_click_takes_the_whole_token_and_a_blank_run_whole_too() {
 
     // A triple click takes the row whole, however far into it it landed.
     assert_eq!(clicked(5, SelectionMode::Line), (at(7, 0), at(7, 39)));
+}
+
+/// A path the grid broke is one word, and the line it stands in one line.
+#[test]
+fn a_word_or_line_the_width_broke_is_selected_whole() {
+    let wrapped = |text: &str| {
+        Arc::new(RowSnapshot {
+            wrapped: true,
+            ..(*row(text)).clone()
+        })
+    };
+    let rows = vec![
+        row("before"),
+        wrapped("at src/te"),
+        wrapped("rminal/wi"),
+        row("dget.rs ok"),
+        row("after"),
+    ];
+    let grid = selection_grid(&rows, 9);
+    for (line, column) in [(8, 5), (9, 0), (10, 6)] {
+        let word = Selection::new(at(line, column), SelectionMode::Word, grid).span();
+        assert_eq!(word, (at(8, 3), at(10, 6)));
+        assert_eq!(selection_text(grid, word), "src/terminal/widget.rs");
+        let whole = Selection::new(at(line, column), SelectionMode::Line, grid).span();
+        assert_eq!(whole, (at(8, 0), at(10, 8)));
+    }
+    // A line that ends with its row stays apart from the next.
+    let word = Selection::new(at(7, 5), SelectionMode::Word, grid).span();
+    assert_eq!(selection_text(grid, word), "before");
+}
+
+#[test]
+fn shift_click_moves_the_end_of_a_selection() {
+    let rows = vec![row("first row"), row("second row"), row("third row")];
+    let grid = selection_grid(&rows, 12);
+    let press = |state: &mut WidgetState, cell: SelectionCell| {
+        let position = Point::new(
+            f32::from(cell.column) * 10.0,
+            (cell.row - grid.offset) as f32 * 20.0,
+        );
+        state.begin_selection(grid, cell, position, false);
+    };
+    let extend = |state: &mut WidgetState, cell: SelectionCell| {
+        let position = Point::new(
+            f32::from(cell.column) * 10.0,
+            (cell.row - grid.offset) as f32 * 20.0,
+        );
+        state.extend_to_click(grid, cell, position)
+    };
+    let span = |state: &WidgetState| state.selection.unwrap().span();
+
+    let mut state = WidgetState::default();
+    assert!(!extend(&mut state, at(8, 3)), "there is nothing to extend");
+
+    // From a click, which selected nothing itself.
+    press(&mut state, at(7, 2));
+    state.selection = None;
+    state.selecting = false;
+    assert!(extend(&mut state, at(9, 4)));
+    assert!(state.selecting, "a drag goes on from there");
+    assert_eq!(span(&state), (at(7, 2), at(9, 4)));
+    // The other end stays, on either side of it.
+    assert!(extend(&mut state, at(8, 1)));
+    assert_eq!(span(&state), (at(7, 2), at(8, 1)));
+    // The second click of a double click selects its word.
+    assert!(!extend(&mut state, at(8, 1)));
+
+    state.clear_selection();
+    assert!(!extend(&mut state, at(9, 1)));
+}
+
+#[test]
+fn a_selection_dragged_past_an_edge_scrolls_faster_the_farther_it_is() {
+    let geometry = TerminalGeometry::new(
+        Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0)),
+        DEFAULT_FONT_SIZE,
+        1.0,
+        "",
+        LINE_HEIGHT_RATIO,
+        DEFAULT_PADDING,
+    );
+    let height = geometry.grid_bounds.height;
+    let at = |y| edge_scroll(Point::new(10.0, y), geometry);
+    assert_eq!((at(0.0), at(height - 1.0)), (0, 0));
+    assert_eq!((at(-1.0), at(height)), (-1, 1));
+    assert_eq!(at(-2.5 * geometry.cell_height), -3);
+    assert_eq!(at(height + 1000.0 * geometry.cell_height), 10);
 }
 
 /// One command the widget handed its terminal, in the order it did.
@@ -2594,6 +2940,7 @@ const SCROLLBACK: ScrollSnapshot = ScrollSnapshot {
     alternate_screen: false,
     mouse_tracking: false,
     bracketed_paste: false,
+    pruned: 0,
 };
 
 #[test]
@@ -2814,4 +3161,66 @@ fn top_inset_clears_first_row_and_scrollbar_while_preserving_columns() {
     };
     let bar = TerminalScrollbar::new(bar_bounds, scroll).unwrap();
     assert!(bar.track.y >= bounds.y + inset);
+}
+
+/// Editors mark errors with a wavy underline and hints with a dotted one: each
+/// shape is drawn as itself, and carries on from one cell into the next.
+#[test]
+fn each_underline_shape_is_drawn_as_itself() {
+    for (width, scale) in [
+        (8, 1.0),
+        (10, 1.25),
+        (17, 2.0),
+        (24, 1.0),
+        (5, 1.0),
+        (3, 1.0),
+        (1, 1.0),
+    ] {
+        let marks = |shape| underline_marks(shape, width, scale);
+        for shape in [Underline::None, Underline::Single, Underline::Double] {
+            assert!(marks(shape).is_empty(), "{shape:?} is an unbroken line");
+        }
+        for shape in [Underline::Curly, Underline::Dotted, Underline::Dashed] {
+            for mark in marks(shape) {
+                assert!(mark.x + mark.width <= width, "{shape:?}: {mark:?}");
+                assert!(mark.height <= mark.up, "{shape:?}: {mark:?}");
+            }
+        }
+        // Dots stay apart, within a cell and between two.
+        let dots = marks(Underline::Dotted);
+        let next_cell = dots[0].x + width;
+        for (index, dot) in dots.iter().enumerate() {
+            let next = dots.get(index + 1).map_or(next_cell, |next| next.x);
+            assert!(width < 2 || dot.x + dot.width < next, "{width}: {dots:?}");
+        }
+        // A wave has no gap, within a cell or between two.
+        let wave = marks(Underline::Curly);
+        let mut end = 0;
+        for mark in &wave {
+            assert_eq!(mark.x, end);
+            end += mark.width;
+        }
+        assert_eq!(end, width);
+        let heights = wave.iter().map(|mark| mark.up).collect::<Vec<_>>();
+        assert!(
+            heights
+                .iter()
+                .zip(heights.iter().cycle().skip(1))
+                .all(|(here, next)| here.abs_diff(*next) <= 1),
+            "{heights:?}"
+        );
+    }
+    let covered = |shape| {
+        underline_marks(shape, 8, 1.0)
+            .iter()
+            .map(|mark| mark.width)
+            .sum::<u32>()
+    };
+    assert_eq!(covered(Underline::Curly), 8);
+    assert!(covered(Underline::Dotted) < 8);
+    assert!(covered(Underline::Dashed) < 8);
+    assert_ne!(
+        underline_marks(Underline::Dotted, 8, 1.0),
+        underline_marks(Underline::Dashed, 8, 1.0)
+    );
 }

@@ -57,13 +57,6 @@ pub(super) struct State {
     /// edge its observer delivered after it, whichever is later. Edges
     /// arrive in order and each carries the list when it changes it. `None`
     /// before the window has a model from this registry.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(
-            dead_code,
-            reason = "without the integrated browser no page loads, so nothing asks whose one is"
-        )
-    )]
     through: Option<u64>,
     /// The list as this window last applied it.
     seen: Vec<BrowserAgent>,
@@ -83,9 +76,10 @@ pub(super) struct State {
     /// button still does. Cleared when the pane's control changes.
     #[cfg(target_os = "linux")]
     refused: HashSet<BrowserId>,
-    /// The notice under a browser pane's toolbar, while one shows.
+    /// The notices under a browser pane's toolbar, oldest first, while any
+    /// show: at most that the person took the page over, and one other.
     #[cfg(target_os = "linux")]
-    notices: HashMap<BrowserId, Notice>,
+    notices: HashMap<BrowserId, Vec<Notice>>,
     /// The last notice's number, which tells a notice's expiry from a later
     /// one's.
     #[cfg(target_os = "linux")]
@@ -111,6 +105,12 @@ pub(super) struct State {
     /// doesn't double-count the entry, and stopping it restores `prev_last`.
     #[cfg(target_os = "linux")]
     typed_clean: HashMap<BrowserId, (usize, usize)>,
+    /// The clean entry a document the person didn't ask for by address began
+    /// loading from, as by a link or a script. The history that follows says
+    /// whether it took a new entry or, as after `location.replace`, that one,
+    /// with the agent's entries still ahead.
+    #[cfg(target_os = "linux")]
+    followed: HashMap<BrowserId, usize>,
     /// Whose browser sessions the window knows for certain, from this run's
     /// model or a record an earlier run saved.
     #[cfg(target_os = "linux")]
@@ -133,7 +133,7 @@ pub(super) struct State {
     /// whose owner is unknown, so a later start waits for it again, and an
     /// agent's page reopens in the agent's profile where it was. Until the
     /// window learns whose the page is, what the person does in the pane is
-    /// this run's only.
+    /// this run's only: see [`Cagents::settle_stand_in`].
     #[cfg(target_os = "linux")]
     standing_in: HashMap<CardId, crate::model::BrowserSession>,
 }
@@ -155,6 +155,11 @@ impl State {
     /// `sequence`.
     pub(super) fn known_through(&mut self, sequence: u64) {
         self.through = Some(self.through.map_or(sequence, |held| held.max(sequence)));
+    }
+
+    /// Whether the window has observed everything through `sequence`.
+    pub(super) fn knows_through(&self, sequence: u64) -> bool {
+        self.through.is_some_and(|held| held >= sequence)
     }
 
     /// The window joined another registry, whose edges are not this one's.
@@ -828,7 +833,8 @@ impl Cagents {
     /// comes from a runtime the pane no longer runs, in a profile other than
     /// its owner's now: one closed as an agent's page found running in the
     /// person's profile, whose last reports may still be on their way. What
-    /// it reports of its page isn't the pane's to save.
+    /// it reports of its page isn't the pane's to save. Nor is anything
+    /// reported while the pane opens again, before its next page runs.
     #[cfg(target_os = "linux")]
     pub(super) fn browser_event_is_stale(
         &self,
@@ -850,6 +856,9 @@ impl Cagents {
         else {
             return true;
         };
+        if matches!(self.cards.get(&card), Some(CardRuntime::Loading)) {
+            return true;
+        }
         // A runtime stays its pane's while the window can't tell whose the
         // page is, as when a view runs ahead of its edges: only a verdict
         // that runs the pane elsewhere makes its reports another's. A stand-in
@@ -907,7 +916,11 @@ impl Cagents {
         let mut projection = Projection::Unchanged;
         // Before an agent's page is reopened, so it reopens at its own page.
         #[cfg(target_os = "linux")]
-        self.settle_stand_ins();
+        if self.settle_stand_ins() {
+            tasks.push(cosmic::task::message(Message::LifecycleSweep));
+            tasks.push(self.sync_chrome());
+            projection = Projection::Full;
+        }
         if self.browser_agents.seen != self.workspace_model.browser_agents {
             let agents = self.workspace_model.browser_agents.clone();
             self.browser_agents.labels = agents
@@ -915,7 +928,10 @@ impl Cagents {
                 .map(|agent| {
                     (
                         agent.browser,
-                        crate::agent_execution::agent_label(&agent.name, Some(browser_host::TITLE)),
+                        crate::agent_execution::agent_label(
+                            &agent.name,
+                            Some(crate::model::BrowserSession::UNSITED),
+                        ),
                     )
                 })
                 .collect();
@@ -964,39 +980,111 @@ impl Cagents {
         (task, projection)
     }
 
-    /// Ends the stand-in of each pane the person opened blank whose owner
-    /// the window now knows. An agent's goes back to its saved page, in the
-    /// agent's profile; the person's runs on, and saves what it shows.
+    /// Settles every stand-in: see [`Self::settle_stand_in`]. Answers
+    /// whether any pane is to open again.
     #[cfg(target_os = "linux")]
-    fn settle_stand_ins(&mut self) {
+    fn settle_stand_ins(&mut self) -> bool {
         let cards: Vec<CardId> = self.browser_agents.standing_in.keys().copied().collect();
+        let mut reopened = false;
         for card in cards {
-            // A closed pane's stand-in goes with it: reopened, it is a copy.
-            let owner = match self.card_state(card) {
-                Some(state) if state.existence.is_open() => match &state.kind {
-                    CardKind::Browser(session) => Some(self.browser_pane_owner(card, session.id)),
-                    _ => None,
-                },
+            reopened |= self.settle_stand_in(card);
+        }
+        reopened
+    }
+
+    /// Ends the stand-in of pane `card`, which the person opened blank, once
+    /// the window knows its owner. An agent's goes back to its saved page, in
+    /// the agent's profile. The person's runs on and saves what it shows if
+    /// they went anywhere in it; one still blank opens its saved page, but
+    /// not over another address they are typing or opening. Answers whether the pane is
+    /// to open again, for which the caller asks a lifecycle sweep.
+    #[cfg(target_os = "linux")]
+    pub(super) fn settle_stand_in(&mut self, card: CardId) -> bool {
+        let Some(stand_in) = self.browser_agents.standing_in.get(&card) else {
+            return false;
+        };
+        // A closed pane's stand-in goes with it: reopened, it is a copy.
+        let saved = self
+            .card_state(card)
+            .filter(|state| state.existence.is_open())
+            .and_then(|state| match &state.kind {
+                CardKind::Browser(session) => Some(session),
                 _ => None,
-            };
-            if owner == Some(Owner::Unknown) {
-                continue;
+            });
+        let owner = saved.map(|saved| self.browser_pane_owner(card, saved.id));
+        let blank = stand_in.current_url.as_str() == crate::browser_agent::BLANK_PAGE
+            && stand_in.history.len() <= 1;
+        // An address opened before the blank page was there takes its place in
+        // the history, and shows nowhere else until its page is there.
+        let opening = stand_in
+            .history
+            .iter()
+            .any(|url| url.as_str() != crate::browser_agent::BLANK_PAGE);
+        let going_elsewhere =
+            blank && (opening || saved.is_some_and(|saved| self.other_address(card, saved)));
+        if owner == Some(Owner::Unknown) || (owner == Some(Owner::Person) && going_elsewhere) {
+            return false;
+        }
+        let live = self.browser_agents.standing_in.remove(&card);
+        self.browser_agents.unloaded.remove(&card);
+        if owner != Some(Owner::Person) {
+            return false;
+        }
+        if blank {
+            let running = matches!(self.cards.get(&card), Some(CardRuntime::Browser(_)));
+            if running {
+                self.reopen_browser(card);
             }
-            let live = self.browser_agents.standing_in.remove(&card);
-            self.browser_agents.unloaded.remove(&card);
-            if owner == Some(Owner::Person)
-                && let Some(live) = live
-                && let Some(CardKind::Browser(session)) =
-                    self.card_state_mut(card).map(|state| &mut state.kind)
-            {
-                *session = live;
-                let browser = session.id;
-                self.persist();
-                // This window made the session it stood in with, which no
-                // agent's page ever ran.
-                self.remember_persons_browser(browser);
+            return running;
+        }
+        if let Some(live) = live
+            && let Some(CardKind::Browser(session)) =
+                self.card_state_mut(card).map(|state| &mut state.kind)
+        {
+            *session = live;
+            let browser = session.id;
+            self.persist();
+            // This window made the session it stood in with, which no
+            // agent's page ever ran.
+            self.remember_persons_browser(browser);
+        }
+        false
+    }
+
+    /// Whether the address bar of pane `card`, standing in blank for `saved`,
+    /// holds an address of the person's own: one they are typing, or one they
+    /// opened that the page hasn't reached yet.
+    #[cfg(target_os = "linux")]
+    fn other_address(&self, card: CardId, saved: &crate::model::BrowserSession) -> bool {
+        let Some(CardRuntime::Browser(browser)) = self.cards.get(&card) else {
+            return false;
+        };
+        match &browser.address {
+            BrowserAddress::UserInput(text) => text != saved.current_url.as_str(),
+            BrowserAddress::Location { authoritative, .. } => {
+                *authoritative != saved.current_url
+                    && authoritative.as_str() != crate::browser_agent::BLANK_PAGE
             }
         }
+    }
+
+    /// Closes browser pane `card`'s page and returns the pane to the
+    /// lifecycle, whose next sweep starts it again from its saved session.
+    #[cfg(target_os = "linux")]
+    fn reopen_browser(&mut self, card: CardId) {
+        if let Some(CardRuntime::Browser(browser)) = self.cards.remove(&card) {
+            let _ = browser.handle.set_visible(false);
+            self.begin_browser_teardown(browser.handle);
+        }
+        self.resolve_notice(NoticeKey::PaneUnload(card));
+        self.cards.insert(card, CardRuntime::Loading);
+        self.lifecycle.register(
+            card,
+            self.exposure(card),
+            Residency::Hibernated,
+            Instant::now(),
+        );
+        self.set_residency(card, Residency::Hibernated);
     }
 
     /// Closes each agent's page found running in the person's profile and
@@ -1021,19 +1109,7 @@ impl Cagents {
                 ?card,
                 "an agent's browser pane ran in the person's profile; reopening it in the agent's"
             );
-            if let Some(CardRuntime::Browser(browser)) = self.cards.remove(card) {
-                let _ = browser.handle.set_visible(false);
-                self.begin_browser_teardown(browser.handle);
-            }
-            self.resolve_notice(NoticeKey::PaneUnload(*card));
-            self.cards.insert(*card, CardRuntime::Loading);
-            self.lifecycle.register(
-                *card,
-                self.exposure(*card),
-                Residency::Hibernated,
-                Instant::now(),
-            );
-            self.set_residency(*card, Residency::Hibernated);
+            self.reopen_browser(*card);
         }
         !misplaced.is_empty()
     }
@@ -1258,13 +1334,11 @@ impl Cagents {
             Action::OpenBlank { card } => self.open_waiting_browser_blank(card),
             #[cfg(target_os = "linux")]
             Action::NoticeExpired { browser, number } => {
-                if self
-                    .browser_agents
-                    .notices
-                    .get(&browser)
-                    .is_some_and(|notice| notice.number == number)
-                {
-                    self.browser_agents.notices.remove(&browser);
+                if let Some(notices) = self.browser_agents.notices.get_mut(&browser) {
+                    notices.retain(|notice| notice.number != number);
+                    if notices.is_empty() {
+                        self.browser_agents.notices.remove(&browser);
+                    }
                 }
                 Task::none()
             }
@@ -1272,7 +1346,8 @@ impl Cagents {
     }
 
     /// Shows `text` under browser pane `browser`'s toolbar for a while, in
-    /// place of any notice it showed. The same notice again only shows
+    /// place of any notice it showed but that the person took the page
+    /// over. The same notice again only shows
     /// longer, so a page that repeats what was refused adds nothing.
     #[cfg(target_os = "linux")]
     pub(super) fn show_notice(&mut self, browser: BrowserId, text: String) -> Task<Message> {
@@ -1290,14 +1365,13 @@ impl Cagents {
     ) -> Task<Message> {
         self.browser_agents.last_notice += 1;
         let number = self.browser_agents.last_notice;
-        self.browser_agents.notices.insert(
-            browser,
-            Notice {
-                text,
-                number,
-                took_over,
-            },
-        );
+        let notices = self.browser_agents.notices.entry(browser).or_default();
+        notices.retain(|notice| notice.took_over != took_over);
+        notices.push(Notice {
+            text,
+            number,
+            took_over,
+        });
         cosmic::task::future(async move {
             tokio::time::sleep(NOTICE).await;
             Message::BrowserAgent(Action::NoticeExpired { browser, number })
@@ -1431,6 +1505,7 @@ impl Cagents {
         state.lingering.retain(|browser, _| kept(browser));
         state.clean.retain(|browser, _| kept(browser));
         state.typed_clean.retain(|browser, _| kept(browser));
+        state.followed.retain(|browser, _| kept(browser));
         // A page opens as the person's only as a popup of a page the person
         // has. One that opens beside a page that warns may be the warning
         // page's, whose code can reach into it, so it warns too.
@@ -1457,7 +1532,8 @@ impl Cagents {
     /// with none after it, the list grows by one; with two or more, it
     /// shrinks, which a step never does. With exactly one, a step forward
     /// whose page then rewrote its address with `replaceState` would read
-    /// the same, so that page warns again, as stepping onto it should.
+    /// the same, so that page warns again, as stepping onto it should, unless
+    /// the main frame just started a document that isn't from the history.
     #[cfg(target_os = "linux")]
     pub(super) fn browser_history_moved(&mut self, card: CardId, entries: &[Url], current: usize) {
         let Some(CardKind::Browser(session)) = self.card_state(card).map(|card| &card.kind) else {
@@ -1472,16 +1548,25 @@ impl Cagents {
                 entry,
             })) if from == entry && current < entry
         );
+        let followed = self.browser_agents.followed.get(&browser) == Some(&from);
         let clean = self.browser_agents.clean.get(&browser).copied();
         let added = clean.is_some_and(|(first, last)| {
             let ahead = before.len().saturating_sub(from + 1);
             current == from + 1
-                && ahead != 1
                 && current + 1 == entries.len()
                 && (first..=last).contains(&from)
-                && before.get(..current) == Some(&entries[..current])
-                && entries != before
+                && if followed {
+                    // Reports merge: a page that replaced the one left, then
+                    // a step forward, changes that entry and not the next.
+                    entries.get(from) == before.get(from)
+                        || entries.get(current) != before.get(current)
+                } else {
+                    ahead != 1
+                        && before.get(..current) == Some(&entries[..current])
+                        && entries != before
+                }
         });
+        self.browser_agents.followed.remove(&browser);
         if cancel_lingering {
             self.browser_agents.lingering.insert(browser, None);
         }
@@ -1520,8 +1605,8 @@ impl Cagents {
                     .is_some_and(|agent| agent.control == BrowserControl::Agent))
     }
 
-    /// The rows under browser pane `browser`'s toolbar, in card `card`: the
-    /// latest notice, and the warning about its agent's code, which takes
+    /// The rows under browser pane `browser`'s toolbar, in card `card`: its
+    /// notices on one row, and the warning about its agent's code, which takes
     /// in the notice that the person took the page over.
     #[cfg(target_os = "linux")]
     pub(super) fn browser_agent_notices<'a>(
@@ -1529,18 +1614,27 @@ impl Cagents {
         card: CardId,
         browser: BrowserId,
     ) -> Vec<Element<'a, Message>> {
-        let notice = self.browser_agents.notices.get(&browser);
+        let notices = self
+            .browser_agents
+            .notices
+            .get(&browser)
+            .map_or(&[][..], Vec::as_slice);
         let warning = self.agent_code_warning(card, browser);
         let mut rows = Vec::new();
-        if let Some(notice) = notice.filter(|notice| !(notice.took_over && warning.is_some())) {
+        let shown = notices
+            .iter()
+            .filter(|notice| !(notice.took_over && warning.is_some()))
+            .map(|notice| notice.text.as_str())
+            .collect::<Vec<_>>();
+        if !shown.is_empty() {
             rows.push(
-                widget::container(design::caption(notice.text.as_str()))
+                widget::container(design::caption(shown.join(" · ")))
                     .padding([space::XXS, space::S])
                     .into(),
             );
         }
         if let Some(warning) = warning {
-            let text = match notice.filter(|notice| notice.took_over) {
+            let text = match notices.iter().find(|notice| notice.took_over) {
                 Some(notice) => format!("{} {warning}", notice.text),
                 None => warning,
             };
@@ -1695,6 +1789,7 @@ impl Cagents {
         };
         let (browser, at) = (session.id, session.history_index);
         let state = &mut self.browser_agents;
+        state.followed.remove(&browser);
         if let Some(Some(pending)) = state.lingering.get(&browser).copied()
             && pending.arrival == arrival
         {
@@ -1702,11 +1797,15 @@ impl Cagents {
             state.clean.insert(browser, (pending.entry, pending.entry));
             return;
         }
-        // The entry the document takes: a reload keeps its own, and back
-        // or forward lands where the history will say.
+        // The entry the document takes: a reload keeps its own, and where
+        // any other lands but a typed address, the history will say.
         let entry = match arrival {
             DocumentArrival::Reload => at,
-            DocumentArrival::Typed | DocumentArrival::Other => at + 1,
+            DocumentArrival::Typed => at + 1,
+            DocumentArrival::Other => {
+                state.followed.insert(browser, at);
+                return;
+            }
             DocumentArrival::History => return,
         };
         if let Some((first, last)) = state.clean.get_mut(&browser) {

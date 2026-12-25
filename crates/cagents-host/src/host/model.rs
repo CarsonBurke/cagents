@@ -40,6 +40,7 @@ pub(super) use automation_attention::AutomationAttentionReceipt;
 pub(crate) use automation_changes::AutomationsChanged;
 pub(super) mod automation_notifications;
 mod automation_proposals;
+pub(super) mod automation_sign_ins;
 mod automations;
 pub(super) mod browser_owners;
 #[cfg(test)]
@@ -51,7 +52,9 @@ mod command_rollback;
 pub(super) mod command_runs;
 mod command_schema;
 mod commands;
-pub(super) use automations::{Claimed, SlotRetry};
+pub(super) use automations::{
+    AccountRoute, AccountWait, CANCEL_WAITING, Claimed, SlotRetry, UnsentRun,
+};
 pub(super) mod console_relaunch;
 mod execution;
 mod execution_deltas;
@@ -61,14 +64,17 @@ pub(super) mod floor;
 pub(super) use execution::{
     AuthorityError, ExecutionError, ResidentRelease, Retained, same_authenticated_terminal,
 };
+mod late_sync;
 mod limit_waits;
 mod lineage;
 mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
-    AgentRunUpdateRisk, EARLIER_MESSAGES, HeldRun, UNVERIFIED_BEHIND, UpdateSuspension,
+    AgentRunUpdateRisk, Cause, EARLIER_MESSAGES, Forgone, HeldRun, RESUMED_SIGN_IN_KEY, Selection,
+    UNVERIFIED_BEHIND, UpdateSuspension,
 };
-pub(super) use limit_waits::{KeptSettings, LimitWait, WaitPhase, WaitsFor};
+pub(in crate::host) use late_sync::LateSync;
+pub(super) use limit_waits::{AutomationWait, KeptSettings, LimitWait, WaitPhase, WaitsFor};
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
 pub(super) mod automation_prompts;
@@ -86,14 +92,18 @@ pub(crate) use pane_chat_starts::Succession;
 pub(super) use pane_chat_starts::{
     Binding as PaneChatBinding, in_succession, is_saved_resume_source,
 };
+pub(in crate::host) use views::may_hold_agent;
+pub(super) use views::shows_resumed;
 mod device_relay;
 mod navigation;
+mod page_titles;
 mod project_order;
 #[cfg(test)]
 mod public_delta_tests;
 mod retired_automation_steward;
 mod retired_channel_work;
 mod schema;
+pub(in crate::host) mod steward_queue;
 mod terminal_owners;
 mod terminal_retention;
 pub(in crate::host) mod terminal_sources;
@@ -103,8 +113,9 @@ mod views;
 #[cfg(test)]
 mod workspace_snapshot_tests;
 mod worktree_repair;
+pub(in crate::host) use worktree_repair::strip_checkout;
 
-const SCHEMA_VERSION: u32 = 69;
+const SCHEMA_VERSION: u32 = 71;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -139,6 +150,8 @@ const CHANNEL_CREATOR_SCHEMA: u32 = 64;
 const AUTOMATION_STEWARD_SCHEMA: u32 = 65;
 /// Nothing stewards queued candidates any more.
 const STEWARD_QUEUE_RETIRED_SCHEMA: u32 = 67;
+/// The steward queue came back, for branches and pull requests alike.
+const STEWARD_QUEUE_SCHEMA: u32 = 71;
 pub(in crate::host) use execution::live_agent_source;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -150,10 +163,11 @@ const DIRECTORY_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
 
 /// A registry locked, with its write turn, to be written under the host
-/// mutex. Unlocking it gives the turn back.
+/// mutex. Unlocking it gives the turn back, then syncs what was written.
 pub(in crate::host) struct HostWrites<'a> {
-    registry: std::sync::MutexGuard<'a, Registry>,
+    // Given back before the registry is unlocked and synced.
     _turn: super::lock::TakenTurn,
+    registry: LateSync<'a>,
 }
 
 impl std::ops::Deref for HostWrites<'_> {
@@ -273,6 +287,8 @@ pub(super) enum Pause {
     MailboxRead,
     BeforeCommit,
     AfterCommit,
+    BeforeSync,
+    BeforeCheckpoint,
     BeforeCompactionDelete,
 }
 
@@ -327,7 +343,7 @@ pub(crate) struct DeltaApplied {
 /// cannot establish which allocations belong to the same draft.
 pub(super) enum ChatSourceEdit<'a> {
     FirstSend,
-    RetainedResume {
+    Resumed {
         previous: &'a crate::chat::Session,
         started: &'a crate::chat::Session,
     },
@@ -339,7 +355,7 @@ pub(crate) struct Registry {
     path: PathBuf,
     reserved_terminal_ids: std::collections::VecDeque<crate::model::TerminalId>,
     provisional_channels: HashMap<ChannelId, Weak<AtomicBool>>,
-    /// The agent concurrency limits, shared by every connection opened from
+    /// The agent concurrency limit, shared by every connection opened from
     /// this one.
     concurrency: std::sync::Arc<crate::agent_execution::concurrency::Setting>,
     /// Signalled whenever a message is left, by any connection opened from
@@ -348,6 +364,11 @@ pub(crate) struct Registry {
     /// Shared by every connection opened from this one; see
     /// [`super::lock::WriteTurn`].
     write_turn: std::sync::Arc<super::lock::WriteTurn>,
+    /// What [`LateSync`] has yet to bring to the disk.
+    unsynced: std::sync::Arc<late_sync::Unsynced>,
+    /// Whether the daemon is closing its providers to exit, which is why a
+    /// turn cancelled from then on ended.
+    stopping: bool,
 }
 
 /// An edit's precondition refusal survives the transaction boundary, while
@@ -472,12 +493,14 @@ impl Registry {
             db,
             path: path.to_owned(),
             reserved_terminal_ids: Default::default(),
+            stopping: false,
             provisional_channels: Default::default(),
             concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
-                Default::default(),
+                crate::agent_execution::concurrency::DEFAULT_TOTAL,
             )),
             mail_posted: Default::default(),
             write_turn: super::lock::WriteTurn::for_database(path),
+            unsynced: std::sync::Arc::new(late_sync::Unsynced::new(path)),
         }
     }
 
@@ -517,7 +540,7 @@ impl Registry {
         &self.path
     }
 
-    /// Applies `setting`'s agent concurrency limits here and in every
+    /// Applies `setting`'s agent concurrency limit here and in every
     /// connection opened from this one afterwards.
     pub(crate) fn use_concurrency(
         &mut self,
@@ -526,8 +549,8 @@ impl Registry {
         self.concurrency = std::sync::Arc::new(setting);
     }
 
-    /// The agent concurrency limits in effect now.
-    pub(crate) fn concurrency(&self) -> crate::agent_execution::concurrency::Limits {
+    /// How many agent runs may be active at once now.
+    pub(crate) fn concurrency(&self) -> usize {
         self.concurrency.current()
     }
 
@@ -575,11 +598,17 @@ impl Registry {
     pub(in crate::host) fn lock_for_host_writes(
         registry: &std::sync::Mutex<Self>,
     ) -> HostWrites<'_> {
-        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let registry = Self::lock_syncing_late(registry);
         HostWrites {
             _turn: registry.take_write_turn(),
             registry,
         }
+    }
+
+    /// Locks `registry` for writes that lock the host themselves; see
+    /// [`LateSync`].
+    pub(in crate::host) fn lock_syncing_late(registry: &std::sync::Mutex<Self>) -> LateSync<'_> {
+        LateSync::new(registry.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// This database's write turn, for a test that writes the host's own
@@ -706,7 +735,21 @@ impl Registry {
         &self,
         id: crate::model::TerminalId,
     ) -> Result<Option<ChannelId>, String> {
-        let Some(card) = views::store::chat_pane(&self.db, id)? else {
+        self.title_channel(views::store::chat_pane(&self.db, id)?)
+    }
+
+    pub(crate) fn title_channel_for_terminal(
+        &self,
+        id: crate::model::TerminalId,
+    ) -> Result<Option<ChannelId>, String> {
+        self.title_channel(views::store::terminal_pane(&self.db, id)?)
+    }
+
+    fn title_channel(
+        &self,
+        card: Option<crate::model::CardId>,
+    ) -> Result<Option<ChannelId>, String> {
+        let Some(card) = card else {
             return Ok(None);
         };
         match views::store::owner(&self.db, card)? {
@@ -1375,7 +1418,7 @@ impl Registry {
                         .into());
                 }
                 let view = views::read(&transaction, &crate::workspace_model::views::Scope::Channel(*id))?;
-                if view.revision != *expected_revision || view.primary_chat() != Some(*card) {
+                if view.revision != *expected_revision || !view.may_name_channel(*card) {
                     return Err(
                         "The channel's primary conversation changed; title suggestion refused"
                             .to_owned()
@@ -2267,6 +2310,14 @@ fn migrate_through(
     if version < 69 && target >= 69 {
         execution::limits::migrate_cuts(tx)?;
         schema::migration_checkpoint(69)?;
+    }
+    if version < 70 && target >= 70 {
+        automation_sign_ins::migrate(tx)?;
+        schema::migration_checkpoint(70)?;
+    }
+    if version < STEWARD_QUEUE_SCHEMA && target >= STEWARD_QUEUE_SCHEMA {
+        steward_queue::migrate(tx)?;
+        schema::migration_checkpoint(STEWARD_QUEUE_SCHEMA)?;
     }
     Ok(())
 }

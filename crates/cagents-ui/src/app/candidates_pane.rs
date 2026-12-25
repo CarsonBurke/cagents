@@ -6,10 +6,15 @@
 //! sidebar.
 use super::work_ui::transport;
 use super::*;
+use crate::agent::Provider;
 use crate::agent_execution::{Operation, Reply, directory::Scope};
-use crate::candidates::{self as wire, CandidateId, Request, Response};
+use crate::candidates::{
+    self as wire, CandidateId, Request, Response,
+    items::{ItemRef, ItemRequest, Look, MAX_ITEMS},
+};
 use crate::candidates_ui::{
-    Action, Dismissals, Effect, Halt, LIST_ID, Listed, MAX_LISTED, Session, TIMELINE_PAGE, git,
+    Action, Dismissals, Effect, Halt, LIST_ID, Listed, Looks, MAX_LISTED, Read, Session,
+    TIMELINE_PAGE, git,
     page::{Action as PageAction, Effect as PageEffect, Shown},
 };
 use crate::work_ui::{CardRef, Destination};
@@ -40,7 +45,6 @@ impl Cagents {
         }
         self.work_ui.offer_candidates(enabled);
         self.worktrees_ui.offer_candidates(enabled);
-        self.agents_ui.offer_candidates(enabled);
         if enabled {
             return if (self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
                 && self.work_pane_visible()
@@ -94,6 +98,8 @@ impl Cagents {
         let mut effects = self.candidates_ui.set_theme(self.settings.syntax_theme());
         // A click with Ctrl or Shift held selects rather than opens.
         self.candidates_ui.set_modifiers(self.keyboard_modifiers);
+        self.candidates_ui.set_unusable(self.unusable_providers());
+        let had_row = self.candidates_ui.keyboard_focus().is_some();
         effects.extend(self.candidates_ui.update(action));
         if answered {
             self.sync_worktree_candidates();
@@ -114,6 +120,7 @@ impl Cagents {
         if needs_follow_up {
             tasks.push(self.candidates_caught_up());
         }
+        tasks.push(self.hand_keyboard_to_candidates(had_row));
         Task::batch(tasks)
     }
 
@@ -141,6 +148,33 @@ impl Cagents {
                 .map(|effect| self.candidates_effect(effect))
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// The listed row the keyboard goes to when `card`, the Work pane, is
+    /// given it by a key. After the pointer it goes to the pane's title, as
+    /// a row taking it would scroll the list away from what is pointed at.
+    pub(super) fn candidates_row_for_keys(&self, card: CardId) -> Option<widget::Id> {
+        (!crate::interaction::pointer_pressed_last()
+            && matches!(self.cards.get(&card), Some(CardRuntime::Work))
+            && self.candidates_enabled()
+            && self.work_ui.shows_candidates())
+        .then(|| self.candidates_ui.keyboard_focus())
+        .flatten()
+    }
+
+    /// Moves the keyboard from the Work pane's title, which holds it while
+    /// the list is read, to the list's row now that there is one. `had_row`
+    /// says whether there was one before.
+    pub(super) fn hand_keyboard_to_candidates(&self, had_row: bool) -> Task<Message> {
+        let row = self
+            .workspace
+            .focused()
+            .filter(|card| !had_row && self.card_holds_keyboard(*card) && !self.landed_on(*card))
+            .and_then(|card| Some((card, self.candidates_row_for_keys(card)?)));
+        row.map_or_else(Task::none, |(card, row)| {
+            crate::workspace_widget::handoff_focus(self.card_header_widget_id(card), row)
+                .map(cosmic::Action::App)
+        })
     }
 
     /// Shows the Work pane on the candidates, opening `id`'s page when
@@ -175,6 +209,17 @@ impl Cagents {
         (!self.window_comes_back)
             .then(|| self.candidates_ui.unsent_blocker())
             .flatten()
+    }
+
+    /// The agents known to lead nowhere, were a chat started on them.
+    fn unusable_providers(&self) -> Vec<Provider> {
+        Provider::ALL
+            .into_iter()
+            .filter(|provider| {
+                !self.account_ui.uses(*provider)
+                    || self.account_ui.readiness(*provider).is_unusable()
+            })
+            .collect()
     }
 
     /// Shows the unsent feedback where it was written.
@@ -212,6 +257,10 @@ impl Cagents {
 
     /// Hands the view the Work board as it is now, while the pane shows it.
     pub(super) fn show_candidates_board(&mut self) {
+        let read = |runtime: &CardRuntime| matches!(runtime, CardRuntime::PullRequests(pane) if pane.from_candidates.is_some());
+        if !self.cards.values().any(read) {
+            self.candidates_ui.done_reading();
+        }
         if self.candidates_enabled() && self.work_ui.shows_candidates() {
             self.candidates_ui.show_board(self.work_ui.board());
         }
@@ -227,6 +276,10 @@ impl Cagents {
             .unfinished_chats()
             .map(|(chat, fact)| (chat, Halt::Stopped(fact.clone())))
             .collect();
+        halts.extend(
+            self.waiting_facts()
+                .map(|(_, chat, fact)| (chat, Halt::OutOfUsage(fact.words))),
+        );
         // A turn its limit failed is over for want of usage.
         halts.extend(self.cards.values().filter_map(|runtime| {
             let CardRuntime::Chat(runtime) = runtime else {
@@ -326,7 +379,7 @@ impl Cagents {
     }
 
     /// Whether an open Work pane is on screen, the only place that lists
-    /// candidates or links worktrees to them, or shows the agents.
+    /// candidates or links worktrees to them.
     pub(super) fn work_pane_visible(&self) -> bool {
         self.durable.cards.iter().any(|card| {
             card.kind == CardKind::Work
@@ -373,16 +426,24 @@ impl Cagents {
             Effect::Show(card) => self.open_candidate(card),
             Effect::Work(action) => self.update_work_ui(*action),
             Effect::SavePullRequestFilter(filter) => self.save_candidates_filter(filter),
-            Effect::List(ticket, known) => candidates_read(
-                super::request_failure::Activity::ViewCandidates,
-                move |client, authority| list(client, authority, known),
-                move |result| Action::Listed(ticket, result),
-            ),
+            Effect::List(ticket, known) => {
+                let items = self.candidates_ui.items();
+                candidates_read(
+                    super::request_failure::Activity::ViewCandidates,
+                    move |client, authority| list(client, authority, known, items),
+                    move |result| Action::Listed(ticket, result),
+                )
+            }
             Effect::Page(effect) => self.candidate_page_effect(effect),
             Effect::OpenChat(chat) => {
                 self.handle_chat_ui(chat_ui::Action::OpenSession(chat.to_string()))
             }
             Effect::Settle(chats) => self.mark_chats_done(&chats),
+            Effect::Opened(read) => remember_read(read, Action::LookKept),
+            Effect::MarkRead(read) => remember_read(read, Action::MarkedRead),
+            Effect::Steward(command) => {
+                self.steward_command(command, steward_ui::Place::Candidates)
+            }
             Effect::ConfirmDismiss(targets) => self.ask_candidates_dismissal(targets),
             Effect::Discard {
                 ids,
@@ -443,12 +504,147 @@ impl Cagents {
             let worktree = item?.worktree.as_ref()?;
             Some(Destination::Worktree(worktree.path.clone()))
         });
+        if let Some(Destination::PullRequest { number, .. }) = destination
+            && let Some(project) = self.reviewed_here(&card.project, number)
+        {
+            // Opened with a key, a pull request leaves the keyboard on its
+            // row, so the next one is an arrow away.
+            let list = self
+                .workspace
+                .focused()
+                .filter(|list| self.candidates_row_for_keys(*list).is_some());
+            return self.review_candidate(list, project, card, number);
+        }
         match destination {
             Some(destination) => {
                 self.update_work_ui(crate::work_ui::Action::OpenDestination(card, destination))
             }
             None => Task::none(),
         }
+    }
+
+    /// The open project at `repository`, where its pull request `number`
+    /// opens in a review pane.
+    fn reviewed_here(&self, repository: &Path, number: u64) -> Option<ProjectId> {
+        (self.sidebar_model.projects.iter())
+            .find(|project| project.repository == repository)
+            .map(|project| project.id)
+            .filter(|project| self.reviews_pull_request(*project, number))
+    }
+
+    /// Reviews a row's pull request, with the keyboard staying in `list` if
+    /// given, and has steps from it go through the candidates.
+    fn review_candidate(
+        &mut self,
+        list: Option<CardId>,
+        project: ProjectId,
+        card: CardRef,
+        number: u64,
+    ) -> Task<Message> {
+        let opened = self.review_pull_request_from(list, project, number, false);
+        // It stays on another whose comment is being sent.
+        if let Some(pane) = self.pull_requests_card(&card.project)
+            && let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&pane)
+            && pane.review.is_on(number)
+        {
+            pane.from_candidates = Some(number);
+            self.candidates_ui.go_on_from(card);
+        }
+        opened
+    }
+
+    /// [`Self::step_pull_request`] through the candidates, for a pull request
+    /// that was opened from there. None for any other.
+    pub(super) fn step_candidate(&mut self, card: CardId, forward: bool) -> Option<Task<Message>> {
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
+            return None;
+        };
+        // A Work pane closed since has forgotten its list.
+        let shown = (pane.from_candidates)
+            .filter(|_| self.candidates_enabled() && self.candidates_ui.ready())?;
+        let next = self
+            .candidates_ui
+            .pull_requests_beside(&pane.repository, shown, forward)
+            .into_iter()
+            .find_map(|(card, number)| {
+                let project = (self.sidebar_model.projects.iter())
+                    .find(|project| project.repository == card.project)?;
+                Some((project.id, card, number))
+            });
+        let said = match next {
+            // One GitHub's last answer doesn't list opens by its number, but
+            // only once it is known which repository it is in.
+            Some((project, _, number))
+                if self.repository_load.read_repository(project).is_none() =>
+            {
+                let why = (self.repository_load.github_availability.get(&project))
+                    .map(GitHubAvailability::guidance)
+                    .unwrap_or_else(|| "Its project is still loading.".into());
+                format!("Pull request #{number} can’t be opened yet. {why}")
+            }
+            Some((project, card, number)) => {
+                return Some(self.review_candidate(None, project, card, number));
+            }
+            None if forward && self.candidates_ui.folds_pull_requests() => {
+                "That’s the last pull request in Candidates, but for the older ones folded away."
+                    .into()
+            }
+            None if forward => "That’s the last pull request in Candidates.".into(),
+            None => "That’s the first pull request in Candidates.".into(),
+        };
+        self.status = Some(TransientNotice::success(Raised::Asked, said));
+        Some(Task::none())
+    }
+
+    /// Has the daemon remember the commit a pull request pane shows, once for
+    /// each, so that the list no longer has it as unread. One loaded out of
+    /// sight, or while the person is in another window, counts at the first
+    /// read once it is before them. A commit pushed while the pane stays open
+    /// counts only once they do something there: they may be elsewhere.
+    pub(super) fn pull_request_read(&mut self, card: CardId) -> Task<Message> {
+        if !self.candidates_enabled()
+            || !self.refresh_ui.focused
+            || self.workspace.visibility(card) != Some(VisibilityClass::Visible)
+        {
+            return Task::none();
+        }
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
+            return Task::none();
+        };
+        if !pane.attended {
+            return Task::none();
+        }
+        let Some((pull_request, commit, read_at)) = pane.review.shown_commit() else {
+            return Task::none();
+        };
+        // What a read already on its way brings is part of the same look.
+        pane.attended = pane.review.review_is_refreshing();
+        let now = (pull_request.url.to_string(), commit.to_owned());
+        if pane.read.as_ref() == Some(&now) {
+            return Task::none();
+        }
+        // What was pushed since GitHub answered isn't on show.
+        let look = Look {
+            at_unix_ms: read_at,
+            head: Some(now.1.clone()),
+        };
+        let item = ItemRef::of_pull_request(now.0.clone(), &pull_request.head_ref_name);
+        let read = Read {
+            items: vec![(item, look)],
+            filed: Vec::new(),
+        };
+        pane.read = Some(now);
+        self.candidates_ui.take_read(&read);
+        remember_read(read, Action::LookKept)
+    }
+
+    /// Opens a pull request where no pane here shows it.
+    pub(super) fn open_pull_request_on_github(&mut self, url: Url) -> Task<Message> {
+        let read = self.candidates_ui.opened_on_github(url.as_str());
+        Task::batch([
+            read.map_or_else(Task::none, |read| remember_read(read, Action::LookKept)),
+            self.open_clicked_link(url),
+        ])
     }
 
     /// Remembers which work the view lists by its pull request.
@@ -495,19 +691,16 @@ impl Cagents {
                 },
                 move |result| page(PageAction::EarlierRead(result)),
             ),
-            PageEffect::Commits(candidate) => {
-                let branch = crate::work::branch_name(&candidate.branch)
-                    .to_string_lossy()
-                    .into_owned();
-                blocking(
-                    move || git::commits(&candidate),
-                    {
-                        let branch = branch.clone();
-                        move |result| page(PageAction::Commits(branch, result))
-                    },
-                    page(PageAction::Commits(branch, Err(GIT_FAILED.to_owned()))),
-                )
-            }
+            PageEffect::Tips(candidate) => blocking(
+                move || git::tips(&candidate),
+                move |result| page(PageAction::Tips(result)),
+                page(PageAction::Tips(Err(GIT_FAILED.to_owned()))),
+            ),
+            PageEffect::Commits(candidate) => blocking(
+                move || git::commits(&candidate),
+                move |result| page(PageAction::Commits(result)),
+                page(PageAction::Commits(Err(GIT_FAILED.to_owned()))),
+            ),
             PageEffect::Describe { project, oids } => blocking(
                 move || git::describe(&project, &oids),
                 move |described| page(PageAction::Described(described)),
@@ -546,6 +739,9 @@ impl Cagents {
                 |_| Action::Refresh,
             )
             .discard(),
+            PageEffect::Steward(command) => {
+                self.steward_command(command, steward_ui::Place::Candidate(visit))
+            }
             PageEffect::Feedback { id, outgoing } => {
                 let sent = outgoing.id;
                 candidates_change(
@@ -610,15 +806,7 @@ impl Cagents {
             PageEffect::OpenSession(session) => {
                 self.handle_chat_ui(chat_ui::Action::OpenSession(session.to_string()))
             }
-            PageEffect::RevealTurn { session, item } => {
-                let opened = self.handle_chat_ui(chat_ui::Action::OpenSession(session.to_string()));
-                // An open conversation goes to the turn; one that opens now
-                // starts at its latest, the turn's own messages above.
-                let reveal = item
-                    .and_then(|item| self.reveal_transcript_item(session, &item))
-                    .unwrap_or_else(Task::none);
-                Task::batch([opened, reveal])
-            }
+            PageEffect::RevealTurn { session, item } => self.open_filed_turn(session, item),
             PageEffect::CreatePullRequest(candidate) => self.candidate_pull_request(*candidate),
             PageEffect::OpenUrl(url) => match Url::parse(&url) {
                 Ok(url) if matches!(url.scheme(), "https" | "http") => self.open_clicked_link(url),
@@ -652,8 +840,11 @@ impl Cagents {
             && dialog.project_id == project_id
             && dialog.worktree.as_deref() == Some(candidate.worktree.as_path())
         {
-            dialog.title = candidate.title.clone();
-            dialog.body = candidate.description.clone().into();
+            // What the person wrote for this branch stays as they left it.
+            if !dialog.edited {
+                dialog.title = candidate.title.clone();
+                dialog.body = candidate.description.clone().into();
+            }
             if dialog.base.trim().is_empty() {
                 dialog.base = git::short_ref(&candidate.base_branch).to_owned();
             }
@@ -711,6 +902,7 @@ fn list(
     client: &mut crate::control::ControlClient,
     authority: crate::agent_execution::Authority,
     known: Option<wire::Revision>,
+    items: Vec<ItemRef>,
 ) -> Result<Option<Listed>, crate::control::ControlError> {
     let Some(revision) = changed_since(client, known)? else {
         return Ok(None);
@@ -737,7 +929,57 @@ fn list(
         }
     }
     candidates.truncate(MAX_LISTED);
-    Ok(Some(Listed::new(candidates, sessions(client), revision)))
+    let looks = looks(client, authority, items);
+    Ok(Some(
+        Listed::new(candidates, sessions(client), revision).with_looks(looks),
+    ))
+}
+
+/// The person's last look at each of `items`. Not knowing costs only the
+/// rows' unread marks, so a failure reads as a daemon that keeps none.
+fn looks(
+    client: &mut crate::control::ControlClient,
+    authority: crate::agent_execution::Authority,
+    items: Vec<ItemRef>,
+) -> Option<Looks> {
+    let mut looks = Looks::with_capacity(items.len());
+    for asked in items.chunks(MAX_ITEMS) {
+        let request = ItemRequest::Read {
+            items: asked.to_vec(),
+        };
+        let records = client
+            .candidate_items(authority.clone(), request)
+            .ok()
+            .flatten()
+            .filter(|records| records.len() == asked.len())?;
+        let seen = records.into_iter().map(|record| record.seen);
+        looks.extend(asked.iter().cloned().zip(seen));
+    }
+    Some(looks)
+}
+
+/// Has the daemon remember that the person has seen this work.
+fn remember_read(read: Read, answer: fn(Result<(), String>) -> Action) -> Task<Message> {
+    candidates_request(
+        false,
+        transport::Purpose::Mutation,
+        super::request_failure::Activity::ChangeCandidates,
+        move |client, authority| {
+            for (item, look) in read.items {
+                let seen = ItemRequest::Seen {
+                    item,
+                    head: look.head,
+                    at_unix_ms: Some(look.at_unix_ms),
+                };
+                client.candidate_items(authority.clone(), seen)?;
+            }
+            for (id, through_ms) in read.filed {
+                client.candidates(authority.clone(), Request::MarkViewed { id, through_ms })?;
+            }
+            Ok(())
+        },
+        answer,
+    )
 }
 
 /// One candidate, its newest events and who is working; `None` when
@@ -965,6 +1207,21 @@ const GIT_FAILED: &str = "Git stopped unexpectedly";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Feedback's menu leaves out an agent that isn't installed, and keeps
+    /// every one the accounts have yet to answer for.
+    #[test]
+    fn only_an_agent_known_to_be_missing_is_unusable_for_feedback() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.account_ui.set_cli_for_test(Provider::Claude, true);
+        app.account_ui.set_cli_for_test(Provider::Codex, false);
+        let unusable = app.unusable_providers();
+        assert!(unusable.contains(&Provider::Codex));
+        assert!(!unusable.contains(&Provider::Claude));
+
+        app.account_ui.set_provisional_for_test();
+        assert!(!app.unusable_providers().contains(&Provider::Codex));
+    }
 
     /// Work filed for review has a page to read, which its row opens and
     /// leaving gives the keyboard back to.

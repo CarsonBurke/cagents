@@ -1,8 +1,10 @@
 mod accessibility;
 #[cfg(test)]
 mod accessibility_tests;
+mod held_keys;
 #[cfg(test)]
 mod key_repeat_tests;
+mod link_destination;
 mod links;
 mod preview;
 pub use accessibility::ReviewInputBarrier;
@@ -37,9 +39,9 @@ use cosmic::{
 };
 
 use cagents::terminal::{
-    CellSnapshot, CursorShape, KeyAction, KeyInput, KeyModifiers, MouseAction, MouseButton,
-    MouseInput, PasteOrigin, RenderSnapshot, Rgb, RowSnapshot, ScrollSnapshot, SearchMatch,
-    TerminalKey, TerminalSendError, TerminalSize, Underline,
+    CellSnapshot, CursorShape, KeyAction, KeyInput, KeyModifiers, KeypadKey, ModifierKey,
+    MouseAction, MouseButton, MouseInput, PasteOrigin, RenderSnapshot, Rgb, RowSnapshot,
+    ScrollSnapshot, SearchMatch, TerminalKey, TerminalSendError, TerminalSize, Underline,
 };
 use cagents_terminal_client::TerminalSurface;
 
@@ -104,7 +106,7 @@ const DEFAULT_ROWS_PER_WHEEL_NOTCH: isize = 2;
 /// that size is what makes a whole run of cells land on the grid: see
 /// [`shape_segment`].
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CellMetrics {
+struct CellMetrics {
     pub width: f32,
     pub height: f32,
     faces: [f32; FACE_COUNT],
@@ -269,12 +271,6 @@ impl CellMetrics {
     }
 }
 
-impl Default for CellMetrics {
-    fn default() -> Self {
-        Self::resolve(DEFAULT_FONT_SIZE, 1.0, "")
-    }
-}
-
 /// The shaped horizontal advance of one cell of `sample`, or `None` when no
 /// face resolved and the measurement cannot be trusted.
 fn advance(sample: &str, font_size: f32, family: &'static str, key: Face) -> Option<f32> {
@@ -301,9 +297,17 @@ fn measured_advance(sample: &str, font_size: f32, family: &'static str, key: Fac
 
 /// Removes every face that cannot be shaped from the shared font database,
 /// so no setting, picker or fallback ever selects one; see
-/// [`face_has_advances`]. Runs once at startup, before any text is shaped,
-/// and returns how many faces it removed.
+/// [`face_has_advances`]. Returns how many faces it removed.
+///
+/// It loads and reads every installed font, so startup runs it on a thread
+/// beside its other reads and calls it again before any text is shaped. Only
+/// the first call does the work; one made meanwhile waits for it.
 pub fn drop_faces_without_advances() -> usize {
+    static REMOVED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *REMOVED.get_or_init(remove_faces_without_advances)
+}
+
+fn remove_faces_without_advances() -> usize {
     let mut fonts = font_system()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -588,6 +592,21 @@ impl TerminalGeometry {
         cursor.position_in(visible_grid)
     }
 
+    /// The point of the grid nearest to `position`, which is in this layout's
+    /// coordinates and may lie outside: where a drag past an edge has got to.
+    /// It stays a pixel short of the far edges, which are no cell's.
+    fn nearest_position(self, position: Point) -> Point {
+        let last = |pixels: u32| pixels.saturating_sub(1) as f32 / self.scale_factor;
+        Point::new(
+            (position.x - self.grid_bounds.x)
+                .min(last(self.screen_width_px()))
+                .max(0.0),
+            (position.y - self.grid_bounds.y)
+                .min(last(self.screen_height_px()))
+                .max(0.0),
+        )
+    }
+
     /// The grid cell a pointer position - as returned by
     /// [`Self::cursor_position`] - falls in.
     ///
@@ -722,8 +741,8 @@ impl TerminalScrollbar {
     }
 }
 
-/// One cell in scrollback coordinates: an absolute row of the child's history
-/// and a grid column.
+/// One cell in scrollback coordinates: an absolute row of the child's history,
+/// counting those it has dropped, and a grid column.
 ///
 /// The viewport moves under a selection - a drag past the edge scrolls it, and
 /// so does the child's own output - so a viewport row would silently come to
@@ -743,46 +762,81 @@ enum SelectionMode {
     Line,
 }
 
+impl SelectionMode {
+    /// What the pointer takes at `cell`.
+    fn takes(self, cell: SelectionCell, grid: SelectionGrid<'_>) -> SelectionSpan {
+        match self {
+            Self::Character => (cell, cell),
+            Self::Word => grid.word_bounds(cell),
+            Self::Line => (
+                SelectionCell {
+                    row: grid.line_start(cell.row),
+                    column: 0,
+                },
+                SelectionCell {
+                    row: grid.line_end(cell.row),
+                    column: grid.columns.saturating_sub(1),
+                },
+            ),
+        }
+    }
+}
+
+/// Cells from the first to the last, inclusive, in reading order.
+type SelectionSpan = (SelectionCell, SelectionCell);
+
+/// Each end is the cell, word or line the pointer took there, found while its
+/// rows were in view: a drag past an edge scrolls the first out of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Selection {
-    anchor: SelectionCell,
-    head: SelectionCell,
+    anchor: SelectionSpan,
+    head: SelectionSpan,
     mode: SelectionMode,
 }
 
 impl Selection {
-    fn new(cell: SelectionCell, mode: SelectionMode) -> Self {
+    fn new(cell: SelectionCell, mode: SelectionMode, grid: SelectionGrid<'_>) -> Self {
+        let taken = mode.takes(cell, grid);
         Self {
-            anchor: cell,
-            head: cell,
+            anchor: taken,
+            head: taken,
             mode,
         }
     }
 
-    /// The first and last cell the selection covers, inclusive, in reading
-    /// order.
-    ///
-    /// Both ends are expanded against the live grid rather than stored
-    /// expanded, so a drag that began on a double click keeps snapping to
-    /// whole words as it grows.
-    fn span(self, grid: SelectionGrid<'_>) -> (SelectionCell, SelectionCell) {
-        let (mut start, mut end) = if self.anchor <= self.head {
-            (self.anchor, self.head)
-        } else {
-            (self.head, self.anchor)
-        };
-        match self.mode {
-            SelectionMode::Character => {}
-            SelectionMode::Word => {
-                start.column = grid.word_bounds(start).0;
-                end.column = grid.word_bounds(end).1;
-            }
-            SelectionMode::Line => {
-                start.column = 0;
-                end.column = grid.columns.saturating_sub(1);
-            }
+    fn extended_to(self, cell: SelectionCell, grid: SelectionGrid<'_>) -> Self {
+        Self {
+            head: self.mode.takes(cell, grid),
+            ..self
         }
-        (start, end)
+    }
+
+    /// Whether it is one cell, which is a click rather than a selection.
+    fn is_click(self) -> bool {
+        self.mode == SelectionMode::Character && self.anchor == self.head
+    }
+
+    /// What is left of the selection once the first `pruned` rows of the
+    /// history are gone, or `None` when all of it is.
+    fn among_kept(self, pruned: u64) -> Option<Self> {
+        let first = SelectionCell {
+            row: pruned,
+            column: 0,
+        };
+        let kept = |(start, end): SelectionSpan| (start.max(first), end.max(first));
+        (self.span().1.row >= pruned).then(|| Self {
+            anchor: kept(self.anchor),
+            head: kept(self.head),
+            mode: self.mode,
+        })
+    }
+
+    /// Everything the selection covers.
+    fn span(self) -> SelectionSpan {
+        (
+            self.anchor.0.min(self.head.0),
+            self.anchor.1.max(self.head.1),
+        )
     }
 }
 
@@ -806,7 +860,8 @@ impl<'a> SelectionGrid<'a> {
         Some(&cells[..cells.len().min(usize::from(self.columns))])
     }
 
-    /// Last occupied display cell, including the tail of a wide grapheme.
+    /// Whether a row goes on in the next one, which the grid's width broke it
+    /// into.
     fn wrapped(self, row: u64) -> bool {
         row.checked_sub(self.offset)
             .and_then(|index| usize::try_from(index).ok())
@@ -898,31 +953,75 @@ impl<'a> SelectionGrid<'a> {
         Some((first?, last?))
     }
 
+    /// The first captured row of the line `row` belongs to.
+    fn line_start(self, mut row: u64) -> u64 {
+        while let Some(above) = row.checked_sub(1).filter(|above| self.wrapped(*above)) {
+            row = above;
+        }
+        row
+    }
+
+    /// The last captured row of the line `row` belongs to.
+    fn line_end(self, mut row: u64) -> u64 {
+        while self.wrapped(row) && self.cells(row + 1).is_some() {
+            row += 1;
+        }
+        row
+    }
+
+    /// The cell before `cell` in the same line, across a soft wrap.
+    fn cell_before(self, cell: SelectionCell) -> Option<SelectionCell> {
+        if let Some(column) = cell.column.checked_sub(1) {
+            return Some(SelectionCell { column, ..cell });
+        }
+        let row = cell.row.checked_sub(1).filter(|row| self.wrapped(*row))?;
+        let column = u16::try_from(self.cells(row)?.len().checked_sub(1)?).ok()?;
+        Some(SelectionCell { row, column })
+    }
+
+    /// The cell after `cell` in the same line, across a soft wrap.
+    fn cell_after(self, cell: SelectionCell) -> Option<SelectionCell> {
+        if usize::from(cell.column) + 1 < self.cells(cell.row)?.len() {
+            return Some(SelectionCell {
+                column: cell.column + 1,
+                ..cell
+            });
+        }
+        let row = cell.row + 1;
+        (self.wrapped(cell.row) && self.cells(row).is_some_and(|cells| !cells.is_empty()))
+            .then_some(SelectionCell { row, column: 0 })
+    }
+
+    fn class_at(self, cell: SelectionCell) -> Option<WordClass> {
+        word_class(self.cells(cell.row)?.get(usize::from(cell.column))?)
+    }
+
     /// The run of like cells around `cell`: the word under a double click, or
-    /// the blanks between two words.
-    fn word_bounds(self, cell: SelectionCell) -> (u16, u16) {
+    /// the blanks between two words. A word the grid's width broke is one word.
+    fn word_bounds(self, cell: SelectionCell) -> (SelectionCell, SelectionCell) {
         let Some(cells) = self.cells(cell.row).filter(|cells| !cells.is_empty()) else {
-            return (cell.column, cell.column);
+            return (cell, cell);
         };
-        let index = usize::from(cell.column).min(cells.len() - 1);
+        let cell = SelectionCell {
+            column: cell.column.min((cells.len() - 1) as u16),
+            ..cell
+        };
         // A wide cluster's trailing cell carries no text of its own, so it
         // takes the class of the cluster it completes rather than ending the
         // run halfway through a glyph.
-        let class = (0..=index)
-            .rev()
-            .find_map(|index| word_class(&cells[index]))
+        let class = std::iter::successors(Some(cell), |cell| self.cell_before(*cell))
+            .find_map(|cell| self.class_at(cell))
             .unwrap_or(WordClass::Symbol);
-        let extends =
-            |cell: &CellSnapshot| word_class(cell).is_none_or(|candidate| candidate == class);
-        let mut start = index;
-        while start > 0 && extends(&cells[start - 1]) {
-            start -= 1;
-        }
-        let mut end = index;
-        while end + 1 < cells.len() && extends(&cells[end + 1]) {
-            end += 1;
-        }
-        (start as u16, end as u16)
+        let extends = |cell: &SelectionCell| {
+            self.class_at(*cell)
+                .is_none_or(|candidate| candidate == class)
+        };
+        let reach = |step: fn(Self, SelectionCell) -> Option<SelectionCell>| {
+            std::iter::successors(Some(cell), |cell| step(self, *cell).filter(extends))
+                .last()
+                .unwrap_or(cell)
+        };
+        (reach(Self::cell_before), reach(Self::cell_after))
     }
 }
 
@@ -962,9 +1061,32 @@ enum SelectionRouting {
 }
 
 /// Keep motion in the same layout coordinates as the initial press. Containers
-/// may translate the cursor while preserving the raw window-space event.
+/// may translate the cursor while preserving the raw window-space event. A
+/// scrollable that the pointer has left levitates the cursor it translates.
 fn drag_position(cursor: mouse::Cursor, raw: Point) -> Point {
-    cursor.position().unwrap_or(raw)
+    cursor.land().position().unwrap_or(raw)
+}
+
+/// How often the view moves while a selection is dragged past its edge.
+const EDGE_SCROLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// The rows the view moves at a time while a selection is dragged to
+/// `position`, relative to the grid: more the farther past the edge it is.
+fn edge_scroll(position: Point, geometry: TerminalGeometry) -> isize {
+    const MOST_ROWS: f32 = 10.0;
+    let height = geometry.grid_bounds.height;
+    let past = if position.y < 0.0 {
+        position.y
+    } else if position.y >= height {
+        position.y - height
+    } else {
+        return 0;
+    };
+    let rows = (past.abs() / geometry.cell_height)
+        .floor()
+        .min(MOST_ROWS - 1.0) as isize
+        + 1;
+    if position.y < 0.0 { -rows } else { rows }
 }
 
 fn selection_routing(
@@ -1119,17 +1241,21 @@ struct WidgetState {
     link_hover_spans: Vec<(usize, u16, u16)>,
     observed_review_revision: Option<u64>,
     observed_review_identity: Option<cagents::model::TerminalId>,
-    history_total: u64,
+    history_pruned: u64,
+    history_end: u64,
     completed_read_only: bool,
     shortcut_keys: Vec<keyboard::key::Physical>,
     select_all_request: u64,
     selection_reset: u64,
     pty_size: PtySize,
     input_focused: bool,
-    focused: bool,
+    /// The focus last reported, `None` before the first report: the terminal
+    /// may still hold what an earlier view of it said.
+    focused: Option<bool>,
     focus_requested: bool,
     pending_paste: Option<PendingPaste>,
-    pressed_buttons: u8,
+    /// The buttons whose presses went to the program, oldest first.
+    held_buttons: Vec<MouseButton>,
     modifiers: KeyModifiers,
     last_cursor: Option<Point>,
     scrollbar_drag: Option<f32>,
@@ -1160,6 +1286,12 @@ struct WidgetState {
     selection: Option<Selection>,
     /// Whether the pointer is currently extending `selection`.
     selecting: bool,
+    /// Where the last click landed, which Shift+click selects from when
+    /// nothing is selected.
+    click_anchor: Option<Selection>,
+    /// The pointer, relative to the grid, while it drags a selection past the
+    /// top or bottom edge, and when the view next moves that way.
+    edge_drag: Option<(Point, Instant)>,
     /// An agent receives an ordinary click, but a drag belongs to local text
     /// selection. Defer its press until release so a selection never also
     /// moves the agent's cursor or activates a control.
@@ -1172,7 +1304,7 @@ struct WidgetState {
     escape_cleared: bool,
     /// Keys still down whose press this widget sent the child, which are the
     /// ones whose repeats are the child's too.
-    child_keys: Vec<keyboard::key::Physical>,
+    child_keys: held_keys::HeldKeys,
     /// Ctrl+V presses held back for an image paste. Their owner sends one on
     /// as a whole keystroke when there is no image, so the release is
     /// swallowed here rather than reaching the child ahead of its press.
@@ -1222,6 +1354,16 @@ impl operation::Focusable for WidgetState {
 }
 
 impl WidgetState {
+    fn hold_button(&mut self, button: MouseButton) {
+        // A press whose release never arrived is still listed.
+        self.release_button(button);
+        self.held_buttons.push(button);
+    }
+
+    fn release_button(&mut self, button: MouseButton) {
+        self.held_buttons.retain(|held| *held != button);
+    }
+
     fn begin_selection(
         &mut self,
         grid: SelectionGrid<'_>,
@@ -1238,18 +1380,53 @@ impl WidgetState {
                     mouse::click::Kind::Double => SelectionMode::Word,
                     mouse::click::Kind::Triple => SelectionMode::Line,
                 },
+                grid,
             )
         });
         self.selection_click =
             (defer_click && click.kind() == mouse::click::Kind::Single).then_some(position);
         self.last_click = self.selection.is_some().then_some(click);
         self.selecting = self.selection.is_some() || self.selection_click.is_some();
+        self.click_anchor = self.selection;
+        self.edge_drag = None;
     }
 
-    fn extend_selection(&mut self, cell: SelectionCell) {
+    /// Moves the end of the selection, or of one from the last click, to a
+    /// Shift+click. A second click in the same place selects a word instead.
+    fn extend_to_click(
+        &mut self,
+        grid: SelectionGrid<'_>,
+        cell: SelectionCell,
+        position: Point,
+    ) -> bool {
+        let click = mouse::Click::new(position, IcedMouseButton::Left, self.last_click);
+        let Some(from) = self.selection.or(self.click_anchor) else {
+            return false;
+        };
+        if click.kind() != mouse::click::Kind::Single {
+            return false;
+        }
+        self.selection = Some(from.extended_to(cell, grid));
+        self.selection_click = None;
+        self.last_click = Some(click);
+        self.selecting = true;
+        self.edge_drag = None;
+        true
+    }
+
+    /// Drops the selection and any gesture still making one.
+    fn clear_selection(&mut self) {
+        self.selection = None;
+        self.selecting = false;
+        self.selection_click = None;
+        self.click_anchor = None;
+        self.edge_drag = None;
+    }
+
+    fn extend_selection(&mut self, grid: SelectionGrid<'_>, cell: SelectionCell) {
         self.selection_click = None;
         if let Some(selection) = &mut self.selection {
-            selection.head = cell;
+            *selection = selection.extended_to(cell, grid);
         }
     }
 
@@ -1399,17 +1576,21 @@ impl WidgetState {
     /// first.
     ///
     /// Deltas add. A newer absolute destination discards everything before it,
-    /// since nothing in between was ever presented. A delta after an absolute
-    /// destination cannot be folded at all, because only the terminal knows
-    /// which row that destination clamped to, so the pair is sent in order
-    /// rather than guessed at.
+    /// since nothing in between was ever presented. A delta after another kind
+    /// of move cannot be folded at all, because only the terminal knows which
+    /// row that move ends at, so the pair is sent in order rather than guessed
+    /// at.
     fn owe_scroll(&mut self, next: ViewportScroll) -> Option<ViewportScroll> {
         match (self.owed_scroll, next) {
             (Some(ViewportScroll::Lines(owed)), ViewportScroll::Lines(delta)) => {
                 self.owed_scroll = Some(ViewportScroll::Lines(owed.saturating_add(delta)));
                 None
             }
-            (owed, ViewportScroll::Lines(_)) => {
+            (Some(ViewportScroll::Prompts(owed)), ViewportScroll::Prompts(delta)) => {
+                self.owed_scroll = Some(ViewportScroll::Prompts(owed.saturating_add(delta)));
+                None
+            }
+            (owed, ViewportScroll::Lines(_) | ViewportScroll::Prompts(_)) => {
                 self.owed_scroll = Some(next);
                 owed
             }
@@ -1623,6 +1804,7 @@ pub struct TerminalWidget<Message> {
     top_inset: f32,
     scroll_size: isize,
     scroll_speed: f32,
+    scroll_on_input: bool,
     cursor_style: TerminalCursorStyle,
     scale_factor: f32,
     model_focused: bool,
@@ -1631,6 +1813,7 @@ pub struct TerminalWidget<Message> {
     on_shortcut: Option<Box<dyn Fn(keyboard::Event) -> Option<Message>>>,
     on_context: Option<Box<dyn Fn(Point, Option<SearchMatch>, Option<url::Url>) -> Message>>,
     on_copy: Option<Box<dyn Fn(SearchMatch) -> Message>>,
+    on_select: Option<Box<dyn Fn(Option<SearchMatch>) -> Message>>,
     on_paste: Option<Box<dyn Fn(String) -> Message>>,
     on_clipboard_paste: Option<Box<dyn Fn(ClipboardPaste) -> Message>>,
     key_pastes_images: bool,
@@ -1679,6 +1862,7 @@ impl<Message> TerminalWidget<Message> {
             top_inset: 0.0,
             scroll_size: DEFAULT_ROWS_PER_WHEEL_NOTCH,
             scroll_speed: 1.0,
+            scroll_on_input: true,
             cursor_style: TerminalCursorStyle::default(),
             scale_factor: 1.0,
             model_focused: false,
@@ -1687,6 +1871,7 @@ impl<Message> TerminalWidget<Message> {
             on_shortcut: None,
             on_context: None,
             on_copy: None,
+            on_select: None,
             on_paste: None,
             on_clipboard_paste: None,
             key_pastes_images: false,
@@ -1753,6 +1938,17 @@ impl<Message> TerminalWidget<Message> {
     }
     pub fn on_copy(mut self, callback: impl Fn(SearchMatch) -> Message + 'static) -> Self {
         self.on_copy = Some(Box::new(callback));
+        self
+    }
+
+    /// Told of each finished selection that has the primary selection: its range
+    /// when it reaches past the rows in view, whose text only the terminal has,
+    /// or `None` once this has written it.
+    pub fn on_select(
+        mut self,
+        callback: impl Fn(Option<SearchMatch>) -> Message + 'static,
+    ) -> Self {
+        self.on_select = Some(Box::new(callback));
         self
     }
 
@@ -1925,6 +2121,13 @@ impl<Message> TerminalWidget<Message> {
         self
     }
 
+    /// Whether typing brings a view scrolled into the history back to the
+    /// prompt.
+    pub fn scroll_on_input(mut self, scroll_on_input: bool) -> Self {
+        self.scroll_on_input = scroll_on_input;
+        self
+    }
+
     /// Overrides the application's cursor shape without changing visibility.
     pub fn cursor_style(mut self, cursor_style: TerminalCursorStyle) -> Self {
         self.cursor_style = cursor_style;
@@ -2025,6 +2228,20 @@ impl<Message> TerminalWidget<Message> {
         shell.request_redraw();
     }
 
+    /// Brings the view back to where typing lands, when it is scrolled up into
+    /// the history. An alternate screen has no history to return from.
+    fn return_to_prompt(
+        &self,
+        state: &mut WidgetState,
+        scroll: ScrollSnapshot,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let away = scroll.offset < scroll.max_offset() || state.owed_scroll.is_some();
+        if scroll.scrollable() && away {
+            self.defer_scroll(state, ViewportScroll::Bottom, shell);
+        }
+    }
+
     fn apply_scroll(&self, scroll: ViewportScroll, shell: &mut Shell<'_, Message>) {
         if let Err(error) = scroll.apply(&self.handle) {
             self.publish_error(TerminalWidgetCommand::Scroll, error, shell);
@@ -2050,9 +2267,9 @@ impl<Message> TerminalWidget<Message> {
         }
         match self.handle.focus(self.model_focused) {
             Ok(()) => {
-                state.focused = self.model_focused;
-                if !state.focused {
-                    state.pressed_buttons = 0;
+                state.focused = Some(self.model_focused);
+                if !self.model_focused {
+                    state.held_buttons.clear();
                     state.scrollbar_drag = None;
                     // A composition belongs to whoever holds the keyboard, and
                     // the input method reopens on the next focus: keeping the
@@ -2060,9 +2277,7 @@ impl<Message> TerminalWidget<Message> {
                     state.preedit = None;
                     // A highlight in a card that no longer holds the keyboard
                     // would advertise a copy whose chord now lands elsewhere.
-                    state.selection = None;
-                    state.selecting = false;
-                    state.selection_click = None;
+                    state.clear_selection();
                 }
             }
             // Focus state stays unapplied on `Full` so the next frame retries
@@ -2097,9 +2312,7 @@ impl<Message> TerminalWidget<Message> {
                 // would leave it covering text the user never dragged over.
                 // Before the first resize there is nothing to clear.
                 if state.pty_size.applied.is_some() {
-                    state.selection = None;
-                    state.selecting = false;
-                    state.selection_click = None;
+                    state.clear_selection();
                 }
                 match self.handle.resize(size) {
                     Ok(()) => state.pty_size.applied(size),
@@ -2141,7 +2354,7 @@ impl<Message> TerminalWidget<Message> {
             screen_height: geometry.screen_height_px(),
             cell_width: geometry.cell_width_px,
             cell_height: geometry.cell_height_px,
-            any_button_pressed: state.pressed_buttons != 0,
+            any_button_pressed: !state.held_buttons.is_empty(),
         };
         if let Err(error) = self.handle.mouse(input) {
             // Pointer motion fires continuously across cells; don't flood
@@ -2160,6 +2373,27 @@ impl<Message> TerminalWidget<Message> {
         true
     }
 
+    /// Lets go of every button the program holds, where the pointer last was.
+    fn release_held_buttons(
+        &self,
+        state: &mut WidgetState,
+        geometry: TerminalGeometry,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        while let Some(button) = state.held_buttons.pop() {
+            if let Some(position) = state.last_cursor {
+                self.send_mouse(
+                    state,
+                    geometry,
+                    position,
+                    MouseAction::Release,
+                    Some(button),
+                    shell,
+                );
+            }
+        }
+    }
+
     /// The cell under a pointer position, within both the laid-out grid and
     /// the published one.
     fn cell_at(
@@ -2174,7 +2408,7 @@ impl<Message> TerminalWidget<Message> {
     fn selection_grid(snapshot: &RenderSnapshot) -> SelectionGrid<'_> {
         SelectionGrid {
             rows: &snapshot.lines,
-            offset: snapshot.scroll.offset,
+            offset: snapshot.scroll.top(),
             columns: snapshot.columns,
         }
     }
@@ -2183,7 +2417,7 @@ impl<Message> TerminalWidget<Message> {
     /// keeps meaning the same text once the viewport moves under it.
     fn selection_cell(snapshot: &RenderSnapshot, (column, row): (u16, u16)) -> SelectionCell {
         SelectionCell {
-            row: snapshot.scroll.offset + u64::from(row),
+            row: snapshot.scroll.top() + u64::from(row),
             column,
         }
     }
@@ -2194,17 +2428,24 @@ impl<Message> TerminalWidget<Message> {
     fn selected_text(snapshot: &RenderSnapshot, state: &WidgetState) -> Option<String> {
         let selection = state.selection?;
         let grid = Self::selection_grid(snapshot);
-        let text = selection_text(grid, selection.span(grid));
+        let text = selection_text(grid, selection.span());
         (!text.trim().is_empty()).then_some(text)
     }
-    fn selected_range(snapshot: &RenderSnapshot, state: &WidgetState) -> Option<SearchMatch> {
-        let (start, end) = state.selection?.span(Self::selection_grid(snapshot));
+
+    fn selected_range(state: &WidgetState) -> Option<SearchMatch> {
+        let (start, end) = state.selection?.span();
         Some(SearchMatch {
             start_row: start.row,
             start_column: start.column,
             end_row: end.row,
             end_column: end.column.saturating_add(1),
         })
+    }
+
+    /// Whether some of a selection's rows are scrolled out of view.
+    fn leaves_the_view(snapshot: &RenderSnapshot, range: SearchMatch) -> bool {
+        let top = snapshot.scroll.top();
+        range.start_row < top || range.end_row >= top + snapshot.lines.len() as u64
     }
 
     fn paste_target(&self) -> PasteTarget {
@@ -2261,7 +2502,9 @@ impl<Message> TerminalWidget<Message> {
     }
 
     /// The composition target published to the shell while this terminal holds
-    /// the keyboard: the cursor's own cell.
+    /// the keyboard: the cursor's own cell, or the nearest one along the
+    /// bottom edge while that cell is scrolled out of view or not known.
+    /// Composing stays possible either way, since the terminal takes the text.
     ///
     /// The preedit rides along rather than being drawn here. The shell paints
     /// it against this rectangle, which is exactly where the committed text
@@ -2277,10 +2520,13 @@ impl<Message> TerminalWidget<Message> {
         if self.read_only || !self.model_focused || state.a11y.borrow().review {
             return InputMethod::Disabled;
         }
-        let Some(caret) = snapshot
+        let (column, row) = snapshot
             .cursor
-            .and_then(|caret| geometry.cell_bounds(caret.column, caret.row))
-        else {
+            .map_or((0, u16::MAX), |caret| (caret.column, caret.row));
+        let Some(caret) = geometry.cell_bounds(
+            column.min(geometry.columns.saturating_sub(1)),
+            row.min(geometry.rows.saturating_sub(1)),
+        ) else {
             return InputMethod::Disabled;
         };
         InputMethod::Enabled {
@@ -2374,11 +2620,11 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             if projection.truncated { "; capped" } else { "" }
         ));
         let visible_selection = state.selection.and_then(|selection| {
-            let (start, end) = selection.span(Self::selection_grid(&snapshot));
+            let (start, end) = selection.span();
             a11y.grid_selection(
                 (start.row, start.column),
                 (end.row, end.column),
-                snapshot.scroll.offset,
+                snapshot.scroll.top(),
             )
         });
         if let Some(selection) = a11y
@@ -2462,7 +2708,13 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
     }
 
     fn state(&self) -> tree::State {
-        let mut state = WidgetState::default();
+        // Requests made before this mount were met then, or named a selection
+        // that went with the last mount.
+        let mut state = WidgetState {
+            select_all_request: self.select_all_request,
+            selection_reset: self.selection_reset,
+            ..WidgetState::default()
+        };
         if self.on_review.is_some() {
             self.reconcile_review(&mut state);
         }
@@ -2631,37 +2883,64 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         {
             state.pending_paste = None;
         }
-        if snapshot.scroll.total < state.history_total
+        // Rows keep their names while the history only grows and drops its
+        // oldest. Anything else is another grid, whose rows the selection
+        // doesn't name.
+        if snapshot.scroll.pruned < state.history_pruned
+            || snapshot.scroll.end() < state.history_end
             || (self.read_only && !state.completed_read_only)
             || self.selection_reset != state.selection_reset
         {
-            state.selection = None;
-            state.selecting = false;
-            state.selection_click = None;
+            state.clear_selection();
         }
         state.selection_reset = self.selection_reset;
-        state.history_total = snapshot.scroll.total;
+        state.history_pruned = snapshot.scroll.pruned;
+        state.history_end = snapshot.scroll.end();
         state.completed_read_only = self.read_only;
+        if let Some(selection) = state.selection {
+            state.selection = selection.among_kept(snapshot.scroll.pruned);
+            if state.selection.is_none() {
+                state.clear_selection();
+            }
+        }
+        state.click_anchor = state
+            .click_anchor
+            .and_then(|anchor| anchor.among_kept(snapshot.scroll.pruned));
         self.synchronize_size(state, geometry, shell);
         if state.select_all_request != self.select_all_request {
             state.select_all_request = self.select_all_request;
+            let line = |row| {
+                let last = snapshot.columns.saturating_sub(1);
+                (
+                    SelectionCell { row, column: 0 },
+                    SelectionCell { row, column: last },
+                )
+            };
             state.selection = Some(Selection {
-                anchor: SelectionCell { row: 0, column: 0 },
-                head: SelectionCell {
-                    row: snapshot.scroll.total.saturating_sub(1),
-                    column: snapshot.columns.saturating_sub(1),
-                },
+                anchor: line(snapshot.scroll.pruned),
+                head: line(snapshot.scroll.end().saturating_sub(1)),
                 mode: SelectionMode::Line,
             });
+        }
+        if (!self.model_focused || matches!(event, Event::Window(window::Event::Unfocused)))
+            && !state.child_keys.release()
+        {
+            // The terminal is momentarily busy; the next frame tries again.
+            shell.request_redraw();
+        }
+        // A release may not come here once the pointer is another window's or
+        // pane's, and the program would take each move after it for a drag.
+        if matches!(event, Event::Window(window::Event::Unfocused))
+            || (state.focused == Some(true) && !self.model_focused)
+        {
+            self.release_held_buttons(state, geometry, shell);
         }
         self.synchronize_focus(state, shell);
         // Switching to or from the alternate screen replaces the whole grid,
         // and scrollback coordinates do not carry across that swap.
         if state.alternate_screen != snapshot.scroll.alternate_screen {
             state.alternate_screen = snapshot.scroll.alternate_screen;
-            state.selection = None;
-            state.selecting = false;
-            state.selection_click = None;
+            state.clear_selection();
         }
         // Only the focused terminal's rail is draggable. An unfocused card may
         // still paint one (see [`TerminalScrollbar::visible`]), but the click
@@ -2722,7 +3001,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     let pointer = cursor.position().expect("cursor over terminal");
                     shell.publish(callback(
                         Point::new(pointer.x - bounds.x, pointer.y - bounds.y),
-                        Self::selected_range(&snapshot, state),
+                        Self::selected_range(state),
                         link,
                     ));
                     shell.capture_event();
@@ -2758,7 +3037,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     match chord {
                         ClipboardChord::Copy => {
                             if let Some(callback) = &self.on_copy
-                                && let Some(range) = Self::selected_range(&snapshot, state)
+                                && let Some(range) = Self::selected_range(state)
                             {
                                 shell.publish(callback(range));
                             } else if let Some(text) = Self::selected_text(&snapshot, state) {
@@ -2795,9 +3074,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // A repeat is not a second Escape: the press it follows went
                 // to whatever closed before this, such as the context menu.
                 if state.selection.is_some() && is_escape(key) && !*repeat {
-                    state.selection = None;
-                    state.selecting = false;
-                    state.selection_click = None;
+                    state.clear_selection();
                     state.escape_cleared = true;
                     shell.capture_event();
                     shell.request_redraw();
@@ -2832,18 +3109,25 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // an overlay that has since closed, as Escape closes the
                 // context menu, or a chord or a selection here, the child
                 // holds no press for it and would take the repeat as one.
-                if *repeat && !state.child_keys.contains(physical_key) {
+                if *repeat && !state.child_keys.contains(*physical_key) {
                     shell.capture_event();
                     return;
                 }
-                let input = key_press(
+                let mut input = key_press(
                     key,
                     modified_key,
                     *physical_key,
                     *modifiers,
                     text.as_deref(),
                     *repeat,
+                    option_types(),
                 );
+                // A repeat is of the key that was pressed, whatever a Shift or
+                // Num Lock pressed since makes of it.
+                if *repeat && let Some(press) = state.child_keys.held(*physical_key) {
+                    input.key = press.key;
+                    input.unshifted_codepoint = press.unshifted_codepoint;
+                }
                 if self.key_pastes_images
                     && holds_for_an_image(key, *physical_key, *modifiers, *repeat, snapshot.scroll)
                     && let Some(callback) = &self.on_clipboard_paste
@@ -2854,13 +3138,19 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         state.image_keys.push(*physical_key);
                     }
                     match self.handle.reserve_input() {
-                        Ok(reservation) => shell.publish(callback(ClipboardPaste::Requested {
-                            input: reservation,
-                            key: Some(KeyInput {
-                                action: KeyAction::Tap,
-                                ..input
-                            }),
-                        })),
+                        Ok(reservation) => {
+                            shell.publish(callback(ClipboardPaste::Requested {
+                                input: reservation,
+                                key: Some(KeyInput {
+                                    action: KeyAction::Tap,
+                                    ..input
+                                }),
+                            }));
+                            // Image or keystroke, it goes to the prompt.
+                            if self.scroll_on_input {
+                                self.return_to_prompt(state, snapshot.scroll, shell);
+                            }
+                        }
                         Err(error) => {
                             self.publish_error(TerminalWidgetCommand::Paste, error, shell);
                         }
@@ -2875,13 +3165,22 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 {
                     shell.publish(callback(ClipboardPaste::Interrupted));
                 }
+                let release = KeyInput {
+                    action: KeyAction::Release,
+                    text: None,
+                    ..input
+                };
+                let returns_to_prompt = self.scroll_on_input && produces_input(&input);
                 match self.handle.key(input) {
                     Ok(()) => {
                         // A hold whose release went elsewhere, as when the
                         // pane lost focus, ends when the child gets the key.
                         state.image_keys.retain(|held| held != physical_key);
-                        if !state.child_keys.contains(physical_key) {
-                            state.child_keys.push(*physical_key);
+                        state
+                            .child_keys
+                            .press(*physical_key, release, *repeat, &self.handle);
+                        if returns_to_prompt {
+                            self.return_to_prompt(state, snapshot.scroll, shell);
                         }
                         if state.restart_blink() {
                             shell.request_redraw();
@@ -2893,15 +3192,26 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             }
             Event::Keyboard(keyboard::Event::KeyReleased {
                 key,
+                modified_key,
                 physical_key,
                 modifiers,
                 ..
             }) if self.model_focused => {
                 state.modifiers = map_iced_modifiers(*modifiers);
-                // A release whose press never went to the child is still
-                // sent below: the worker drops it, and knows better than this
-                // state which presses it wrote.
-                state.child_keys.retain(|held| held != physical_key);
+                // The child is owed the release of what it was sent, whatever
+                // the chord or the pane has become since.
+                let released = release_modifiers(modified_key, *modifiers, option_types());
+                if let Some(sent) = state.child_keys.release_key(*physical_key, released) {
+                    match sent {
+                        Ok(()) => shell.capture_event(),
+                        Err(error) => {
+                            self.publish_error(TerminalWidgetCommand::Input, error, shell);
+                        }
+                    }
+                    return;
+                }
+                // Any other is still sent below: the worker drops it, and knows
+                // better than this state which presses it wrote.
                 // Kept before any other early return, so a hold can't
                 // outlive its own release and swallow a later one.
                 if let Some(index) = state.image_keys.iter().position(|key| key == physical_key) {
@@ -2942,7 +3252,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 if !reaches_the_child(*modifiers) {
                     return;
                 }
-                let input = key_release(key, *physical_key, *modifiers);
+                let input =
+                    key_release(key, modified_key, *physical_key, *modifiers, option_types());
                 match self.handle.key(input) {
                     Ok(()) => shell.capture_event(),
                     Err(error) => self.publish_error(TerminalWidgetCommand::Input, error, shell),
@@ -2991,15 +3302,32 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     // copied, which is why every terminal binds it. For an
                     // observed agent, defer an ordinary click until release:
                     // its controls still get clicks while drags select text.
+                    let agent = self.handle.agent_activity().is_some();
                     let routing = selection_routing(
                         self.read_only,
                         snapshot.scroll.mouse_tracking,
-                        self.handle.agent_activity().is_some(),
+                        agent,
                         state.modifiers,
                     );
                     let ours = routing == SelectionRouting::Local;
                     let agent_drag = routing == SelectionRouting::ClickOrSelect;
+                    // Where Shift only takes the mouse back from a program,
+                    // it starts a selection, as a plain press does elsewhere.
+                    let extends = state.modifiers.shift
+                        && (self.read_only || !snapshot.scroll.mouse_tracking || agent);
                     match button {
+                        IcedMouseButton::Left
+                            if ours
+                                && extends
+                                && state.extend_to_click(
+                                    Self::selection_grid(&snapshot),
+                                    Self::selection_cell(&snapshot, cell),
+                                    position,
+                                ) =>
+                        {
+                            state.restart_blink();
+                            shell.request_redraw();
+                        }
                         IcedMouseButton::Left if ours || agent_drag => {
                             state.begin_selection(
                                 Self::selection_grid(&snapshot),
@@ -3016,15 +3344,18 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                             self.request_paste(state, clipboard, clipboard::Kind::Primary);
                         }
                         button => {
-                            state.pressed_buttons = state.pressed_buttons.saturating_add(1);
-                            self.send_mouse(
+                            let button = map_iced_button(*button);
+                            state.hold_button(button);
+                            if !self.send_mouse(
                                 state,
                                 geometry,
                                 position,
                                 MouseAction::Press,
-                                Some(map_iced_button(*button)),
+                                Some(button),
                                 shell,
-                            );
+                            ) {
+                                state.release_button(button);
+                            }
                         }
                     }
                 }
@@ -3034,22 +3365,34 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 if state.selecting =>
             {
                 state.selecting = false;
+                state.edge_drag = None;
                 // A press that never left its cell is a click, not a
                 // selection: it drops the old highlight instead of putting one
                 // character on the primary selection.
-                if state.selection.is_some_and(|selection| {
-                    selection.mode == SelectionMode::Character && selection.anchor == selection.head
-                }) {
+                if state
+                    .selection
+                    .is_some_and(|selection| selection.is_click())
+                {
                     state.selection = None;
+                } else if let Some(callback) = &self.on_select
+                    && let Some(range) = Self::selected_range(state)
+                    && Self::leaves_the_view(&snapshot, range)
+                {
+                    // This view holds only the rows it shows; the terminal
+                    // has them all.
+                    shell.publish(callback(Some(range)));
                 } else if let Some(text) = Self::selected_text(&snapshot, state) {
                     // Release is the gesture a middle-click paste consumes, so
                     // it is where the primary selection is written.
                     clipboard.write(clipboard::Kind::Primary, text);
+                    if let Some(callback) = &self.on_select {
+                        shell.publish(callback(None));
+                    }
                 } else {
                     state.selection = None;
                 }
                 if let Some(position) = state.selection_click.take() {
-                    state.pressed_buttons = state.pressed_buttons.saturating_add(1);
+                    state.hold_button(MouseButton::Left);
                     self.send_mouse(
                         state,
                         geometry,
@@ -3058,7 +3401,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         Some(MouseButton::Left),
                         shell,
                     );
-                    state.pressed_buttons = state.pressed_buttons.saturating_sub(1);
+                    state.release_button(MouseButton::Left);
                     self.send_mouse(
                         state,
                         geometry,
@@ -3071,16 +3414,24 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 shell.request_redraw();
                 shell.capture_event();
             }
-            Event::Mouse(mouse::Event::ButtonReleased(button)) if state.pressed_buttons != 0 => {
-                state.pressed_buttons = state.pressed_buttons.saturating_sub(1);
-                if let Some(position) = geometry.cursor_position(cursor).or(state.last_cursor) {
+            Event::Mouse(mouse::Event::ButtonReleased(button))
+                if state.held_buttons.contains(&map_iced_button(*button)) =>
+            {
+                let button = map_iced_button(*button);
+                state.release_button(button);
+                if let Some(position) = cursor
+                    .land()
+                    .position()
+                    .map(|position| geometry.nearest_position(position))
+                    .or(state.last_cursor)
+                {
                     state.last_cursor = Some(position);
                     self.send_mouse(
                         state,
                         geometry,
                         position,
                         MouseAction::Release,
-                        Some(map_iced_button(*button)),
+                        Some(button),
                         shell,
                     );
                     shell.capture_event();
@@ -3091,38 +3442,41 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // coordinates but leave the raw motion event in window space.
                 let position = drag_position(cursor, *position);
                 let grid = geometry.grid_bounds;
-                // Dragging past an edge keeps the selection growing into
-                // history: one line per motion event, which is the pointer's
-                // own rate and so needs no timer of its own.
-                let step = if position.y < grid.y {
-                    -1
-                } else if position.y >= grid.y + grid.height {
-                    1
-                } else {
-                    0
-                };
-                let scrolled = step != 0 && snapshot.scroll.scrollable();
-                if scrolled {
-                    self.defer_scroll(state, ViewportScroll::Lines(step), shell);
+                let position = Point::new(position.x - grid.x, position.y - grid.y);
+                // Dragging past an edge keeps the selection growing that way
+                // for as long as the pointer stays there, moving or not.
+                state.edge_drag = (edge_scroll(position, geometry) != 0
+                    && snapshot.scroll.scrollable())
+                .then(|| {
+                    let next = state.edge_drag.map_or_else(Instant::now, |(_, next)| next);
+                    (position, next)
+                });
+                if state.edge_drag.is_some() {
+                    shell.request_redraw();
                 }
                 // Clamping happens in `cell_at`, so a pointer dragged outside
                 // the grid still extends along its nearest edge.
-                let cell = Self::cell_at(
-                    &snapshot,
-                    geometry,
-                    Point::new(position.x - grid.x, position.y - grid.y),
-                );
-                // A scrolled viewport puts a different absolute row under an
-                // unchanged cell, so that case may not be deduplicated away.
-                if scrolled || state.last_motion_cell != Some(cell) {
+                let cell = Self::cell_at(&snapshot, geometry, position);
+                if state.last_motion_cell != Some(cell) {
                     state.last_motion_cell = Some(cell);
-                    state.extend_selection(Self::selection_cell(&snapshot, cell));
+                    state.extend_selection(
+                        Self::selection_grid(&snapshot),
+                        Self::selection_cell(&snapshot, cell),
+                    );
                     shell.request_redraw();
                 }
                 shell.capture_event();
             }
-            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                if let Some(position) = geometry.cursor_position(cursor) {
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                let over_grid = geometry.cursor_position(cursor);
+                // A program follows its drag past the edges, as a selection
+                // here does. It hears of a hover only over the grid.
+                let reported = if state.held_buttons.is_empty() {
+                    over_grid
+                } else {
+                    Some(geometry.nearest_position(drag_position(cursor, *position)))
+                };
+                if let Some(position) = reported {
                     state.last_cursor = Some(position);
                     // A child that never enabled mouse reporting discards every
                     // motion report, yet each one still costs a request frame,
@@ -3131,7 +3485,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     // can be observed - tracking enabled, or a drag in progress
                     // - and then only on a cell crossing.
                     let cell = Self::cell_at(&snapshot, geometry, position);
-                    if state.link_hover_cell != Some(cell) {
+                    if over_grid.is_some() && state.link_hover_cell != Some(cell) {
                         let spans = state
                             .links
                             .borrow_mut()
@@ -3148,7 +3502,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         }
                         state.link_hover_cell = Some(cell);
                     }
-                    if (snapshot.scroll.mouse_tracking || state.pressed_buttons != 0)
+                    if (snapshot.scroll.mouse_tracking || !state.held_buttons.is_empty())
                         && state.last_motion_cell != Some(cell)
                     {
                         state.last_motion_cell = Some(cell);
@@ -3157,7 +3511,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                             geometry,
                             position,
                             MouseAction::Motion,
-                            None,
+                            // A program tells a drag from a hover, and one
+                            // button's drag from another's, by this button.
+                            state.held_buttons.last().copied(),
                             shell,
                         );
                     }
@@ -3165,6 +3521,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     // Leaving and re-entering the grid is a fresh motion even
                     // when the pointer lands back on the same cell.
                     state.last_motion_cell = None;
+                }
+                if over_grid.is_none() {
                     state.link_hover_cell = None;
                     if !state.link_hover_spans.is_empty() {
                         state.link_hover_spans.clear();
@@ -3185,6 +3543,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 ) {
                     WheelEffect::Idle => {}
                     WheelEffect::Viewport(delta) => {
+                        // Another row comes under a pointer that is dragging.
+                        state.last_motion_cell = None;
                         self.defer_scroll(state, ViewportScroll::Lines(delta), shell);
                     }
                     // A viewport move folded earlier in this same frame is
@@ -3254,6 +3614,28 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     }
                     state.pending_paste = (!pending.reads.is_empty()).then_some(pending);
                 }
+                if let Some((position, next)) = state.edge_drag {
+                    // The rows the last step uncovered are in this frame.
+                    let cell = Self::cell_at(&snapshot, geometry, position);
+                    state.extend_selection(
+                        Self::selection_grid(&snapshot),
+                        Self::selection_cell(&snapshot, cell),
+                    );
+                    let rows = edge_scroll(position, geometry);
+                    let offset = snapshot.scroll.offset;
+                    if (rows < 0 && offset > 0)
+                        || (rows > 0 && offset < snapshot.scroll.max_offset())
+                    {
+                        let next = if *now >= next {
+                            self.defer_scroll(state, ViewportScroll::Lines(rows), shell);
+                            *now + EDGE_SCROLL_INTERVAL
+                        } else {
+                            next
+                        };
+                        state.edge_drag = Some((position, next));
+                        shell.request_redraw_at(next);
+                    }
+                }
                 // Every viewport move folded since the last frame is applied
                 // exactly once, here, so that a gesture costs one command, one
                 // capture and one snapshot per displayed frame rather than one
@@ -3304,10 +3686,16 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     // bytes a keyboard able to type this would have sent. It
                     // deliberately bypasses key encoding: composed text has no
                     // key of its own to encode.
-                    if !text.is_empty()
-                        && let Err(error) = self.handle.input(text.clone().into_bytes())
-                    {
-                        self.publish_error(TerminalWidgetCommand::Input, error, shell);
+                    if !text.is_empty() {
+                        match self.handle.input(text.clone().into_bytes()) {
+                            Ok(()) if self.scroll_on_input => {
+                                self.return_to_prompt(state, snapshot.scroll, shell);
+                            }
+                            Ok(()) => {}
+                            Err(error) => {
+                                self.publish_error(TerminalWidgetCommand::Input, error, shell);
+                            }
+                        }
                     }
                     state.restart_blink();
                     shell.capture_event();
@@ -3357,6 +3745,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             let Some(content_clip) = geometry.content_bounds.intersection(&widget_clip) else {
                 return;
             };
+            let mut hovered_link = None;
             renderer.with_layer(content_clip, |renderer| {
                 let state = tree.state.downcast_ref::<WidgetState>();
                 let row_limit = usize::from(snapshot.rows.min(geometry.rows));
@@ -3377,7 +3766,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // glyphs, so selected text keeps every colour it had and only
                 // gains the accent behind it.
                 if let Some((matches, selected)) = &self.find_matches {
-                    let offset = snapshot.scroll.offset;
+                    let offset = snapshot.scroll.top();
                     let first = matches.partition_point(|hit| hit.end_row < offset);
                     for (index, hit) in matches
                         .iter()
@@ -3419,13 +3808,13 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 }
                 if let Some(selection) = state.selection {
                     let grid = Self::selection_grid(&snapshot);
-                    let span = selection.span(grid);
+                    let span = selection.span();
                     let columns = snapshot.columns.min(geometry.columns);
                     let wash =
                         Color::from(*theme.cosmic().accent_color()).scale_alpha(SELECTION_ALPHA);
                     for row_index in 0..rows.len() {
                         let row = row_index as u16;
-                        let absolute = snapshot.scroll.offset + u64::from(row);
+                        let absolute = snapshot.scroll.top() + u64::from(row);
                         let Some((first, last)) = grid
                             .selected_columns(span, absolute)
                             .map(|(first, last)| (first, last.min(columns.saturating_sub(1))))
@@ -3451,7 +3840,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // Reuse glyph buffers for overlapping content after scrolling;
                 // only newly exposed or rewritten rows need shaping.
                 let mut shaped = state.shaped.borrow_mut();
-                shaped.scroll_to(snapshot.scroll.offset);
+                shaped.scroll_to(snapshot.scroll.top());
                 shaped.refresh(&geometry, self.font_size, rows, column_limit);
                 let default_foreground = color(snapshot.foreground);
                 for (row_index, cached) in shaped.rows.iter().enumerate() {
@@ -3483,12 +3872,14 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         column,
                         &self.working_directory,
                     ) {
+                        hovered_link = link.labelled.then(|| link.clone());
                         for (row, start, end) in link.spans {
                             if let Some(bounds) =
                                 geometry.run_bounds(start, end.saturating_sub(start), row as u16)
                             {
                                 draw_decorations(
                                     renderer,
+                                    &geometry,
                                     bounds,
                                     default_foreground,
                                     Underline::Single,
@@ -3598,6 +3989,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     }),
                 );
             }
+            // A layer of its own: glyphs of a layer draw over its quads.
+            if let Some(link) = hovered_link {
+                renderer.with_layer(content_clip, |renderer| {
+                    link_destination::draw(renderer, theme, &geometry, &link);
+                });
+            }
         });
         if let Some(started) = draw_started {
             // This records CPU draw-command construction, not GPU completion
@@ -3687,9 +4084,9 @@ fn draw_row(
 ) {
     // Backgrounds. Cells matching the terminal default are already covered by
     // the widget-wide fill, so only runs that differ are drawn.
-    for run in runs(cells, |cell| (resolved(cell).1, cell.selected)) {
-        let (background, selected) = run.key;
-        if background == default_background && !selected {
+    for run in runs(cells, |cell| cell.background) {
+        let background = run.key;
+        if background == default_background {
             continue;
         }
         let Some(bounds) = geometry.run_bounds(run.start, run.len, row) else {
@@ -3709,9 +4106,8 @@ fn draw_row(
     // Decorations. Keyed on colour plus only the line-drawing bits, so a
     // bold/italic change inside an underlined span does not split the rule.
     for run in runs(cells, |cell| {
-        let (foreground, _) = resolved(cell);
         (
-            foreground,
+            cell.foreground,
             cell.style.underline,
             cell.style.strikethrough,
             cell.style.overline,
@@ -3728,6 +4124,7 @@ fn draw_row(
         };
         draw_decorations(
             renderer,
+            geometry,
             bounds,
             color(foreground).scale_alpha(if faint {
                 f32::from(FAINT_ALPHA) / 255.0
@@ -3844,7 +4241,7 @@ fn shape_segment(
             bold: cell.style.bold,
             italic: cell.style.italic,
         };
-        let foreground = resolved(cell).0;
+        let foreground = cell.foreground;
         let attrs = graphics_text::to_attributes(font(metrics.family, key))
             .metrics(cosmic_text::Metrics::new(
                 metrics.face_size(key),
@@ -3888,16 +4285,6 @@ fn shape_segment(
     buffer
 }
 
-/// The foreground/background pair a cell is actually drawn with, after applying
-/// the selection swap.
-fn resolved(cell: &CellSnapshot) -> (Rgb, Rgb) {
-    if cell.selected {
-        (cell.background, cell.foreground)
-    } else {
-        (cell.foreground, cell.background)
-    }
-}
-
 struct Run<Key> {
     start: u16,
     len: u16,
@@ -3929,24 +4316,81 @@ fn runs<Key: PartialEq, F: Fn(&CellSnapshot) -> Key>(
     })
 }
 
+/// One mark of a cell's underline, in physical pixels from the cell's left
+/// edge and up from its bottom one, to the mark's top.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UnderlineMark {
+    x: u32,
+    width: u32,
+    up: u32,
+    height: u32,
+}
+
+/// The marks that make up one cell of an underline drawn in pieces, so that
+/// the next cell's continue the pattern. An unbroken one has none.
+fn underline_marks(
+    underline: Underline,
+    cell_width_px: u32,
+    scale_factor: f32,
+) -> Vec<UnderlineMark> {
+    // As heavy as the display's lines, and heavier as the text grows.
+    let stroke = (scale_factor.round() as u32).max(cell_width_px / 8).max(1);
+    let mark = |start: u32, end: u32, up, height| UnderlineMark {
+        x: start,
+        width: end.saturating_sub(start).max(1),
+        up,
+        height,
+    };
+    match underline {
+        Underline::None | Underline::Single | Underline::Double => Vec::new(),
+        // One wave to a cell, rising and falling a pixel at a time.
+        Underline::Curly => {
+            let rise = 2 * stroke;
+            let steps = (2 * rise).min(cell_width_px.max(1));
+            (0..steps)
+                .map(|step| {
+                    mark(
+                        step * cell_width_px / steps,
+                        (step + 1) * cell_width_px / steps,
+                        stroke + step.min(steps - step).min(rise),
+                        stroke,
+                    )
+                })
+                .collect()
+        }
+        Underline::Dotted => {
+            let half = cell_width_px / 2;
+            // Never so wide that it meets the next one.
+            let dot = cell_width_px.div_ceil(4).min(half.saturating_sub(1)).max(1);
+            let starts: &[u32] = if half > 1 { &[0, half] } else { &[0] };
+            starts
+                .iter()
+                .map(|&start| mark(start, start + dot, 2 * stroke, 2 * stroke))
+                .collect()
+        }
+        Underline::Dashed => vec![mark(
+            cell_width_px / 5,
+            cell_width_px * 4 / 5,
+            2 * stroke,
+            stroke,
+        )],
+    }
+}
+
 /// Draws the rules for a span of cells that share a colour and decoration set.
 fn draw_decorations(
     renderer: &mut Renderer,
+    geometry: &TerminalGeometry,
     bounds: Rectangle,
     foreground: Color,
     underline: Underline,
     strikethrough: bool,
     overline: bool,
 ) {
-    let line = |renderer: &mut Renderer, y: f32, height: f32| {
+    let fill = |renderer: &mut Renderer, bounds: Rectangle| {
         renderer.fill_quad(
             renderer::Quad {
-                bounds: Rectangle {
-                    x: bounds.x,
-                    y,
-                    width: bounds.width,
-                    height,
-                },
+                bounds,
                 border: Border::default(),
                 shadow: Shadow::default(),
                 snap: true,
@@ -3954,7 +4398,35 @@ fn draw_decorations(
             foreground,
         );
     };
-    if underline != Underline::None {
+    let line = |renderer: &mut Renderer, y: f32, height: f32| {
+        fill(
+            renderer,
+            Rectangle {
+                y,
+                height,
+                ..bounds
+            },
+        );
+    };
+    let marks = underline_marks(underline, geometry.cell_width_px, geometry.scale_factor);
+    if !marks.is_empty() {
+        let pixels = |count: u32| count as f32 / geometry.scale_factor;
+        let cells = (bounds.width / geometry.cell_width).ceil() as u32;
+        for cell in 0..cells {
+            let left = bounds.x + cell as f32 * geometry.cell_width;
+            for mark in &marks {
+                let mark = Rectangle {
+                    x: left + pixels(mark.x),
+                    y: bounds.y + bounds.height - pixels(mark.up),
+                    width: pixels(mark.width),
+                    height: pixels(mark.height),
+                };
+                if let Some(mark) = mark.intersection(&bounds) {
+                    fill(renderer, mark);
+                }
+            }
+        }
+    } else if underline != Underline::None {
         let thickness = if underline == Underline::Double {
             1.0
         } else {
@@ -3983,7 +4455,50 @@ fn map_iced_modifiers(modifiers: keyboard::Modifiers) -> KeyModifiers {
     }
 }
 
-/// The press iced reported, as the encoder takes it.
+/// Whether the key iced reports as Alt is a Mac's Option on a keyboard layout
+/// where it types further characters.
+///
+/// The keyboard decides, not the device the terminal runs on: its program is
+/// told of Alt only where Alt is meant.
+fn option_types() -> bool {
+    !iced_winit::option_key::is_alt()
+}
+
+/// The modifiers of a key that typed a character with Option: none that went
+/// into the character. A program with the kitty protocol would otherwise be
+/// told of Option+8 instead of the `{`. With Control or Command the key is a
+/// chord, and Option part of it.
+fn without_option(modifiers: KeyModifiers) -> KeyModifiers {
+    if !modifiers.alt || modifiers.control || modifiers.super_key {
+        return modifiers;
+    }
+    KeyModifiers {
+        alt: false,
+        shift: false,
+        ..modifiers
+    }
+}
+
+/// The modifiers a key came up with, as its press reported them: a release
+/// carries no text to tell whether Option typed with it.
+fn release_modifiers(
+    modified_key: &keyboard::Key,
+    modifiers: keyboard::Modifiers,
+    option_types: bool,
+) -> KeyModifiers {
+    let modifiers = map_iced_modifiers(modifiers);
+    // Space is a character to iced, too.
+    let types = matches!(modified_key, keyboard::Key::Character(_));
+    if option_types && types {
+        without_option(modifiers)
+    } else {
+        modifiers
+    }
+}
+
+/// The press iced reported, as the encoder takes it. Where Option types, it
+/// chose the text and is no modifier of it; with a key that types nothing,
+/// such as an arrow or Backspace, it is Alt on every layout.
 fn key_press(
     key: &keyboard::Key,
     modified_key: &keyboard::Key,
@@ -3991,16 +4506,23 @@ fn key_press(
     modifiers: keyboard::Modifiers,
     text: Option<&str>,
     repeat: bool,
+    option_types: bool,
 ) -> KeyInput {
+    let text = key_text(text, modified_key);
+    let modifiers = map_iced_modifiers(modifiers);
     KeyInput {
         action: if repeat {
             KeyAction::Repeat
         } else {
             KeyAction::Press
         },
-        key: map_iced_key(key, physical_key),
-        modifiers: map_iced_modifiers(modifiers),
-        text: key_text(text, modified_key),
+        key: map_iced_key(key, modified_key, physical_key),
+        modifiers: if option_types && text.is_some() {
+            without_option(modifiers)
+        } else {
+            modifiers
+        },
+        text,
         unshifted_codepoint: character_from_key(key),
     }
 }
@@ -4008,13 +4530,15 @@ fn key_press(
 /// The release iced reported, naming the key its press named.
 fn key_release(
     key: &keyboard::Key,
+    modified_key: &keyboard::Key,
     physical_key: keyboard::key::Physical,
     modifiers: keyboard::Modifiers,
+    option_types: bool,
 ) -> KeyInput {
     KeyInput {
         action: KeyAction::Release,
-        key: map_iced_key(key, physical_key),
-        modifiers: map_iced_modifiers(modifiers),
+        key: map_iced_key(key, modified_key, physical_key),
+        modifiers: release_modifiers(modified_key, modifiers, option_types),
         text: None,
         unshifted_codepoint: character_from_key(key),
     }
@@ -4030,13 +4554,16 @@ fn key_release(
 /// the key's own text, as Ghostty's GTK and macOS front ends do. Enter, Tab,
 /// Escape and Backspace type control characters even without Ctrl; they hand
 /// over no text, and the encoder names them from the key alone.
+///
+/// U+007F is one of them: macOS types it for Backspace and Linux for Ctrl+8.
+/// As text it would make Option+Backspace delete a character, not a word, in a
+/// program with the kitty protocol. The C1 controls, U+0080 to U+009F, are no
+/// key's text either, and a program could read one as the start of a sequence.
 fn key_text(text: Option<&str>, modified_key: &keyboard::Key) -> Option<String> {
     let text = text?;
     let mut characters = text.chars();
-    let lone_control = characters
-        .next()
-        .is_some_and(|character| u32::from(character) < 0x20)
-        && characters.next().is_none();
+    let lone_control =
+        characters.next().is_some_and(char::is_control) && characters.next().is_none();
     if !lone_control {
         return Some(text.to_owned());
     }
@@ -4066,7 +4593,20 @@ fn character_from_key(key: &keyboard::Key) -> Option<char> {
 /// carries the layout's own text and unshifted character, so a child reading
 /// the kitty protocol sees `с`, and `c` as its base-layout key when it asks for
 /// alternates.
-fn map_iced_key(key: &keyboard::Key, physical_key: keyboard::key::Physical) -> TerminalKey {
+///
+/// `key` is what the key types with no modifier at all, Num Lock included, so
+/// what a keypad key does now is in `modified_key`.
+fn map_iced_key(
+    key: &keyboard::Key,
+    modified_key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+) -> TerminalKey {
+    if let Some(keypad) = keypad_key(modified_key, physical_key) {
+        return TerminalKey::Keypad(keypad);
+    }
+    if let Some(modifier) = modifier_key(key, physical_key) {
+        return TerminalKey::Modifier(modifier);
+    }
     match key.as_ref() {
         keyboard::Key::Character(text) => key
             .to_latin(physical_key)
@@ -4119,6 +4659,104 @@ fn map_iced_key(key: &keyboard::Key, physical_key: keyboard::key::Physical) -> T
     }
 }
 
+/// The keypad key at this place on the keyboard, if it is one. A key the layout
+/// gives another use, as some do the whole keypad, is left to what it types.
+fn keypad_key(
+    modified_key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+) -> Option<KeypadKey> {
+    use keyboard::key::{Code, Named};
+
+    let keyboard::key::Physical::Code(code) = physical_key else {
+        return None;
+    };
+    if !matches!(
+        code,
+        Code::Numpad0
+            | Code::Numpad1
+            | Code::Numpad2
+            | Code::Numpad3
+            | Code::Numpad4
+            | Code::Numpad5
+            | Code::Numpad6
+            | Code::Numpad7
+            | Code::Numpad8
+            | Code::Numpad9
+            | Code::NumpadAdd
+            | Code::NumpadComma
+            | Code::NumpadDecimal
+            | Code::NumpadDivide
+            | Code::NumpadEnter
+            | Code::NumpadEqual
+            | Code::NumpadMultiply
+            | Code::NumpadStar
+            | Code::NumpadSubtract
+    ) {
+        return None;
+    }
+    Some(match modified_key.as_ref() {
+        keyboard::Key::Character(text) => {
+            let mut characters = text.chars();
+            let character = characters.next().filter(|_| characters.next().is_none())?;
+            match character {
+                '0'..='9' => KeypadKey::Digit(character as u8 - b'0'),
+                '.' => KeypadKey::Decimal,
+                ',' => KeypadKey::Separator,
+                '/' => KeypadKey::Divide,
+                '*' => KeypadKey::Multiply,
+                '-' => KeypadKey::Subtract,
+                '+' => KeypadKey::Add,
+                '=' => KeypadKey::Equal,
+                _ => return None,
+            }
+        }
+        keyboard::Key::Named(named) => match named {
+            Named::Enter => KeypadKey::Enter,
+            Named::Insert => KeypadKey::Insert,
+            Named::Delete => KeypadKey::Delete,
+            Named::Home => KeypadKey::Home,
+            Named::End => KeypadKey::End,
+            Named::PageUp => KeypadKey::PageUp,
+            Named::PageDown => KeypadKey::PageDown,
+            Named::ArrowUp => KeypadKey::ArrowUp,
+            Named::ArrowDown => KeypadKey::ArrowDown,
+            Named::ArrowLeft => KeypadKey::ArrowLeft,
+            Named::ArrowRight => KeypadKey::ArrowRight,
+            _ => return None,
+        },
+        // No toolkit name exists for what the middle key does without Num Lock.
+        keyboard::Key::Unidentified => (code == Code::Numpad5).then_some(KeypadKey::Begin)?,
+    })
+}
+
+/// The modifier a key is. The layout decides which modifier, as when it makes
+/// Caps Lock a Control, and the key's place which of the pair.
+fn modifier_key(key: &keyboard::Key, physical_key: keyboard::key::Physical) -> Option<ModifierKey> {
+    use keyboard::key::{Code, Named, Physical};
+
+    let keyboard::Key::Named(named) = key else {
+        return None;
+    };
+    let right = matches!(
+        physical_key,
+        Physical::Code(Code::ShiftRight | Code::ControlRight | Code::AltRight | Code::SuperRight)
+    );
+    Some(match (named, right) {
+        (Named::Shift, false) => ModifierKey::ShiftLeft,
+        (Named::Shift, true) => ModifierKey::ShiftRight,
+        (Named::Control, false) => ModifierKey::ControlLeft,
+        (Named::Control, true) => ModifierKey::ControlRight,
+        (Named::Alt, false) => ModifierKey::AltLeft,
+        (Named::Alt, true) => ModifierKey::AltRight,
+        (Named::Super | Named::Meta, false) => ModifierKey::SuperLeft,
+        (Named::Super | Named::Meta, true) => ModifierKey::SuperRight,
+        (Named::CapsLock, _) => ModifierKey::CapsLock,
+        (Named::NumLock, _) => ModifierKey::NumLock,
+        (Named::ScrollLock, _) => ModifierKey::ScrollLock,
+        _ => return None,
+    })
+}
+
 /// What a US layout's punctuation key types unshifted, the part of the
 /// writing-system keys iced's `Key::to_latin` leaves out.
 fn us_punctuation(physical_key: keyboard::key::Physical) -> Option<char> {
@@ -4159,6 +4797,8 @@ fn map_iced_button(button: IcedMouseButton) -> MouseButton {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ViewportScroll {
     Lines(isize),
+    /// By this many shell prompts.
+    Prompts(isize),
     Row(u64),
     Top,
     Bottom,
@@ -4168,6 +4808,7 @@ impl ViewportScroll {
     fn apply(self, handle: &TerminalSurface) -> Result<(), TerminalSendError> {
         match self {
             Self::Lines(delta) => handle.scroll_lines(delta),
+            Self::Prompts(delta) => handle.scroll_prompts(delta),
             Self::Row(row) => handle.scroll_to_row(row),
             Self::Top => handle.scroll_to_top(),
             Self::Bottom => handle.scroll_to_bottom(),
@@ -4211,15 +4852,25 @@ enum WheelEffect {
 /// any.
 ///
 /// A page step keeps one row of overlap so the eye can stitch the two screens
-/// together, the way a pager's own paging does. Any modifier beyond shift
-/// belongs to the child: those are chords applications bind themselves.
+/// together, the way a pager's own paging does. With Ctrl as well, the page
+/// keys go from one shell prompt to the next. Any further modifier belongs to
+/// the child: those are chords applications bind themselves.
 fn viewport_scroll(
     key: &keyboard::Key,
     modifiers: keyboard::Modifiers,
     rows: u16,
 ) -> Option<ViewportScroll> {
-    if !modifiers.shift() || modifiers.control() || modifiers.alt() || modifiers.logo() {
+    if !modifiers.shift() || modifiers.alt() || modifiers.logo() {
         return None;
+    }
+    if modifiers.control() {
+        return match key.as_ref() {
+            keyboard::Key::Named(keyboard::key::Named::PageUp) => Some(ViewportScroll::Prompts(-1)),
+            keyboard::Key::Named(keyboard::key::Named::PageDown) => {
+                Some(ViewportScroll::Prompts(1))
+            }
+            _ => None,
+        };
     }
     let page = rows.saturating_sub(1).max(1) as isize;
     match key.as_ref() {
@@ -4324,6 +4975,16 @@ fn opens_links(modifiers: &KeyModifiers) -> bool {
     } else {
         modifiers.control
     }
+}
+
+/// Whether a key press types or does something in the program, as opposed to a
+/// modifier or a media key, which leaves the view where the reader put it.
+fn produces_input(input: &KeyInput) -> bool {
+    input.text.is_some()
+        || !matches!(
+            input.key,
+            TerminalKey::Unidentified | TerminalKey::Modifier(_)
+        )
 }
 
 /// Whether a key event with these modifiers goes to the program in the

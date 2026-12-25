@@ -22,9 +22,11 @@ daemon's state, or an action's result for a few seconds, and how many hosted
 agents are working or waiting for you. Stopping a daemon that still hosts
 terminals or agent work asks for a counted confirmation first.
 
-On Linux the daemon starts with the `PATH` from your login shell, so
-terminals can find tools such as those in `~/.local/bin` even after a desktop
-or SSH launch with a shorter `PATH`. [Devices](devices.md) describes how
+The daemon starts with the `PATH` from your login shell, so terminals can
+find tools such as those in `~/.local/bin`, and Homebrew's `gh` on macOS, even
+after a desktop or SSH launch with a shorter `PATH`. A window opened from the
+Dock or Finder does the same, starting from what the shell told the window
+before it. [Devices](devices.md) describes how
 startup combines the two paths.
 
 Accounts and new native provider processes read login and interactive shell
@@ -112,7 +114,7 @@ resume them with `cagents resume`. A session that could not resume is reported
 in notifications, which a computer with no window never shows, so there run
 `cagents resume`: it lists whatever is still stopped, and counts the chats only
 the app can resume (see
-[Resume a saved conversation](user-guide.md#resume-a-saved-conversation)).
+[Resume a saved chat](user-guide.md#resume-a-saved-chat)).
 
 Production builds share one daemon socket (`$XDG_RUNTIME_DIR/cagents/`) and
 one session store. IPC protocol changes
@@ -181,13 +183,14 @@ cagents daemon stop --confirm
 | Command | Purpose |
 | --- | --- |
 | `ui [--new-window \| --window NAME]` | Launch the UI, open another window, or open a named window |
-| `daemon start` | Start the daemon if it is not already running |
-| `daemon status` | Report whether the daemon runs, with `cli_version` and `daemon_version` |
-| `daemon boot enable [--resume-sessions \| --no-resume-sessions]`, `disable`, `status` | Start the daemon at boot through a systemd user unit, and optionally resume stopped sessions when this computer starts (Linux; see [Starting at boot](#starting-at-boot)) |
+| `daemon start` | Start the background service if it is not already running; one that is still closing is waited for, up to 30 seconds |
+| `daemon status` | Report whether the background service runs, with `cli_version` and `daemon_version` |
+| `daemon boot enable [--resume-sessions \| --no-resume-sessions]`, `disable`, `status` | Start the background service at boot through a systemd user unit, and optionally resume stopped chats and agents when this computer starts (Linux; see [Starting at boot](#starting-at-boot)) |
 | `daemon upgrade [--yes] [--wait-for-idle]` | Review a staged installation, save windows, replace the service when needed, and wait for completion |
-| `daemon stop` | Stop the daemon and wait for exit (see below) |
+| `daemon stop` | Stop the background service and wait for exit (see below) |
+| `daemon restart [--check \| --confirm DAEMON]` | Stop the background service and start it again, even when it doesn't answer (see below) |
 | `daemon preflight` | Print a short-lived shutdown capability for `daemon stop --confirm` |
-| `daemon prepare-upgrade --yes` | Checkpoint resumable sessions and stop for a full upgrade |
+| `daemon prepare-upgrade --yes` | Save resumable chats and terminals and stop for a full upgrade |
 | `daemon abandon-upgrade --yes` | Archive an interrupted upgrade checkpoint without resuming it |
 | `daemon protocol-version` | Print this executable's wire protocol version without contacting a daemon |
 | `daemon store-schema` | Print the shared workspace store's schema on disk, or nothing if there is none; refuses while a daemon runs |
@@ -195,12 +198,12 @@ cagents daemon stop --confirm
 | `terminal list`, `spawn`, `write`, `close`, `snapshot`, `wait` | Inspect and drive daemon-hosted terminals |
 | `project open`, `list`, `close` | Manage the projects every window shares, with or without a window running |
 | `channel spawn`, `list`, `close` | Manage the channels every window shares |
-| `channel move [PANE_OR_SESSION_OR_AGENT] (--to CHANNEL_ID \| --new TITLE [--project PATH])` | Move a live pane to a channel of any open project without restarting its session, into an existing channel or a new one titled `TITLE`, made in the project the pane is shown in or the one `--project` (also `--repository`) names. The pane keeps working in its own checkout, and the reply says so when that is another project; a file or pull request view stays among its project's channels; accepts full pane/session IDs or an agent's full ID, unique ID prefix or unique name, and says where the pane now is. From a cagents terminal, leaving out the pane moves that terminal's own; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
-| `sessions [--project PATH \| --all \| --channel [CHANNEL] [--all]]` (alias `ls`), `whoami` | List live agent sessions in this project or everyone in a channel, or identify the calling session and its peers; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
-| `transcript SESSION [-n N] [--before CURSOR] [--tools] [--full]` (alias `history`) | Read one page of a session's conversation from its provider's saved history; see [Reading your channel](agent-execution.md#reading-your-channel) |
-| `resume [SESSION... \| --channel [CHANNEL] \| --project PATH \| --all] [--list]` | Reopen the conversations of sessions whose provider stopped, as each pane's Resume does in the app, for example on a headless machine after a reboot; exits 4 when one could not resume, saying why. With nothing named, or `--list`, lists what can be resumed and why each stopped; see [Resume a saved conversation](user-guide.md#resume-a-saved-conversation) |
+| `channel move [PANE_OR_SESSION_OR_AGENT] (--to CHANNEL_ID \| --new TITLE [--project PATH])` | Move a live pane to a channel of any open project without restarting its session, into an existing channel or a new one titled `TITLE`, made in the project the pane is shown in or the one `--project` (also `--repository`) names. A chat or terminal no pane shows, such as one from `terminal spawn`, opens its pane there. The pane keeps working in its own checkout, and the reply says so when that is another project; a file or pull request view stays among its project's channels; accepts full pane/session IDs or an agent's full ID, unique ID prefix or unique name, and says where the pane now is. From a cagents terminal, leaving out the pane moves that terminal's own; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
+| `sessions [--project PATH \| --all \| --channel [CHANNEL] [--all]]` (alias `ls`), `whoami` | List live chats and agents in terminals in this project or everyone in a channel, or identify the caller and its peers; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
+| `transcript SESSION [-n N] [--before CURSOR] [--tools] [--full]` (alias `history`) | Read one page of a chat from its provider's saved history; see [Reading your channel](agent-execution.md#reading-your-channel) |
+| `resume [SESSION... \| --channel [CHANNEL] \| --project PATH \| --all] [--list]` | Reopen chats whose agent stopped, as each pane's Resume does in the app, for example on a headless machine after a reboot; exits 4 when one could not resume, saying why. With nothing named, or `--list`, lists what can be resumed and why each stopped; see [Resume a saved chat](user-guide.md#resume-a-saved-chat) |
 | `work [--project PATH \| --all] [--column COLUMN] [--limit N] [--fresh]`, `work show PR_OR_CARD`, `work pin ITEM COLUMN`, `work unpin ITEM` | Show the worktrees and branches in progress in this project, or every open project with `--all`, newest activity first; one pull request or card and [who holds it](user-guide.md#who-holds-a-card); or override a card's column; see [Work board](user-guide.md#work-board). Hosted sessions may read the board but not pin |
-| `send SESSION`, `ask`, `reply MESSAGE_ID`, `inbox` | Message another live session, wait for its reply, answer a message, or read the messages left for you; see [Hosted agent execution](agent-execution.md#messages-between-sessions) |
+| `send SESSION`, `ask`, `reply MESSAGE_ID`, `inbox` | Message another live agent, wait for its reply, answer a message, or read the messages left for you; see [Hosted agent execution](agent-execution.md#messages-between-sessions) |
 
 - An agent handle moves its authenticated main pane and fails if that pane
   is missing or replaced. If the same session also
@@ -212,12 +215,19 @@ cagents daemon stop --confirm
 - `daemon stop --require-empty` atomically rejects both established terminals
   and in-flight spawn reservations. `--expected-generation N` additionally
   rejects an inventory that changed since a preflight check.
-- `daemon stop --confirm` terminates the counted hosted sessions. Bare, it
+- `daemon stop --confirm` ends the counted chats and terminals. Bare, it
   shows the exact count and asks you to type `yes`, so it needs an interactive
   terminal. A script or service passes the capability printed by
   `cagents daemon preflight` instead: `--confirm "$(cagents daemon preflight)"`.
   Either way the confirmation is bound to that daemon and inventory and is
   valid for 60 seconds; inventory changes require a new one.
+- `daemon restart` says how many chats and terminals close and asks first. It
+  finds the background service through its lock rather than its replies, so it
+  also works on one that hangs; the counts are then unknown, and it says so. The
+  service gets five seconds to exit before that same process is killed.
+  `--check` reports without changing anything, and names the service's `daemon`
+  for a script to pass to `--confirm`; if another has started since, nothing is
+  stopped.
 - After shutdown is accepted, `daemon stop` waits up to 30 seconds for that
   daemon process to exit, so `cagents daemon stop && cagents daemon start` can
   restart it after its listener and inventory lease drain. A timeout fails
@@ -248,6 +258,8 @@ cagents daemon stop --confirm
   stop.
 - `terminal spawn` without a command starts the default shell described in
   [Configuration](configuration.md#default-shell); `--cwd` sets its directory.
+  Its latest output is kept, as in a window, and shown again when the terminal
+  is started again after a restart of the computer.
 - Inside a hosted session, `terminal write` and `close` reach only the
   terminals that session controls; see
   [Hosted agent execution](agent-execution.md#finding-other-sessions).
@@ -383,7 +395,7 @@ release, so retiring a published release's protocol fails before it merges.
 Every other source protocol, including 160, 165, 174, 176, the candidate
 line's 128, and the intermediate protocols 180 to 186 (superseded without
 qualified installed update sources), is refused before preparation, shutdown or checkpoint changes. Use a cold installation instead: finish and close
-hosted sessions, quit every window, then use the installed build's matching CLI
+every chat and terminal, quit every window, then use the installed build's matching CLI
 to run `cagents --no-start daemon stop --require-empty`. Confirm that its
 `cagents --no-start daemon status` reports stopped, run the verified installer
 without `--restart-daemon`, and reopen the application. For a newer service,
@@ -419,7 +431,7 @@ What a later protocol only added detail to is sent as the CLI knew it: on
 protocols before 166, a subagent waiting on its own background work reads as
 running, on protocols before 199, an agent waiting for approval or for
 an answer reads as waiting, and on protocols before 201, a conversation's
-usage leaves out where it auto-compacts. On protocols before 258, a plan an agent proposes is sent as an approval with the same actions. On protocols before 261, a sent message's receipt leaves out how the live conversation it was handed to took it, which that CLI tells by the message's state and the recipient's: it is sent a steer as delivered to a working recipient, a prompt as delivered to an idle one, and a hand-over the conversation has yet to confirm as still waiting. On protocols before 262, an agent waiting for its plan to be reviewed reads as waiting for approval, and so does its notification. On protocols before 324, an agent that waits for its own background work reads as working, and one that finished and left a command running or has a turn scheduled reads as idle, without what goes on. On protocols before 263, a pull request leaves out when and as whom GitHub was read. On protocols before 327, a pull request leaves out when its checks were read. On protocols before 326, an approval leaves out the parts its card is drawn from; its description says the same. A snapshot sent before protocol 225 also
+usage leaves out where it auto-compacts. On protocols before 258, a plan an agent proposes is sent as an approval with the same actions. On protocols before 261, a sent message's receipt leaves out how the live conversation it was handed to took it, which that CLI tells by the message's state and the recipient's: it is sent a steer as delivered to a working recipient, a prompt as delivered to an idle one, and a hand-over the conversation has yet to confirm as still waiting. On protocols before 262, an agent waiting for its plan to be reviewed reads as waiting for approval, and so does its notification. On protocols before 324, an agent that waits for its own background work reads as working, and one that finished and left a command running or has a turn scheduled reads as idle, without what goes on. On protocols before 263, a pull request leaves out when and as whom GitHub was read. On protocols before 327, a pull request leaves out when its checks were read. On protocols before 326, an approval leaves out the parts its card is drawn from; its description says the same. On protocols before 329, a run the steward queue started reads as one started by hand. On protocols before 328, a terminal's snapshot leaves out how many rows its history has dropped, and what a program copies to the clipboard is not sent. A snapshot sent before protocol 225 also
 leaves out its count of the history outside the loaded window, and one sent
 before protocol 300 whether the provider is compacting the conversation.
 An admitted CLI from before protocol 179 receives store contention as a
@@ -439,12 +451,12 @@ encoding, not meaning, and not JSON carried as text inside a message.
 A full upgrade replaces the daemon without ending its terminals: each one is
 carried across, processes, screen and scrollback intact. Native chats, and
 terminals a chat owns, are resumed in new processes. The in-app **Update** action coordinates saving and closing windows
-automatically. From the command line, close the application windows and run the
-verified installer with `--restart-daemon` (see
-[Updating](installation.md#updating)).
+automatically, and `cagents daemon upgrade` does the same from the command line
+(see [Updating](installation.md#updating)). The verified installer's
+`--restart-daemon` replaces the daemon at once, without that review.
 
-Before switching any executable, the installer checks that the old installed
-CLI advertises `daemon prepare-upgrade`, calls it with
+Given that option, the installer first checks, before switching any executable,
+that the old installed CLI advertises `daemon prepare-upgrade`, calls it with
 `--json daemon prepare-upgrade --yes`, and waits for the old daemon to report
 that it has stopped. Preparation is daemon-owned: it validates recovery
 authority, freezes mutations, durably checkpoints supported sessions, and only
@@ -457,8 +469,8 @@ an ordinary `daemon stop`.
 `--yes` it refuses before contacting the daemon. Its JSON success command is
 `daemon.prepare_upgrade`, with `terminals` and `chats` checkpoint counts.
 Success means the checkpoint was persisted and shutdown requested, so callers
-must still wait for `daemon status` to report stopped. Prefer the installer's
-`--restart-daemon` flow when replacing an installed release.
+must still wait for `daemon status` to report stopped. Prefer `cagents daemon upgrade`
+when replacing an installed release.
 
 A terminal is carried by handing it to its holder process, which keeps its
 processes running and waits for the next daemon to adopt it. Carried terminals
@@ -634,6 +646,21 @@ install it. If the schema cannot be read, the installation is not changed; if th
 conversion fails, the installer keeps the new installation, which reads the
 store, rather than restore a daemon that cannot.
 
+Before returning to 0.2.19 from a later release, send or copy any unsent text
+you want to keep. 0.2.19 opens the same windows, but erases text it has no
+place for:
+
+- Unsent text of closed chats, except the 32 most recent in each window.
+- Unsent text in the box beneath a pull request's description, once you open
+  that pull request again.
+- Unsent text in an extra window of another computer that has been closed for
+  an hour, the next time a window opens.
+
+Updating again doesn't bring it back. A Claude, OMP or Antigravity chat that
+was recently sent a message in the middle of a turn may also refuse to reopen
+in the older release, with an error naming `Steer`. The conversation is still
+saved: it opens after a restart of the computer, or after updating again.
+
 A retained native conversation that its provider refuses to reattach, for
 example because Codex no longer finds the thread's rollout in its account
 storage, does not fail the restore. The replacement daemon still starts and
@@ -651,10 +678,15 @@ example after a reboot), when only the log names it for manual recovery from
 provider storage. Failures that concern the checkpoint itself still stop
 startup and keep it replayable.
 
-An interrupted checkpoint is never blindly replayed. After confirming that every
-previous provider writer has stopped, `cagents daemon abandon-upgrade --yes`
-archives the retained checkpoint without resuming any process. It requires a
-stopped daemon and refuses to overwrite an earlier archive. A provider may have
+An interrupted checkpoint is never blindly replayed. Opening cagents then says
+that an update was interrupted, and its **Open cagents** button starts without
+the checkpoint. The button first looks for agent programs the stopped daemon
+left running, and names any it finds instead of starting.
+
+After confirming that every previous provider writer has stopped,
+`cagents daemon abandon-upgrade --yes` archives the retained checkpoint without
+resuming any process. It requires a stopped daemon and leaves every earlier
+archive in place. A provider may have
 named a conversation's thread only after its pane was saved, leaving the
 checkpoint as the only record of that ID; the command lists those
 conversations, and the next daemon start saves each ID to the agent and pane
@@ -774,6 +806,21 @@ descriptor reaches the provider launch through the holder. After recovery,
 read-only attachment and cancellation remain available if that path changed,
 while new work and approvals still require the saved directory identity.
 
+### Switching between terminal and chat
+
+The handoff keeps the source process's provider account, environment, and trust
+store paths. If credentials or provider settings cannot be transferred safely,
+the switch refuses before stopping the terminal; it never substitutes the
+daemon's account. GUI-only credentials and authenticated proxy settings travel
+through an execution-only channel, not the saved session descriptor, and stay
+in daemon memory when you switch to the terminal and back. A full daemon upgrade
+refuses before shutdown if its recovery path cannot reproduce the same
+execution environment; it never serializes credentials into the upgrade
+checkpoint or silently chooses another account. A completed stop-and-resume
+handoff keeps a lightweight replay receipt until the terminal replacement is
+durably saved, including across restarts; unresolved handoffs block a full
+upgrade.
+
 ## Recovering after a daemon change
 
 When the daemon incarnation changes, cagents authenticates the replacement and
@@ -783,6 +830,21 @@ duplicate writers. **Retry** explicitly authorizes saved launch recipes that
 cannot be replayed automatically. Transcripts remain available; recovery starts
 or adopts a proven replacement, not the old terminal process. Activity evidence
 never authorizes conversation recovery.
+
+### Git locks left by a crash
+
+A computer that loses power while Git writes leaves Git's lock file behind, such
+as `.git/index.lock` or `.git/config.lock`, and Git then refuses to commit, fetch
+or push with "File exists". On Linux, the daemon removes such a lock when it first
+reads a project, if the lock was made before the computer last started, is on a
+local disk, and no running process may hold it; if one does, it looks again later. The daemon's log names each one. If
+other computers use the repository over the network, one of them may still hold a
+lock that the daemon removes.
+The file that was being written keeps its last whole contents. cagents leaves any
+other lock alone: if no Git command is running in the repository, delete the file
+Git names. It also leaves `.git/objects/maintenance.lock`, which stops Git's
+automatic maintenance, because that maintenance deletes old commits that no branch
+holds.
 
 ## Debian packages
 
@@ -815,7 +877,7 @@ Manual sidebar order is stored by the selected device daemon and shared across w
 
 ### Merged worktree notices
 
-Settings → Notifications → **Tell me when a merged worktree still has my files** is disabled by default. When enabled, sidebar PR refreshes look for GitHub worktrees whose exact branch and current commit were merged, one at a time, and show a notice naming what deleting each would discard, such as uncommitted changes or an ignored `.env`. The worktree, its catalog entry and its branch are always kept: an inventory cannot exclude files another program writes later, so only an explicitly confirmed **Delete worktree** removes it. The daemon refuses automatic-removal requests from older clients. See [Merged worktree notices and ignored files](configuration.md#merged-worktree-notices-and-ignored-files).
+Settings → Notifications → **Tell me when a merged worktree still has my files** is disabled by default. When enabled, sidebar PR refreshes look for GitHub worktrees whose exact branch and current commit were merged, one at a time, and show a notice naming what deleting each would discard, such as uncommitted changes or an ignored `.env`. The notice keeps the worktree, its catalog entry and its branch: an inventory cannot exclude files another program writes later, so a worktree goes only by a confirmed **Delete worktree**, by `cagents work rm`, or once a person has turned on [Delete finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves). Each one that goes by that setting is first written, with its path, branch and last commit, in `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/deleted-worktrees.log`, and stays if that fails. The daemon refuses automatic-removal requests from older clients. See [Merged worktree notices and ignored files](configuration.md#merged-worktree-notices-and-ignored-files).
 
 Directory protection covers both the pathname and a held directory identity. Moving an open checkout with `git worktree move` preserves its protection, and replacing its old pathname does not bypass the original path lease.
 
@@ -854,3 +916,12 @@ reviewed handoff before starting the replacement. Unlocked stale lease records
 do not block startup. Public staged-owner routing and explicit reviewed update
 handoffs keep their existing ownership checks; admission does not stop windows
 or hosted terminals automatically.
+
+## Explicit daemon endpoints
+
+Resolve the device at the start of an operation and pass its
+`DeviceEndpoint` into the worker. The status-bar stats subscription gets its
+endpoint from `device::registry().primary()`. Every reconnect uses that same
+endpoint's `existing_socket_path()` so the watch can wait for the daemon
+without starting it. As channels gain device assignments, resolve the channel's
+device at the same boundary and carry that endpoint through each request.

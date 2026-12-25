@@ -212,17 +212,26 @@ impl Cagents {
         if focus_changed {
             Arc::make_mut(&mut self.durable).focused = focused;
         }
+        if self
+            .input_focus
+            .arriving
+            .is_some_and(|(card, _)| Some(card) != focused)
+        {
+            self.input_focus.arriving = None;
+        }
         let mut tasks = Vec::new();
         if inspector_source_changed {
             self.sync_pull_request_inspector();
             tasks.push(self.rebind_source_control());
             tasks.push(self.refresh_git_interest());
         }
-        // A pane the pointer only passed over is not read.
+        // A pane just opened has the saved focus before it comes here, so
+        // `focus_changed` misses it. One the pointer only passed over was
+        // not chosen.
+        if self.input_focus.hover_focus.is_none() {
+            self.end_walk_away_from(focused);
+        }
         if focus_changed {
-            if self.input_focus.hover_focus.is_none() {
-                self.decision_inbox.note_focus_moved(focused);
-            }
             tasks.push(self.acknowledge_active_pane());
         }
         if self.chrome_ui.tabs_focus != focused {
@@ -241,6 +250,7 @@ impl Cagents {
             // unload it while it was away no longer matters.
             if transition.to == VisibilityClass::Visible {
                 self.resolve_notice(NoticeKey::PaneUnload(transition.id));
+                tasks.push(self.look_at_automation_pane(transition.id));
             }
             // Whether an unreachable agent still runs can change while its
             // card is out of sight, so it is asked again whenever it is shown.
@@ -282,6 +292,7 @@ impl Cagents {
             }
         }
         self.trim_warm_chats();
+        tasks.push(self.leave_automation_panes());
         if update.offset_changed {
             if synchronize_scroll {
                 tasks.push(self.synchronize_workspace_scroll());
@@ -291,7 +302,26 @@ impl Cagents {
             }
         }
         if let Some(card) = self.workspace.take_widget_focus_request() {
-            tasks.push(self.focus_pane_keyboard(card));
+            let arrived = self.input_focus.arriving.take();
+            tasks.push(match arrived {
+                Some((_, unasked)) => {
+                    self.unasked_after(unasked.front, |app| app.focus_pane_keyboard(card))
+                }
+                None => self.focus_pane_keyboard(card),
+            });
+        } else if let Some(unasked) = self.shows_unasked()
+            && let Some(card) = self.workspace.focused()
+            && !self
+                .workspace
+                .visibility(card)
+                .is_some_and(VisibilityClass::is_mounted)
+        {
+            // Once scrolled to, it would take the keyboard from what has it.
+            self.input_focus.arriving.get_or_insert((card, unasked));
+        } else if self.workspace.focused().is_none()
+            && let Some(lost) = self.shows_unasked().and_then(|unasked| unasked.front)
+        {
+            tasks.push(self.wait_for_a_pane(lost));
         }
         tasks.push(self.restore_repository_editor_focus());
         reconcile_now |= self.take_passing_sweep();
@@ -759,19 +789,36 @@ impl Cagents {
         if self.chat_start_pending(card) {
             return (Task::none(), Projection::Unchanged);
         }
-        let (proof, worker, collected, clear, resumed) = {
+        let (proof, worker, collected, clear, resumed, typing_lost, paste_held) = {
             let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
                 return (Task::none(), Projection::Unchanged);
             };
-            let events = handle.events();
+            // Before the worker: a surface that attaches hears which one it
+            // has ahead of what that worker reported.
+            let collected = handle.events().try_iter().collect::<Vec<_>>();
             (
                 handle.host_proof(),
                 handle.execution_instance(),
-                events.try_iter().collect::<Vec<_>>(),
+                collected,
                 handle.take_scrollback_clear_updates(),
                 handle.take_input_resumed(),
+                handle.take_typing_lost(),
+                handle.take_paste_held(),
             )
         };
+        if (typing_lost || paste_held)
+            && self.ended_terminal(card).is_none()
+            && !self.terminal_close_pending(card)
+        {
+            // Recorded, not set as the status: the failure that lost it may
+            // be told in this same update.
+            let pane = self.terminal_notice_pane(card);
+            self.notices.record(if paste_held {
+                terminal_notices::paste_held_notice(card, &pane)
+            } else {
+                terminal_notices::typing_lost_notice(card, &pane)
+            });
+        }
         if clear.accepted {
             self.terminal_scrollback_clear_accepted(card);
         }
@@ -797,6 +844,7 @@ impl Cagents {
         let mut recovery = None;
         let mut clipboard_task = Task::none();
         let mut rejoin_look = Task::none();
+        let mut exit_look = Task::none();
         if let Some(proof) = proof
             && self.ended_terminal(card).is_none()
         {
@@ -845,6 +893,18 @@ impl Cagents {
                     }
                 }
                 TerminalEvent::ClipboardText { request, result } => {
+                    if let Some(latest) = self.terminal_ui.take_primary(request) {
+                        if latest
+                            && let Ok(text) = result
+                            && !text.trim().is_empty()
+                        {
+                            clipboard_task = clipboard_task.chain(
+                                iced::runtime::clipboard::write_primary(text)
+                                    .map(cosmic::Action::App),
+                            );
+                        }
+                        continue;
+                    }
                     let pending = self.terminal_ui.find.get_mut(&card).and_then(|find| {
                         find.pending_copy.take_if(|pending| pending.request == request)
                     });
@@ -853,7 +913,7 @@ impl Cagents {
                             if let Some(pending) = pending
                                 && !text.trim().is_empty()
                             {
-                                clipboard_task = pending.intent.write_literal(text);
+                                clipboard_task = clipboard_task.chain(pending.intent.write_literal(text));
                                 self.terminal_took_request(card);
                             }
                         }
@@ -865,6 +925,10 @@ impl Cagents {
                             ));
                         }
                     }
+                }
+                TerminalEvent::ClipboardWrite { clipboard, text } => {
+                    clipboard_task =
+                        clipboard_task.chain(self.write_program_clipboard(card, clipboard, text));
                 }
                 TerminalEvent::SearchResults {
                     request,
@@ -900,17 +964,21 @@ impl Cagents {
                     metadata_changed = true;
                 }
                 // Root exit is not PTY completion: a descendant may still
-                // accept input and produce output. Keep its live surface.
+                // accept input and produce output. Keep its live surface, and
+                // say so if it doesn't end at once.
                 TerminalEvent::Exited {
                     exit_code: 0,
                     signal: None,
                     ..
-                } => {}
+                } => {
+                    exit_look = self.terminal_program_exited(card, worker);
+                }
                 TerminalEvent::Exited {
                     exit_code,
                     signal,
                     intentional,
                 } => {
+                    exit_look = self.terminal_program_exited(card, worker);
                     self.retire_ended_terminal(card, exit_code, signal.as_deref(), intentional);
                     durable_changed = true;
                 }
@@ -919,6 +987,8 @@ impl Cagents {
                     signal,
                     intentional,
                 } => {
+                    self.terminal_ui.left_running.remove(&card);
+                    self.terminal_ui.program_exits.remove(&card);
                     self.retire_ended_terminal(card, exit_code, signal.as_deref(), intentional);
                     self.refresh_completed_terminal_find(card);
                     durable_changed = true;
@@ -951,6 +1021,14 @@ impl Cagents {
                             card, &pane, operation, message,
                         ));
                     }
+                }
+                // The pane keeps its output and says so under it.
+                TerminalEvent::Error {
+                    operation: "wait for processes left running",
+                    ..
+                } => {
+                    metadata_changed = true;
+                    self.terminal_ui.left_running.insert(card, worker);
                 }
                 TerminalEvent::Error { operation, message } => {
                     metadata_changed = true;
@@ -1080,6 +1158,7 @@ impl Cagents {
         (
             Task::batch([
                 clipboard_task,
+                exit_look,
                 title_save,
                 rejoin_look,
                 self.refresh_live_terminal_find(card),
@@ -1139,6 +1218,20 @@ impl Cagents {
                     session.current_url = url;
                     durable_changed = true;
                 }
+                // The person may have gone somewhere in a pane that stood in
+                // blank only until they did.
+                if self.settle_stand_in(id) {
+                    tasks.push(cosmic::task::message(Message::LifecycleSweep));
+                }
+                // The site is the page's saved name. An address reported
+                // again also replaces a page's title an earlier build saved.
+                if self.browser_stand_in(id).is_none()
+                    && let Some(CardKind::Browser(session)) =
+                        self.card_state(id).map(|card| &card.kind)
+                {
+                    let site = session.site().to_owned();
+                    durable_changed |= self.apply_reported_title(id, site);
+                }
             }
             BrowserEvent::HistoryChanged { entries, current } => {
                 #[cfg(target_os = "linux")]
@@ -1166,10 +1259,16 @@ impl Cagents {
                     tasks.push(self.save_reported_scroll_soon());
                 }
             }
-            // A pane standing in shows the person's page under a saved
-            // card that may be an agent's, so its title isn't saved.
-            BrowserEvent::TitleChanged(Some(title)) if self.browser_stand_in(id).is_none() => {
-                durable_changed |= self.apply_reported_title(id, title);
+            // Reported with each document the pane shows: `None` for one
+            // without a title.
+            BrowserEvent::TitleChanged(title) => {
+                let title = title.as_deref().and_then(browser_host::tab_title);
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id)
+                    && browser.title != title
+                {
+                    browser.title = title;
+                    tasks.push(self.sync_scoped_chrome(&[id]));
+                }
             }
             BrowserEvent::InputMethod(ime) => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
@@ -1194,20 +1293,27 @@ impl Cagents {
                 }
             }
             BrowserEvent::Delegate(delegate) => match delegate {
-                DelegateRequest::ClipboardRead { id: request } => {
+                DelegateRequest::ClipboardRead {
+                    id: request,
+                    primary,
+                } => {
                     let Some(CardRuntime::Browser(browser)) = self.cards.get(&id) else {
                         return Task::none();
                     };
                     let source = browser.handle.event_source_id();
-                    tasks.push(
+                    let read = if primary {
+                        iced::runtime::clipboard::read_primary().map(Ok)
+                    } else {
                         iced::runtime::clipboard::read_result()
-                            .map(move |value| Message::ClipboardRead {
-                                card: id,
-                                source,
-                                request,
-                                value,
-                            })
-                            .map(cosmic::Action::App),
+                    };
+                    tasks.push(
+                        read.map(move |value| Message::ClipboardRead {
+                            card: id,
+                            source,
+                            request,
+                            value,
+                        })
+                        .map(cosmic::Action::App),
                     );
                 }
                 DelegateRequest::ClipboardPermission {
@@ -1217,7 +1323,18 @@ impl Cagents {
                 } => {
                     tasks.push(self.ask_browser_clipboard_read(id, request, origin, embedder));
                 }
-                DelegateRequest::ClipboardWrite { text } => {
+                DelegateRequest::ClipboardWrite {
+                    text,
+                    primary: true,
+                } => {
+                    tasks.push(
+                        iced::runtime::clipboard::write_primary(text).map(cosmic::Action::App),
+                    );
+                }
+                DelegateRequest::ClipboardWrite {
+                    text,
+                    primary: false,
+                } => {
                     chat_ui::invalidate_copy_intent();
                     tasks.push(iced::clipboard::write(text).map(cosmic::Action::App));
                 }
@@ -1225,7 +1342,11 @@ impl Cagents {
                     chat_ui::invalidate_copy_intent();
                     tasks.push(iced::clipboard::write(String::new()).map(cosmic::Action::App));
                 }
-                DelegateRequest::NewWindow { url, window } => {
+                DelegateRequest::NewWindow {
+                    url,
+                    background,
+                    window,
+                } => {
                     let url = url.unwrap_or_else(|| {
                         Url::parse("about:blank").expect("about:blank is a valid URL")
                     });
@@ -1234,13 +1355,11 @@ impl Cagents {
                     let popup = self
                         .browser_agent_popup(id, url.clone())
                         .unwrap_or_else(|| {
-                            cosmic::task::message(match window {
-                                Some(window) => Message::OpenPageWindow {
-                                    opener: id,
-                                    url,
-                                    window,
-                                },
-                                None => Message::OpenBrowserFromPage(url),
+                            cosmic::task::message(Message::OpenPageWindow {
+                                opener: id,
+                                url,
+                                background,
+                                window,
                             })
                         });
                     tasks.push(popup);
@@ -1325,9 +1444,7 @@ impl Cagents {
             }
             // Taken in above.
             BrowserEvent::OfferImport(_) => {}
-            BrowserEvent::FocusChanged(_)
-            | BrowserEvent::TitleChanged(_)
-            | BrowserEvent::ScrollChanged { .. } => {}
+            BrowserEvent::FocusChanged(_) | BrowserEvent::ScrollChanged { .. } => {}
         }
         if durable_changed {
             self.persist();

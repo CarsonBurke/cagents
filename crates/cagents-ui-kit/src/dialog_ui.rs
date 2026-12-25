@@ -243,26 +243,36 @@ pub fn confirmation_actions<'a, M: 'a>(
 }
 
 /// [`confirmation_actions`] with `aside`, such as "Don't ask again", at the
-/// row's other end: across the dialog from the answers, where a press meant
-/// for one of them can't land on it. It takes the width they leave, so a
-/// narrow window wraps it rather than squeezing them.
+/// row's other end.
 pub fn confirmation_actions_beside<'a, M: 'a>(
     aside: Option<Element<'a, M>>,
     dismiss: impl Into<Element<'a, M>>,
     confirm: impl Into<Element<'a, M>>,
 ) -> Element<'a, M> {
+    closing_actions(aside, [dismiss.into(), confirm.into()])
+}
+
+/// The closing row of any dialog, a question or not: its `answers`
+/// right-aligned a sibling-control gap apart, the one that goes forward last.
+/// `aside` is at the row's other end: across the dialog from the answers,
+/// where a press meant for one of them can't land on it. It takes the width
+/// they leave, so a narrow window wraps it rather than squeezing them.
+pub fn closing_actions<'a, M: 'a>(
+    aside: Option<Element<'a, M>>,
+    answers: impl IntoIterator<Item = Element<'a, M>>,
+) -> Element<'a, M> {
     let aside = aside.unwrap_or_else(|| iced::widget::Space::new().into());
-    widget::row::with_children(vec![
+    let mut row = vec![
         widget::container(aside)
             .width(Length::Fill)
             .class(cosmic::theme::Container::custom(|_| Default::default()))
             .into(),
-        dismiss.into(),
-        confirm.into(),
-    ])
-    .align_y(iced::Alignment::Center)
-    .spacing(space::S)
-    .into()
+    ];
+    row.extend(answers);
+    widget::row::with_children(row)
+        .align_y(iced::Alignment::Center)
+        .spacing(space::S)
+        .into()
 }
 
 #[cfg(test)]

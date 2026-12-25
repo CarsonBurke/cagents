@@ -4,8 +4,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -13,9 +11,9 @@ import kotlin.time.Duration.Companion.milliseconds
 /**
  * When one conversation's draft is written to [drafts]: once typing pauses
  * for [pause], at once when the screen goes or the app is put away, and
- * forgotten once it is delivered. A draft being sent stays kept until the
- * computer has it, so a send lost on the way, even with the app, loses
- * nothing; delivery forgets it only if nothing newer was written since.
+ * forgotten once it is delivered. A draft being sent stays kept, ahead of
+ * what is written since, until the computer has it, so a send lost on the
+ * way, even with the app, loses nothing; delivery takes off only what was sent.
  * Call it from one thread, the main one; the pause runs on [scope].
  */
 class DraftKeeper(
@@ -33,22 +31,12 @@ class DraftKeeper(
 
     /** The last draft of this conversation the computer had, sent from here or from a screen gone since. */
     private var lastDelivered: Draft? = null
-    private val heard = MutableSharedFlow<Draft>(extraBufferCapacity = 16)
-
-    /**
-     * Drafts of this conversation the computer has had since this screen
-     * opened, wherever they were sent from: one still shown here was sent,
-     * not kept.
-     */
-    val deliveries: SharedFlow<Draft> get() = heard
 
     init {
         listening.launch(start = CoroutineStart.UNDISPATCHED) {
             drafts.deliveries.collect { (to, of, sent) ->
-                if (to != computer || of != session) return@collect
-                lastDelivered = sent
-                if (written == sent) written = Draft()
-                heard.emit(sent)
+                // Its own is off already, and what follows it may begin with the same words.
+                if (to == computer && of == session && sent !== lastDelivered) takeOff(sent)
             }
         }
     }
@@ -61,7 +49,7 @@ class DraftKeeper(
     suspend fun restore(): Draft {
         val kept = drafts.load(computer, session) ?: Draft()
         // Sent from a screen gone since, whose delivery forgets it on disk too.
-        return (if (kept == lastDelivered) Draft() else kept).also { written = it }
+        return (lastDelivered?.let(kept::after) ?: kept).also { written = it }
     }
 
     /** The draft as it is now; written once typing pauses. */
@@ -79,11 +67,15 @@ class DraftKeeper(
         write(draft)
     }
 
-    /** The computer has [sent]: it is no longer a draft, unless the person has written something else since. */
+    /** The computer has [sent]: it is no longer a draft, unlike what the person has written since. */
     fun delivered(sent: Draft) {
-        lastDelivered = sent
-        if (written == sent) written = Draft()
+        takeOff(sent)
         drafts.delivered(computer, session, sent)
+    }
+
+    private fun takeOff(sent: Draft) {
+        lastDelivered = sent
+        written?.after(sent)?.let { written = it }
     }
 
     private fun write(draft: Draft) {

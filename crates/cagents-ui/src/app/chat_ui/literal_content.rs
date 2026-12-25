@@ -296,10 +296,10 @@ fn field(
         text,
         target,
         find,
-        Some(selectable_prose::Logical::new(
-            selection::logical_identity(&item.id, path),
-            0,
-        )),
+        Some(
+            selectable_prose::Logical::new(selection::logical_identity(&item.id, path), 0)
+                .of(&item.id),
+        ),
         Some(&cached.flow_cache),
     )
 }
@@ -364,10 +364,13 @@ pub(super) fn search_view(
                     text,
                     target,
                     enabled.then_some(""),
-                    Some(selectable_prose::Logical::new(
-                        selection::logical_identity(&id, &[7, index as u32, part]),
-                        0,
-                    )),
+                    Some(
+                        selectable_prose::Logical::new(
+                            selection::logical_identity(&id, &[7, index as u32, part]),
+                            0,
+                        )
+                        .of(&id),
+                    ),
                     Some(&cache),
                 ));
             }
@@ -430,7 +433,7 @@ pub(super) fn notice_body(
         text,
         runtime.target,
         runtime.find.as_deref(),
-        Some(selectable_prose::Logical::new(identity, 0)),
+        Some(selectable_prose::Logical::new(identity, 0).of(&item.id)),
         Some(&cached.flow_cache),
     );
     let uncapped = runtime.find.is_some()

@@ -13,10 +13,12 @@ fixture=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 require_fixture_home HOME
 
 control=
+forward=
 while [ "$#" -gt 0 ]; do
     case $1 in
         --) shift; break ;;
         -O) control=$2; shift 2 ;;
+        -W) forward=$2; shift 2 ;;
         -o | -p | -l | -i | -F | -E) shift 2 ;;
         -*) shift ;;
         *) break ;;
@@ -49,6 +51,32 @@ fi
 # Multiplexing has nothing to share or stop: every stream runs on its own.
 if [ -n "$control" ]; then
     exit 0
+fi
+# The device's loopback is this computer's, so a forward connects there, and
+# says what SSH does where nothing listens.
+if [ -n "$forward" ]; then
+    exec /usr/bin/python3 -I -c '
+import os, socket, sys, threading
+
+host, port = sys.argv[1].rsplit(":", 1)
+try:
+    server = socket.create_connection((host.strip("[]"), int(port)))
+except OSError as error:
+    print(f"channel 0: open failed: connect failed: {error.strerror}", file=sys.stderr)
+    print("stdio forwarding failed", file=sys.stderr)
+    sys.exit(255)
+
+def send():
+    while data := os.read(0, 65536):
+        server.sendall(data)
+    server.shutdown(socket.SHUT_WR)
+
+threading.Thread(target=send, daemon=True).start()
+while data := server.recv(65536):
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+os._exit(0)
+' "$forward"
 fi
 [ "$#" -gt 0 ] || { echo "ssh: the fixture device takes a command" >&2; exit 255; }
 

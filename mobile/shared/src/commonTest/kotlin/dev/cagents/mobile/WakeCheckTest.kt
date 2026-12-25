@@ -77,23 +77,28 @@ class WakeCheckTest {
         var shownLive = 0
         var onLook: (Int) -> Unit = {}
         var fails = false
+        var failure: Exception = ConnectFailure.Network("unreachable")
 
-        fun check(glance: Glance) = WakeCheck(
+        /** Whether the app's live connection still is by the time what it holds is shown. */
+        var holds = true
+
+        fun check(glance: Glance, retrying: Boolean = false) = WakeCheck(
             ledger = ledger,
             look = {
                 looks++
                 onLook(looks)
                 clock += 2_000
-                if (fails) throw ConnectFailure.Network("unreachable")
+                if (fails) throw failure
                 glance
             },
             show = { shown++ },
             showUnknown = { inApp -> if (inApp) unknownInApp++ else unknown++ },
-            showLive = { shownLive++ },
+            showLive = { holds.also { if (it) shownLive++ } },
             inForeground = { foreground },
             live = { live },
             now = { clock },
             sleep = { slept += it; clock += it.inWholeMilliseconds },
+            retrying = retrying,
         )
     }
 
@@ -163,10 +168,68 @@ class WakeCheckTest {
     @Test
     fun aFailedCheckAfterAWakeThatNeedsYouSaysSoWithoutDetail() = runTest {
         val rig = Rig(Ledger(WakeLedger().woken(WakeKind.Needed)), live = false).apply { fails = true }
-        assertEquals(WakeCheck.Outcome.Done, rig.check(glanced).run())
+        assertEquals(WakeCheck.Outcome.Failed, rig.check(glanced).run())
         assertEquals(1, rig.unknown)
         assertEquals(0, rig.shown)
+        assertTrue(rig.ledger.value.pending)
+
+        // Trying again says it no more, until it finds which.
+        assertEquals(WakeCheck.Outcome.Failed, rig.check(glanced, retrying = true).run())
+        assertEquals(1, rig.unknown)
+        rig.fails = false
+        assertEquals(WakeCheck.Outcome.Done, rig.check(glanced, retrying = true).run())
+        assertEquals(1, rig.shown)
         assertFalse(rig.ledger.value.pending)
+    }
+
+    @Test
+    fun aFailedCheckAfterSomethingFinishedOrWasDealtWithIsTriedAgain() = runTest {
+        for (kind in listOf(WakeKind.Finished, WakeKind.Cleared)) {
+            val rig = Rig(Ledger(WakeLedger().woken(kind)), live = false).apply { fails = true }
+            assertEquals(WakeCheck.Outcome.Failed, rig.check(glanced).run())
+            assertEquals(0, rig.unknown + rig.shown)
+            rig.fails = false
+            assertEquals(WakeCheck.Outcome.Done, rig.check(glanced, retrying = true).run())
+            assertEquals(1, rig.shown)
+            // And only until it has worked.
+            assertEquals(WakeCheck.Outcome.Done, rig.check(glanced, retrying = true).run())
+            assertEquals(2, rig.looks)
+        }
+    }
+
+    @Test
+    fun aBurstOfWakesFailsOnce() = runTest {
+        val ledger = Ledger(WakeLedger().woken(WakeKind.Needed).woken(WakeKind.Cleared))
+        val rig = Rig(ledger, live = false).apply { fails = true }
+        assertEquals(WakeCheck.Outcome.Failed, rig.check(glanced).run())
+        // The check the second wake queued has nothing to add.
+        assertEquals(WakeCheck.Outcome.Done, rig.check(glanced).run())
+        assertEquals(1, rig.looks)
+
+        // One that comes later is checked itself, and doesn't say again that an agent needs you.
+        ledger.update { it.woken(WakeKind.Cleared) }
+        assertEquals(WakeCheck.Outcome.Done, rig.check(glanced, retrying = true).run())
+        assertEquals(1, rig.looks)
+        assertEquals(WakeCheck.Outcome.Failed, rig.check(glanced).run())
+        assertEquals(2, rig.looks)
+        assertEquals(1, rig.unknown)
+    }
+
+    @Test
+    fun aFailureOnlyThePersonCanMendIsntTriedAgain() = runTest {
+        val rig = Rig(Ledger(WakeLedger().woken(WakeKind.Needed)), live = false).apply { fails = true }
+        rig.failure = ConnectFailure.Unauthorized("refused")
+        assertEquals(WakeCheck.Outcome.Done, rig.check(glanced).run())
+        assertEquals(1, rig.unknown)
+        assertFalse(rig.ledger.value.pending)
+    }
+
+    @Test
+    fun aLiveConnectionThatClosesBeforeItShowsIsNone() = runTest {
+        val rig = Rig(Ledger(WakeLedger().woken(WakeKind.Needed)), live = true).apply { fails = true }
+        rig.holds = false
+        assertEquals(WakeCheck.Outcome.Failed, rig.check(glanced).run())
+        assertEquals(1, rig.unknown)
     }
 
     @Test

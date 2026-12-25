@@ -290,8 +290,12 @@ impl<Message> Widget<Message, Theme, Renderer> for LabeledControls<'_, Message> 
                 .iter()
                 .zip(layout.children())
                 .zip(&tree.children)
-                .map(|((child, layout), state)| {
-                    child.as_widget().a11y_nodes(layout, state, cursor)
+                .map(|((child, child_layout), state)| {
+                    child.as_widget().a11y_nodes(
+                        child_layout.with_virtual_offset(layout.virtual_offset()),
+                        state,
+                        cursor,
+                    )
                 }),
         )
     }
@@ -348,7 +352,7 @@ mod tests {
 
     #[test]
     fn controls_move_beneath_and_wrap_in_order_when_the_line_is_full() {
-        let bounds = lay_out("Previous workspace", &[120.0, 140.0, 44.0], 200.0);
+        let bounds = lay_out("Previous channel or worktree", &[120.0, 140.0, 44.0], 200.0);
         let [label, first, second, buttons] = bounds[..] else {
             panic!("{bounds:?}");
         };

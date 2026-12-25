@@ -247,6 +247,20 @@ pub(super) fn terminal_relaunch_recipe(
     terminal_relaunch(session, saved).map(|(recipe, _)| recipe)
 }
 
+/// What bringing back a closed terminal's agent starts: its own conversation,
+/// or its picker when cagents can't tell which that was. `None` when the
+/// terminal ran no agent, or one with neither. Its command, run again, would
+/// begin another conversation.
+pub(super) fn reopened_agent(session: &TerminalSession) -> Option<(LaunchRecipe, Option<String>)> {
+    match crate::upgrade::recovery_plan(session).ok()? {
+        (recipe, crate::upgrade::RecoveryKind::Exact) => {
+            Some((recipe, session.resume_hint.clone()))
+        }
+        (recipe, crate::upgrade::RecoveryKind::Picker) => Some((recipe, None)),
+        (_, crate::upgrade::RecoveryKind::Shell) => None,
+    }
+}
+
 /// What relaunching this terminal starts, or why it starts nothing.
 pub(crate) fn terminal_relaunch_plan(session: &TerminalSession) -> Result<Relaunch, String> {
     terminal_relaunch(session, &saved_relaunch(session).0).map(|(_, relaunch)| relaunch)
@@ -481,7 +495,7 @@ pub(super) fn initial_terminal_attachment(
         || !proof.is_complete()
         || !terminal.session.continuity.can_resume_live(proof)
     {
-        return Err("The initial terminal has ambiguous or unconfirmed issued ownership".into());
+        return Err("cagents can't confirm which terminal belongs to this pane".into());
     }
     Ok(Some(terminal.session.clone()))
 }
@@ -670,6 +684,13 @@ pub(super) fn recover_terminal(
     Ok((recovered, mode))
 }
 
+/// Why a device whose cagents predates [`RecoverTerminal`] can't look for a
+/// terminal its daemon doesn't list.
+///
+/// [`RecoverTerminal`]: crate::terminal_ipc::named::RecoverTerminal
+pub(super) const RECOVERY_NEEDS_UPDATE: &str =
+    "Update cagents on the selected device to recover this saved terminal";
+
 pub(super) fn recover_device_terminal(
     endpoint: crate::device::DeviceEndpoint,
     source: TerminalSession,
@@ -694,19 +715,17 @@ pub(super) fn recover_device_terminal_on(
     source: TerminalSession,
     open: Option<crate::terminal_ipc::named::TerminalRecoveryOpen>,
 ) -> Result<Option<(daemon_recovery::RecoveredTerminal, TerminalStartMode)>, String> {
-    use crate::{control::ControlError, terminal_ipc::capabilities::Capability};
+    use crate::terminal_ipc::capabilities::Capability;
 
     if !client.supports(Capability::RecoverTerminal) {
-        let update_required =
-            "Update cagents on the selected device to recover this saved terminal";
         let proof = client.proof().clone();
         if !source.continuity.can_resume_live(&proof) {
-            return Err(update_required.into());
+            return Err(RECOVERY_NEEDS_UPDATE.into());
         }
-        let terminals = client.list().map_err(ControlError::reason)?;
+        let terminals = client.list().map_err(|error| error.reason())?;
         let existing =
             crate::terminal::recovery::live_on_original_host(&source, &proof, &terminals)
-                .ok_or(update_required)?;
+                .ok_or(RECOVERY_NEEDS_UPDATE)?;
         return Ok(Some(shared_terminal_attachment(
             existing.session.clone(),
             proof,
@@ -718,7 +737,7 @@ pub(super) fn recover_device_terminal_on(
             source,
             open: open.map(Box::new),
         })
-        .map_err(ControlError::reason)?;
+        .map_err(|error| error.reason())?;
     Ok(recovered.map(|recovered| {
         let proof = client.proof().clone();
         (

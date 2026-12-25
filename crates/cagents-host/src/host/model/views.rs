@@ -9,6 +9,7 @@ mod compaction;
 mod foreign_proof;
 mod resumed_pane;
 pub(super) use resumed_pane::migrate_chat_pane_successions;
+pub(in crate::host) use resumed_pane::shows_resumed;
 pub(in crate::host::model) mod store;
 pub(super) use store::{all, occupied, occupied_for_start, operation_seen, read};
 
@@ -148,6 +149,22 @@ fn ended_terminal(session: &crate::model::TerminalSession) -> bool {
         TerminalContinuity::Exited { .. } => true,
         _ => false,
     }
+}
+
+/// Whether a saved terminal had an agent in it that may still be there.
+pub(in crate::host) fn may_hold_agent(session: &crate::model::TerminalSession) -> bool {
+    !ended_terminal(session)
+        && (session.resume_hint.is_some()
+            || crate::agent::Provider::recognize_launch(&session.launch).is_some())
+}
+
+/// The first chat of a channel, as a title suggestion found it.
+pub(in crate::host) struct TitleConversation {
+    pub chat: crate::chat::Session,
+    /// The terminals left of it, whose agents name the channel first.
+    pub leading: Vec<crate::model::TerminalSession>,
+    /// Whether the channel shows a name.
+    pub titled: bool,
 }
 
 fn terminal_source(
@@ -1065,9 +1082,9 @@ pub(super) fn apply_with_chat_source(
                             ) = (previous.as_ref(), current)
                         {
                             let resumed = matches!(chat_source,
-                                Some(ChatSourceEdit::RetainedResume { previous: captured, started })
+                                Some(ChatSourceEdit::Resumed { previous: captured, started })
                                     if previous == captured && current == started)
-                                && super::pane_chat_starts::holds_current_allocation(
+                                && super::pane_chat_starts::may_show_allocation(
                                     transaction,
                                     pane.id,
                                     current.id,
@@ -1224,29 +1241,49 @@ impl Registry {
         revision: u64,
     ) -> Result<crate::chat::Session, String> {
         Self::title_conversation_at(&self.db, id, card, revision)
+            .map(|conversation| conversation.chat)
     }
 
     /// The chat source a title suggestion is still allowed to name, read from
     /// the transaction that will commit that suggestion.  Workspace writes use
     /// this through their independent connection so waiting for SQLite never
     /// holds the daemon's global host lock.
-    pub(crate) fn title_conversation_at(
+    pub(in crate::host) fn title_conversation_at(
         db: &rusqlite::Connection,
         id: crate::model::ChannelId,
         card: crate::model::CardId,
         revision: u64,
-    ) -> Result<crate::chat::Session, String> {
+    ) -> Result<TitleConversation, String> {
         let view = read(db, &Scope::Channel(id))?;
         if view.revision != revision || view.primary_chat() != Some(card) {
             return Err("The channel's primary conversation changed".into());
         }
-        view.panes
+        let leading = view
+            .leading_terminals()
+            .map(|(_, session)| session.clone())
+            .collect();
+        let chat = view
+            .panes
             .into_iter()
             .find_map(|pane| match pane.kind {
                 crate::model::CardKind::Chat(session) if pane.id == card => Some(session),
                 _ => None,
             })
-            .ok_or_else(|| "The primary chat is unavailable".into())
+            .ok_or("The primary chat is unavailable")?;
+        let titled = db
+            .query_row(
+                "SELECT title <> '' FROM channels WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+            .unwrap_or(false);
+        Ok(TitleConversation {
+            chat,
+            leading,
+            titled,
+        })
     }
 
     pub(crate) const VIEW_REVISION_CONFLICT: &'static str = "workspace view revision conflict";
@@ -1333,7 +1370,7 @@ impl Registry {
         }
     }
 
-    pub(in crate::host) fn guard_paneless_chat_insert(
+    pub(in crate::host) fn guard_paneless_insert(
         db: &Connection,
         session: crate::model::TerminalId,
     ) -> Result<(), EditError> {
@@ -1347,7 +1384,7 @@ impl Registry {
     }
 
     pub(in crate::host) const CHAT_PANE_ALREADY_SAVED: &str =
-        "This conversation already has a saved pane. Move it from the window or name its pane ID.";
+        "This session already has a saved pane. Move it from the window or name its pane ID.";
 
     pub(crate) fn view_revision(&self, scope: &Scope) -> Result<u64, String> {
         store::revision(&self.db, scope)
@@ -1458,11 +1495,41 @@ pub(super) fn learn_saved_chat_pane_identity(
         return Ok(false);
     }
     match chat_pane_session(db, saved.id)? {
-        Some(current) if crate::chat::is_first_stable_identity_update(&current, saved) => {
+        Some(current) if restores_identity(db, &current, saved)? => {
             learn_chat_pane_identity(db, &current, saved)
         }
         _ => Ok(false),
     }
+}
+
+/// Whether `shown` is `saved` without the conversation ID it can safely take
+/// from it. A running Claude conversation can be cleared under the same
+/// process, so its saved ID may name one the person left. An automation's run
+/// that nobody prompted, whose process has ended, is only read again, from the
+/// transcript of the conversation its agent holds.
+fn restores_identity(
+    db: &Connection,
+    shown: &crate::chat::Session,
+    saved: &crate::chat::Session,
+) -> Result<bool, String> {
+    if crate::chat::is_first_stable_identity_update(shown, saved) {
+        return Ok(true);
+    }
+    if shown.launch.session_id.is_some() || !crate::chat::is_confirmed_identity_update(shown, saved)
+    {
+        return Ok(false);
+    }
+    let Some(agent) = super::execution::agent_for_session_in(db, saved.id)? else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        agent.origin,
+        crate::agent_execution::Origin::Automation { .. }
+    ) && matches!(
+        &agent.session,
+        Some(crate::agent_execution::HostedSession::Chat(bound)) if bound == saved
+    ) && super::execution::process_ended(db, agent.id)?
+        && !super::execution::agent_is_interactive_in(db, agent.id)?)
 }
 
 /// Keeps the conversation ID a window's write would take from a chat pane.
@@ -1476,7 +1543,7 @@ pub(super) fn learn_saved_chat_pane_identity(
 /// the rest of the write still applies, and a refused seed or insert would
 /// leave the agent with no pane at all. Only panes `view` changes from
 /// `stored` are checked, and only the exact identity-learning shape is
-/// restored ([`crate::chat::is_first_stable_identity_update`]); a write that
+/// restored ([`restores_identity`]); a write that
 /// changes the chat, its proof or its launch is not this and stands. Returns
 /// whether any pane kept its ID.
 fn keep_confirmed_chat_identities(
@@ -1513,7 +1580,7 @@ fn keep_confirmed_chat_identities(
             }),
         };
         if let Some(saved) = saved
-            && crate::chat::is_first_stable_identity_update(next, &saved)
+            && restores_identity(db, next, &saved)?
         {
             pane.kind = CardKind::Chat(saved);
             kept = true;
@@ -1701,6 +1768,14 @@ pub(super) fn rebind_agent_pane(
             Ok(false)
         };
     }
+    // Windows keep what is typed in the pane only where this names the same
+    // conversation's next process.
+    if let (HostedSession::Chat(source), HostedSession::Chat(next)) = (predecessor, successor)
+        && source.id != next.id
+        && resumed_pane::shows_resumed(source, next)
+    {
+        resumed_pane::record_succession(db, id, source.id, next.id, true)?;
+    }
     Ok(true)
 }
 
@@ -1757,7 +1832,8 @@ fn show_in_pane(
 ///
 /// The scope's rows go with the channel through the foreign key's cascade; the
 /// recorder names the scope as deleted. A still-bound reusable automation
-/// was not closed with its channel; it can present the same agent elsewhere.
+/// was not closed with its channel, nor was one whose run isn't over; it
+/// can present the same agent elsewhere.
 pub(super) fn record_channel_removal(
     db: &Connection,
     channel: ChannelId,
@@ -1781,7 +1857,7 @@ fn record_scope_removal(
     db: &Connection,
     scope: &Scope,
     recorder: &mut Recorder,
-    keep_reused: bool,
+    keep_automations: bool,
 ) -> Result<(), String> {
     if db.is_autocommit() {
         return Err("Scope removal requires the canonical view transaction".into());
@@ -1791,7 +1867,7 @@ fn record_scope_removal(
     };
     recorder.revised(scope, Some(before.revision), None);
     for pane in before.panes {
-        if !keep_reused || !withdraw_reused_automation_pane(db, &pane)? {
+        if !keep_automations || !withdraw_automation_pane(db, &pane)? {
             recorder.closed.push(pane.id);
         }
     }
@@ -1800,14 +1876,16 @@ fn record_scope_removal(
 
 /// A window can delete an apparently empty channel just after the daemon
 /// publishes a pane there. Preserve the exact still-bound reusable agent,
-/// while fencing stale attempts to seed its withdrawn pane.
+/// while fencing stale attempts to seed its withdrawn pane. Preserve one whose
+/// run isn't over the same way: where it waits, as for its account, it goes on
+/// elsewhere. One a person took over is theirs, and closed with its channel.
 ///
-/// The hidden marker is that fence, and it lets the next firing publish the
-/// pane again where the agent is rehomed. Take the pane out of the scope
-/// first, so the scope's deletion does not also retire its identity as a
-/// closure (#6130); a pane the person removed is no longer in the scope and
-/// stays retired.
-fn withdraw_reused_automation_pane(
+/// The hidden marker is that fence, and it lets the next firing, or the run
+/// that goes on, publish the pane again where the agent is rehomed. Take the
+/// pane out of the scope first, so the scope's deletion does not also retire
+/// its identity as a closure (#6130); a pane the person removed is no longer in
+/// the scope and stays retired.
+fn withdraw_automation_pane(
     db: &Connection,
     pane: &crate::workspace_model::views::Pane,
 ) -> Result<bool, String> {
@@ -1817,12 +1895,21 @@ fn withdraw_reused_automation_pane(
         return Ok(false);
     }
     let record: Option<String> = db
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT a.record FROM live_agents a
              JOIN automations d ON d.id=json_extract(a.origin,'$.Automation.id')
              WHERE a.id=?1 AND d.deleted_ms IS NULL
-               AND json_extract(d.record,'$.reuse_agent')=a.id",
-        )
+               AND (json_extract(d.record,'$.reuse_agent')=a.id
+                 OR EXISTS(SELECT 1 FROM automation_firings f
+                     JOIN agent_runs r ON r.id=f.run_id
+                     WHERE f.id IN (SELECT held.firing FROM {HELD} WHERE held.automation=d.id)
+                       AND r.agent=a.id
+                       AND r.state IN ('accepted','running','waiting')
+                       AND NOT EXISTS(SELECT 1 FROM automation_detached_agents WHERE agent=a.id)
+                       AND NOT EXISTS(SELECT 1 FROM agent_policies
+                           WHERE agent=a.id AND interactive=1)))",
+            HELD = super::automations::HELD
+        ))
         .and_then(|mut query| {
             query
                 .query_row([pane.id.to_string()], |row| row.get(0))
@@ -1891,6 +1978,10 @@ impl<'a> PrimaryConversation<'a> {
     }
 }
 
+fn holds_terminal(view: &View, card: crate::model::CardId) -> bool {
+    view.terminals().any(|(pane, _)| pane == card)
+}
+
 fn write(db: &Connection, view: &View, recorder: &mut Recorder) -> Result<(), String> {
     let before = read(db, &view.scope)?;
     write_from(db, &before, view, recorder)
@@ -1911,7 +2002,16 @@ pub(super) fn write_from(
         let continued = match (&previous, &current) {
             (Some(previous), Some(current)) => previous.continues_as(current),
             (None, None) => true,
-            _ => false,
+            // A pane switched between chat and terminal goes on with its
+            // conversation, so the name stays. So does the one an agent in a
+            // terminal gave, when a chat joins right of it.
+            (Some(chat), None) => holds_terminal(view, chat.pane),
+            (None, Some(chat)) => {
+                holds_terminal(before, chat.pane)
+                    || view.leading_terminals().any(|(pane, session)| {
+                        may_hold_agent(session) && holds_terminal(before, pane)
+                    })
+            }
         };
         if !continued {
             // A new primary conversation starts a new automatic naming choice.

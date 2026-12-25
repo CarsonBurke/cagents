@@ -29,20 +29,35 @@ impl Cagents {
 
     /// What was typed outside the chats and not sent, which the window saves.
     pub(super) fn unsent_text(&self) -> crate::model::UnsentText {
+        let (chat, chat_picture) = self.unsent_quick_chat();
         crate::model::UnsentText {
             feedback: self.candidates_ui.unsent_feedback(),
             runs: self.palette.unsent_runs(),
             commits: self.sidebar_state.unsent_commits(),
             device_commits: self.device_ui.unsent_commits(),
+            pull_requests: self.dialogs.unsent_pull_requests.clone(),
+            merges: self.merge_pull_request.unsent_messages(),
+            answers: self.unsent_answers(),
+            automations: self.automation_ui.unsent(),
+            commands: self.commands.pane.unsent(),
+            chat,
+            chat_picture,
         }
     }
 
     /// Puts back what a window saved of what was typed in it, as it starts.
-    pub(super) fn restore_unsent_text(&mut self, unsent: crate::model::UnsentText) {
+    pub(super) fn restore_unsent_text(&mut self, mut unsent: crate::model::UnsentText) {
+        self.restore_quick_chat(&mut unsent);
         self.candidates_ui = crate::candidates_ui::State::with_unsent_feedback(unsent.feedback);
         self.palette.restore_unsent_runs(unsent.runs);
         self.sidebar_state.restore_unsent_commits(unsent.commits);
         self.device_ui.restore_unsent_commits(unsent.device_commits);
+        self.dialogs.unsent_pull_requests = unsent.pull_requests;
+        self.merge_pull_request
+            .restore_unsent_messages(unsent.merges);
+        self.chat_ui.unsent_answers = unsent.answers;
+        self.automation_ui.restore_unsent(unsent.automations);
+        self.commands.pane.restore_unsent(unsent.commands);
     }
 
     /// Saves what was typed outside the chats, when it changed.
@@ -51,6 +66,14 @@ impl Cagents {
             Task::none()
         } else {
             self.save_snapshot_soon()
+        }
+    }
+
+    /// As [`Self::save_unsent_text_soon`], but at once: as what was typed is
+    /// sent, and once it is answered, so that it doesn't come back.
+    pub(super) fn save_unsent_text(&mut self) {
+        if self.unsent_text() != self.durable.unsent_text {
+            self.persist();
         }
     }
 
@@ -375,6 +398,11 @@ impl Cagents {
         if self.chat_has_reopening_attachment(card) {
             return;
         }
+        if self.quick_chat.card(card).is_some() {
+            // No channel holds it yet; it is saved with what is typed in it.
+            self.install_chat_session(card, session);
+            return;
+        }
         match self.install_chat_session(card, session) {
             Some(true) => {
                 let saved = self.shared_window_snapshot();
@@ -448,7 +476,11 @@ impl Cagents {
         session: crate::chat::Session,
     ) {
         let expected = match self.card_state(card).map(|state| &state.kind) {
-            Some(CardKind::Chat(current)) if current != &session => current.id,
+            Some(CardKind::Chat(current))
+                if current != &session && self.quick_chat.card(card).is_none() =>
+            {
+                current.id
+            }
             _ => return self.commit_chat_session(card, session),
         };
         if self.install_chat_session(card, session.clone()).is_none() {
@@ -493,9 +525,7 @@ impl Cagents {
             let accepted = writer.offer_conversion(offer).is_ok();
             self.snapshot_offer_answered(accepted);
         }
-        self.terminal_recovery
-            .pending_handoffs
-            .insert(session.id, session.clone());
+        self.terminal_recovery.owe_handoff(&session);
         self.terminal_recovery
             .unsaved_chat_returns
             .insert(session.id, card);
@@ -545,8 +575,8 @@ impl Cagents {
         let terminals = self
             .terminal_recovery
             .pending_handoffs
-            .values()
-            .cloned()
+            .iter()
+            .map(|(&terminal, host)| (terminal, host.clone()))
             .collect::<Vec<_>>();
         self.terminal_recovery.handoff_commit_inflight = true;
         cosmic::task::future(async move {
@@ -555,7 +585,11 @@ impl Cagents {
                     .recv_timeout(Duration::from_secs(30))
                     .map_err(|error| format!("session flush: {error}"))??;
                 let results = crate::chat::client::acknowledge_terminal_handoffs(&terminals);
-                Ok(terminals.into_iter().zip(results).collect())
+                Ok(terminals
+                    .into_iter()
+                    .map(|(terminal, _)| terminal)
+                    .zip(results)
+                    .collect())
             })
             .await;
             let result = joined

@@ -475,6 +475,72 @@ fn replacement_console_stops_waiting_when_its_exact_startup_owner_leaves() {
 }
 
 #[test]
+fn a_console_outlasts_a_late_answer_while_its_daemon_runs() {
+    use cagents::terminal_ipc::{
+        ClientEnvelope, FrameError, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
+        ServerResponse, read_frame, write_frame,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let paths = cagents::daemon::RuntimePaths {
+        directory: root.path().into(),
+        socket: root.path().join("daemon.sock"),
+        lock: root.path().join("cagentsd.lock"),
+    };
+    let proof = cagents::model::HostSessionProof {
+        host_session_id: cagents::model::HostSessionId::new("console"),
+        boot_id: cagents::daemon::read_boot_id().unwrap(),
+        host_incarnation: cagents::model::HostIncarnation::new("busy"),
+    };
+    let lease = cagents::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let listener = cagents::descriptor::bind(&paths.socket).unwrap();
+    let server = thread::spawn(move || {
+        // The connection the late reply belongs to, then the one replacing it.
+        (0..2)
+            .map(|_| {
+                let (mut stream, _) = cagents::descriptor::accept(&listener).unwrap();
+                let request: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+                write_frame(
+                    &mut stream,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(request.request_id),
+                        proof: proof.clone(),
+                        message: ServerMessage::Response {
+                            response: ServerResponse::Connected {
+                                proof: proof.clone(),
+                                resumed: Vec::new(),
+                            },
+                        },
+                    },
+                )
+                .unwrap();
+                stream
+            })
+            .collect::<Vec<_>>()
+    });
+    let first = connect_console(&paths.socket, Instant::now() + Duration::from_secs(5)).unwrap();
+    let serving = ConsoleStartup::serving(&paths.socket, &first);
+    let late = ControlError::ReplyTimeout {
+        timeout: Duration::from_secs(5),
+        error: FrameError::Io(io::ErrorKind::TimedOut.into()),
+    };
+    let second = serving.after_timeout(&paths.socket, &late).unwrap();
+    assert_eq!(second.unwrap().proof(), first.proof());
+    server.join().unwrap();
+
+    // A daemon that hung up, or is gone, still ends the console.
+    let ended = serving.after_timeout(&paths.socket, &ControlError::ConnectionClosed);
+    assert!(ended.unwrap().is_none());
+    drop(lease);
+    assert!(
+        serving
+            .after_timeout(&paths.socket, &late)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn console_refusal_names_no_protocol_code() {
     let refusal = console_refusal(&ControlError::Remote {
         code: cagents::terminal::ipc::ProtocolErrorCode::InvalidRequest,

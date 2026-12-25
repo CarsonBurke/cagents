@@ -152,24 +152,108 @@ fn a_full_row_fills_the_mounted_strip_and_keeps_the_new_tab_control_in_view() {
                 .insert(card.id, "A long conversation title for a tab".into());
         }
         drop(app.sync_chrome());
-        // The header reports the strip's width on its first layout.
-        let (_, viewport) = mounted_header(&app, width);
-        drop(app.update_chrome(Action::TabsMeasured(viewport.width)));
-        let (bounds, viewport) = mounted_header(&app, width);
+        let (bounds, tabs) = mounted_header(&app, width);
+        let strip = bounds[&tab_strip_id().to_string()];
         let new_tab = bounds[&widget::Id::new(TOOLBAR_FOCUS_ID).to_string()];
-        let end = viewport.x + viewport.width;
+        // The control follows the last tab, and the strip is filled up to
+        // its trailing inset, not left part empty.
+        assert!((new_tab.x - (tabs.x + tabs.width)).abs() < 0.1);
+        let left = strip.x + strip.width - (new_tab.x + new_tab.width);
         assert!(
-            new_tab.x + new_tab.width <= end + 0.1,
-            "{width}: the new tab control ends at {}, past the strip's {end}",
-            new_tab.x + new_tab.width
+            (left - crate::tab_strip::EDGE_INSET).abs() < 0.5,
+            "{width}: {left} px of the strip left empty"
         );
-        // And the strip is filled up to its trailing inset, not left
-        // part empty.
+    }
+}
+
+#[test]
+fn a_resized_header_draws_its_tabs_at_their_new_width_at_once() {
+    let mounted = |app: &Cagents, width| {
+        let (bounds, _) = mounted_header(app, width);
+        let first = app.workspace.order().next().unwrap();
+        let control = bounds[&widget::Id::new(TOOLBAR_FOCUS_ID).to_string()];
+        let tab = bounds[&card_control_id(first, "tab").to_string()];
+        (tab.width, control.x)
+    };
+    let mut app = tab_fixture(7, 1_400.0);
+    for card in app.durable.cards.iter() {
+        app.chrome_ui
+            .user_titles
+            .insert(card.id, "A long conversation title for a tab".into());
+    }
+    drop(app.sync_chrome());
+    for (from, to) in [(1_400.0, 1_100.0), (1_100.0, 1_400.0)] {
+        let (before, _) = mounted_header(&app, from);
+        let reported = before[&tab_strip_id().to_string()].width;
+        // The last frame's report is all the app knows of the strip.
+        drop(app.update_chrome(Action::TabsMeasured(reported)));
+        let resized = mounted(&app, to);
+        let (after, _) = mounted_header(&app, to);
+        let settled = after[&tab_strip_id().to_string()].width;
+        assert_ne!(settled, reported);
+        drop(app.update_chrome(Action::TabsMeasured(settled)));
+        assert_eq!(resized, mounted(&app, to), "{from} to {to}");
+        assert_ne!(resized.0, mounted(&app, from).0);
+    }
+}
+
+#[test]
+fn the_new_tab_control_stays_in_view_past_any_number_of_tabs() {
+    for width in [900.0, 1_600.0] {
+        let app = tab_fixture(30, width);
+        let (bounds, tabs) = mounted_header(&app, width);
+        let strip = bounds[&tab_strip_id().to_string()];
+        let new_tab = bounds[&widget::Id::new(TOOLBAR_FOCUS_ID).to_string()];
         assert!(
-            end - (new_tab.x + new_tab.width) < crate::tab_strip::EDGE_INSET + 0.5,
-            "{width}: {} px of the strip left empty",
-            end - (new_tab.x + new_tab.width)
+            new_tab.x >= tabs.x + tabs.width - 0.1,
+            "{width}: {new_tab:?}"
         );
+        assert!(
+            new_tab.x + new_tab.width <= strip.x + strip.width,
+            "{width}: {new_tab:?} in {strip:?}"
+        );
+    }
+}
+
+#[test]
+fn a_compact_tab_shows_what_its_agent_is_up_to_in_place_of_its_mark() {
+    fn spinners(tree: &iced::advanced::widget::Tree) -> usize {
+        let spinner = crate::ui_controls::activity_spinner::<Message>(16.0, design::activity_color);
+        usize::from(tree.tag == spinner.as_widget().tag())
+            + tree.children.iter().map(spinners).sum::<usize>()
+    }
+    for (count, compact) in [(30, true), (2, false)] {
+        let mut app = tab_fixture(count, 1_200.0);
+        // Not the focused one, whose close control shares its room.
+        let card = app.workspace.order().nth(1).unwrap();
+        // One still starting shows that instead.
+        app.cards.insert(card, CardRuntime::Completed);
+        let title = |app: &Cagents| {
+            let (bounds, _) = mounted_header(app, 1_200.0);
+            bounds[&app.card_header_widget_id(card).to_string()].width
+        };
+        let width = app.tab_strip_geometry().1;
+        assert_eq!(width < design::TAB_MIN_WIDTH, compact);
+        let drawn = |app: &Cagents| {
+            spinners(&iced::advanced::widget::Tree::new(
+                app.column_header(card, false, width).as_widget(),
+            ))
+        };
+        let idle = title(&app);
+        assert_eq!(drawn(&app), 0);
+        app.sidebar_state.set_card_activity(
+            card,
+            crate::agent::Activity::new(
+                crate::agent::Provider::Claude,
+                crate::agent::ActivityState::Working,
+            ),
+        );
+        assert_eq!(drawn(&app), 1, "one mark, at {width} px");
+        if compact {
+            assert_eq!(title(&app), idle, "the title keeps its room");
+        } else {
+            assert!(title(&app) < idle, "a wide tab shows it after its title");
+        }
     }
 }
 
@@ -726,7 +810,8 @@ fn pane_menu_hints_follow_configured_focused_target_only() {
         close_focused_column: vec!["Ctrl+Alt+F5".into()],
         ..crate::settings::KeyboardShortcuts::default()
     };
-    let bindings = pane_menu_bindings(id, true, false, &shortcuts);
+    let chat = Some(workspace_widget::FocusedPane::Chat);
+    let bindings = pane_menu_bindings(id, chat, false, &shortcuts);
     let (key, action) = bindings
         .iter()
         .find(|(_, action)| matches!(action.1, PaneMenuCommand::Close))
@@ -737,13 +822,36 @@ fn pane_menu_hints_follow_configured_focused_target_only() {
         None
     ));
     assert!(matches!(action.message(), Message::CloseCard(target) if target == id));
-    assert!(pane_menu_bindings(id, false, false, &shortcuts).is_empty());
+    assert!(pane_menu_bindings(id, None, false, &shortcuts).is_empty());
     shortcuts.close_focused_column.clear();
     assert!(
-        !pane_menu_bindings(id, true, false, &shortcuts)
+        !pane_menu_bindings(id, chat, false, &shortcuts)
             .values()
             .any(|action| matches!(action.1, PaneMenuCommand::Close))
     );
+}
+
+/// A terminal that keeps the keys shells use names only the shortcuts that
+/// act there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_terminals_pane_menu_names_the_shortcuts_that_work_in_it() {
+    let id = CardId::new();
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let key_of = |keeps_shell_keys, wanted| {
+        pane_menu_bindings(
+            id,
+            Some(workspace_widget::FocusedPane::Terminal { keeps_shell_keys }),
+            false,
+            &shortcuts,
+        )
+        .into_iter()
+        .find_map(|(key, action)| (action.1 == wanted).then(|| key.to_string()))
+    };
+    assert!(key_of(false, PaneMenuCommand::Rename).is_some());
+    assert!(key_of(true, PaneMenuCommand::Rename).is_none());
+    let close = key_of(true, PaneMenuCommand::Close).expect("another chord closes it");
+    assert!(close.contains("Shift"), "{close}");
 }
 
 /// Retain the actual Settings pane while rename and palette modals change.
@@ -1016,13 +1124,13 @@ fn a_blank_channel_rename_clears_only_a_given_name() {
         assert_eq!(placeholder, "Channel name");
         assert_eq!(
             caption,
-            "The channel stays unnamed until its chat names it."
+            "The channel takes its conversation's name once it has one."
         );
         assert_eq!(submit, given.then_some("Use automatic name"));
         assert_eq!(
             app.channel_rename_copy(id, RenameDraft::Named).1,
             if given {
-                "Clear the name to use its chat's name."
+                "Clear the name to use its conversation's name."
             } else {
                 ""
             }
@@ -1078,7 +1186,7 @@ fn a_channel_an_agent_named_takes_the_persons_name_over_it() {
         app.channel_rename_copy(id, RenameDraft::Blank),
         (
             "Channel name".into(),
-            "The channel stays unnamed until its chat names it. An agent can name it again.",
+            "The channel takes its conversation's name once it has one. An agent can name it again.",
             Some("Remove agent's name")
         )
     );
@@ -1714,6 +1822,11 @@ fn the_last_notice_going_moves_the_keyboard_off_its_control() {
                     )),
                 },
             ));
+            // Pressed with the mouse, as the keyboard is on the control. A
+            // cancel by key goes back to where the form was opened from.
+            let beside = iced::Point::new(-10.0, -10.0);
+            super::super::tests::click_at(app, beside);
+            assert!(crate::interaction::pointer_pressed_last());
             app.update(Message::AccountUi(
                 super::super::account_ui::Action::LinkCancel,
             ))
@@ -3002,4 +3115,92 @@ fn the_tabs_chat_switch_says_why_it_is_unavailable() {
 
     let (app, card, _directory) = super::super::tests::live_codex_view_app();
     assert_eq!(switch(&app, card), (true, None));
+}
+
+/// A chat's tab says that it is out of usage only where neither its
+/// channel's row in the sidebar nor the line above its composer does.
+#[test]
+fn a_tab_marks_a_usage_limit_only_where_nothing_else_in_sight_does() {
+    use super::super::chat_ui::{
+        limit_wait::SaidOut,
+        tests::{draft_chat, live_chat_for_provider},
+    };
+    use crate::agent::{Activity, ActivityState, Provider};
+    use crate::model::{ChannelId, ChannelTitleSource, ProjectChannel, ProjectId};
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Claude, None);
+    let beside = draft_chat(&mut app);
+    let _ = app.workspace.resize_viewport(1_200.0);
+    let _ = app.workspace.focus(card);
+    app.sidebar_state
+        .set_card_activity(card, Activity::new(Provider::Claude, ActivityState::Idle));
+    app.sidebar_state.set_card_limited(card, true);
+    let marked = |app: &Cagents| app.tab_attention(card).limited != 0;
+    Arc::make_mut(&mut app.durable).channels.clear();
+    app.set_projects_collapsed(false);
+    assert!(marked(&app), "a chat in no channel has no row");
+
+    let project = ProjectId::new();
+    app.sidebar_model
+        .projects
+        .push(crate::sidebar::SidebarProject::new(
+            project,
+            crate::repository::RepositoryId::new(),
+            "project".into(),
+            "/w".into(),
+            Vec::new(),
+            Vec::new(),
+        ));
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .push(ProjectChannel {
+            id: ChannelId::new(),
+            project_id: project,
+            title: "Webhook retries".into(),
+            title_source: ChannelTitleSource::Manual,
+            ordinal: 0,
+            shared: false,
+            focused: Some(card),
+            cards: vec![card, beside],
+            checkout: None,
+        });
+    app.refresh_sidebar_channels();
+    assert!(!marked(&app), "its row says it");
+
+    let report = |app: &mut Cagents, state| {
+        app.sidebar_state
+            .set_card_activity(beside, Activity::new(Provider::Codex, state));
+        app.refresh_sidebar_channels();
+    };
+    report(&mut app, ActivityState::Question);
+    assert!(marked(&app), "its row marks the other chat's question");
+    report(&mut app, ActivityState::Idle);
+    assert!(!marked(&app));
+
+    let fold = SidebarAction::ToggleProject(project);
+    app.sidebar_state.apply(&fold);
+    assert!(marked(&app), "a folded project draws no row for it");
+    app.sidebar_state.apply(&fold);
+    assert!(!marked(&app));
+
+    for (query, listed) in [("webhook", true), ("invoices", false), ("", true)] {
+        app.sidebar_state
+            .apply(&SidebarAction::SearchChanged(query.into()));
+        assert_eq!(marked(&app), !listed, "searching for {query:?}");
+    }
+
+    app.set_projects_collapsed(true);
+    assert!(marked(&app), "the folded sidebar doesn't say which chat");
+
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+        panic!("a chat");
+    };
+    runtime.wait_for_usage_for_test(SaidOut::Own);
+    assert!(!marked(&app), "the line above its composer says it");
+    assert_ne!(
+        app.sidebar_state.card_attention(card).limited,
+        0,
+        "the sidebar keeps its mark"
+    );
 }

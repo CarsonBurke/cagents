@@ -73,6 +73,17 @@ const BUNDLED: &[&str] = &[
     "65e5db57eb19910fcdf75d8f38ff288113c4d4ba5d388d8d03dd3b8fb0d89d23",
     // #7498: `work show` says which session holds a pull request.
     "53976c4b37868ff1cedd6f8cfaa2ce1559df3dfd176897537dc21a8d321e45f5",
+    // The last answer shows the result, with pictures of a visible change.
+    "afc4f004d39feb54edc41d2916148d603b20f229fd703d1f3b62fcd8520f5073",
+    // A chat goes on when the agents it started end.
+    "8adb1476f72c8690cc8225b13ef08a6df437d2e7b681d1b83cffa909e176be14",
+    // #5542: a name an agent gives aims at about 30 characters.
+    "2d472552eedca7a3747b99952a9beaa9d344161b7e430f89590ed4e8e9cd2086",
+    // The description itself says to show pictures: agents that finish
+    // ordinary work never open the skill.
+    "3720056af233ab26970761c80fc7059b6c9f67223aad032047d7d4838e166ea4",
+    // Agents end their work and wait for others as their user has them.
+    "7dcd267d18f5daf66f5748b99aaa76d4200b33940b41719b03d5239de744f999",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its

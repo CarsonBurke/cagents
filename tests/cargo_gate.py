@@ -823,7 +823,9 @@ class OwnedCommandSupervisor(unittest.TestCase):
             import pathlib, signal
             status = pathlib.Path("/proc/self/status").read_text().splitlines()
             mask = next(line.split()[1] for line in status if line.startswith("SigIgn:"))
-            pathlib.Path({str(self.ignored)!r}).write_text(mask)
+            ignored = pathlib.Path({str(self.ignored)!r})
+            ignored.with_suffix(".tmp").write_text(mask)
+            ignored.with_suffix(".tmp").replace(ignored)
             signal.pause()
         """)]
 

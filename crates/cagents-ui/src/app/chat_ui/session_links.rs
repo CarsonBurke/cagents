@@ -52,9 +52,16 @@ impl Cagents {
             return Task::none();
         };
         let session = match agent.spec.surface {
-            crate::agent_execution::Surface::Terminal => {
-                agent.console.as_ref().map(|console| console.id)
-            }
+            // Its pane shows the conversation once the terminal is put away.
+            crate::agent_execution::Surface::Terminal => agent
+                .console
+                .as_ref()
+                .map(|console| console.id)
+                .or_else(|| {
+                    self.card_state(crate::model::CardId::from_uuid(agent.id.as_uuid()))
+                        .filter(|card| card.existence.is_open())
+                        .and_then(notification_ui::card_session)
+                }),
             crate::agent_execution::Surface::Chat => {
                 agent.session.as_ref().map(|session| session.id())
             }
@@ -184,12 +191,14 @@ impl Cagents {
             ),
             Ok(Destination::Saved(entry)) => {
                 if self.modal_is_open() {
+                    self.chat_ui.filed_turn.forget();
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
                         "Finish the open dialog, then open the session link again.",
                     ));
                     self.activate_main_window(None)
                 } else {
+                    self.filed_turn_reopens(&entry.session);
                     Task::batch([
                         self.resume_saved_conversation(*entry),
                         self.activate_main_window(None),
@@ -197,6 +206,7 @@ impl Cagents {
                 }
             }
             Ok(Destination::Window(slot, session)) => {
+                self.chat_ui.filed_turn.forget();
                 let Some(window) = self.core.main_window_id() else {
                     return handoff_session_window(slot, session, None);
                 };
@@ -215,6 +225,7 @@ impl Cagents {
                 })
             }
             Err(error) => {
+                self.chat_ui.filed_turn.forget();
                 self.status = Some(TransientNotice::warning(Raised::Asked, error));
                 Task::none()
             }

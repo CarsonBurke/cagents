@@ -195,14 +195,12 @@ impl Cagents {
             .map_err(|away| away.to_string())
     }
 
-    /// The socket of `card`'s daemon when that daemon runs on this
-    /// computer, the only one whose terminals this window can inspect
-    /// directly.
-    pub(super) fn card_local_socket(&self, card: CardId) -> Option<std::path::PathBuf> {
+    /// The socket of `card`'s daemon as it is, never starting one: this
+    /// computer's own, or the bridge to its device's.
+    pub(super) fn card_existing_socket(&self, card: CardId) -> Option<std::path::PathBuf> {
         self.card_endpoint(card)
             .ok()
-            .filter(|endpoint| !endpoint.is_remote())
-            .and_then(|endpoint| endpoint.socket_path().ok())
+            .and_then(|endpoint| endpoint.existing_socket_path().ok())
     }
 }
 
@@ -374,21 +372,19 @@ mod tests {
         assert_eq!(app.channel_device(ChannelId::new()), UNFILED_DEVICE);
     }
 
-    /// Only a pane on a device whose daemon runs on this computer has a
-    /// socket here to inspect.
+    /// A pane is inspected on its own device's daemon, and on none while that
+    /// device isn't connected.
     #[test]
-    fn a_pane_has_a_local_socket_only_on_this_computer() {
+    fn a_pane_has_a_socket_to_inspect_only_on_its_own_device() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let card = CardId::new();
         let primary = crate::device::registry().primary();
         assert_eq!(
-            app.card_local_socket(card),
-            (!primary.is_remote())
-                .then(|| primary.socket_path().ok())
-                .flatten()
+            app.card_existing_socket(card),
+            primary.existing_socket_path().ok()
         );
         place_card_on(&mut app, card, away());
-        assert_eq!(app.card_local_socket(card), None);
+        assert_eq!(app.card_existing_socket(card), None);
     }
 
     /// A pane or channel kept in another device's layout is that device's,

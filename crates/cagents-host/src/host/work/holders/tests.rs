@@ -146,6 +146,37 @@ impl Daemon {
         )
     }
 
+    /// A Claude chat in `conversation` whose helper process a script plays. It
+    /// is up and idle, and can be told what cagents itself sends.
+    pub(in crate::host::work) fn scripted(
+        &self,
+        conversation: &str,
+    ) -> (Chat, crate::chat::runtime::ScriptedHelper) {
+        let source = crate::chat::Session {
+            id: TerminalId::new(),
+            proof: Some(self.host.proof().clone()),
+            terminal: None,
+            native_continuity: crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+            owned_codex_listener: None,
+            launch: crate::chat::Launch {
+                provider: Provider::Claude,
+                recipe: LaunchRecipe::shell("/".into()).unwrap(),
+                session_id: Some(conversation.to_owned()),
+                draft_model: None,
+            },
+        };
+        let (mut chat, helper) =
+            Chat::fixture_scripted(&source, Err("fixture has no account".into()));
+        chat.fixture_opens_frames();
+        {
+            let mut script = helper.script.lock().unwrap();
+            script.confirmed_session = Some(conversation.to_owned());
+            script.session_id = Some(conversation.to_owned());
+        }
+        chat.refresh_retained_state().unwrap();
+        (chat, helper)
+    }
+
     pub(in crate::host::work) fn host_chat(
         &self,
         provider: Provider,
@@ -256,7 +287,7 @@ impl Daemon {
     }
 
     /// `fix/login` was checked out in its worktree at `minute`.
-    fn checked_out_since(&self, minute: u64) {
+    pub(in crate::host::work) fn checked_out_since(&self, minute: u64) {
         std::fs::File::options()
             .write(true)
             .open(self.repository().join("worktrees/login/HEAD"))
@@ -276,6 +307,19 @@ impl Daemon {
     /// Who holds `fix/login`, and so #7.
     fn holder(&self) -> Contributor {
         self.holder_of("fix/login").expect("someone holds #7")
+    }
+
+    /// Whether it is beyond doubt who holds #7.
+    fn is_surely_held(&self) -> bool {
+        let repository = self.repository();
+        let (_, known) = self.work.known(&self.host, &Scope::All).unwrap();
+        let known = &known[&repository];
+        let open: Vec<_> = known
+            .listed()
+            .filter(|pull_request| pull_request.number == 7)
+            .collect();
+        let held = self.work.surely_held(&self.host, &repository, known, &open);
+        matches!(held.unwrap()[..], [Some(_)])
     }
 
     /// The sessions that made `fix/login`, its holder first.
@@ -351,7 +395,7 @@ pub(in crate::host::work) fn printed(number: u64, owner: &str, branch: &str, mor
     fields
 }
 
-fn git(directory: &Path, arguments: &[&str]) {
+pub(in crate::host::work) fn git(directory: &Path, arguments: &[&str]) {
     let output = Command::new("git")
         .arg("-C")
         .arg(directory)
@@ -421,7 +465,13 @@ pub(in crate::host::work) fn ran(
 }
 
 /// Claude calls `tool` in `directory`, which ends in `result`.
-fn called(minute: u64, directory: &Path, tool: &str, input: Value, mut result: Value) -> String {
+pub(in crate::host::work) fn called(
+    minute: u64,
+    directory: &Path,
+    tool: &str,
+    input: Value,
+    mut result: Value,
+) -> String {
     let id = format!("toolu_{}", uuid::Uuid::new_v4().simple());
     let message = |kind: &str, block: Value| {
         line(&json!({
@@ -658,6 +708,28 @@ fn a_restarted_daemon_reads_on_from_where_the_last_one_stopped() {
     );
 }
 
+/// The daemon stopped before it read an agent's last push, and the agent is
+/// in no session when the next one starts.
+#[test]
+fn what_an_agent_did_last_is_read_though_no_session_is_in_its_conversation() {
+    let mut daemon = Daemon::new();
+    let session = daemon.open(Provider::Claude, FIRST);
+    append(&daemon.claude(FIRST), &pushed(1));
+    daemon.turn(session);
+    append(&daemon.claude(FIRST), &pushed(9));
+    daemon.close(session);
+    daemon.restart();
+    daemon.settle();
+    let holder = daemon.holder();
+    assert_eq!((holder.session, holder.last_at_unix_ms), (session, at(9)));
+
+    // All of it was read, so the next one has nothing to do.
+    daemon.restart();
+    let host = daemon.host.clone();
+    daemon.observer.start(&daemon.work, &host).unwrap();
+    assert!(daemon.observer.backlog.is_empty());
+}
+
 #[test]
 fn a_transcript_that_shrank_or_was_replaced_is_read_again() {
     let mut daemon = Daemon::new();
@@ -765,6 +837,34 @@ fn a_session_that_started_another_conversation_has_moved_on() {
     assert_eq!(daemon.makers(), [session]);
 }
 
+/// Its provider reports a chat idle before it has come up and after it failed
+/// all the same.
+#[test]
+fn a_holder_is_idle_only_when_nothing_says_otherwise() {
+    let mut daemon = Daemon::new();
+    let (chat, helper) = daemon.scripted(FIRST);
+    let reports = |starting, failure: Option<&str>| {
+        let mut script = helper.script.lock().unwrap();
+        script.starting = starting;
+        script.failure = failure.map(str::to_owned);
+        drop(script);
+        chat.refresh_retained_state().unwrap();
+    };
+    let session = daemon.host_chat(
+        Provider::Claude,
+        FIRST,
+        &daemon.root.join("app"),
+        chat.clone(),
+    );
+    append(&daemon.claude(FIRST), &pushed(1));
+    daemon.turn(session);
+    assert_eq!(daemon.holder().state, Standing::Idle);
+    reports(true, None);
+    assert_eq!(daemon.holder().state, Standing::Starting);
+    reports(false, Some("The provider refused the request"));
+    assert_eq!(daemon.holder().state, Standing::Failed);
+}
+
 #[test]
 fn a_closed_sessions_work_goes_with_its_conversation() {
     let mut daemon = Daemon::new();
@@ -815,6 +915,58 @@ fn a_branch_used_again_belongs_to_who_works_on_it_now() {
     append(&daemon.claude(SECOND), &pushed(11));
     daemon.turn(now);
     assert_eq!(daemon.makers(), [now]);
+}
+
+/// GitHub can't always reopen a pull request, so another is opened from the
+/// branch, with the commits it had.
+#[test]
+fn a_pull_request_opened_again_belongs_to_who_pushed_its_branch() {
+    let mut daemon = Daemon::new();
+    list(
+        &daemon.work,
+        &daemon.repository(),
+        vec![
+            unmerged(7, "me", "fix/login"),
+            pull_request(
+                3,
+                "me",
+                "fix/login",
+                json!({"state": "CLOSED", "closedAt": stamp(10)}),
+            ),
+        ],
+    );
+    let session = daemon.open(Provider::Claude, FIRST);
+    append(&daemon.claude(FIRST), &pushed(9));
+    daemon.turn(session);
+    assert_eq!(daemon.holder().session, session);
+    assert!(daemon.is_surely_held());
+}
+
+/// Someone cagents doesn't follow uses the branch again, on top of what the
+/// agent pushed or not: that isn't the agent's to finish.
+#[test]
+fn a_pull_request_with_other_commits_is_not_held_by_who_worked_on_a_closed_one() {
+    let mut daemon = Daemon::new();
+    let session = daemon.open(Provider::Claude, FIRST);
+    append(&daemon.claude(FIRST), &pushed(9));
+    daemon.turn(session);
+    let opened_with = |head: &str| {
+        let closed = json!({"state": "CLOSED", "closedAt": stamp(10), "headRefOid": "abc"});
+        let open = json!({"state": "OPEN", "headRefOid": head});
+        list(
+            &daemon.work,
+            &daemon.repository(),
+            vec![
+                pull_request(7, "me", "fix/login", open),
+                pull_request(3, "me", "fix/login", closed),
+            ],
+        );
+    };
+    opened_with("def");
+    assert_eq!(daemon.holder_of("fix/login"), None);
+    assert!(!daemon.is_surely_held());
+    opened_with("abc");
+    assert!(daemon.is_surely_held());
 }
 
 #[test]
@@ -896,6 +1048,129 @@ fn a_commit_is_work_on_the_branch_checked_out_then() {
     );
 }
 
+/// Claude writes `file`.
+fn wrote(minute: u64, file: &Path) -> String {
+    called(
+        minute,
+        file.parent().unwrap(),
+        "Write",
+        json!({"file_path": file}),
+        json!({"content": "", "is_error": false}),
+    )
+}
+
+/// A daemon where one chat pushed `fix/login` and a reviewer then wrote `file`
+/// there, in a project that ignores `*.notes`.
+fn pushed_then_wrote(file: &str, prepare: impl FnOnce(&Daemon)) -> (Daemon, [TerminalId; 2]) {
+    let mut daemon = Daemon::new();
+    append(&daemon.repository().join("info/exclude"), "*.notes\n");
+    prepare(&daemon);
+    daemon.checked_out_since(1);
+    let maker = daemon.open(Provider::Claude, FIRST);
+    append(&daemon.claude(FIRST), &pushed(2));
+    daemon.turn(maker);
+    let reviewer = daemon.open(Provider::Claude, SECOND);
+    append(
+        &daemon.claude(SECOND),
+        &wrote(5, &daemon.login().join(file)),
+    );
+    daemon.turn(reviewer);
+    (daemon, [maker, reviewer])
+}
+
+#[test]
+fn an_ignored_file_does_not_take_the_pull_request() {
+    let (daemon, [maker, _]) = pushed_then_wrote("review.notes", |_| ());
+    assert_eq!(daemon.makers(), [maker]);
+    assert!(daemon.is_surely_held());
+}
+
+#[test]
+fn a_reviewer_who_edits_a_real_file_holds_it() {
+    let (daemon, [maker, reviewer]) = pushed_then_wrote("login.rs", |_| ());
+    assert_eq!(daemon.makers(), [reviewer, maker]);
+    assert!(!daemon.is_surely_held());
+}
+
+#[test]
+fn a_tracked_file_matching_an_ignore_rule_still_counts() {
+    let (daemon, [maker, reviewer]) = pushed_then_wrote("release.notes", |daemon| {
+        append(&daemon.login().join("release.notes"), "First\n");
+        git(&daemon.login(), &["add", "-f", "release.notes"]);
+    });
+    assert_eq!(daemon.makers(), [reviewer, maker]);
+}
+
+#[test]
+fn an_edit_counts_when_git_cannot_say_what_is_ignored() {
+    let (daemon, [maker, reviewer]) = pushed_then_wrote("review.notes", |daemon| {
+        let index = daemon.repository().join("worktrees/login/index");
+        std::fs::write(index, "damaged").unwrap();
+    });
+    assert_eq!(daemon.makers(), [reviewer, maker]);
+}
+
+/// Git refuses to say anything of a file beyond a symlink, or of what it was
+/// asked about after it.
+#[test]
+fn an_edit_through_a_symlink_does_not_make_ignored_ones_count() {
+    let (daemon, [_, reviewer]) = pushed_then_wrote("review.notes", |daemon| {
+        let elsewhere = daemon.root.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let linked = daemon.login().join("linked");
+        std::os::unix::fs::symlink(elsewhere, &linked).unwrap();
+        append(&daemon.claude(SECOND), &wrote(3, &linked.join("login.rs")));
+    });
+    let holder = daemon.holder();
+    assert_eq!((holder.session, holder.last_at_unix_ms), (reviewer, at(3)));
+}
+
+/// Git, stopped with the daemon, doesn't say what is ignored.
+#[test]
+fn what_a_stopping_daemon_reads_is_left_to_the_next() {
+    let (mut daemon, [maker, _]) = pushed_then_wrote("review.notes", |daemon| {
+        daemon.work.0.cancellation.cancel();
+    });
+    assert!(daemon.makers().is_empty());
+    daemon.restart();
+    daemon.settle();
+    assert_eq!(daemon.makers(), [maker]);
+}
+
+#[test]
+fn an_ignored_and_a_real_file_changed_together_count() {
+    let mut daemon = Daemon::new();
+    append(&daemon.repository().join("info/exclude"), "*.notes\n");
+    daemon.checked_out_since(1);
+    let session = daemon.open(Provider::Codex, FIRST);
+    let changed = |minute: u64, names: &[&str]| {
+        let changes = names
+            .iter()
+            .map(|name| {
+                let path = daemon.login().join(name);
+                (path.to_str().unwrap().to_owned(), json!({}))
+            })
+            .collect::<serde_json::Map<_, _>>();
+        completed(
+            minute,
+            json!({"type": "FileChange", "status": "completed", "changes": changes}),
+        )
+    };
+    let (ignored, both) = (
+        changed(2, &["review.notes"]),
+        changed(3, &["login.rs", "review.notes"]),
+    );
+    append(
+        &daemon.codex(FIRST),
+        &(daemon.thread(0, FIRST, json!({})) + &ignored),
+    );
+    daemon.turn(session);
+    assert_eq!(daemon.holder_of("fix/login"), None);
+    append(&daemon.codex(FIRST), &both);
+    daemon.turn(session);
+    assert_eq!(daemon.holder().last_at_unix_ms, at(3));
+}
+
 /// Without the line that says where a push went, it is the repository its
 /// command ran in that counts, not the conversation's.
 #[test]
@@ -945,9 +1220,9 @@ fn a_push_through_an_ssh_alias_counts() {
 
 #[test]
 fn work_the_daemon_recorded_itself_counts_too() {
-    let daemon = Daemon::new();
+    let mut daemon = Daemon::new();
     let session = daemon.open(Provider::Muse, "recorded");
-    let found = Found {
+    let found = [Found {
         signal: crate::pull_request_signals::Signal {
             reference: crate::pull_request_signals::Reference::Branch {
                 repository: None,
@@ -959,10 +1234,15 @@ fn work_the_daemon_recorded_itself_counts_too() {
         by_subagent: false,
         origin: super::super::transcript::Origin {
             at_unix_ms: Some(at(1)),
-            directory: None,
+            ..Default::default()
         },
-    };
-    daemon.work.save_recorded(&daemon.host, session, &[found]);
+    }];
+    // Stopping, it leaves this to the next one, which finds it again.
+    daemon.work.0.cancellation.cancel();
+    daemon.work.save_recorded(&daemon.host, session, &found);
+    assert_eq!(daemon.holder_of("fix/login"), None);
+    daemon.restart();
+    daemon.work.save_recorded(&daemon.host, session, &found);
     assert_eq!(daemon.holder().session, session);
 }
 
@@ -1022,6 +1302,29 @@ fn another_holder_has_the_board_sent_again() {
     daemon.turn(session);
     assert_eq!(sent(&daemon), first + 1);
     assert_eq!(sent(&daemon), first + 1);
+}
+
+/// Nothing else may change on the board until then.
+#[test]
+fn the_board_is_looked_at_again_when_a_size_may_be_tried_again() {
+    use super::super::{own, sizes::Measured};
+    use crate::host::delivery::DeliveryQueue;
+
+    let daemon = Daemon::new();
+    let window = Arc::new(DeliveryQueue::new(1, 16));
+    let watcher = (1, Arc::downgrade(&window));
+    daemon.work.publication().watchers.extend([watcher]);
+    daemon.work.republish(&daemon.host);
+    let within = Duration::from_secs(10 * 60);
+    assert!(daemon.work.republish(&daemon.host) > within);
+
+    let span = own::Span {
+        forks: vec!["base".into()],
+        head: "large".into(),
+    };
+    let given_up = Measured::Unfinished(Instant::now());
+    Arc::make_mut(&mut daemon.work.shared().sizes).insert(Arc::new(span), given_up);
+    assert!(daemon.work.republish(&daemon.host) <= within);
 }
 
 #[test]
