@@ -27,6 +27,26 @@ impl Cagents {
         })
     }
 
+    pub(in crate::app) fn hash_kept_rename(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let Some((target, name)) = self.chrome_ui.rename.as_ref() else {
+            false.hash(state);
+            return;
+        };
+        true.hash(state);
+        match *target {
+            RenameTarget::Pane(card) => {
+                0u8.hash(state);
+                card.hash(state);
+            }
+            RenameTarget::Channel(channel) => {
+                1u8.hash(state);
+                channel.hash(state);
+            }
+        }
+        name.hash(state);
+    }
+
     /// Shows it again, not selected as when it is new: that name is the one
     /// the person is typing.
     pub(in crate::app) fn reopen_rename(&mut self, kept: KeptRename) -> Task<Message> {

@@ -45,6 +45,37 @@ impl Cagents {
         })
     }
 
+    pub(in crate::app) fn hash_kept_files(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let files = &self.device_ui;
+        if !files.open || files.configure || files.choosing {
+            false.hash(state);
+            return;
+        }
+        let (directory, file) = match &files.pending {
+            Some(Operation::List { path }) => (path, &files.linked_file),
+            _ => (
+                &files.directory,
+                if files.file.is_some() {
+                    &files.file
+                } else {
+                    &files.linked_file
+                },
+            ),
+        };
+        let Some(directory) = directory.to_str() else {
+            false.hash(state);
+            return;
+        };
+        true.hash(state);
+        crate::device::selected()
+            .map(|device| device.name.as_str())
+            .hash(state);
+        directory.hash(state);
+        file.as_ref().and_then(|file| file.to_str()).hash(state);
+        files.panel.hash(state);
+    }
+
     pub(in crate::app) fn reopen_files(&mut self, kept: KeptFiles) -> Task<Message> {
         if self.workspace_inputs_blocked() || kept.device != selected_device() {
             return Task::none();
