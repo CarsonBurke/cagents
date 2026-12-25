@@ -5951,7 +5951,6 @@ fn close_project_panes_closes_onstrip_and_offstrip_panes_without_removing_projec
         false,
     );
     assert_eq!(app.project_open_panes(project).len(), 2);
-    assert!(app.project_has_open_panes(project));
 
     drop(
         app.update(Message::Sidebar(SidebarAction::CloseProjectPanes {
@@ -5965,7 +5964,6 @@ fn close_project_panes_closes_onstrip_and_offstrip_panes_without_removing_projec
         app.project_open_panes(project).is_empty(),
         "both mounted and off-strip panes close"
     );
-    assert!(!app.project_has_open_panes(project));
     assert!(
         app.sidebar_model.project(project).is_some(),
         "Close panes keeps the missing project row in the sidebar"

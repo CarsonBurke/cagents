@@ -1300,22 +1300,6 @@ impl Cagents {
             .collect()
     }
 
-    pub(super) fn project_has_open_panes(&self, project_id: ProjectId) -> bool {
-        let Some(row) = self.sidebar_model.project(project_id) else {
-            return false;
-        };
-        let repository = &row.repository;
-        let scope = OnceCell::new();
-        self.durable
-            .cards
-            .iter()
-            .filter(|card| card.existence.is_open() && !card.kind.is_utility())
-            .any(|card| {
-                self.project_owns_card_lazily(project_id, card, &scope)
-                    || matches!(&card.kind, CardKind::PullRequests(view) if view.repository == *repository)
-            })
-    }
-
     /// Closes every open pane belonging to `project_id` without removing the
     /// project from the sidebar or persistence. Dirty editors are prompted
     /// first, and busy agents or terminals go through their normal close

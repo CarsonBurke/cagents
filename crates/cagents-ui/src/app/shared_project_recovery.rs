@@ -224,7 +224,11 @@ impl Cagents {
                 || checkout_timeout(repository, model.map(|p| p.kind)),
                 |retry| retry.reason.clone(),
             );
-            checkout.fail(reason, refresh.unwrap_or_else(Instant::now));
+            let detail = checkout
+                .retry
+                .as_ref()
+                .and_then(|retry| retry.detail.clone());
+            checkout.fail(reason, detail, refresh.unwrap_or_else(Instant::now));
             self.project_unavailable_checkout(repository);
             return None;
         }

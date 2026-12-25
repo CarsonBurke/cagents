@@ -2254,13 +2254,73 @@ impl Cagents {
                 (id, owner)
             })
             .collect::<Vec<_>>();
-        let projects_with_panes = self
+        let mut projects_with_panes: BTreeSet<ProjectId> = worktrees
+            .iter()
+            .map(|&(project_id, _)| project_id)
+            .collect();
+        let open_non_utility: HashSet<CardId> = self
+            .durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open() && !card.kind.is_utility())
+            .map(|card| card.id)
+            .collect();
+        for channel in &self.durable.channels {
+            if channel
+                .cards
+                .iter()
+                .any(|card| open_non_utility.contains(card))
+            {
+                projects_with_panes.insert(channel.project_id);
+            }
+        }
+        let repo_to_project: HashMap<&Path, ProjectId> = self
             .sidebar_model
             .projects
             .iter()
-            .filter(|project| self.project_has_open_panes(project.id))
-            .map(|project| project.id)
+            .map(|project| (project.repository.as_path(), project.id))
             .collect();
+        for card in self
+            .durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open() && !card.kind.is_utility())
+        {
+            match &card.kind {
+                CardKind::Repository(view) => {
+                    projects_with_panes.insert(view.project);
+                }
+                CardKind::PullRequests(view) => {
+                    if let Some(&project_id) = repo_to_project.get(view.repository.as_path()) {
+                        projects_with_panes.insert(project_id);
+                    }
+                }
+                _ => {
+                    if let Some(directory) = card_directory(card) {
+                        for project in &self.sidebar_model.projects {
+                            if !projects_with_panes.contains(&project.id)
+                                && project.worktrees.is_empty()
+                                && (directory.starts_with(&project.repository)
+                                    || project
+                                        .primary
+                                        .as_deref()
+                                        .is_some_and(|primary| directory.starts_with(primary))
+                                    || (project
+                                        .repository
+                                        .file_name()
+                                        .is_some_and(|name| name == ".git")
+                                        && project
+                                            .repository
+                                            .parent()
+                                            .is_some_and(|parent| directory.starts_with(parent))))
+                            {
+                                projects_with_panes.insert(project.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.sidebar_state.set_worktrees_with_panes(worktrees);
         self.sidebar_state
             .set_projects_with_panes(projects_with_panes);

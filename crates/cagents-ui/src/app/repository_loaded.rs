@@ -891,8 +891,11 @@ mod tests {
         // One saved by an older version says how to bring it back.
         let refusal = read().err().unwrap();
         assert!(
-            refusal.contains("Open the main folder as a project"),
-            "{refusal}"
+            refusal
+                .summary
+                .contains("Open the main folder as a project"),
+            "{}",
+            refusal.summary
         );
         let picked = crate::project_location::discover_checkout(&primary).unwrap();
         assert_eq!(picked.key, metadata);
