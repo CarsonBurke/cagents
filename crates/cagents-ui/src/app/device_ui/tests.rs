@@ -755,6 +755,72 @@ fn a_switch_asks_before_it_loses_changes_the_device_never_took() {
     assert!(app.window_exit.exit.is_some());
 }
 
+/// The question about unsent changes holds a switch as other unfinished work
+/// does, so the window that opened hears of it, whether the question comes when
+/// the device connects or when the person finishes the switch.
+#[tokio::test]
+async fn a_switch_held_by_the_question_about_changes_is_reported_to_the_opened_window() {
+    use crate::workspace_model::ModelEdit;
+    use iced::futures::StreamExt as _;
+
+    for finishing in [false, true] {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (publisher, _requests) = super::super::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = publisher;
+        app.daemon_health_ui.health = super::super::tests::DAEMON_OUTAGE;
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        assert!(app.publish_model_edit(ModelEdit::RetitleChannel {
+            id: crate::model::ChannelId::new(),
+            title: "Lexer".into(),
+        }));
+
+        let (_, opened) = OpenedSwitch::target(
+            "fixture-device",
+            WindowOrigin {
+                name: "primary".into(),
+                takes_place: true,
+            },
+        );
+        let slot = opened.slot.clone();
+        let action = if finishing {
+            app.device_ui.ready_switch = Some(opened);
+            Action::SwitchDestinationChecked {
+                slot: slot.clone(),
+                result: Ok(true),
+                source_token: None,
+            }
+        } else {
+            Action::DeviceOpened {
+                device: "fixture-device".into(),
+                result: Ok(Some(opened)),
+                replace: true,
+                source_token: None,
+            }
+        };
+        let task = app.update(Message::Device(action));
+        assert_eq!(app.dialogs.leaving, Leaving::FinishSwitch);
+        assert!(app.window_exit.exit.is_none());
+        assert!(app.device_ui.ready_switch.is_some());
+
+        // No window has this slot, so none takes the report.
+        let mut effects = iced::runtime::task::into_stream(task).expect("it is reported");
+        let told = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while let Some(effect) = effects.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(Message::Device(
+                    Action::HeldWindowReported { slot, .. },
+                ))) = effect
+                {
+                    return Some(slot);
+                }
+            }
+            None
+        })
+        .await
+        .expect("the report ends");
+        assert_eq!(told, Some(slot), "finishing: {finishing}");
+    }
+}
+
 #[test]
 fn finishing_with_a_closed_destination_preserves_the_source() {
     let mut app = super::super::tests::context_inspector_test_app(false);

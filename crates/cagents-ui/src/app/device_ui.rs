@@ -2374,6 +2374,28 @@ impl Cagents {
         ])
     }
 
+    /// Closes this window for the one a switch opened, unless something here
+    /// still has to be finished or answered first.
+    fn leave_for_opened_window(
+        &mut self,
+        opened: OpenedSwitch,
+        source_token: Option<String>,
+    ) -> Task<Message> {
+        if let Some(reason) = self.device_switch_blocker() {
+            // The banner says what it waits for.
+            return self.hold_device_switch(opened, reason, source_token);
+        }
+        if let Some(asking) = self.ask_before_losing_changes(Leaving::FinishSwitch) {
+            let held = self.hold_device_switch(
+                opened,
+                "Choose there whether to switch before your changes are saved.",
+                source_token,
+            );
+            return Task::batch([held, asking]);
+        }
+        self.commit_application_exit(opened.placement())
+    }
+
     /// Keeps the switch to `opened` for the person to finish or give up, and
     /// has its window say that this one is still open, and why.
     fn hold_device_switch(
@@ -2726,21 +2748,7 @@ impl Cagents {
                 };
                 self.device_ui.busy = false;
                 match result {
-                    Ok(true) => {
-                        if let Some(reason) = self.device_switch_blocker() {
-                            // The banner says what it waits for.
-                            return self.hold_device_switch(opened, reason, source_token);
-                        }
-                        if let Some(asking) = self.ask_before_losing_changes(Leaving::FinishSwitch)
-                        {
-                            self.device_ui.ready_switch = Some(opened);
-                            return Task::batch([
-                                self.return_to_switch_source(source_token),
-                                asking,
-                            ]);
-                        }
-                        return self.commit_application_exit(opened.placement());
-                    }
+                    Ok(true) => return self.leave_for_opened_window(opened, source_token),
                     Ok(false) => {
                         self.report_switch_refusal(
                             TransientNotice::warning(
@@ -2962,21 +2970,7 @@ impl Cagents {
                     self.device_window_opened(&device);
                 }
                 match result {
-                    Ok(Some(opened)) => {
-                        if let Some(reason) = self.device_switch_blocker() {
-                            // The banner says what it waits for.
-                            return self.hold_device_switch(opened, reason, source_token);
-                        }
-                        if let Some(asking) = self.ask_before_losing_changes(Leaving::FinishSwitch)
-                        {
-                            self.device_ui.ready_switch = Some(opened);
-                            return Task::batch([
-                                self.return_to_switch_source(source_token),
-                                asking,
-                            ]);
-                        }
-                        return self.commit_application_exit(opened.placement());
-                    }
+                    Ok(Some(opened)) => return self.leave_for_opened_window(opened, source_token),
                     Ok(None) => {}
                     Err(OpenFailure::Needs { need, blocked }) => {
                         return self.update_device_update(device_update_ui::Action::Offer {
