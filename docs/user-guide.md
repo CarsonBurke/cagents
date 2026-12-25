@@ -695,9 +695,12 @@ menu.
 **Check out pull request** in the PR header opens the pull request's own branch in
 a worktree. Commits that you or an agent push from there go to that pull request.
 If you can't push to it, or its branch was deleted, you get a local `pr/N` branch
-instead. If a worktree already has the branch, you can update it or keep your
-local work. The checkout you had stays as it is. In ceditor, **Worktrees** at the
-bottom says how recent checkouts went, with **Open worktree**.
+instead, as you do if your own branch of that name has commits the pull request
+doesn't, or doesn't track the pull request, as `main` doesn't when a fork's pull
+request comes from its `main`. If a worktree already has the branch, you can
+update it or keep your local work. The checkout you had stays as it is. In
+ceditor, **Worktrees** at the bottom says how recent checkouts went, with **Open
+worktree**.
 
 ## Worktrees
 
@@ -750,6 +753,12 @@ was created, look before you try again. **Cancel** stops the command. When the
 files couldn't all be written, or you cancelled, Git removes the folder and keeps
 the branch it made; the message says so, and creating the worktree again uses
 that branch.
+
+For a pull request, check it out again, also after a restart. Cagents finishes
+what Git had begun and opens the worktree, with your own files in it kept, or
+names the folder or files in the way and what to do. A file that you deleted
+there comes back if the pull request changes it and Cagents has to finish the
+update.
 
 ## Linear tickets from the CLI
 
@@ -1405,7 +1414,9 @@ that its own first command turned down sends none.
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory. If it exits with zero, the prompt is sent; any other exit skips the
 run. If it runs out of time, the run fails. If cagents stops while the command runs,
-the run is recorded as interrupted and isn't sent again. At most four such
+the run is recorded as interrupted and isn't sent again; where it can't tell whether
+the command has ended, the automation is paused until the computer restarts. On
+macOS such a command can't run yet, so the run fails. At most four such
 commands run at once; a scheduled run that is due meanwhile waits up to 15 minutes.
 
 A run that finds too many agents at work isn't failed. It reads
@@ -1802,10 +1813,15 @@ copies, Codex's independent configuration option, and keyring isolation.
 
 ### After you remove an account
 
-Close the chats and terminals that use an account before you remove it. Removing
-a Claude or Codex account signs it out and moves it to **Archived**. Its files
-stay on the computer it is on, where you can restore it and sign in again. If the
-account has saved chats, the dialog offers to
+Close the chats and terminals that use an account before you remove it. An agent
+that has no pane, such as one waiting for a free slot to start on the account, also
+keeps it from being removed. The refusal names the agent and its channel, says how
+many there are, and gives the command that closes it: `cagents agent close` works
+only from where the agent was started. Deleting its channel also ends an agent that
+has not started, within about 15 seconds, and closes the channel's chats and
+terminals. Removing a Claude or Codex account signs it out and
+moves it to **Archived**. Its files stay on the computer it is on, where you can
+restore it and sign in again. If the account has saved chats, the dialog offers to
 [copy them to another account](account-configuration.md#archiving-a-managed-account)
 of the same provider. For a linked home or an Antigravity account, the menu says
 **Forget** instead: that only takes it out of cagents, and its sign-in and files
@@ -1931,10 +1947,9 @@ the moment an alert is sent can lose or repeat it.
 
 - Images open as previews. File, view, edit, and diff controls sit in a toolbar
   above the content.
-- Working-tree diffs edit the real file buffer with the same selection, IME,
-  and safe-save behavior; removed content is selectable read-only context.
-  Staged and historical content are read-only. Syntax highlighting is kept in
-  file and diff views.
+- Diffs aren't typed in. To change a line, right-click it in a working-tree diff
+  and choose **Open in editor**. Syntax highlighting is kept in file and diff
+  views.
 - Select text in a diff as in the editor: drag, double-click a word,
   triple-click a line, **Shift+click** to extend, **Ctrl+A** for all of it. In
   a split diff the selection stays on the side it began on. **Ctrl+C** copies
@@ -2753,10 +2768,12 @@ views, and without its chats, terminals and browser. It needs no background
 service.
 
 ```sh
-scripts/install-ceditor                   # installs to ~/.local; --prefix PATH elsewhere
 ceditor /path/to/project
-scripts/run-ceditor-development /path/to/project   # isolated development identity
 ```
+
+It comes with cagents on Linux. To use it without cagents, see
+[Installation](installation.md#install-standalone-ceditor-on-linux). There is no
+Mac version.
 
 - Open tabs, their order, and the active tab restore on launch; explicit paths
   are also opened, and a new session with no paths browses the current

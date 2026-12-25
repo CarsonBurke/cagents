@@ -186,6 +186,7 @@ mod disclosure;
 mod edits;
 mod failed_reply;
 mod failure;
+mod field_value;
 mod file_suggestions;
 mod filed_turn;
 mod find_navigation;
@@ -196,6 +197,7 @@ pub(super) mod images;
 mod kept_draft;
 pub(in crate::app) mod limit_wait;
 mod reported_reset;
+use field_value::FieldValue;
 use kept_draft::ConfirmedLoss;
 pub(super) use kept_draft::KeptWork;
 use revised::Revised;
@@ -564,6 +566,7 @@ mod draft_start;
 mod lifecycle;
 mod runtime;
 mod unsent_answers;
+use account_routing::MenuKey;
 pub use action::{Action, AnswerContext, AnswerSubmission, CapacityRouteOutcome};
 
 /// Why the daemon does not host a pane's conversation yet; see
@@ -4937,6 +4940,8 @@ pub(super) const PERMISSION_PICKER_CONTROL: &str = "chat-permission-picker";
 pub(super) const PERMISSION_RESOLVE_CONTROL: &str = "chat-permission-resolve";
 /// The `+` menu's search field.
 pub(super) const COMPOSER_SEARCH: &str = "chat-actions-search";
+/// What the open `+` menu, or its fork chooser, holds.
+const COMPOSER_MENU: &str = "chat-actions-menu";
 /// The way from the fork chooser back to the `+` menu.
 const FORK_BACK_CONTROL: &str = "chat-fork-back";
 /// The permission mode in which a provider plans before it changes anything.
