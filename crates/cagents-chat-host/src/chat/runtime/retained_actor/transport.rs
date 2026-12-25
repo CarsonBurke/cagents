@@ -66,11 +66,10 @@ pub use crate::chat::{requires_uuid_session_id, supports_retained_json_lines};
 /// The installed native-continuity capability reported for a retained helper
 /// hosting `provider`.
 pub fn retained_continuity(provider: crate::agent::Provider) -> chat::NativeContinuity {
-    match provider {
-        crate::agent::Provider::Claude => {
-            chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL }
-        }
-        _ => chat::NativeContinuity::ReconnectOnly,
+    if supports_retained_json_lines(provider) {
+        chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL }
+    } else {
+        chat::NativeContinuity::ReconnectOnly
     }
 }
 
