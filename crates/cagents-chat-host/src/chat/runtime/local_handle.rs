@@ -1063,11 +1063,24 @@ impl LocalHandle {
         })?;
         // An answer is sent before the command, and with it `written`, is
         // dropped, so either way the answer is in hand if there is one.
+        // If a deferred steer fails before flushing, `written` is dropped
+        // while `reply` stays open until actor exit settles it.
         crossbeam_channel::select! {
             recv(reply) -> outcome => Ok(CourierAnswer::answered(
                 outcome.unwrap_or_else(|_| Err(unacknowledged_command())),
             )),
-            recv(deferred) -> _ => Ok(CourierAnswer::pending(reply, true)),
+            recv(deferred) -> signal => match signal {
+                Ok(()) => Ok(CourierAnswer::pending(reply, true)),
+                Err(_) => match reply.try_recv() {
+                    Ok(outcome) => Ok(CourierAnswer::answered(outcome)),
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        Ok(CourierAnswer::answered(Err(unacknowledged_command())))
+                    }
+                    Err(crossbeam_channel::TryRecvError::Empty) => {
+                        Ok(CourierAnswer::pending(reply, false))
+                    }
+                },
+            },
             // A prompt the actor has yet to reach still gets its answer.
             default(wait) => Ok(CourierAnswer::pending(reply, false)),
         }

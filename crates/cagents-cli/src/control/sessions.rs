@@ -167,7 +167,18 @@ impl Bounds {
 struct WatchOptions {
     interval: Duration,
     json_output: bool,
-    is_terminal: bool,
+    clear_screen: bool,
+}
+
+/// Whether `cagents ls --watch` may emit ANSI screen-clearing sequences:
+/// only when standard output is a terminal with a non-empty, non-`dumb`
+/// `TERM`.
+fn supports_clear_screen(is_terminal: bool, term: Option<&str>) -> bool {
+    is_terminal
+        && term.is_some_and(|term| {
+            let term = term.trim();
+            !term.is_empty() && !term.eq_ignore_ascii_case("dumb")
+        })
 }
 
 /// Re-run `cagents ls` at `interval`, emitting a new frame only when the
@@ -178,7 +189,8 @@ pub(super) fn watch(
     json_output: bool,
 ) -> Result<(), AppError> {
     let stdout = io::stdout();
-    let is_terminal = stdout.is_terminal();
+    let clear_screen =
+        supports_clear_screen(stdout.is_terminal(), std::env::var("TERM").ok().as_deref());
     let mut writer = io::BufWriter::new(stdout.lock());
     watch_loop(
         || list(arguments.clone()),
@@ -186,7 +198,7 @@ pub(super) fn watch(
         WatchOptions {
             interval,
             json_output,
-            is_terminal,
+            clear_screen,
         },
         |duration| {
             thread::sleep(duration);
@@ -213,7 +225,7 @@ fn watch_loop(
         if last_emitted.as_deref() != Some(frame.as_str()) {
             let write_result = if options.json_output {
                 writeln!(writer, "{frame}").and_then(|()| writer.flush())
-            } else if options.is_terminal {
+            } else if options.clear_screen {
                 let secs = options.interval.as_secs();
                 writeln!(
                     writer,

@@ -379,6 +379,9 @@ impl Actor {
                 }
             }
             let idle_close_granted = self.drain_commands(provider_exited || closing.is_some())?;
+            if stdin_closed.is_some() {
+                self.fail_pending_acks();
+            }
             // Parse every frame that already arrived. Gating this on an empty stdin
             // queue froze streaming for a whole turn against any provider that reads
             // stdin only between turns, then killed the session by blaming its
@@ -764,6 +767,7 @@ impl Actor {
             }
             if fds[4].revents != 0 {
                 provider_exited = true;
+                self.fail_pending_acks();
                 // The bounded drain replaces the late read used for a
                 // provider we close ourselves. An inherited writer can stay
                 // open without providing the EOF proof that read looks for.
@@ -793,13 +797,16 @@ impl Actor {
                             if let Some(prompt) = &write.queued_turn {
                                 self.adapter.queued_turn_written(prompt.request);
                             }
-                            self.pending.pop_front();
+                            let flushed = self.pending.pop_front();
                             self.offset = 0;
                             self.write_started = if self.pending.is_empty() {
                                 None
                             } else {
                                 Some(Instant::now())
                             };
+                            if let Some(flushed) = flushed {
+                                self.complete_flushed(flushed.on_flush);
+                            }
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -810,6 +817,7 @@ impl Actor {
                     // data, so they no longer hold the actor busy either.
                     Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
                         self.drop_expendable_writes();
+                        self.fail_pending_acks();
                         stdin_closed = Some(format!("Provider stdin: {e}"));
                     }
                     Err(e) => return Err(format!("Provider stdin: {e}")),
@@ -867,6 +875,59 @@ impl Actor {
         self.queued -= unsent;
         if self.pending.is_empty() {
             self.write_started = None;
+        }
+    }
+
+    /// Returns the last non-expendable write staged since `pending_before`,
+    /// falling back to the last staged write if all of them are expendable.
+    pub(super) fn staged_flush_target(
+        pending: &mut VecDeque<QueuedWrite>,
+        pending_before: usize,
+    ) -> Option<&mut QueuedWrite> {
+        let target = (pending_before..pending.len())
+            .rev()
+            .find(|&index| !pending[index].expendable);
+        if let Some(index) = target {
+            pending.get_mut(index)
+        } else if pending.len() > pending_before {
+            pending.back_mut()
+        } else {
+            None
+        }
+    }
+
+    /// Records any deferred review notes and acknowledges callers whose staged
+    /// writes have now been flushed to the provider transport.
+    pub(super) fn complete_flushed(&mut self, flushed: impl IntoIterator<Item = FlushedCommand>) {
+        for command in flushed {
+            match command {
+                FlushedCommand::Acknowledge {
+                    reply,
+                    review_note,
+                    hold_written,
+                } => {
+                    // The note says who answered only once the answer went.
+                    if let Some(note) = review_note
+                        && let Err(error) = self.record_note(*note)
+                    {
+                        tracing::warn!(%error, "cannot note who answered a prompt");
+                    }
+                    let _ = reply.send(Ok(()));
+                    drop(hold_written);
+                }
+                FlushedCommand::NotifyWritten(written) => {
+                    let _ = written.send(());
+                }
+            }
+        }
+    }
+
+    /// Drops deferred command acknowledgements for writes that can no longer be
+    /// flushed, so waiting callers fail fast with `Rejection::Unacknowledged`
+    /// while leaving queued-write metadata intact for exit recovery.
+    pub(super) fn fail_pending_acks(&mut self) {
+        for write in &mut self.pending {
+            write.on_flush.clear();
         }
     }
     /// The provider read input or wrote more than text, so it may be about
@@ -963,6 +1024,7 @@ impl Actor {
     /// Refuses every command the ended actor never took up, then closes the
     /// queue, so that one sent from now on is refused as it is sent.
     pub(super) fn refuse_queued(&mut self, reason: &str) {
+        self.fail_pending_acks();
         while let Ok(request) = self.incoming.try_recv() {
             match request {
                 CommandRequest::Actor(command, reply) => {
@@ -1724,16 +1786,10 @@ impl Actor {
                     } else if clears_pending_scheduled {
                         self.pending_scheduled_turn = false;
                     }
+                    let pending_before = self.pending.len();
                     let result = self.step(step);
                     if result.is_err() {
                         self.pending_scheduled_turn = false;
-                    }
-                    // The note says who answered only once the answer went.
-                    if result.is_ok()
-                        && let Some(note) = review_note.take()
-                        && let Err(error) = self.record_note(note)
-                    {
-                        tracing::warn!(%error, "cannot note who answered a prompt");
                     }
                     // Busy before the caller hears back, so whoever checks
                     // for an idle conversation next sees this turn.
@@ -1765,9 +1821,34 @@ impl Actor {
                         self.courier_reply = Some(reply);
                         self.publish_activity();
                         if let Some(written) = written.take() {
-                            let _ = written.send(());
+                            if let Some(write) =
+                                Self::staged_flush_target(&mut self.pending, pending_before)
+                            {
+                                write.on_flush.push(FlushedCommand::NotifyWritten(written));
+                            } else {
+                                let _ = written.send(());
+                            }
                         }
+                    } else if result.is_ok()
+                        && let Some(write) =
+                            Self::staged_flush_target(&mut self.pending, pending_before)
+                    {
+                        // Wait until the command's last non-expendable staged
+                        // frame has flushed to the provider before recording
+                        // any review note or acknowledging the caller.
+                        write.on_flush.push(FlushedCommand::Acknowledge {
+                            reply,
+                            review_note: review_note.take().map(Box::new),
+                            hold_written: written.take(),
+                        });
                     } else {
+                        // The note says who answered only once the answer went.
+                        if result.is_ok()
+                            && let Some(note) = review_note.take()
+                            && let Err(error) = self.record_note(note)
+                        {
+                            tracing::warn!(%error, "cannot note who answered a prompt");
+                        }
                         let _ = reply.send(result.clone().map_err(Rejection::Unacknowledged));
                     }
                     result?;
@@ -2444,6 +2525,7 @@ impl Actor {
                 bytes,
                 expendable,
                 queued_turn: None,
+                on_flush: Vec::new(),
             });
             if self.write_started.is_none() {
                 self.write_started = Some(Instant::now());

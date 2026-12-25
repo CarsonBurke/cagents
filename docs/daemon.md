@@ -530,27 +530,27 @@ without signalling any process that is still running. They reap when a child
 exits, read from a signalfd, rather than on a timer, so an idle helper does not
 wake.
 On Linux, a registered terminal holder keeps a shared 1 MiB ring of PTY
-output and a baseline: the emulator's screen and up to 128 KiB of its newest
+output and a baseline: the emulator's screens and up to 128 KiB of its newest
 scrollback, formatted at a point in that output, plus a bounded list of the
 emulator resizes and scrollback clears since. After each 512 KiB of output,
-once the parser has caught up and is between escape sequences on the primary
-screen, the daemon formats a new baseline, so the ring only has to hold the
-output since the last one. A planned handover makes the carried screen the
-baseline. The replacement daemon draws the baseline and replays the ring
-without repeating replies or bells, then processes the bytes the holder read
-while detached and resumes reading the same PTY. The shared history lives
-only as long as the holder. If the daemon dies after parsing a terminal query
-but before writing its reply, recovery does not resend that reply, since the
-child may already have received it.
+once the parser has caught up and is between escape sequences, the daemon
+formats a new baseline, so the ring only has to hold the output since the last
+one. It formats a copy of the emulator, because reading the screen a
+full-screen program covers means leaving that program's own. A planned handover
+makes the carried screen the baseline. The replacement daemon draws the
+baseline and replays the ring without repeating replies or bells, then
+processes the bytes the holder read while detached and resumes reading the same
+PTY. The shared history lives only as long as the holder. If the daemon dies
+after parsing a terminal query but before writing its reply, recovery does not
+resend that reply, since the child may already have received it.
 
-A baseline keeps what a planned handover carries; images drawn with an
-image protocol and palette colours a program set are not kept. While a
-program holds the alternate screen, or a long escape sequence such as an
-image is arriving, no baseline is taken; once 1 MiB of output has gone by
-since the last one, the history cannot be replayed until the next. The pane
-then marks the missing output after reattachment. The same fallback covers
-an interrupted PTY read and holders without shared history. A changed
-terminal theme takes a new baseline at once. The UI also warns once for that
+A baseline keeps what a planned handover carries; images drawn with an image
+protocol are not kept. While a long escape sequence such as an image is
+arriving, no baseline is taken, and none is kept of screens that take more than
+1 MiB to draw; once 1 MiB of output has gone by since the last one, the history
+cannot be replayed until the next. The pane then marks the missing output after
+reattachment. The same fallback covers an interrupted PTY read and holders
+without shared history. The UI also warns once for that
 pane and requests a redraw from foreground programs. The redraw temporarily toggles one pixel-size
 bit and restores the exact rows, columns, and pixel dimensions.
 
@@ -592,6 +592,25 @@ does not mean shutdown is complete while the daemon still holds its inventory
 lease.
 
 ### When the daemon stops without an upgrade
+
+On Linux, a daemon that crashes or is killed is started again at once. Once it
+serves, it starts a small supervisor process, `cagents-keeper`, and hands it
+copies of its listening socket and its lease. They outlast the daemon, so
+clients that connect meanwhile wait for the next daemon instead of being
+refused, and no other daemon can take the place. The supervisor starts the same
+program again, waiting longer each time daemons in a row end within a minute of
+their start. It gives up after three in a row that ended before they served, and
+whoever starts the next daemon then learns why it fails. Between two daemons the
+lease names the supervisor, so `SIGTERM` to the process it names and `cagents
+daemon stop-for-rebuild` then stop the supervisor instead, and none comes back.
+`cagents daemon stop` asks a daemon that serves, so it works again with the next
+one. If the supervisor ends while a daemon serves, the daemon starts another.
+
+A daemon that is meant to stop says so to its supervisor first: from the signal
+handler on `SIGTERM`, `SIGINT` and `SIGHUP`, before an update takes over, and
+when a client asks it to stop. The supervisor then lets go of the lease and the
+socket and ends. `CAGENTS_DAEMON_SUPERVISOR=off` starts a daemon without a
+supervisor, for a test that kills it and looks at what is left.
 
 A daemon that crashes or is killed first restores authenticated same-boot
 holders as described above. After a reboot, or for older sessions without a
