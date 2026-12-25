@@ -497,6 +497,11 @@ fn only_one(install: &Install) -> Result<Only> {
     }
 }
 
+/// Whether `text` is how cagents writes a version.
+pub fn is_version(text: &str) -> bool {
+    Version::parse(text).is_ok_and(|version| version.to_string() == text)
+}
+
 /// Whether version `one` comes after `other`.
 fn newer(one: &str, other: &str) -> Result<bool> {
     let parse = |text: &str| {
