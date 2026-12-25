@@ -670,10 +670,14 @@ fn rows_hold_their_places_until_the_person_comes_back() {
 
 /// What a screen reader finds in the list as `state` draws it.
 fn accessible_nodes(state: &State) -> Vec<iced_accessibility::A11yNode> {
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let work = work_ui::State::default();
+    let health = crate::daemon_health::State::Responsive;
+    nodes_of(state.view(&work, false, &health))
+}
+
+fn nodes_of<Message>(mut element: Element<'_, Message>) -> Vec<iced_accessibility::A11yNode> {
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut element = state.view(&work, false, &crate::daemon_health::State::Responsive);
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
         &mut tree,
@@ -1680,6 +1684,46 @@ fn branch_nodes(state: &State, page: &BranchPage) -> Vec<String> {
     .collect()
 }
 
+/// Whether the page of a branch draws these words, among others.
+fn branch_says(state: &State, page: &BranchPage, words: &str) -> bool {
+    let health = crate::daemon_health::State::Responsive;
+    nodes_of(state.view_branch(page, false, &health))
+        .iter()
+        .any(|node| node.node().label().is_some_and(|said| said.contains(words)))
+}
+
+/// The page says what it couldn't list, over the files it could and without
+/// any, where it doesn't claim that nothing changed.
+#[test]
+fn a_branch_says_which_changes_it_does_not_show() {
+    let item = branch("atlas", "fix/zoom", "Keep the zoom", 1);
+    let mut state = viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
+    state.set_local(true);
+    let (mut page, _) = state.open_branch(&CardRef::of(&item)).unwrap();
+    for gap in [git::Gap::Uncommitted, git::Gap::Untracked] {
+        let some = git::Comparison {
+            gaps: vec![gap],
+            ..one_changed_file()
+        };
+        let none = git::Comparison {
+            files: Vec::new(),
+            ..some.clone()
+        };
+        page.update(page::Action::Compared(Ok(Arc::new(some))));
+        assert!(branch_says(&state, &page, gap.words()));
+        assert!(branch_says(&state, &page, "src/lib.rs"));
+        page.update(page::Action::Compared(Ok(Arc::new(none))));
+        assert!(branch_says(&state, &page, gap.words()));
+        assert!(!branch_says(&state, &page, "No changes against"));
+    }
+    let nothing = git::Comparison {
+        files: Vec::new(),
+        ..one_changed_file()
+    };
+    page.update(page::Action::Compared(Ok(Arc::new(nothing))));
+    assert!(branch_says(&state, &page, "No changes against main"));
+}
+
 /// A branch without a pull request opens on its commits and files, with what
 /// isn't committed named, and nothing there is for an agent that filed it.
 #[test]
@@ -2065,6 +2109,7 @@ fn one_changed_file() -> git::Comparison {
             removed_lines: Some(0),
         }],
         omitted: 0,
+        gaps: Vec::new(),
     }
 }
 

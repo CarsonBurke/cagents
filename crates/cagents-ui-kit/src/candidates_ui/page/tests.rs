@@ -27,6 +27,7 @@ fn compared(head: &str, files: &[&str]) -> Arc<git::Comparison> {
             })
             .collect(),
         omitted: 0,
+        gaps: Vec::new(),
     })
 }
 

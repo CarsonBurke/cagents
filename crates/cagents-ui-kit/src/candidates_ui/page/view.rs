@@ -1320,6 +1320,13 @@ impl Page {
                     .into();
             }
             Load::Ready(comparison) if comparison.files.is_empty() && bare => {
+                if let Some((first, rest)) = comparison.gaps.split_first() {
+                    let mut said = placeholder(first.words()).icon(Icon::Warning.handle());
+                    if let Some(second) = rest.first() {
+                        said = said.detail(second.words());
+                    }
+                    return said.into();
+                }
                 if self.branch {
                     return placeholder(no_changes(candidate))
                         .icon(Icon::Diff.handle())
@@ -1408,11 +1415,20 @@ impl Page {
                 .into(),
             );
         }
+        let summary = widget::row::with_children(summary)
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .wrap();
+        let gaps = self.comparison.ready().into_iter().flat_map(|comparison| {
+            comparison.gaps.iter().map(|gap| {
+                design::caption(gap.words())
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .into()
+            })
+        });
         let summary = widget::container(
-            widget::row::with_children(summary)
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .wrap(),
+            widget::column::with_children(std::iter::once(summary.into()).chain(gaps))
+                .spacing(space::XS),
         )
         .padding(Padding::from([space::S, space::L]));
         let keys = self.lines.iter().map(|line| line.key()).collect();

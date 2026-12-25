@@ -18,7 +18,8 @@ use crate::{
     diff_view::{RenderedDiff, load_repository_diff},
     process::CancellationToken,
     repository::{
-        ChangeArea, ChangedPath, DiffBasis, DiffEntry, Oid, RepositoryService, ValidatedRefName,
+        ChangeArea, ChangedPath, DiffBasis, DiffEntry, Oid, ProcessFailureKind, RepositoryError,
+        RepositoryService, ValidatedRefName,
     },
     settings::SyntaxTheme,
 };
@@ -288,6 +289,26 @@ pub struct Comparison {
     pub uncommitted: Vec<Uncommitted>,
     /// Files past [`MAX_FILES`] that are not listed.
     pub omitted: usize,
+    /// What `files` leaves out for another reason.
+    pub gaps: Vec<Gap>,
+}
+
+/// Something a branch changes, or may, that its comparison doesn't have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gap {
+    /// Git couldn't say what isn't committed.
+    Uncommitted,
+    /// There are more untracked files than Git's answer may hold.
+    Untracked,
+}
+
+impl Gap {
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Uncommitted => "Uncommitted changes couldn’t be read",
+            Self::Untracked => "Too many untracked files to list, so none of them are shown",
+        }
+    }
 }
 
 /// A change in the worktree that no commit has.
@@ -337,6 +358,7 @@ impl Comparison {
             && self.files == other.files
             && self.uncommitted == other.uncommitted
             && self.omitted == other.omitted
+            && self.gaps == other.gaps
     }
 
     /// What there is to know of a file that isn't committed, or `None` for
@@ -419,6 +441,7 @@ pub fn compare(candidate: &Candidate) -> Result<Comparison, String> {
         files: entries,
         uncommitted: Vec::new(),
         omitted,
+        gaps: Vec::new(),
     })
 }
 
@@ -432,11 +455,20 @@ pub fn compare_branch(candidate: &Candidate) -> Result<Comparison, String> {
     let git = service();
     let cancellation = CancellationToken::new();
     let worktree = &candidate.worktree;
-    // With too many untracked files to list, the others still are.
-    let status = git
-        .status(worktree, &cancellation)
-        .or_else(|_| git.status_with_untracked(worktree, false, &cancellation))
-        .map_err(|error| error.to_string())?;
+    let (status, too_many_untracked) = match git.status(worktree, &cancellation) {
+        Err(RepositoryError::Process(failure))
+            if failure.kind == ProcessFailureKind::OutputLimit =>
+        {
+            // The files Git tracks still are listed.
+            let status = git.status_with_untracked(worktree, false, &cancellation);
+            (status, true)
+        }
+        status => (status, false),
+    };
+    let Ok(status) = status else {
+        comparison.gaps.push(Gap::Uncommitted);
+        return Ok(comparison);
+    };
     // Its worktree can have gone on to another branch since it was listed.
     let named = crate::work::branch_name(&candidate.branch);
     let elsewhere = named.to_str().is_some_and(|branch| {
@@ -446,6 +478,9 @@ pub fn compare_branch(candidate: &Candidate) -> Result<Comparison, String> {
     });
     if elsewhere {
         return Ok(comparison);
+    }
+    if too_many_untracked {
+        comparison.gaps.push(Gap::Untracked);
     }
     comparison.omitted += status.entries.len().saturating_sub(MAX_FILES);
     for change in status.entries.iter().take(MAX_FILES) {
@@ -716,6 +751,11 @@ mod tests {
             matches!(rendered[0].1.as_ref(), RenderedDiff::Text { .. }),
             "{rendered:?}"
         );
+
+        // What isn't committed can't be told, which is said beside them.
+        let branch = compare_branch(&candidate).unwrap();
+        assert_eq!(branch.files, comparison.files);
+        assert_eq!(branch.gaps, [Gap::Uncommitted]);
     }
 
     #[test]
