@@ -234,6 +234,26 @@ fn a_log_that_cannot_be_read_keeps_the_worktree() {
     });
 }
 
+/// A review doesn't know yet that the branch goes, and its log with it.
+#[test]
+fn a_branch_log_that_cannot_be_read_keeps_the_sessions() {
+    isolated(|fixture| {
+        let session = spawn(&fixture.host, &fixture.worktree).id;
+        let log = fixture.root.join(".git/logs/refs/heads/feature");
+        std::fs::write(log, "damaged\n").unwrap();
+        let mut confirmed = fixture.confirm(&fixture.review());
+        confirmed.delete_branch = true;
+        let error = fixture.delete(&confirmed).unwrap_err();
+        assert!(error.contains("without anything unsaved in it"), "{error}");
+        assert!(fixture.worktree.exists() && fixture.hosts(session));
+        assert!(fixture.unreserved());
+
+        confirmed.delete_branch = false;
+        fixture.deleted(&confirmed);
+        assert!(!fixture.worktree.exists() && !fixture.hosts(session));
+    });
+}
+
 /// It holds what is still there, unless that was unsaved.
 #[test]
 fn a_deletion_that_fails_leaves_no_needless_snapshot() {

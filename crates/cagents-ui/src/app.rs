@@ -383,7 +383,6 @@ pub struct BrowserFactoryBinding {
 }
 
 const TOOLBAR_FOCUS_ID: &str = "cagents-workspace-toolbar";
-const NOTICE_ROW_HEIGHT: f32 = design::ROW_HEIGHT;
 const BROWSER_TOOLBAR_HEIGHT: f32 = design::ROW_HEIGHT;
 #[cfg(target_os = "linux")]
 const BROWSER_PROGRESS_HEIGHT: f32 = 2.0;

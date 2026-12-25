@@ -371,7 +371,7 @@ fn ensure_free(
     match (there, registered.is_some() && (there_itself || !there)) {
         (false, false) => Ok(()),
         (true, true) => Err(format!(
-            "{shown} is a worktree already. To put the unsaved work into it, run `git -C {} stash apply --index {snapshot}`. {}",
+            "{shown} is a worktree already. If the snapshot holds unsaved work, `git -C {} stash apply --index {snapshot}` puts it there. {}",
             shell_word(path),
             match progress {
                 Some(Progress::Unfinished(_) | Progress::Decided(_) | Progress::Unmade(_)) =>
@@ -534,7 +534,7 @@ pub(in crate::host) fn restore(
     )
     .map_err(|error| {
         format!(
-            "Nothing was restored. The unsaved work is still in {}: {error}",
+            "Nothing was restored. What the worktree held is still in {}: {error}",
             request.snapshot
         )
     })?;

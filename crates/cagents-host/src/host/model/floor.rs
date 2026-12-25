@@ -160,7 +160,7 @@ fn capture_presentations_at(path: &Path, record: &mut Record) -> Result<(), Stri
         stopping: false,
         provisional_channels: Default::default(),
         concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
-            Default::default(),
+            crate::agent_execution::concurrency::DEFAULT_TOTAL,
         )),
         mail_posted: Default::default(),
         write_turn: super::super::lock::WriteTurn::for_database(path),
@@ -481,7 +481,9 @@ mod tests {
                 stopping: false,
                 provisional_channels: Default::default(),
                 concurrency: std::sync::Arc::new(
-                    crate::agent_execution::concurrency::Setting::fixed(Default::default()),
+                    crate::agent_execution::concurrency::Setting::fixed(
+                        crate::agent_execution::concurrency::DEFAULT_TOTAL,
+                    ),
                 ),
                 mail_posted: Default::default(),
                 write_turn: Default::default(),

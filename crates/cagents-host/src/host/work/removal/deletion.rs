@@ -24,6 +24,7 @@ use crate::{
     },
     worktree_content::{self, Verdict},
     worktree_deletion::{Confirmed, Content, Deleted, Reply, Review, Session},
+    worktree_snapshot::save_abandoned,
 };
 
 const CONTENT_CHANGED: &str =
@@ -48,7 +49,7 @@ fn unkept(error: ContentError) -> String {
 
 /// The same for one whose folder is gone.
 fn unkept_missing(error: ContentError) -> String {
-    format!("{error}. To discard them, run git worktree remove --force.")
+    format!("{error}. To discard them, run git worktree remove.")
 }
 
 /// A linked worktree as Git lists it now.
@@ -196,8 +197,7 @@ fn refuse_losing_record(
         None => Ok((common.to_owned(), admin)),
         Some(work) => Err(format!(
             "This worktree's folder is gone, but Git still keeps {work} for it. If the folder \
-             moved, run git worktree repair in it. To discard {work}, run git worktree remove \
-             --force."
+             moved, run git worktree repair in it. To discard {work}, run git worktree remove."
         )),
     }
 }
@@ -372,6 +372,8 @@ pub(in crate::host) fn delete(
                 Ok(changed(CONTENT_CHANGED))
             };
         }
+        // The review looked before it was known whether the branch goes too.
+        abandoned_in(&folder, !confirmed.delete_branch, cancellation).map_err(unkept)?;
         reservation.ensure_no_visitors(host)?;
         reservation.ensure_unclaimed(host)?;
         reservation.ensure_no_outside_processes(&windows)?;
@@ -627,23 +629,7 @@ fn keep_abandoned(
     cancellation: &CancellationToken,
 ) -> Result<Option<worktree_content::Snapshot>, ContentError> {
     let abandoned = analysis::abandoned(repository, common, admin, true, cancellation)?;
-    if abandoned.is_empty() {
-        return Ok(None);
-    }
-    let head = record
-        .head_oid
-        .as_deref()
-        .ok_or_else(|| ContentError::Abandoned("its branch has no commits".into()))?;
-    analysis::snapshot_missing(
-        repository,
-        common,
-        &record.path,
-        head,
-        short_branch(record),
-        &abandoned,
-        cancellation,
-    )
-    .map(Some)
+    save_abandoned(repository, record, &abandoned, cancellation)
 }
 
 /// Tells the rest of the daemon that the worktree is gone.

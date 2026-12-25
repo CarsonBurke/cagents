@@ -2067,6 +2067,59 @@ fn workspace_chat_drafts_commit_and_restore_with_terminal_cards() {
     );
 }
 
+/// The cleanup of closed device windows goes by these fields to tell whether
+/// a store holds something typed in a chat, so a new one belongs in a list.
+#[test]
+fn every_saved_chat_field_says_whether_it_holds_what_was_typed() {
+    const WITHOUT_TEXT: [&str; 8] = [
+        "chat_draft_deliveries",
+        "chat_drafts_sending",
+        "chat_draft_models",
+        "stopping_chats",
+        "pending_chat_close_acknowledgements",
+        "pending_chat_pane_removals",
+        "pending_chat_admissions",
+        "history_chat_readers",
+    ];
+    let directory = tempdir().unwrap();
+    let boot_id = boot("chat-fields");
+    let store = StateStore::open(directory.path().join("fields.sqlite3"), boot_id.clone()).unwrap();
+    SaveLane::default()
+        .save(&store, &workspace_with_terminal(&boot_id))
+        .unwrap();
+    let inner = store.lock_inner().unwrap();
+    let mut statement = inner
+        .connection
+        .prepare("SELECT key, value FROM metadata WHERE key LIKE '%:navigation:%'")
+        .unwrap();
+    let saved = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .map(|row| {
+            let (key, value) = row.unwrap();
+            (key.rsplit(':').next().unwrap().to_owned(), value)
+        })
+        .collect::<BTreeMap<_, _>>();
+    for field in crate::model::UNSENT_CHAT_FIELDS {
+        assert!(
+            matches!(saved[field].as_str(), "{}" | "[]"),
+            "{field} is saved, and empty when nothing was typed"
+        );
+    }
+    for field in saved.keys() {
+        assert!(
+            !["chat", "draft", "prompt"]
+                .iter()
+                .any(|word| field.contains(word))
+                || crate::model::UNSENT_CHAT_FIELDS.contains(&field.as_str())
+                || WITHOUT_TEXT.contains(&field.as_str()),
+            "can {field} hold what was typed in a chat?"
+        );
+    }
+}
+
 /// What was typed on a candidate or for a saved command is restored with the
 /// window, down to the request nobody confirmed, and goes once it is sent.
 #[test]

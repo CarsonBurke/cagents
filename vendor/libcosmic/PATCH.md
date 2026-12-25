@@ -319,3 +319,38 @@ neither menu offers them. A field showing its value copies as before.
 
 `ui_controls::editable::tests::a_hidden_fields_menu_has_nothing_to_copy` in
 `crates/cagents-ui-kit` covers it.
+
+# Text is not dragged out of a text input
+
+On Linux a press inside `text_input`'s selection prepared a drag. Moving 20 px
+deleted the selected text and told the application so before any target had
+taken it, and a drag that was cancelled, refused or dropped outside never put it
+back. Pressing in a field that opens with everything selected, to select part of
+it, emptied the field; that press was not remembered either, so a double click
+there placed the caret instead of selecting the word. The drag source is gone,
+with the options, drag icon and state that served only it: a press inside a
+selection starts a new one, as it already did on other platforms. Selected text
+can no longer be dragged from a field into another application; copying it and
+the primary selection still carry it there.
+
+A field still takes dropped text. The drop went only to `on_paste`, so a field
+with `on_input` alone showed the text until its next rebuild and lost it. It now
+goes the way a paste does. A field accepts a copy rather than a move, since the
+source of a move deletes its text, and a field that cannot be edited is no
+destination.
+
+`a_drag_inside_selected_text_selects_part_of_it_and_removes_nothing`,
+`a_double_click_in_selected_text_takes_the_word_under_it` and
+`text_dropped_on_a_field_reaches_the_application_as_a_copy` in
+`crates/cagents-ui-kit/src/ui_controls/editable.rs` cover it.
+
+# Shift+Delete cuts from a text input once
+
+Shift+Delete cut the selection from a copy of the value and then went on to
+Delete, which removed one character from the whole value and won. Ctrl+X with
+nothing selected removed the character after the caret. Both now cut the
+selection and stop, or do nothing without one. A hidden field still refuses to
+cut, and Shift+Delete still deletes there.
+
+`shift_delete_and_ctrl_x_cut_the_selection_once_and_nothing_without_one` in
+`crates/cagents-ui-kit/src/ui_controls/editable.rs` covers it.

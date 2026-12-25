@@ -3430,7 +3430,14 @@ impl Cagents {
         removal: Removal,
     ) -> Task<Message> {
         let taken_by = self.release_outliving_panes(id, &outliving);
-        self.retire_channels(&[id], removal, taken_by)
+        match removal {
+            // It went with the last pane closed here, whose closing decides
+            // where the keyboard goes.
+            Removal::Here | Removal::Unused => self.retire_channels(&[id], removal, taken_by),
+            Removal::Elsewhere | Removal::Missing => {
+                self.unasked(|app| app.retire_channels(&[id], removal, taken_by))
+            }
+        }
     }
 
     /// The panes of channel `id` that stay open though the registry removed

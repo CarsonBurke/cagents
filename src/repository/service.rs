@@ -1,4 +1,5 @@
 use super::*;
+use crate::worktree_snapshot::MissingWorktree;
 
 /// How long a cancelled push may ask its remotes what they hold.
 const CANCELLED_PUSH_CHECK: Duration = Duration::from_secs(3);
@@ -514,10 +515,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     }
 
     /// Refuses removing `worktree` while its detached HEAD holds commits that
-    /// no branch, remote-tracking branch or tag contains. Removing the
-    /// worktree drops its HEAD, the one thing that points at them, so they
-    /// would be lost without a word. A worktree on a branch keeps its commits
-    /// on that branch and is never refused.
+    /// none of [`Self::keeping_revisions`] contains. Removing the worktree
+    /// drops its HEAD, the one thing sure to point at them, so they could be
+    /// lost without a word. A worktree on a branch keeps its commits on that
+    /// branch and is never refused.
     ///
     /// The count runs from `repository` against the commit Git listed, so it
     /// works for a worktree whose directory is already gone. A count that
@@ -539,27 +540,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             );
         };
         let short = head.get(..12).unwrap_or(head);
-        let command = self
-            .git_read(
-                repository,
-                [
-                    "rev-list",
-                    "--count",
-                    head,
-                    "--not",
-                    "--branches",
-                    "--remotes",
-                    "--tags",
-                ],
-            )
-            .timeout(Duration::from_secs(30))
-            .output_limits(64, 64 * 1024);
         let count = self
-            .run_checked(&command, cancellation)
-            .map_err(RepositoryError::from)
-            .and_then(|output| {
-                let parsed = parse_utf8_line(&output.stdout, "rev-list count")?;
-                parsed
+            .keeping_revisions(repository, cancellation)
+            .and_then(|keeping| {
+                let command = self
+                    .git_read(repository, ["rev-list", "--count", head, "--not"])
+                    .args(keeping)
+                    .timeout(Duration::from_secs(30))
+                    .output_limits(64, 64 * 1024);
+                let output = self.run_checked(&command, cancellation)?;
+                parse_utf8_line(&output.stdout, "rev-list count")?
                     .parse::<u64>()
                     .map_err(|_| RepositoryError::InvalidOutput {
                         field: "rev-list count",
@@ -568,16 +558,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             })
             .map_err(|error| {
                 format!(
-                    "Could not check whether detached HEAD {short} has commits on no branch, \
-                     tag or remote, so the worktree was kept: {error}"
+                    "Could not check whether detached HEAD {short} has commits on no branch \
+                     or tag, so the worktree was kept: {error}"
                 )
             })?;
         match count {
             0 => Ok(()),
             count => Err(format!(
-                "Detached HEAD {short} has {count} commit{} on no branch, tag or remote, \
-                 which deleting the worktree would lose. Keep {} on a branch first, \
-                 for example with `git branch NAME {short}`.",
+                "Detached HEAD {short} has {count} commit{} on no branch or tag here, which \
+                 deleting the worktree could lose, pushed or not. Keep {} on a branch \
+                 first, for example with `git branch NAME {short}`.",
                 if count == 1 { "" } else { "s" },
                 if count == 1 { "it" } else { "them" },
             )),
@@ -3348,7 +3338,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         cancellation: &CancellationToken,
     ) -> Result<CreateWorktreeRequest, RepositoryError> {
         let discovered = self.discover(&input.repository, cancellation)?;
-        let repository = discovered.worktree_root.unwrap_or(discovered.common_dir);
+        let common_dir = discovered.common_dir;
+        let repository = discovered
+            .worktree_root
+            .unwrap_or_else(|| common_dir.clone());
         let output = self.run_checked(&self.refs_command(&repository), cancellation)?;
         let refs = parse_refs(&output.stdout)?;
         let remotes = self.remotes(&repository, cancellation)?;
@@ -3508,6 +3501,17 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         // Said after it, as the folder in the way is often that worktree's.
         if inspect_destination(&destination) != DestinationResidualState::Absent {
             return Err(ValidationError::DestinationOccupied.into());
+        }
+        if replaces_missing {
+            // Asked again right before Git runs; the form can say it now.
+            self.replaceable_worktree(
+                &repository,
+                &common_dir,
+                &destination,
+                &branch,
+                &listed,
+                cancellation,
+            )?;
         }
         Ok(CreateWorktreeRequest {
             replaces_missing,
@@ -3714,6 +3718,70 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     ],
                 )
                 .env("GIT_NO_LAZY_FETCH", "1"),
+        })
+    }
+
+    /// The missing worktree whose record the creation of `journal` replaces, if
+    /// Git still lists it, once nothing in it would be lost.
+    pub(super) fn replaced_worktree(
+        &self,
+        journal: &WorktreeJournal,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<MissingWorktree>, RepositoryError> {
+        let request = &journal.request;
+        self.replaceable_worktree(
+            &request.repository,
+            &journal.common_dir,
+            &request.destination,
+            &request.branch,
+            &self.list_worktrees(&request.repository, cancellation)?,
+            cancellation,
+        )
+    }
+
+    /// The missing worktree whose record a new one on `branch` at
+    /// `destination` replaces, if it is `listed`. Refuses while that record
+    /// holds what no snapshot keeps: `git worktree add --force` drops it
+    /// without a look.
+    fn replaceable_worktree(
+        &self,
+        repository: &Path,
+        common_dir: &Path,
+        destination: &Path,
+        branch: &ValidatedBranchName,
+        listed: &[WorktreeRecord],
+        cancellation: &CancellationToken,
+    ) -> Result<Option<MissingWorktree>, RepositoryError> {
+        let Some(record) = listed.iter().find(|record| record.path == destination) else {
+            return Ok(None);
+        };
+        // Git keeps a branch to the worktree that has it.
+        let elsewhere = if record.branch.as_deref() == Some(branch.full_ref().as_str()) {
+            "To leave it as it is, choose another branch name and another destination."
+        } else {
+            "To leave it as it is, choose another destination."
+        };
+        MissingWorktree::check(
+            self,
+            repository,
+            common_dir,
+            record,
+            elsewhere,
+            cancellation,
+        )
+        .map(Some)
+        .map_err(|refusal| {
+            if cancellation.is_cancelled() {
+                process_failure(
+                    &CommandSpec::new(&self.git),
+                    ProcessFailureKind::Cancelled,
+                    "termination requested before Git",
+                    false,
+                )
+                .into()
+            } else {
+                RepositoryError::ReplacesWork(refusal)
+            }
         })
     }
 
