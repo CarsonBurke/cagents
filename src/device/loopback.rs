@@ -209,6 +209,9 @@ pub struct LoginRefused {
     pub port: u16,
     /// [`io::ErrorKind::AddrInUse`] where a program here has it.
     pub error: io::Error,
+    /// Whether that program is another cagents window, as far as it can be
+    /// told.
+    pub by_window: bool,
 }
 
 /// Makes the program on `device` that waits for `url`'s sign-in reachable
@@ -233,7 +236,12 @@ pub fn open_login(device: &Device, url: &Url) -> Result<Option<OpenedLogin>, Log
         login.pressed.notify_one();
         return Ok(Some(OpenedLogin { port, carry: None }));
     }
-    let (_, listeners) = listen_on(port).map_err(|error| LoginRefused { port, error })?;
+    let (_, listeners) = listen_on(port).map_err(|error| LoginRefused {
+        port,
+        by_window: error.kind() == io::ErrorKind::AddrInUse
+            && cagents_os::loopback::held_by_this_program(port),
+        error,
+    })?;
     let ends = Ends {
         device: device.clone(),
         destination,

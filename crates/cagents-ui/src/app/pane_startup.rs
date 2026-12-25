@@ -1670,23 +1670,8 @@ impl Cagents {
                     cosmic::iced::Task::future(carry).discard()
                 }))
             }
-            Err(loopback::LoginRefused { port, error }) => {
-                self.status = Some(if error.kind() == std::io::ErrorKind::AddrInUse {
-                    TransientNotice::error(
-                        Raised::Asked,
-                        format!(
-                            "This sign-in can't return to {name}, because port {port} is in use \
-                             on this computer. Close the program that uses it, then open the \
-                             link again."
-                        ),
-                    )
-                } else {
-                    TransientNotice::failure(
-                        Raised::Asked,
-                        format!("Couldn't open {name}'s port {port} on this computer."),
-                        error,
-                    )
-                });
+            Err(refused) => {
+                self.status = Some(login_refused_notice(name, refused));
                 None
             }
         }
@@ -2207,9 +2192,68 @@ fn no_shell_notice(error: crate::model::LoginShellError) -> TransientNotice {
     )
 }
 
+/// Why signing in would not get back to the program on device `name`.
+fn login_refused_notice(
+    name: &str,
+    refused: crate::device::loopback::LoginRefused,
+) -> TransientNotice {
+    let port = refused.port;
+    if refused.error.kind() != std::io::ErrorKind::AddrInUse {
+        return TransientNotice::failure(
+            Raised::Asked,
+            format!("Couldn't open {name}'s port {port} on this computer."),
+            refused.error,
+        );
+    }
+    TransientNotice::error(
+        Raised::Asked,
+        if refused.by_window {
+            format!(
+                "This sign-in can't return to {name}, because another cagents window uses port \
+                 {port} on this computer. Finish the sign-in there or close that window, then \
+                 open the link again."
+            )
+        } else {
+            format!(
+                "This sign-in can't return to {name}, because port {port} is in use on this \
+                 computer. Close the program that uses it, then open the link again."
+            )
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "Close the program" would send someone looking for one when it is
+    /// their other window that has the sign-in's port.
+    #[test]
+    fn a_refused_sign_in_says_whether_another_window_has_its_port() {
+        let says = |by_window, kind: std::io::ErrorKind| {
+            let refused = crate::device::loopback::LoginRefused {
+                port: 8085,
+                error: kind.into(),
+                by_window,
+            };
+            login_refused_notice("build-host", refused).message
+        };
+        assert_eq!(
+            says(true, std::io::ErrorKind::AddrInUse),
+            "This sign-in can't return to build-host, because another cagents window uses \
+             port 8085 on this computer. Finish the sign-in there or close that window, then \
+             open the link again."
+        );
+        assert_eq!(
+            says(false, std::io::ErrorKind::AddrInUse),
+            "This sign-in can't return to build-host, because port 8085 is in use on this \
+             computer. Close the program that uses it, then open the link again."
+        );
+        assert_eq!(
+            says(false, std::io::ErrorKind::PermissionDenied),
+            "Couldn't open build-host's port 8085 on this computer."
+        );
+    }
 
     /// With no shell to run, the notice names what to fix, which takes
     /// effect on the next try, and keeps the launcher's account beneath.

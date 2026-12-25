@@ -291,9 +291,9 @@ own. Click the sign-in link in that device's terminal or chat, and cagents opens
 that same port here before the page opens, so signing in ends in the program
 that asked. A notice names the port. It closes 10 seconds after the program
 answers the browser, or 5 minutes after you click the link; click it again for
-another 5 minutes. If a program on this computer uses that port already, the
-page doesn't open and a notice says so. This works only when the link itself
-names the port, in its `redirect_uri`.
+another 5 minutes. If a program or another cagents window on this computer uses
+that port already, the page doesn't open and a notice says so. This works only
+when the link itself names the port, in its `redirect_uri`.
 
 ## Starting a chat on another device
 
