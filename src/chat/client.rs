@@ -442,6 +442,18 @@ struct Wire {
     /// with the hidden one when the chat was hidden again before that.
     waiting_finds: Vec<WaitingFind>,
 }
+impl Wire {
+    /// Writes one frame. An I/O error can leave part of it sent, which the
+    /// daemon would complete with the next frame's bytes, so the connection
+    /// ends there. Any other error comes before the first byte.
+    fn write_frame(&mut self, frame: &impl serde::Serialize) -> Result<(), ipc::FrameError> {
+        let written = self.codec.write(&mut self.stream, frame);
+        if matches!(written, Err(ipc::FrameError::Io(_))) {
+            let _ = self.stream.shutdown(Shutdown::Both);
+        }
+        written
+    }
+}
 struct WaitingFind {
     frame: ipc::named::NamedEnvelope,
     reply: FindReply,
@@ -941,41 +953,29 @@ fn write_request(
         _ => None,
     };
     let hidden = visibility == Some(false);
-    let Wire {
-        stream,
-        codec,
-        body_requested,
-        announced,
-        hidings,
-        waiting_finds,
-    } = wire;
-    codec
-        .write(
-            stream,
-            &ClientEnvelope {
-                version: PROTOCOL_VERSION,
-                request_id: id,
-                proof: Some(proof.clone()),
-                request,
-            },
-        )
-        .map_err(|error| match error {
-            // Found before any of it was written.
-            ipc::FrameError::InvalidLength { .. } | ipc::FrameError::Allocation { .. } => {
-                super::failure::delivery::OVERSIZED_INPUT.into()
-            }
-            error => error.to_string(),
-        })?;
+    wire.write_frame(&ClientEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: id,
+        proof: Some(proof.clone()),
+        request,
+    })
+    .map_err(|error| match error {
+        // Found before any of it was written.
+        ipc::FrameError::InvalidLength { .. } | ipc::FrameError::Allocation { .. } => {
+            super::failure::delivery::OVERSIZED_INPUT.into()
+        }
+        error => error.to_string(),
+    })?;
     if let Some(visible) = visibility {
-        *announced = visible;
+        wire.announced = visible;
+        let waiting_finds = std::mem::take(&mut wire.waiting_finds);
         if visible {
-            for find in waiting_finds.drain(..) {
-                codec
-                    .write(stream, &find.frame.wire())
+            for find in waiting_finds {
+                wire.write_frame(&find.frame.wire())
                     .map_err(|e| e.to_string())?;
             }
         } else {
-            for find in waiting_finds.drain(..) {
+            for find in waiting_finds {
                 let _ = find
                     .reply
                     .try_send(Err(super::failure::cache_read::HIDDEN.into()));
@@ -983,10 +983,10 @@ fn write_request(
         }
     }
     if hidden {
-        *hidings += 1;
+        wire.hidings += 1;
     }
-    if hidden || !body_requested.load(Ordering::Acquire) {
-        codec.release_spare();
+    if hidden || !wire.body_requested.load(Ordering::Acquire) {
+        wire.codec.release_spare();
     }
     Ok(())
 }
@@ -3197,20 +3197,25 @@ impl ClientHandle {
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.inner.publication.current.load().snapshot.clone()
     }
+    #[cfg(test)]
     pub(crate) fn snapshot_with_clock(&self) -> (Arc<Snapshot>, Option<SourceClock>) {
         let state = self.inner.publication.current.load();
         (state.snapshot.clone(), state.clock)
     }
 
-    /// Control metadata for a hidden runtime, without borrowing its body.
+    /// Control metadata for a hidden runtime, without borrowing its body. It
+    /// is the publication's own copy: many hidden chats update at once, and
+    /// the interface reads each.
     /// A disconnected client's final publication must remain readable instead.
     pub fn hidden_snapshot_with_clock(&self) -> Option<(Arc<Snapshot>, Option<SourceClock>)> {
-        let (mut snapshot, clock) = self.snapshot_with_clock();
+        let state = self.inner.publication.current.load();
         if !self.inner.alive.load(Ordering::Acquire) {
             return None;
         }
-        Arc::make_mut(&mut snapshot).evict_transcript();
-        Some((snapshot, clock))
+        // Only a resident publication has a transcript, and it has its
+        // metadata ready beside it.
+        let metadata = state.hidden.as_deref().unwrap_or(&state);
+        Some((metadata.snapshot.clone(), metadata.clock))
     }
 
     pub fn has_observed_user_item(&self) -> bool {
@@ -3572,9 +3577,7 @@ impl ClientHandle {
             asked.waits_on = Some(&self.inner.wire);
             return Ok(Some(asked));
         }
-        let Wire { stream, codec, .. } = &mut *wire;
-        codec
-            .write(stream, &frame.wire())
+        wire.write_frame(&frame.wire())
             .map_err(|error| error.to_string())?;
         Ok(Some(asked))
     }
@@ -3749,9 +3752,7 @@ impl ClientHandle {
             )
             .map_err(|error| error.to_string())?;
             let mut wire = self.inner.wire.lock().unwrap_or_else(|p| p.into_inner());
-            let Wire { stream, codec, .. } = &mut *wire;
-            codec
-                .write(stream, &frame.wire())
+            wire.write_frame(&frame.wire())
                 .map_err(|error| error.to_string())
         })
         .map(|answer| answer == Answer::StopCameLate)

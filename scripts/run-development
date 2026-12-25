@@ -212,6 +212,9 @@ fi
 process_parent() {
     sed 's/.*) [^ ]* \([0-9]*\) .*/\1/' "/proc/$1/stat" 2>/dev/null
 }
+process_name() {
+    cat "/proc/$1/comm" 2>/dev/null
+}
 process_start() {
     sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d ' ' -f 20
 }
@@ -267,7 +270,12 @@ hosts_unknown() {
 
 # Who an instance belongs to: in a session cagents hosts, the process that
 # session runs, whose parent is one of the daemon's own processes; otherwise
-# the shell that ran this.
+# the shell that ran this, or that ran the mise task which did. Prints nothing
+# when that has ended already, or never was, and a service manager has taken
+# its place: one that runs until logout says nothing about who still uses this.
+service_manager() {
+    [ "${1:-0}" -le 1 ] || [ "$(process_name "$1")" = systemd ]
+}
 owner_process() {
     process=$$
     while [ "${process:-0}" -gt 1 ]; do
@@ -278,7 +286,18 @@ owner_process() {
         fi
         process=$parent
     done
-    printf '%s\n' "$PPID"
+    # mise, and the shell it may run a task in, end with the task.
+    process=$PPID
+    while ! service_manager "$process"; do
+        parent=$(process_parent "$process") || break
+        case $(process_name "$process") in
+            mise) ;;
+            sh | bash | dash | zsh | fish | ksh) [ "$(process_name "$parent")" = mise ] || break ;;
+            *) break ;;
+        esac
+        process=$parent
+    done
+    service_manager "$process" || printf '%s\n' "$process"
 }
 
 # Kept in the session's runtime directory, which ends with it.
@@ -288,9 +307,11 @@ record_owner() {
     owner=$(owner_process)
     {
         printf 'checkout=%s\n' "$root"
-        printf 'owner=%s\n' "$owner"
-        printf 'owner_start=%s\n' "$(process_start "$owner")"
-        printf 'owner_name=%s\n' "$(cat "/proc/$owner/comm" 2>/dev/null)"
+        if [ -n "$owner" ]; then
+            printf 'owner=%s\n' "$owner"
+            printf 'owner_start=%s\n' "$(process_start "$owner")"
+            printf 'owner_name=%s\n' "$(process_name "$owner")"
+        fi
         if [ -n "${CAGENTS_AGENT_AUTHORITY+x}" ]; then
             printf 'hosted=true\n'
         fi
@@ -343,7 +364,10 @@ reap_reason() {
     ! owner_alive "$record" || return 1
     grace=$(record_value "$record" grace)
     grace=${grace:-$(instance_grace)}
-    if [ -n "${2-}" ]; then
+    if [ -z "$(record_value "$record" owner)" ]; then
+        [ $((now - ${started_at:-0})) -ge "$grace" ] || return 1
+        printf 'it started over %s seconds ago, by nothing that still ran\n' "$grace"
+    elif [ -n "${2-}" ]; then
         [ $((now - $2)) -ge "$grace" ] || return 1
         printf '%s (pid %s), which started it, ended over %s seconds ago\n' \
             "$(record_value "$record" owner_name)" "$(record_value "$record" owner)" "$grace"
@@ -585,7 +609,13 @@ describe_lifetime() {
     ttl=$(record_value "$1" ttl)
     case $(record_value "$1" lifetime) in
         kept) description='kept until stopped' ;;
-        owner) description="stops $(record_value "$1" grace) seconds after its starter ends" ;;
+        owner)
+            if [ -n "$(record_value "$1" owner)" ]; then
+                description="stops $(record_value "$1" grace) seconds after its starter ends"
+            else
+                description="stops $(record_value "$1" grace) seconds after it started"
+            fi
+            ;;
         *) description='started by an older runner: runs until stopped, or scripts/run-development --gc once its starter has ended' ;;
     esac
     [ -z "$ttl" ] || description="$description, or $ttl seconds after it started"
@@ -638,6 +668,8 @@ list_development_instances() {
             if [ -n "$owner" ] && [ -n "$owner_start" ] &&
                 [ "$(process_start "$owner")" = "$owner_start" ]; then
                 started_by="$owner_name (pid $owner), still running"
+            elif [ -z "$owner" ]; then
+                started_by='nothing that still ran'
             else
                 started_by="$owner_name (pid $owner), which has ended"
             fi
@@ -1421,7 +1453,7 @@ if [ "$stop_instance" = true ]; then
     fi
     printf '%s\n' "Stopping instance $instance stops its terminal/chat jobs and all their background subagents." >&2
     stop_instance_session
-    instance_log "$instance" "stopped: --stop-instance from $root by $(cat "/proc/$(owner_process)/comm" 2>/dev/null || echo unknown)"
+    instance_log "$instance" "stopped: --stop-instance from $root by $(process_name "$(owner_process)" || echo unknown)"
     printf '%s\n' "stopped instance $instance; its storage is kept"
     exit 0
 fi
@@ -1502,9 +1534,11 @@ os.execv(sys.argv[1], sys.argv[1:])' "$@"
         sessions_runtime=${XDG_RUNTIME_DIR-}
         XDG_RUNTIME_DIR=${sessions_runtime%/nh-*} setsid "$@" </dev/null >/dev/null 2>&1 &
     fi
-    instance_log "$instance" "started from $root by $(cat "/proc/$(owner_process)/comm" 2>/dev/null || echo unknown)"
+    instance_log "$instance" "started from $root by $(process_name "$(owner_process)" || echo unknown)"
     if [ "$keep_instance" = true ]; then
         lifetime_note="runs until you stop it"
+    elif [ -z "$(owner_process)" ]; then
+        lifetime_note="stops $(instance_grace) seconds after it started, as it belongs to a service manager, not a session (--keep keeps it)"
     else
         lifetime_note="stops $(instance_grace) seconds after the session that started it ends (--keep keeps it)"
     fi

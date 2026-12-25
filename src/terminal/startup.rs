@@ -838,6 +838,31 @@ fn systemd_user_manager_available() -> bool {
             .is_some_and(|runtime| runtime.join("systemd/private").exists())
 }
 
+/// Whether the user manager lets a scope outlive a process of it that the
+/// kernel ended for want of memory. Scopes accept `OOMPolicy` from systemd 253.
+/// Older ones refuse a launch that names it, and don't stop the scope.
+fn scopes_take_oom_policy() -> bool {
+    Command::new("systemd-run")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|output| {
+            systemd_version(&String::from_utf8_lossy(&output.stdout))
+                .is_some_and(|version| version >= 253)
+        })
+}
+
+/// The version in what a systemd tool says of itself, such as
+/// `systemd 252 (252.39-1~deb12u1)`.
+fn systemd_version(said: &str) -> Option<u32> {
+    let version = said.strip_prefix("systemd ")?;
+    let end = version
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(version.len());
+    version[..end].parse().ok()
+}
+
 fn daemon_launch_command(
     daemon_binary: &Path,
     application: crate::notifications::Application,
@@ -864,6 +889,12 @@ fn daemon_command(
     let mut command = if scoped {
         let mut command = Command::new("systemd-run");
         command.args(["--user", "--scope", "--quiet", "--collect"]);
+        // By default systemd stops the whole scope, this daemon and every
+        // chat and terminal it hosts, once the kernel ends one process in it
+        // for want of memory, such as a command an automation checks first.
+        if scopes_take_oom_policy() {
+            command.arg("--property=OOMPolicy=continue");
+        }
         // systemd may expand `$` in the command; only an argument with one
         // can change. systemd before 254 refuses the option that turns that
         // off, and the daemon would then start without a scope, so it is
