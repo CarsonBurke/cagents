@@ -739,6 +739,10 @@ impl graphics::Compositor for Compositor {
         let Some(raw) = &surface.raw else {
             return Err(compositor::SurfaceError::DeviceLost);
         };
+        if compositor::take_requested_device_loss() {
+            // What follows has to notice by itself, as after a real loss.
+            self.engine.device.destroy();
+        }
         if self.health.is_lost() {
             return Err(compositor::SurfaceError::DeviceLost);
         }
