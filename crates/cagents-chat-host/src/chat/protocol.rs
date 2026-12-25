@@ -917,6 +917,10 @@ pub enum ProviderMetadata {
         login_version: Option<String>,
         prepared: Option<acp::Prepared>,
     },
+    Omp {
+        /// The approval mode its process holds, where it is known.
+        approval_mode: Option<&'static str>,
+    },
 }
 
 impl ProviderMetadata {
@@ -957,6 +961,13 @@ impl ProviderMetadata {
         }
     }
 
+    fn omp_approval_mode(&self) -> Option<&'static str> {
+        match self {
+            Self::Omp { approval_mode } => *approval_mode,
+            _ => None,
+        }
+    }
+
     pub fn antigravity_login_version(&self) -> Option<&str> {
         match self {
             Self::Antigravity { login_version, .. } => login_version.as_deref(),
@@ -989,6 +1000,7 @@ impl Prepared {
         use crate::agent::Provider;
         let metadata = adapter.provider_metadata();
         let claude = metadata.prepared_claude_identity();
+        let omp_mode = metadata.omp_approval_mode();
         let acp = metadata.into_prepared_acp();
         let complete = match launch.provider {
             Provider::Claude => claude.is_some(),
@@ -1002,8 +1014,15 @@ impl Prepared {
                 launch.provider.label()
             ));
         }
+        let mut launch = launch.clone();
+        // The mode Oh My Pi's settings gave when it was prepared holds for the
+        // session, so the helper is told it. The last one named counts.
+        if let Some(mode) = omp_mode {
+            let arguments = &mut launch.recipe.arguments;
+            arguments.extend(["--approval-mode".into(), mode.into()]);
+        }
         Ok(Self {
-            launch: launch.clone(),
+            launch,
             claude,
             acp,
         })
@@ -1030,8 +1049,9 @@ pub(crate) fn create_prepared(
             &launch,
             acp.ok_or("Retained ACP actor launch lacks what was prepared for it")?,
         ),
-        // Its command line says all that was decided.
-        Provider::Omp => omp::create(&launch),
+        // Its command line says all that was decided. Its settings, which may
+        // have changed since, are not asked again.
+        Provider::Omp => omp::create_unread(&launch),
         Provider::Codex => Err(
             "Codex uses the Unix WebSocket native holder rather than the JsonLines retained actor"
                 .into(),

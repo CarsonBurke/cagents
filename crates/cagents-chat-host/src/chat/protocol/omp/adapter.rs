@@ -1,6 +1,12 @@
 use super::*;
 
 impl Adapter for Omp {
+    fn provider_metadata(&self) -> super::super::ProviderMetadata {
+        super::super::ProviderMetadata::Omp {
+            approval_mode: self.approval_mode,
+        }
+    }
+
     fn courier_prompt(&mut self, command: Command) -> Result<Step, String> {
         let step = self.command(command)?;
         // Another agent's words use nothing offered to the reader.

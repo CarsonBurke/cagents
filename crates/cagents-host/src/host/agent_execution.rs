@@ -524,6 +524,30 @@ fn ended_ceiling(
         }))
 }
 
+/// Whether a running Oh My Pi chat of `lineage` has finished opening.
+fn omp_chat_is_ready(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    lineage: Lineage,
+) -> Result<bool, String> {
+    let sources = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry
+            .lineage_succession(lineage)?
+            .into_iter()
+            .filter_map(|session| registry.retained_agent_authority_source(session).ok()?)
+            .collect::<Vec<_>>()
+    };
+    Ok(sources.iter().any(|source| {
+        matches!(source, HostedSession::Chat(chat)
+            if chat.launch.provider == crate::agent::Provider::Omp)
+            && host
+                .chat_presentation()
+                .handle(source.id())
+                .is_some_and(|handle| handle.is_ready())
+    }))
+}
+
 /// The ceiling of the lead of `lineage` now, or `None` when nothing is known of
 /// its mode any more. What of it is known counts: a terminal that shows no mode
 /// itself has that of the agent that started it, and one of which only a part
@@ -538,6 +562,9 @@ fn lead_ceiling(
     let depth = crate::agent_execution::MAX_PARENT_DEPTH + 1;
     let mut lineage = lead;
     for _ in 0..depth {
+        // Read first: a chat that becomes ready meanwhile isn't mistaken for
+        // one whose mode can't be read.
+        let omp_ready = omp_chat_is_ready(host, registry, lineage)?;
         if let Some(ceiling) = running_ceiling(host, lineage, depth)? {
             let in_terminal = || -> Result<bool, String> {
                 let sessions = registry
@@ -550,8 +577,14 @@ fn lead_ceiling(
                     .any(|session| state.terminal_is_live(session)))
             };
             // A chat that has reported no mode yet, as while it is opened
-            // again, has the one kept for it.
-            if ceiling.names_mode() || (ceiling != Ceiling::unknown() && in_terminal()?) {
+            // again, has the one kept for it. An Oh My Pi chat reports its
+            // mode before it is ready: one that is ready without a mode
+            // couldn't read its settings, which may be stricter than what was
+            // kept, so it asks.
+            if ceiling.names_mode()
+                || omp_ready
+                || (ceiling != Ceiling::unknown() && in_terminal()?)
+            {
                 return Ok(Some(ceiling));
             }
         }
