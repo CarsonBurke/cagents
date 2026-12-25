@@ -196,6 +196,10 @@ struct Entry {
     /// While the watcher covers the project's metadata (`fallback` is
     /// `None`), the worktrees whose own files it does not watch.
     unwatched: BTreeSet<WorktreeId>,
+    /// Worktrees whose change counts were updated by Source Control while a
+    /// local Git read was already in flight, so a completion that did not
+    /// re-read them does not replace those counts with an older cached status.
+    source_status_pending: HashSet<WorktreeId>,
 }
 
 impl Entry {
@@ -309,6 +313,7 @@ impl Entry {
             catalog_requested: false,
             last_full_scan: Instant::now(),
             unwatched: BTreeSet::new(),
+            source_status_pending: HashSet::new(),
         }
     }
 
@@ -607,10 +612,46 @@ impl State {
         if let Some(entry) = self.entries.get_mut(&project) {
             entry.snapshot.status_reads.remove(&worktree);
             entry.failed_worktrees.remove(&worktree);
+            entry.source_status_pending.remove(&worktree);
             entry
                 .snapshot
                 .worktrees
                 .retain(|(record, _)| record.id != worktree);
+        }
+    }
+
+    /// Records the latest complete change counts read by Source Control for a
+    /// worktree so a subsequent metadata or membership local Git pass cannot
+    /// overwrite them with an older cached status.
+    pub(super) fn note_worktree_status(
+        &mut self,
+        project: ProjectId,
+        worktree: WorktreeId,
+        path: &Path,
+        status: &StatusSnapshot,
+    ) {
+        if status.untracked_omitted {
+            return;
+        }
+        let Some(entry) = self.entries.get_mut(&project) else {
+            return;
+        };
+        let Some((_, cached)) = entry
+            .snapshot
+            .worktrees
+            .iter_mut()
+            .find(|(record, _)| record.id == worktree && record.path == path)
+        else {
+            return;
+        };
+        let Some(cached) = cached.as_mut() else {
+            return;
+        };
+        cached.dirty = status.dirty.clone();
+        cached.untracked_omitted = false;
+        cached.untracked_overflow = status.untracked_overflow;
+        if entry.cancellation.is_some() {
+            entry.source_status_pending.insert(worktree);
         }
     }
 
@@ -1361,6 +1402,7 @@ impl Cagents {
                     return Task::none();
                 };
                 entry.cancellation = None;
+                let source_status_pending = std::mem::take(&mut entry.source_status_pending);
                 if self.repository_load.generations.get(&project) != Some(&generation) {
                     return self.start_git_reads();
                 }
@@ -1401,6 +1443,27 @@ impl Cagents {
                             // metadata; the older local read cannot restore
                             // a removed PR or overwrite its newer state.
                             snapshot.archived = entry.snapshot.archived.clone();
+                        }
+                        if !source_status_pending.is_empty() {
+                            let previous = &entry.snapshot;
+                            let status_reads = &snapshot.status_reads;
+                            for (record, status) in &mut snapshot.worktrees {
+                                if source_status_pending.contains(&record.id)
+                                    && previous.read_at(record.id)
+                                        == status_reads
+                                            .get(&record.id)
+                                            .map(|read| read.completed_at)
+                                    && let Some(incoming) = status.as_mut()
+                                    && let Some((_, Some(noted))) =
+                                        previous.worktrees.iter().find(|(old, _)| {
+                                            old.id == record.id && old.path == record.path
+                                        })
+                                {
+                                    incoming.dirty = noted.dirty.clone();
+                                    incoming.untracked_omitted = noted.untracked_omitted;
+                                    incoming.untracked_overflow = noted.untracked_overflow;
+                                }
+                            }
                         }
                         let previous = std::mem::replace(&mut entry.snapshot, snapshot.clone());
                         let removed =
@@ -1546,6 +1609,7 @@ impl Cagents {
             let interest = entry.interest(project, &state.work);
             let generation = entry.generation;
             let cancellation = CancellationToken::default();
+            entry.source_status_pending.clear();
             entry.cancellation = Some(cancellation.clone());
             if change.topology {
                 entry.last_full_scan = Instant::now();
@@ -1779,7 +1843,7 @@ fn read_local_snapshot(
         }
         changed_worktrees.insert(record.id);
         let (current, read) = match git_watch::StatusRead::read(&record.path, || {
-            git.status_with_untracked(&record.path, false, &cancellation)
+            git.status_summary(&record.path, &cancellation)
         }) {
             Ok(result) => result,
             // Its own removal is often the event being read, and one absent
@@ -2157,8 +2221,9 @@ fn apply_local(
     panel: Option<&SourceControlModel>,
 ) {
     // The shown panel owns its checkout's count once it has read untracked
-    // files. A partial sidebar read cannot replace that measurement, or
-    // combine newer tracked counts with files that may since have been staged.
+    // files. A summary or partial sidebar read cannot replace that
+    // measurement, or combine newer tracked counts with files that may since
+    // have been staged.
     let panel = panel.filter(|source| source.key.project_id == project.id);
     project.primary.clone_from(&snapshot.primary);
     let mut previous = std::mem::take(&mut project.worktrees)

@@ -1767,8 +1767,11 @@ When an automation is paused because of its folder, `show` says so, and with
 `cagents automation enable` then turns it on.
 
 Read both revisions from `show`. Use the same request UUID when you retry a run
-whose answer was lost; a new one means a new run. `run-now` exits 4 if the run
-fails, is cancelled, or its outcome is unknown.
+whose answer was lost; a new one means a new run. `run-now` returns once the run
+is accepted, without waiting for it to end, so a run that fails later still exits
+0. It exits 4 only if the run could not start, or a retry finds it already failed,
+cancelled or interrupted. `cagents automation run FIRING_ID`, with the ID it prints
+first, shows how the run ended.
 [Automations for scripts](agent-execution.md#automations) has the definition file,
 pages and JSON.
 
