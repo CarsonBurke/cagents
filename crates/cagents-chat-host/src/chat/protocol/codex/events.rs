@@ -169,9 +169,12 @@ impl Codex {
                 self.history_loading = false;
             }
             // The composer that wrote the message waits for this answer.
-            let prompt = matches!(pending, Pending::Steer | Pending::QueueAdd)
-                .then(|| string(&frame, "id").map(str::to_owned))
-                .transpose()?;
+            let prompt = matches!(
+                pending,
+                Pending::Turn { .. } | Pending::Steer | Pending::QueueAdd
+            )
+            .then(|| string(&frame, "id").map(str::to_owned))
+            .transpose()?;
             let releases_reservation =
                 matches!(pending, Pending::Turn { .. }) && self.activity.is_busy();
             if releases_reservation {
@@ -191,10 +194,12 @@ impl Codex {
                     if error["code"].as_i64() != Some(SERVER_OVERLOADED) {
                         self.courier_refused_turn = Some(turn);
                     }
-                    self.courier_steer = Some(Err(error["message"]
-                        .as_str()
-                        .unwrap_or("Codex refused the steer")
-                        .to_owned()));
+                    self.courier_steer = Some(Err(crate::chat::runtime::Rejection::Refused(
+                        error["message"]
+                            .as_str()
+                            .unwrap_or("Codex refused the steer")
+                            .to_owned(),
+                    )));
                     return Ok(step);
                 }
                 if matches!(pending, Pending::Compact) {
@@ -1305,8 +1310,9 @@ impl Codex {
                         self.thread_state(&result["thread"], true, false, &mut step)?;
                     }
                 }
-                Pending::CourierSteer { .. } => self.courier_steer = Some(Ok(())),
-                Pending::Steer => {}
+                Pending::CourierSteer { .. } | Pending::Steer => {
+                    self.steer_answered(string(&frame, "id")?, &mut step)?;
+                }
                 Pending::TurnModel {
                     turn,
                     model,
@@ -1680,6 +1686,11 @@ impl Codex {
                 }
                 if method == "turn/completed" && current {
                     use crate::notifications::Kind;
+                    for item in turn["items"].as_array().into_iter().flatten() {
+                        self.message_recorded(item);
+                    }
+                    let stopped = (turn["status"] == "interrupted").then_some(turn_id);
+                    self.messages_turn_ended(stopped, &mut step)?;
                     let outcome = match turn["status"].as_str() {
                         Some("completed") => Some(Kind::Succeeded),
                         Some("failed") => Some(Kind::Failed),
@@ -1726,7 +1737,6 @@ impl Codex {
                 }
                 if current {
                     if method == "turn/completed" {
-                        self.submissions.turn_ended();
                         if self.model_turn.as_deref() == Some(turn_id) {
                             self.model_turn_settled = true;
                         }
@@ -1846,7 +1856,7 @@ impl Codex {
             "item/started" | "item/completed" => {
                 let done = method == "item/completed";
                 if params["item"]["type"] == "userMessage" {
-                    self.submissions.recorded(&params["item"]);
+                    self.message_recorded(&params["item"]);
                 } else if !done && outage::from_model(&params["item"]) {
                     self.model_answered(params, &mut step);
                 }

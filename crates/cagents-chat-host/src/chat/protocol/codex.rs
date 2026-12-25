@@ -1367,8 +1367,8 @@ struct Codex {
     ready: bool,
     attached: bool,
     direct_input: bool,
-    /// Codex's answer to the courier's last steer, until the actor takes it.
-    courier_steer: Option<Result<(), String>>,
+    /// What became of the courier's last steer, until the actor takes it.
+    courier_steer: Option<Result<(), crate::chat::runtime::Rejection>>,
     /// The turn that last refused a courier's steer, which is not asked
     /// again: Codex refuses a review or compaction turn for as long as it
     /// runs.

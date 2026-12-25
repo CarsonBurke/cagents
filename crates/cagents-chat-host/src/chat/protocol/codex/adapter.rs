@@ -220,8 +220,9 @@ impl Adapter for Codex {
 
     fn courier_steers(&self) -> bool {
         // A turn Codex has named, with nothing about to start or compact
-        // ahead of the message. Once it answers `turn/steer`, it records
-        // what it took into that turn even if the turn then ends.
+        // ahead of the message. Once it answers `turn/steer`, it records what
+        // it took before that turn ends by itself; one stopped first drops it
+        // unread.
         let Some(turn) = self.confirmed_turn() else {
             return false;
         };
@@ -259,7 +260,7 @@ impl Adapter for Codex {
             Pending::CourierSteer { turn },
         )?;
         self.submissions
-            .sent(client, sent_request(&step, "turn/steer")?, None);
+            .steered(client, sent_request(&step, "turn/steer")?, None);
         Ok(step)
     }
 
@@ -267,12 +268,11 @@ impl Adapter for Codex {
         self.pending
             .values()
             .any(|pending| matches!(pending, Pending::CourierSteer { .. }))
+            || self.submissions.courier_unread()
     }
 
     fn take_courier_steer(&mut self) -> Option<Result<(), crate::chat::runtime::Rejection>> {
-        self.courier_steer
-            .take()
-            .map(|outcome| outcome.map_err(crate::chat::runtime::Rejection::Refused))
+        self.courier_steer.take()
     }
 
     fn compaction_admission_pending(&self) -> bool {
@@ -626,8 +626,9 @@ impl Codex {
                         terminal_ids_overflowed: false,
                     },
                 )?;
-                self.submissions
-                    .sent(client, sent_request(step, "turn/start")?, Some(input));
+                let request = sent_request(step, "turn/start")?;
+                self.submissions.sent(client, request.clone(), input);
+                step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
                 self.activity.set_reserved(true);
                 self.turn_boundary.retire();
                 step.notification_preview = Some(Default::default());
@@ -641,7 +642,8 @@ impl Codex {
                     .ok_or("There is no known active Codex turn to steer")?;
                 self.call(step, "turn/steer", json!({"threadId":self.thread,"expectedTurnId":turn,"clientUserMessageId":client,"input":input}), Pending::Steer)?;
                 let request = sent_request(step, "turn/steer")?;
-                self.submissions.sent(client, request.clone(), Some(input));
+                self.submissions
+                    .steered(client, request.clone(), Some(input));
                 step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
             }
             PromptMode::Queue => {

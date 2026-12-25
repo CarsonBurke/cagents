@@ -2047,6 +2047,7 @@ impl Codex {
         // Close revokes current notification ownership. Pending exact
         // managed outcomes may still settle independently at their ACK.
         self.notification_revision = self.notification_revision.wrapping_add(1);
+        let turn = self.turn().unwrap_or("closed").to_owned();
         self.turn_boundary.retire();
         self.history_turn = None;
         if self.held_stop == HeldStop::Waiting {
@@ -2066,10 +2067,9 @@ impl Codex {
         self.activity.end_turn();
         self.activity.set_reserved(false);
         // Nothing more comes of what it had under way.
-        if let Err(error) = self.queue_unlisted(step) {
-            tracing::debug!(%error, "Could not show a message a Codex hook blocked");
+        if let Err(error) = self.messages_abandoned(&turn, step) {
+            tracing::debug!(%error, "Could not show a message Codex didn't record");
         }
-        self.submissions = Default::default();
         self.stop_active_items(step);
         self.outage_unanswered(None, step);
         self.compaction_starting = false;

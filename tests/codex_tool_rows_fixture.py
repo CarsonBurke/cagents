@@ -879,6 +879,34 @@ class CodexToolRowsFixture(unittest.TestCase):
             self.assertEqual(users, [asked, steered])
             self.assertEqual(completed["items"][-1]["type"], "agentMessage")
 
+    def test_a_steer_held_back_is_accepted_and_gone_once_the_turn_is_stopped(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            Path(home, "fixture-user-items").touch()
+            Path(home, "fixture-unread-steers").touch()
+            scenario = PEER["Scenario"]()
+            scenario.history = []
+            replies = scenario.request({"id": 1, "method": "turn/start", "params": {
+                "threadId": scenario.thread, "clientUserMessageId": "client-1",
+                "input": [{"type": "text", "text": "List the open pull requests."}]}}, home)
+            turn = replies[0]["result"]["turn"]["id"]
+            pause = next(index for index, reply in enumerate(replies) if "_sleep" in reply)
+            sent = self.publish(scenario, replies[:pause], scenario.playback(replies))
+            self.assertEqual([frame["params"]["item"]["clientId"] for frame in sent
+                              if frame.get("method") == "item/completed"
+                              and frame["params"]["item"]["type"] == "userMessage"], ["client-1"])
+            steer = scenario.request({"id": 2, "method": "turn/steer", "params": {
+                "threadId": scenario.thread, "expectedTurnId": turn, "clientUserMessageId": "client-2",
+                "input": [{"type": "text", "text": "Also note any failures."}]}}, home)
+            self.assertEqual(steer, [{"id": 2, "result": {"turnId": turn}}])
+            stopped = scenario.request({"id": 3, "method": "turn/interrupt", "params": {
+                "threadId": scenario.thread, "turnId": turn}}, home)
+            completed = next(frame["params"]["turn"] for frame in stopped
+                             if frame.get("method") == "turn/completed")
+            self.assertEqual(completed["status"], "interrupted")
+            self.assertEqual([item["clientId"] for item in completed["items"]
+                              if item["type"] == "userMessage"], ["client-1"])
+
     def test_parent_and_child_complete_after_the_pause_without_phantom_work(self):
         scenario = PEER["Scenario"]()
         replies = scenario.request({"id": 1, "method": "turn/start", "params": {

@@ -1,14 +1,18 @@
-//! What a person's Codex hooks did that the conversation would not show.
+//! What became of a message that Codex never recorded: a hook refused it, or
+//! its turn was stopped first. Also what a person's hooks did otherwise that
+//! the conversation would not show.
 //!
 //! Hooks run around a turn, and Codex reports each in a notification of its
 //! own rather than as an item. Most did their work quietly, and need no row.
 //! One that refused something does: Codex drops a message a hook blocked
 //! without recording it, and starts no item for a tool call one blocked, so
-//! neither would leave a trace.
+//! neither would leave a trace. Nor would a steered message that a stop
+//! overtakes: Codex took it, and lets it go unread.
 use super::*;
+use crate::chat::runtime::Rejection;
 
 /// The messages handed to Codex that it has not yet recorded as items, so one
-/// that a hook refuses can still be shown.
+/// that a hook refuses, or a stop overtakes, can still be shown.
 #[derive(Default)]
 pub(super) struct Submissions {
     /// The running turn, or the one to start next.
@@ -20,6 +24,11 @@ pub(super) struct Submissions {
     queued: Vec<Queued>,
     /// What left the queue unasked, for a turn not yet seen to start.
     departed: Vec<Submission>,
+    /// Steered messages whose turn ended before Codex answered for them.
+    unanswered: Vec<Left>,
+    /// Whether Codex names the messages it records. Until it has named one, a
+    /// message it named nowhere may still have been read.
+    names: bool,
     /// Whether the message whose hooks run now was refused. Several hooks can
     /// refuse one.
     refused: bool,
@@ -34,6 +43,8 @@ struct Turn {
     first: First,
     /// Its refusals not yet told.
     held: Vec<Refusal>,
+    /// Its ID, once it was stopped.
+    stopped: Option<String>,
 }
 
 /// What is known of a turn's first message.
@@ -80,6 +91,23 @@ struct Submission {
     request: Option<String>,
     /// What the person wrote, or `None` for another agent's message.
     input: Option<Vec<Value>>,
+    /// Whether it joined a turn under way. Codex reads such a message between
+    /// two steps, and one the turn is stopped before is gone.
+    steered: bool,
+}
+
+/// A steered message its turn ended without recording.
+struct Left {
+    submission: Submission,
+    /// The turn, if it was stopped. One that ends by itself records what it
+    /// was given first, but for what a hook refused.
+    stopped: Option<String>,
+}
+
+/// What the conversation has yet to hear of a message.
+enum Told {
+    Blocked(Refusal, Option<Submission>),
+    Left(Left),
 }
 
 /// A hook's refusal of a message.
@@ -109,6 +137,7 @@ impl Queued {
                     .to_owned(),
                 request: None,
                 input: Some(array(entry, "input")?.clone()),
+                steered: false,
             },
             told: false,
         })
@@ -116,13 +145,23 @@ impl Queued {
 }
 
 impl Submissions {
+    pub(super) fn sent(&mut self, client: String, request: String, input: Vec<Value>) {
+        self.turn.taken.push(Submission {
+            client,
+            request: Some(request),
+            input: Some(input),
+            steered: false,
+        });
+    }
+
     /// `input` is what the person wrote, or `None` for another agent's
     /// message.
-    pub(super) fn sent(&mut self, client: String, request: String, input: Option<Vec<Value>>) {
+    pub(super) fn steered(&mut self, client: String, request: String, input: Option<Vec<Value>>) {
         self.turn.taken.push(Submission {
             client,
             request: Some(request),
             input,
+            steered: true,
         });
     }
 
@@ -145,16 +184,43 @@ impl Submissions {
             turn.taken
                 .retain(|sent| sent.request.as_deref() != Some(request));
         }
+        self.unanswered
+            .retain(|left| left.submission.request.as_deref() != Some(request));
     }
 
-    pub(super) fn recorded(&mut self, item: &Value) {
-        let Some(client) = item["clientId"].as_str() else {
-            return;
-        };
+    /// Codex took the steered message `request` carried. Returned if its turn
+    /// has ended without it.
+    fn answered(&mut self, request: &str) -> Option<Left> {
+        for sent in self.turns().flat_map(|turn| &mut turn.taken) {
+            if sent.request.as_deref() == Some(request) {
+                sent.request = None;
+            }
+        }
+        let index = self
+            .unanswered
+            .iter()
+            .position(|left| left.submission.request.as_deref() == Some(request))?;
+        Some(self.unanswered.remove(index))
+    }
+
+    /// Whether another agent's steered message waits for Codex to record it.
+    pub(super) fn courier_unread(&self) -> bool {
+        self.ended
+            .iter()
+            .chain([&self.turn])
+            .flat_map(|turn| &turn.taken)
+            .chain(self.unanswered.iter().map(|left| &left.submission))
+            .any(Submission::from_courier)
+    }
+
+    fn recorded(&mut self, client: &str) {
+        self.names = true;
         for turn in self.turns() {
             turn.taken.retain(|sent| sent.client != client);
         }
         self.departed.retain(|sent| sent.client != client);
+        self.unanswered
+            .retain(|left| left.submission.client != client);
         let waiting = self.queued.len();
         self.queued
             .retain(|queued| queued.submission.client != client);
@@ -215,10 +281,15 @@ impl Submissions {
         self.turn.first == First::Unsettled
     }
 
-    pub(super) fn turn_ended(&mut self) {
-        let turn = std::mem::take(&mut self.turn);
+    /// `stopped` is the turn's ID if it was stopped.
+    fn turn_ended(&mut self, stopped: Option<&str>) {
+        let mut turn = std::mem::take(&mut self.turn);
+        turn.stopped = stopped.map(str::to_owned);
         self.departed.clear();
-        if !turn.held.is_empty() || turn.first == First::Unsettled {
+        if !turn.held.is_empty()
+            || turn.first == First::Unsettled
+            || turn.taken.iter().any(|sent| sent.steered)
+        {
             self.ended.push(turn);
         }
     }
@@ -233,26 +304,50 @@ impl Submissions {
         self.turn.first == First::Unsettled || !self.ended.is_empty()
     }
 
-    /// The refusals that can be told now, in order: those up to the first
-    /// turn the queue has yet to settle, or all when it won't.
-    fn settled(&mut self, unlisted: bool) -> Vec<(Refusal, Option<Submission>)> {
+    /// What can be told now, in order: that of the turns up to the first the
+    /// queue has yet to settle, or of all when it won't.
+    fn settled(&mut self, unlisted: bool) -> Vec<Told> {
+        let blocked = |(refusal, message)| Told::Blocked(refusal, message);
         let mut told = Vec::new();
         while let Some(turn) = self.ended.first_mut() {
             if turn.first == First::Unsettled && !unlisted {
                 return told;
             }
-            told.append(&mut turn.tell(&mut self.queued));
-            self.ended.remove(0);
+            told.extend(turn.tell(&mut self.queued).into_iter().map(blocked));
+            let Turn { taken, stopped, .. } = self.ended.remove(0);
+            for submission in taken.into_iter().filter(|sent| sent.steered) {
+                let left = Left {
+                    submission,
+                    stopped: stopped.clone(),
+                };
+                // Codex can still turn one down that it has yet to answer for.
+                if left.submission.request.is_some() {
+                    self.unanswered.push(left);
+                } else {
+                    told.push(Told::Left(left));
+                }
+            }
         }
         // With none held, a later refusal asks the queue again.
         if !self.turn.held.is_empty() && (unlisted || self.turn.first != First::Unsettled) {
-            told.append(&mut self.turn.tell(&mut self.queued));
+            told.extend(self.turn.tell(&mut self.queued).into_iter().map(blocked));
         }
         told
     }
 }
 
+impl Submission {
+    fn from_courier(&self) -> bool {
+        self.steered && self.input.is_none()
+    }
+}
+
 const MESSAGE_BLOCKED: &str = "A hook blocked this message";
+const MESSAGE_UNREAD: &str =
+    "You stopped Codex before it read this message. Send it again if you still want it.";
+/// Nothing says whether Codex read the message.
+const MESSAGE_UNCONFIRMED: &str = "Codex may not have read this message before it stopped. \
+    Check the conversation before you send it again.";
 
 fn sentence(refused: &str, reasons: &str) -> Event {
     session_notice(if reasons.is_empty() {
@@ -323,41 +418,127 @@ impl Codex {
     /// thread closed.
     pub(super) fn queue_unlisted(&mut self, step: &mut Step) -> Result<(), String> {
         let told = self.submissions.settled(true);
-        blocked_messages(told, step)
+        self.tell(told, step)
     }
 
     pub(super) fn tell_blocked_messages(&mut self, step: &mut Step) -> Result<(), String> {
         let told = self.submissions.settled(false);
-        blocked_messages(told, step)
+        self.tell(told, step)
+    }
+
+    /// Codex recorded `item`, so it has the message it names.
+    pub(super) fn message_recorded(&mut self, item: &Value) {
+        let Some(client) = item["clientId"].as_str() else {
+            return;
+        };
+        let courier = self.submissions.courier_unread();
+        self.submissions.recorded(client);
+        if courier && !self.submissions.courier_unread() {
+            self.courier_steer = Some(Ok(()));
+        }
+    }
+
+    pub(super) fn steer_answered(&mut self, request: &str, step: &mut Step) -> Result<(), String> {
+        let left = self.submissions.answered(request);
+        self.tell(left.map(Told::Left).into_iter().collect(), step)
+    }
+
+    /// The turn under way is over. `stopped` is its ID if it was stopped.
+    pub(super) fn messages_turn_ended(
+        &mut self,
+        stopped: Option<&str>,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        self.submissions.turn_ended(stopped);
+        self.tell_blocked_messages(step)
+    }
+
+    /// The thread closed, and nothing will say what became of the messages
+    /// Codex had yet to record.
+    pub(super) fn messages_abandoned(&mut self, turn: &str, step: &mut Step) -> Result<(), String> {
+        // What a closed thread was given may be in the record it leaves.
+        self.submissions.names = false;
+        self.queue_unlisted(step)?;
+        let submissions = std::mem::take(&mut self.submissions);
+        let left = submissions
+            .unanswered
+            .into_iter()
+            .chain(submissions.turn.taken.into_iter().map(|submission| Left {
+                submission,
+                stopped: Some(turn.to_owned()),
+            }))
+            .map(Told::Left)
+            .collect();
+        self.tell(left, step)
+    }
+
+    /// Codex keeps nothing of a message a hook blocked or a stop overtook, so
+    /// the text the person wrote is shown from what was sent.
+    fn tell(&mut self, told: Vec<Told>, step: &mut Step) -> Result<(), String> {
+        for told in told {
+            match told {
+                Told::Blocked(refusal, message) => {
+                    let mut blocked = MESSAGE_BLOCKED;
+                    match message.map(|message| message.input) {
+                        Some(Some(input)) => {
+                            show_message("blocked", input, &refusal.turn, step)?;
+                        }
+                        Some(None) => {
+                            blocked = "A hook blocked a message from another agent";
+                            // Codex took it, and it would be blocked again.
+                            self.courier_steer = Some(Ok(()));
+                        }
+                        None => {}
+                    }
+                    step.events.push(sentence(blocked, &refusal.reasons));
+                }
+                Told::Left(Left {
+                    submission,
+                    stopped,
+                }) => {
+                    let known = self.submissions.names;
+                    match (submission.input, stopped) {
+                        (Some(input), Some(turn)) => {
+                            show_message("unread", input, &turn, step)?;
+                            let unread = if known {
+                                MESSAGE_UNREAD
+                            } else {
+                                MESSAGE_UNCONFIRMED
+                            };
+                            step.events.push(session_notice(unread.into()));
+                        }
+                        (Some(_), None) => {}
+                        (None, stopped) => {
+                            self.courier_steer = Some(match stopped {
+                                None => Ok(()),
+                                Some(_) if known => Err(Rejection::Refused(
+                                    "Codex was stopped before it read the message".into(),
+                                )),
+                                Some(_) => Err(Rejection::Unacknowledged(
+                                    "Codex stopped without saying whether it read the message"
+                                        .into(),
+                                )),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
-/// Codex keeps nothing of a message a hook blocked, so the text the person
-/// wrote is shown from what was sent.
-fn blocked_messages(
-    told: Vec<(Refusal, Option<Submission>)>,
-    step: &mut Step,
-) -> Result<(), String> {
-    for (refusal, message) in told {
-        let mut blocked = MESSAGE_BLOCKED;
-        match message.map(|message| message.input) {
-            Some(Some(input)) => {
-                let message = json!({
-                    "type": "userMessage",
-                    "id": format!("blocked-{}", uuid::Uuid::new_v4()),
-                    "content": input,
-                });
-                step.events.extend(
-                    parse_item(&message, true, &refusal.turn)?
-                        .into_iter()
-                        .map(Event::Item),
-                );
-            }
-            Some(None) => blocked = "A hook blocked a message from another agent",
-            None => {}
-        }
-        step.events.push(sentence(blocked, &refusal.reasons));
-    }
+fn show_message(kind: &str, input: Vec<Value>, turn: &str, step: &mut Step) -> Result<(), String> {
+    let message = json!({
+        "type": "userMessage",
+        "id": format!("{kind}-{}", uuid::Uuid::new_v4()),
+        "content": input,
+    });
+    step.events.extend(
+        parse_item(&message, true, turn)?
+            .into_iter()
+            .map(Event::Item),
+    );
     Ok(())
 }
 
@@ -517,6 +698,185 @@ mod tests {
         assert_eq!(blocked(&mut codex).as_deref(), Some("mine"));
     }
 
+    /// A turn under way whose first message Codex has recorded, naming it
+    /// where `names`.
+    fn working(names: bool) -> Codex {
+        let mut codex = adapter();
+        let first = send(&mut codex, "first", PromptMode::Send);
+        turn(&mut codex, "turn/started");
+        answer(&mut codex, &first);
+        if names {
+            recorded(&mut codex, &first);
+        }
+        codex
+    }
+
+    fn answer(codex: &mut Codex, request: &Value) -> Vec<String> {
+        texts(
+            codex
+                .receive(json!({"id":request["id"],"result":{
+                    "turn":{"id":"turn-1","status":"inProgress","items":[]}}}))
+                .unwrap(),
+        )
+    }
+
+    fn ended(codex: &mut Codex, status: &str, items: Value) -> Vec<String> {
+        texts(
+            codex
+                .receive(
+                    json!({"method":"turn/completed","params":{"threadId":"thread-exact",
+                    "turn":{"id":"turn-1","status":status,"items":items}}}),
+                )
+                .unwrap(),
+        )
+    }
+
+    fn courier(codex: &mut Codex) -> Value {
+        codex
+            .courier_steer(Command::Prompt {
+                text: "from a peer".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            })
+            .unwrap()
+            .writes
+            .remove(0)
+    }
+
+    #[test]
+    fn a_steer_a_stop_overtook_comes_back() {
+        let back = ["and the docs", MESSAGE_UNREAD];
+        let mut codex = working(true);
+        let steer = send(&mut codex, "and the docs", PromptMode::Steer);
+        assert!(answer(&mut codex, &steer).is_empty());
+        assert_eq!(ended(&mut codex, "interrupted", json!([])), back);
+        // Only once, and not with a later turn.
+        send(&mut codex, "next", PromptMode::Send);
+        turn(&mut codex, "turn/started");
+        assert!(ended(&mut codex, "interrupted", json!([])).is_empty());
+
+        // Codex's answer can come behind the end of the turn.
+        let mut codex = working(true);
+        let steer = send(&mut codex, "and the docs", PromptMode::Steer);
+        assert!(ended(&mut codex, "interrupted", json!([])).is_empty());
+        assert_eq!(answer(&mut codex, &steer), back);
+
+        // One it refuses goes back to whoever sent it, by that answer.
+        let mut codex = working(true);
+        let steer = send(&mut codex, "and the docs", PromptMode::Steer);
+        assert!(ended(&mut codex, "interrupted", json!([])).is_empty());
+        let refused = codex
+            .receive(json!({"id":steer["id"],"error":{"code":-32600,"message":"no turn"}}))
+            .unwrap();
+        assert!(matches!(
+            refused.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Settled { result: Err(_), .. })
+        ));
+        assert!(texts(refused).is_empty());
+    }
+
+    #[test]
+    fn a_steer_codex_recorded_does_not_come_back() {
+        let mut codex = working(true);
+        let steer = send(&mut codex, "and the docs", PromptMode::Steer);
+        answer(&mut codex, &steer);
+        recorded(&mut codex, &steer);
+        assert!(ended(&mut codex, "interrupted", json!([])).is_empty());
+
+        // The stopped turn can be what names it.
+        let mut codex = working(true);
+        let steer = send(&mut codex, "and the docs", PromptMode::Steer);
+        answer(&mut codex, &steer);
+        let item = json!({"type":"userMessage","id":"u2",
+            "clientId":steer["params"]["clientUserMessageId"],"content":steer["params"]["input"]});
+        assert!(!ended(&mut codex, "interrupted", json!([item])).contains(&MESSAGE_UNREAD.into()));
+
+        // A turn that ends by itself records what it was given.
+        for status in ["completed", "failed"] {
+            let mut codex = working(true);
+            let steer = send(&mut codex, "and the docs", PromptMode::Steer);
+            answer(&mut codex, &steer);
+            assert!(!ended(&mut codex, status, json!([])).contains(&"and the docs".into()));
+        }
+    }
+
+    #[test]
+    fn a_steer_codex_may_have_read_is_not_called_unread() {
+        // This Codex has named no message it recorded.
+        let mut codex = working(false);
+        let steer = send(&mut codex, "and the docs", PromptMode::Steer);
+        answer(&mut codex, &steer);
+        assert_eq!(
+            ended(&mut codex, "interrupted", json!([])),
+            ["and the docs", MESSAGE_UNCONFIRMED]
+        );
+
+        // A closed thread says nothing more.
+        let mut codex = working(true);
+        let steer = send(&mut codex, "and the docs", PromptMode::Steer);
+        answer(&mut codex, &steer);
+        let closed = codex
+            .receive(json!({"method":"thread/closed","params":{"threadId":"thread-exact"}}))
+            .unwrap();
+        assert_eq!(texts(closed), ["and the docs", MESSAGE_UNCONFIRMED]);
+    }
+
+    #[test]
+    fn a_blocked_steer_is_told_apart_from_one_a_stop_overtook() {
+        let mut codex = working(true);
+        for text in ["blocked", "unread"] {
+            let steer = send(&mut codex, text, PromptMode::Steer);
+            answer(&mut codex, &steer);
+        }
+        assert_eq!(blocked(&mut codex).as_deref(), Some("blocked"));
+        assert_eq!(
+            ended(&mut codex, "interrupted", json!([])),
+            ["unread", MESSAGE_UNREAD]
+        );
+    }
+
+    #[test]
+    fn a_courier_hears_what_became_of_its_steer() {
+        let mut codex = working(true);
+        let steer = courier(&mut codex);
+        answer(&mut codex, &steer);
+        assert!(codex.courier_steer_pending());
+        assert!(ended(&mut codex, "interrupted", json!([])).is_empty());
+        assert!(!codex.courier_steer_pending());
+        assert!(matches!(
+            codex.take_courier_steer(),
+            Some(Err(Rejection::Refused(_)))
+        ));
+
+        let mut codex = working(false);
+        let steer = courier(&mut codex);
+        answer(&mut codex, &steer);
+        ended(&mut codex, "interrupted", json!([]));
+        assert!(matches!(
+            codex.take_courier_steer(),
+            Some(Err(Rejection::Unacknowledged(_)))
+        ));
+
+        let mut codex = working(true);
+        let steer = courier(&mut codex);
+        answer(&mut codex, &steer);
+        ended(&mut codex, "completed", json!([]));
+        assert_eq!(codex.take_courier_steer(), Some(Ok(())));
+
+        // Blocked by a hook, it isn't offered again.
+        let mut codex = working(true);
+        let steer = courier(&mut codex);
+        answer(&mut codex, &steer);
+        assert_eq!(blocked_courier(&mut codex), 1);
+        assert!(!codex.courier_steer_pending());
+        assert_eq!(codex.take_courier_steer(), Some(Ok(())));
+    }
+
+    fn blocked_courier(codex: &mut Codex) -> usize {
+        started(codex);
+        hook(codex, "userPromptSubmit", "blocked", json!([])).len()
+    }
+
     fn queued(id: &str) -> Value {
         json!({"id":id,"clientUserMessageId":format!("client-{id}"),
             "input":[{"type":"text","text":id}]})
@@ -576,7 +936,7 @@ mod tests {
                 send(&mut codex, "steered", PromptMode::Steer);
                 held(&mut codex);
                 if ended {
-                    codex.submissions.turn_ended();
+                    codex.submissions.turn_ended(None);
                 }
                 assert_eq!(
                     list(&mut codex, left.clone()),
@@ -626,7 +986,7 @@ mod tests {
             list(&mut codex, json!([queued("one"), queued("two")]));
             codex.submissions.turn_started();
             held(&mut codex);
-            codex.submissions.turn_ended();
+            codex.submissions.turn_ended(None);
             if started_first {
                 codex.submissions.turn_started();
                 held(&mut codex);
@@ -646,7 +1006,7 @@ mod tests {
         list(&mut codex, json!([queued("one")]));
         codex.submissions.turn_started();
         held(&mut codex);
-        codex.submissions.turn_ended();
+        codex.submissions.turn_ended(None);
         send(&mut codex, "sent", PromptMode::Send);
         codex.submissions.turn_started();
         held(&mut codex);
@@ -668,7 +1028,7 @@ mod tests {
         turn(&mut codex, "turn/started");
         send(&mut codex, "steered", PromptMode::Steer);
         held(&mut codex);
-        codex.submissions.turn_ended();
+        codex.submissions.turn_ended(None);
         codex.submissions.turn_started();
         assert_eq!(list(&mut codex, json!([])), [BLOCKED]);
         assert_eq!(blocked(&mut codex).as_deref(), Some("one"));
@@ -678,7 +1038,7 @@ mod tests {
         codex.queue_available = true;
         list(&mut codex, json!([queued("one"), queued("two")]));
         codex.submissions.turn_started();
-        codex.submissions.turn_ended();
+        codex.submissions.turn_ended(None);
         codex.submissions.turn_started();
         list(&mut codex, json!([]));
         assert_eq!(blocked(&mut codex).as_deref(), Some("two"));
@@ -717,7 +1077,7 @@ mod tests {
         let mut step = Step::default();
         codex.queue_unlisted(&mut step).unwrap();
         assert_eq!(texts(step), ["A hook blocked this message."]);
-        codex.submissions.turn_ended();
+        codex.submissions.turn_ended(None);
         codex.submissions.turn_started();
         list(&mut codex, json!([]));
         assert_eq!(blocked(&mut codex).as_deref(), Some("two"));
@@ -743,7 +1103,7 @@ mod tests {
         );
         codex.pending.clear();
         list(&mut codex, json!([queued("one")]));
-        codex.submissions.turn_ended();
+        codex.submissions.turn_ended(None);
         list(&mut codex, json!([]));
         codex.submissions.turn_started();
         assert_eq!(blocked(&mut codex).as_deref(), Some("one"));
