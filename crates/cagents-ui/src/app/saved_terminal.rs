@@ -120,9 +120,16 @@ pub(super) fn attachment(
         return Err("The background service did not confirm its identity".into());
     }
     if let Some(hosted) = terminals.iter().find(|entry| entry.session.id == source.id) {
-        let mut expected = source.clone();
-        expected.continuity = hosted.session.continuity.clone();
-        if expected != hosted.session {
+        let same = if source.continuity.live_proof().as_ref() == Some(proof) {
+            // On the daemon that ran it when it was saved, its conversation
+            // and transcript are news the window missed while closed.
+            source.same_terminal(&hosted.session)
+        } else {
+            let mut expected = source.clone();
+            expected.continuity = hosted.session.continuity.clone();
+            expected == hosted.session
+        };
+        if !same {
             return Err("The existing terminal has different saved source evidence".into());
         }
         if !hosted.session.continuity.can_resume_live(proof)
@@ -549,6 +556,18 @@ impl Cagents {
         self.start_next_saved_terminal()
     }
 
+    /// Settles a check that ended without an answer, unless a newer one has
+    /// taken its place.
+    fn abandon_saved_check(&mut self, card: CardId, request: uuid::Uuid) {
+        if let Some(entry) = self.saved_terminals.entries.get_mut(&card)
+            && entry.request == request
+        {
+            entry.disposition = Disposition::Unavailable;
+            let terminal = entry.source.id;
+            self.startup_attach_failed(card, terminal, CHANGED_DURING_CHECK.into());
+        }
+    }
+
     /// Many saved panes share one blocking inspection lane; opening a window
     /// must not create a thread and connection storm for its saved recipes.
     pub(super) fn start_next_saved_terminal(&mut self) -> Task<Message> {
@@ -562,8 +581,13 @@ impl Cagents {
             if self
                 .saved_terminal_current(waiting.card)
                 .is_none_or(|entry| entry.request != waiting.request)
-                || self.pane_close_owned(waiting.card)
             {
+                continue;
+            }
+            if self.pane_close_owned(waiting.card) {
+                // Its close may yet be cancelled, and the pane then needs its
+                // Reconnect.
+                self.abandon_saved_check(waiting.card, waiting.request);
                 continue;
             }
             if self.terminal_start_in_flight(waiting.card) {
@@ -888,12 +912,7 @@ impl Cagents {
             // An attachment is only a subscription; dropping a stale handle
             // must never shut down the terminal it observed.
             drop(result);
-            if let Some(entry) = self.saved_terminals.entries.get_mut(&card)
-                && entry.request == request
-            {
-                entry.disposition = Disposition::Unavailable;
-                self.startup_attach_failed(card, source.id, CHANGED_DURING_CHECK.into());
-            }
+            self.abandon_saved_check(card, request);
             return self.finish_terminal_start(card);
         }
         match result {
