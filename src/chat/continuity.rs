@@ -1,6 +1,32 @@
 use super::*;
 use crate::account::routing::Hold;
 
+/// Whether `provider` speaks line-delimited JSON, so that its process can run
+/// in a helper that outlives the daemon.
+pub fn supports_retained_json_lines(provider: Provider) -> bool {
+    matches!(
+        provider,
+        Provider::Claude | Provider::Omp | Provider::Antigravity | Provider::Muse
+    )
+}
+
+/// Whether `provider` names its conversations with UUIDs.
+pub fn requires_uuid_session_id(provider: Provider) -> bool {
+    matches!(
+        provider,
+        Provider::Claude | Provider::Omp | Provider::Antigravity
+    )
+}
+
+/// Whether `id` can name a conversation of `provider` that ran in a helper.
+pub fn valid_retained_session_id(provider: Provider, id: &str) -> bool {
+    if requires_uuid_session_id(provider) {
+        uuid::Uuid::parse_str(id).is_ok()
+    } else {
+        valid_acp_session_id(id)
+    }
+}
+
 impl Session {
     /// This conversation under a new identity, for the caller to bind to
     /// another account. It resumes the saved conversation, and carries over
@@ -168,7 +194,7 @@ pub fn is_upgrade_recovery(source: &Session, replacement: &Session) -> bool {
 }
 
 /// Whether `successor` is exactly the daemon's prepared resume of the stranded
-/// retained Claude card `source`: the same conversation, launch and account
+/// card `source`, whose conversation ran in a helper: the same conversation, launch and account
 /// under a new allocation with no ownership proof yet. This shape is
 /// no authority by itself; only an authenticated `ChatPrepareResume` answer on
 /// the same daemon stream may produce one.
@@ -185,7 +211,7 @@ pub fn is_retained_resume_successor(source: &Session, successor: &Session) -> bo
         expected.terminal = None;
         return source.id != successor.id && expected == *successor;
     }
-    let valid = |id: &String| uuid::Uuid::parse_str(id).is_ok();
+    let valid = |id: &String| valid_retained_session_id(source.launch.provider, id);
     // A pane whose actor never reported its conversation resumes the one the
     // daemon proved that actor confirmed, or, when it confirmed none, starts
     // one: either way nothing else of its launch changes.
@@ -201,7 +227,6 @@ pub fn is_retained_resume_successor(source: &Session, successor: &Session) -> bo
     };
     source.native_continuity.is_supported_retained_actor()
         && source.has_valid_native_continuity()
-        && source.launch.provider == Provider::Claude
         && (source.launch.session_id.as_ref().is_some_and(valid)
             || source.has_unnamed_retained_actor())
         && successor.id != source.id
@@ -230,7 +255,7 @@ pub fn is_retained_resume_commit(source: &Session, started: &Session) -> bool {
 /// Whether `prepared` is an answer the daemon's resume preparation may give
 /// for `source`: the source itself, when a live owner keeps it or a shared
 /// Codex server may already serve it; the reconnect-only successor of an
-/// ended retained Claude actor; or a durable conversation under a new
+/// ended retained actor; or a durable conversation under a new
 /// allocation with nothing changed but how it reaches its provider.
 /// Shape validation only: it grants no provider ownership, and the start
 /// that follows still runs the daemon's normal admission.
@@ -252,13 +277,13 @@ pub fn is_prepared_resume(source: &Session, prepared: &Session) -> bool {
     &expected == prepared
 }
 
-/// Whether `session` is a Claude resume successor the daemon prepared but that
-/// never started: it names its conversation, yet no host has proved it ran.
+/// Whether `session` is a resume successor the daemon prepared but that never
+/// started, of a provider whose processes outlive the daemon: it names its conversation, yet no host has proved it ran.
 /// It must be prepared again rather than started in place, since preparing is
 /// what refuses while an earlier process may still write that conversation,
 /// and what keeps the lineage, and the agent, it was prepared to take over.
 pub fn is_unstarted_resume_successor(session: &Session) -> bool {
-    session.launch.provider == Provider::Claude
+    supports_retained_json_lines(session.launch.provider)
         && session.native_continuity == NativeContinuity::ReconnectOnly
         && session.proof.is_none()
         && session.terminal.is_none()
@@ -279,7 +304,8 @@ pub fn is_confirmed_identity_update(source: &Session, replacement: &Session) -> 
         return false;
     };
     let learns = match source.launch.provider {
-        Provider::Claude => {
+        // Either can leave its conversation for another one while it runs.
+        Provider::Claude | Provider::Omp => {
             uuid::Uuid::parse_str(id).is_ok()
                 && source.native_continuity.is_supported_retained_actor()
         }
@@ -295,9 +321,9 @@ pub fn is_confirmed_identity_update(source: &Session, replacement: &Session) -> 
             valid_acp_session_id(id)
                 && source.launch.session_id.is_none()
                 && source.owned_codex_listener.is_none()
-                && source.native_continuity == NativeContinuity::ReconnectOnly
+                && (source.native_continuity == NativeContinuity::ReconnectOnly
+                    || source.native_continuity.is_supported_retained_actor())
         }
-        Provider::Omp => false,
     };
     if !learns
         || !source.has_valid_native_continuity()
@@ -592,6 +618,61 @@ mod continuity_api_tests {
             },
         );
         assert!(!bad_omp.has_valid_native_continuity());
+
+        for provider in [
+            Provider::Claude,
+            Provider::Omp,
+            Provider::Antigravity,
+            Provider::Muse,
+        ] {
+            let (first, second) = if provider == Provider::Muse {
+                ("muse-session-1", "muse-session-2")
+            } else {
+                (
+                    "550e8400-e29b-41d4-a716-446655440000",
+                    "9b2f3a52-4a0e-4c43-9a52-2f1d6f1f0a11",
+                )
+            };
+            let retained = NativeContinuity::RetainedClaudeActor {
+                protocol: NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+            };
+            let unnamed = make(provider, None, retained.clone());
+            let naming = |id: &str| {
+                let mut named = unnamed.clone();
+                named.launch.session_id = Some(id.into());
+                named
+            };
+            // The first name a helper confirms is learned for every provider.
+            assert!(is_confirmed_identity_update(&unnamed, &naming(first)));
+            // A name replaces another one only where the provider can leave its
+            // conversation while it runs, and there a missing name isn't
+            // necessarily the first one.
+            let speaks_acp = provider.speaks_acp();
+            assert_eq!(
+                is_confirmed_identity_update(&naming(first), &naming(second)),
+                !speaks_acp,
+                "{provider:?}"
+            );
+            assert_eq!(
+                is_first_stable_identity_update(&unnamed, &naming(first)),
+                speaks_acp,
+                "{provider:?}"
+            );
+
+            // The daemon resumes an ended helper's conversation, and nothing
+            // else, under a new allocation that must be prepared again if it
+            // never starts.
+            for source in [&unnamed, &naming(first)] {
+                let mut successor = naming(first);
+                successor.id = TerminalId::new();
+                successor.proof = None;
+                successor.native_continuity = NativeContinuity::ReconnectOnly;
+                assert!(is_retained_resume_successor(source, &successor));
+                assert!(is_unstarted_resume_successor(&successor));
+                successor.launch.recipe.arguments.push("--other".into());
+                assert!(!is_retained_resume_successor(source, &successor));
+            }
+        }
 
         // Codex cannot use retained-actor continuity.
         let bad_codex = make(

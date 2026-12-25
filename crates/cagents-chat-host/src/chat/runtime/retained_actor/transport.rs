@@ -61,17 +61,7 @@ use wire::*;
 const ARGUMENT: &str = "--cagents-native-actor";
 pub(super) const PROTOCOL: u32 = chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL;
 
-/// Whether a provider's native protocol speaks line-delimited JSON and can run
-/// inside the out-of-process retained actor helper.
-pub fn supports_retained_json_lines(provider: crate::agent::Provider) -> bool {
-    matches!(
-        provider,
-        crate::agent::Provider::Claude
-            | crate::agent::Provider::Omp
-            | crate::agent::Provider::Antigravity
-            | crate::agent::Provider::Muse
-    )
-}
+pub use crate::chat::{requires_uuid_session_id, supports_retained_json_lines};
 
 /// The installed native-continuity capability reported for a retained helper
 /// hosting `provider`.
@@ -84,15 +74,6 @@ pub fn retained_continuity(provider: crate::agent::Provider) -> chat::NativeCont
     }
 }
 
-/// Whether `provider` requires UUID-formatted conversation session IDs.
-pub fn requires_uuid_session_id(provider: crate::agent::Provider) -> bool {
-    matches!(
-        provider,
-        crate::agent::Provider::Claude
-            | crate::agent::Provider::Omp
-            | crate::agent::Provider::Antigravity
-    )
-}
 const CAPABILITY: &str = registry::RETAINED_CLAUDE_CAPABILITY;
 const STARTUP_EXIT_CAPABILITY: &str = "retained-actor-startup-exit";
 #[cfg(target_os = "macos")]

@@ -550,7 +550,7 @@ fn an_unretired_owner_from_another_boot_does_not_block_resume() {
     assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
     assert_eq!(
         refusal.message,
-        "Another registered Claude owner has no completed retirement"
+        "Another registered owner has no completed retirement"
     );
 }
 

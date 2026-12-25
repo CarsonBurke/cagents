@@ -105,13 +105,20 @@ pub(super) fn settings_for_successor(
     Ok(None)
 }
 
-/// Whether `source` uses the retained JSON-lines resume verification path
-/// (either because its provider always retains JSON-lines actors or because the
-/// saved descriptor itself carries retained-actor continuity).
+/// Whether `source` ran in a helper of its own, whose records alone prove that
+/// it ended. Claude always has, whatever its saved descriptor learned of that.
+/// The other providers ran inside the daemon before they had helpers, and ended
+/// with it, so for them the descriptor decides.
 pub(super) fn uses_retained_resume(source: &Session) -> bool {
     crate::chat::runtime::supports_retained_json_lines(source.launch.provider)
         && (source.native_continuity.is_retained_actor()
-            || crate::chat::runtime::retained_continuity(source.launch.provider).retains_provider())
+            || source.launch.provider == Provider::Claude)
+}
+
+/// Whether a launch of `provider` selects an account home, which its resume has
+/// to keep. Oh My Pi signs in by itself and selects among its own logins.
+fn selects_account_home(provider: Provider) -> bool {
+    provider != Provider::Omp
 }
 
 // Evidence is projected only from a VerifiedRetirement on the production path.
@@ -133,19 +140,25 @@ fn validate_retired_identity(
         || retirement.confirmed_session() != evidence.confirmed
         || evidence.owner.root.is_current()
     {
-        return Err("The saved Claude actor has no matching completed retirement".into());
+        return Err(
+            "This conversation's earlier process has no matching completed retirement".into(),
+        );
     }
-    let captured = evidence.scope.map_err(|_| {
-        "The retired Claude actor has no captured physical account identity".to_owned()
-    })?;
+    let provider = evidence.source.launch.provider;
+    if !selects_account_home(provider) {
+        return Ok(());
+    }
+    let captured = evidence
+        .scope
+        .map_err(|_| "The retired actor has no captured physical account identity".to_owned())?;
     let registered = ownership.scope().map_err(str::to_owned)?;
     let retired = retirement.scope().map_err(str::to_owned)?;
     if !crate::chat::runtime::supports_retained_json_lines(captured.provider)
-        || captured.provider != evidence.source.launch.provider
+        || captured.provider != provider
         || !same_scope(captured, registered)
         || !same_scope(captured, retired)
     {
-        return Err("The Claude retirement changed its captured physical account identity".into());
+        return Err("The retirement changed its captured physical account identity".into());
     }
     Ok(())
 }
@@ -209,9 +222,7 @@ fn validate_evidence(
         || evidence.confirmed != source.launch.session_id.as_deref()
         || evidence.confirmed.is_none()
     {
-        return Err(
-            "The exact saved Claude pane has no matching completed actor retirement".into(),
-        );
+        return Err("This conversation's pane has no matching completed actor retirement".into());
     }
     Ok(())
 }
@@ -237,7 +248,7 @@ fn current_admission(
         })
     {
         return Err(SetupError::Unavailable(
-            "Claude resume has a current owner or unsettled admission; no replacement was prepared"
+            "This conversation has a current owner or unsettled admission; no replacement was prepared"
                 .into(),
         ));
     }
@@ -252,7 +263,7 @@ fn same_account_home_for_start(
 ) -> Result<(), SetupError> {
     captured.revalidate_for_start().map_err(SetupError::from)?;
     if !same_scope(captured, &selected_account_home_for_start(source)?) {
-        return Err("Claude disk resume would select a different physical account home".into());
+        return Err("The resume would select a different physical account home".into());
     }
     Ok(())
 }
@@ -305,7 +316,7 @@ fn same_home_across_boots(left: &LaunchAccountScope, right: &LaunchAccountScope)
 
 /// The refusal when the recorded launch would now resume a conversation from
 /// another account home than the one it last ran under before a restart.
-pub(super) const PRIOR_BOOT_ACCOUNT_CHANGED: &str = "This conversation last ran under a different Claude account home before the computer restarted, so it was not resumed here. Continue it on another account to choose which account it runs under";
+pub(super) const PRIOR_BOOT_ACCOUNT_CHANGED: &str = "This conversation last ran under a different account home before the computer restarted, so it was not resumed here. Continue it on another account to choose which account it runs under";
 
 #[cfg(test)]
 pub(super) fn ensure_prior_boot_account(host: &SharedHost, source: &Session) -> Result<(), String> {
@@ -342,12 +353,12 @@ pub(super) fn ensure_prior_boot_account_for_start(
         chat = %source.id,
         captured = %captured.canonical_home.display(),
         selected = %selected.canonical_home.display(),
-        "earlier-boot Claude account home changed"
+        "earlier-boot account home changed"
     );
     Err(SetupError::Invalid(PRIOR_BOOT_ACCOUNT_CHANGED.to_owned()))
 }
 
-const SURVIVOR: &str = "A process from this conversation's earlier Claude session is still running, so nothing was started in its place. Retry once it has exited";
+const SURVIVOR: &str = "A process from this conversation's earlier session is still running, so nothing was started in its place. Retry once it has exited";
 
 /// An actor that ended without retirement grants disk resume only when no
 /// writer of it can survive: its exact helper and provider are gone in this
@@ -385,9 +396,12 @@ fn abandoned_for_start(
     if let Some(console) = &issued.terminal {
         super::console_relaunch::require_ended(host, console).map_err(SetupError::Unavailable)?;
     }
-    let captured = ownership
-        .scope()
-        .map_err(|_| "The ended Claude actor has no captured physical account identity")?;
+    if !selects_account_home(source.launch.provider) {
+        return Ok(());
+    }
+    let captured = ownership.scope().map_err(
+        |_| "This conversation's ended process has no captured physical account identity",
+    )?;
     same_account_home_for_start(source, captured)
 }
 
@@ -506,7 +520,7 @@ pub(in crate::host) fn provider_ended(host: &SharedHost, source: &Session) -> Re
     Ok(inspect_resume_retirement(host, source)?.is_classified())
 }
 
-/// Whether `source` is a saved Claude chat that nothing runs any more and
+/// Whether `source` is a saved chat that nothing runs any more and
 /// nothing is about to run again, so that only the person starts it. Its
 /// computer or its login session ended, which took the agent along.
 pub(super) fn ended_saved_chat(host: &SharedHost, source: &Session) -> bool {
@@ -640,14 +654,14 @@ fn inspect_retirement(host: &SharedHost, source: &Session) -> Result<ResumeRetir
                     // no surviving writer; it is never retirement evidence.
                     if ownership.is_pending() {
                         return Err(
-                            "The saved Claude actor exited without verified retirement".into()
+                            "This conversation's earlier process exited without verified retirement".into()
                         );
                     }
                     if !Handle::inspect_abandoned_actor(ownership.owner(), &proof)
                         .map_err(SetupError::Unavailable)?
                     {
                         return Err(SetupError::Unavailable(
-                            "The saved Claude actor exited without verified retirement".into(),
+                            "This conversation's earlier process exited without verified retirement".into(),
                         ));
                     }
                     abandoned = true;
@@ -657,7 +671,7 @@ fn inspect_retirement(host: &SharedHost, source: &Session) -> Result<ResumeRetir
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .native_actor_retirement_for_start(ownership.actor())?
-                        .ok_or("The saved Claude actor has no committed retirement")?;
+                        .ok_or("This conversation's earlier process has no committed retirement")?;
                     if unconfirmed_retired_startup(&ownership, &retirement, &receipt)
                         .map_err(SetupError::Invalid)?
                     {
@@ -667,7 +681,7 @@ fn inspect_retirement(host: &SharedHost, source: &Session) -> Result<ResumeRetir
                         || verified.replace(receipt).is_some()
                     {
                         return Err(
-                            "The saved Claude pane has ambiguous retired actor ownership".into(),
+                            "This conversation's pane has ambiguous retired actor ownership".into(),
                         );
                     }
                 }
@@ -682,16 +696,16 @@ pub(super) enum Unstarted {
     /// Preparation recorded it in a lineage and it never started, so a second
     /// resume of it replaces no process and keeps that lineage, with the agent
     /// it was prepared to take over. Only a start issues an ownership proof,
-    /// and every Claude start registers its retained actor before it runs;
+    /// and every start in a helper registers its actor before it runs;
     /// neither exists for this allocation.
     InLineage,
     /// No lineage records it here, so it resumes as a conversation of its own.
     Unrecorded,
 }
 
-const STARTED_HERE: &str = "This pane's earlier Claude process may still be running, so nothing was started in its place. Retry once it has exited";
+const STARTED_HERE: &str = "This pane's earlier process may still be running, so nothing was started in its place. Retry once it has exited";
 
-const OPEN_ELSEWHERE: &str = "Another pane may still be writing to this Claude conversation, so nothing was started. Close that pane, then resume this conversation again";
+const OPEN_ELSEWHERE: &str = "Another pane may still be writing to this conversation, so nothing was started. Close that pane, then resume this conversation again";
 
 /// Whether `source` is a resume successor that never started, and how it
 /// resumes. Nothing in this daemon may run, start or admit its conversation,
@@ -727,6 +741,25 @@ pub(super) fn unstarted_for_start(
         state.proof().clone()
     };
     current_admission(host, source, &proof)?;
+    require_owners_ended(host, source)?;
+    let recorded = super::super::agent_execution::registry(host)
+        .map_err(SetupError::Unavailable)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .session_lineage(source.id)
+        .map_err(SetupError::Unavailable)?
+        .is_some();
+    Ok(Some(if recorded {
+        Unstarted::InLineage
+    } else {
+        Unstarted::Unrecorded
+    }))
+}
+
+/// Requires that every helper this boot registered for `source`'s pane or its
+/// conversation is proved ended. One that isn't may still write to it.
+pub(super) fn require_owners_ended(host: &SharedHost, source: &Session) -> Result<(), SetupError> {
+    let proof = host.proof().clone();
     let registry =
         super::super::agent_execution::registry(host).map_err(SetupError::Unavailable)?;
     let mut after = None;
@@ -736,7 +769,7 @@ pub(super) fn unstarted_for_start(
             .unwrap_or_else(|p| p.into_inner())
             .native_actor_ownership_page(after, 128, ActorCensus::Boot(&proof.boot_id))?;
         if page.is_empty() {
-            break;
+            return Ok(());
         }
         for ownership in page {
             after = Some(ownership.actor());
@@ -774,29 +807,18 @@ pub(super) fn unstarted_for_start(
             }
         }
     }
-    let recorded = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .session_lineage(source.id)
-        .map_err(SetupError::Unavailable)?
-        .is_some();
-    Ok(Some(if recorded {
-        Unstarted::InLineage
-    } else {
-        Unstarted::Unrecorded
-    }))
 }
 
-const UNRECORDED: &str = "The saved Claude actor ended without a retirement that records which conversation it confirmed, so nothing was resumed or started in its place. Its conversation, if it began one, can be found and reopened with Resume";
+const UNRECORDED: &str = "This conversation's earlier process ended without a retirement that records which conversation it confirmed, so nothing was resumed or started in its place. Its conversation, if it began one, can be found and reopened with Resume";
 
-/// What a retained Claude pane that never learned its conversation ID
+/// What a retained pane that never learned its conversation ID
 /// resumes. Every actor of the pane must be proven ended (a kernel boot
 /// change, a verified retirement, or an exit that left no surviving writer)
 /// and retired, since only a retirement records the conversation an actor
 /// confirmed. `Some` is the one conversation those actors confirmed. `None`
 /// proves that none confirmed one, so the pane starts a conversation in
-/// place: Claude names a conversation it was given before it answers
-/// anything, so an actor that never confirmed one never had a prompt
+/// place: a provider names its conversation before it answers anything, so an
+/// actor that never confirmed one never had a prompt
 /// accepted. The census rows this reads are collected only once no saved
 /// pane or window card names the allocation, closed ones included, so a
 /// pane that can still ask has kept them.
@@ -805,7 +827,7 @@ pub(super) fn unnamed_conversation_for_start(
     source: &Session,
 ) -> Result<Option<String>, SetupError> {
     if !source.has_unnamed_retained_actor() {
-        return Err("Only an unnamed retained Claude pane resumes without its conversation".into());
+        return Err("Only an unnamed retained pane resumes without its conversation".into());
     }
     let proof = host
         .lock()
@@ -813,7 +835,7 @@ pub(super) fn unnamed_conversation_for_start(
         .proof()
         .clone();
     let Some(saved) = source.proof.as_ref().filter(|saved| saved.is_complete()) else {
-        return Err("The unnamed Claude pane has no complete ownership proof".into());
+        return Err("The unnamed pane has no complete ownership proof".into());
     };
     let previous_boot = saved.boot_id != proof.boot_id;
     let registry =
@@ -860,7 +882,7 @@ pub(super) fn unnamed_conversation_for_start(
                 {
                     crate::chat::runtime::RetirementInspection::Running => {
                         return Err(SetupError::Unavailable(
-                            "The saved Claude actor still executes; no replacement was prepared"
+                            "This conversation's earlier process still executes; no replacement was prepared"
                                 .into(),
                         ));
                     }
@@ -880,21 +902,19 @@ pub(super) fn unnamed_conversation_for_start(
             let Some(confirmed) = confirmed else {
                 continue;
             };
-            if uuid::Uuid::parse_str(&confirmed).is_err()
+            if !crate::chat::valid_retained_session_id(source.launch.provider, &confirmed)
                 || learned
                     .replace(confirmed.clone())
                     .is_some_and(|earlier| earlier != confirmed)
             {
-                return Err(
-                    "The unnamed Claude pane's actors confirmed different conversations".into(),
-                );
+                return Err("The unnamed pane's actors confirmed different conversations".into());
             }
         }
     }
     // An actor is registered before it starts, so a same-boot pane without
     // one has no ended actor to vouch for; a live record decides instead.
     if !found && !previous_boot {
-        return Err("cagents has no record of this conversation's earlier Claude process, so it cannot prove that process ended. Nothing was started in its place".into());
+        return Err("cagents has no record of this conversation's earlier process, so it cannot prove that process ended. Nothing was started in its place".into());
     }
     Ok(learned)
 }
@@ -921,7 +941,9 @@ pub(super) fn prepare_resume_verified_for_start(
         || !source.has_valid_native_continuity()
         || source.launch.session_id.is_none()
     {
-        return Err("Saved Claude resume requires supported exact retained-actor evidence".into());
+        return Err(
+            "Resuming this conversation requires supported exact retained-actor evidence".into(),
+        );
     }
     let proof = host
         .lock()
@@ -939,7 +961,7 @@ pub(super) fn prepare_resume_verified_for_start(
             .as_ref()
             .is_none_or(|old| old.boot_id != proof.boot_id)
     {
-        return Err("Claude resume reader does not own this boot's current daemon lease".into());
+        return Err("This daemon does not own this boot's current daemon lease".into());
     }
     super::super::account_lifecycle::ensure_idle(host).map_err(|failure| {
         if failure.retryable {
@@ -997,7 +1019,7 @@ pub(super) fn prepare_resume_verified_for_start(
                         .map_err(SetupError::Unavailable)?
                 {
                     return Err(SetupError::Unavailable(
-                        "Another registered Claude owner has no completed retirement".into(),
+                        "Another registered owner has no completed retirement".into(),
                     ));
                 }
                 continue;
@@ -1005,7 +1027,7 @@ pub(super) fn prepare_resume_verified_for_start(
             let Some(retirement) = retirement else {
                 abandoned_for_start(host, &ownership, source, &proof)?;
                 if matched {
-                    return Err("The saved Claude pane matches more than one ended actor".into());
+                    return Err("This conversation's pane matches more than one ended actor".into());
                 }
                 matched = true;
                 continue;
@@ -1039,20 +1061,20 @@ pub(super) fn prepare_resume_verified_for_start(
                 crate::chat::runtime::RetirementInspection::Verified(verified) => verified,
                 crate::chat::runtime::RetirementInspection::Running => {
                     return Err(SetupError::Unavailable(
-                        "The saved Claude actor still executes; no replacement was prepared".into(),
+                        "This conversation's earlier process still executes; no replacement was prepared".into(),
                     ));
                 }
                 crate::chat::runtime::RetirementInspection::ExitedUnproved => {
                     if retirement.is_pending() {
                         return Err(
-                            "The saved Claude actor has no authenticated final retirement proof"
+                            "This conversation's earlier process has no authenticated final retirement proof"
                                 .into(),
                         );
                     }
                     abandoned_for_start(host, &ownership, source, &proof)?;
                     if matched {
                         return Err(
-                            "The saved Claude pane matches more than one ended actor".into()
+                            "This conversation's pane matches more than one ended actor".into()
                         );
                     }
                     matched = true;
@@ -1078,12 +1100,14 @@ pub(super) fn prepare_resume_verified_for_start(
             )
             .map_err(SetupError::Invalid)?;
             if matched {
-                return Err("The saved Claude pane matches more than one retired actor".into());
+                return Err("This conversation's pane matches more than one retired actor".into());
             }
-            let captured = evidence
-                .scope
-                .map_err(|message| SetupError::Invalid(message.into()))?;
-            same_account_home_for_start(source, captured)?;
+            if selects_account_home(source.launch.provider) {
+                let captured = evidence
+                    .scope
+                    .map_err(|message| SetupError::Invalid(message.into()))?;
+                same_account_home_for_start(source, captured)?;
+            }
             match (&evidence.source.terminal, evidence.paired_holder) {
                 (None, None) => {}
                 (Some(terminal), Some(pair))
@@ -1098,12 +1122,12 @@ pub(super) fn prepare_resume_verified_for_start(
                     )
                     .map_err(SetupError::Invalid)?
                     {
-                        return Err("The retired Claude actor's exact paired terminal has no confirmed close proof".into());
+                        return Err("The retired actor's exact paired terminal has no confirmed close proof".into());
                     }
                 }
                 _ => {
                     return Err(
-                        "Claude retirement lost its exact original paired terminal evidence".into(),
+                        "The retirement lost its exact original paired terminal evidence".into(),
                     );
                 }
             }
@@ -1124,7 +1148,7 @@ pub(super) fn prepare_resume_verified_for_start(
         != std::process::id()
     {
         return Err(SetupError::Unavailable(
-            "Daemon authority changed during Claude resume preparation".into(),
+            "Daemon authority changed while the resume was prepared".into(),
         ));
     }
     Ok(matched)

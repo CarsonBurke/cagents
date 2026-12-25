@@ -3167,8 +3167,8 @@ fn framed_or_bare(linked: bool, framed: Option<String>) -> Result<Option<String>
 /// not keep the provider, or an abandoned update, would otherwise leave the
 /// agent and its pane pointing at no conversation. `hosted` is the actor this
 /// daemon is running, so the bound descriptor is authenticated by being the
-/// same process; only the ID and its native continuity change. Retained Claude
-/// helpers save theirs through the outcome broker under their census instead.
+/// same process; only the ID and its native continuity change. Retained helpers
+/// save theirs through the outcome broker under their census instead.
 fn save_confirmed_identity(
     host: &SharedHost,
     registry: &SharedRegistry,
@@ -3211,12 +3211,14 @@ pub(super) fn persist_confirmed_identity(
     let Some(confirmed) = confirmed else {
         return Ok(false);
     };
-    if !matches!(
-        hosted.launch.provider,
-        crate::agent::Provider::Codex
-            | crate::agent::Provider::Antigravity
-            | crate::agent::Provider::Muse
-    ) {
+    if continuity.is_retained_actor()
+        || !matches!(
+            hosted.launch.provider,
+            crate::agent::Provider::Codex
+                | crate::agent::Provider::Antigravity
+                | crate::agent::Provider::Muse
+        )
+    {
         return Ok(false);
     }
     let Some(agent) = store.agent_for_session(hosted.id)? else {
