@@ -23,6 +23,7 @@ pub mod frames;
 pub mod keyring;
 #[cfg(feature = "engine")]
 pub mod keys;
+pub mod panes;
 #[cfg(feature = "engine")]
 pub mod profile_state;
 pub mod protocol;

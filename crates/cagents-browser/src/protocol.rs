@@ -10,7 +10,7 @@
 //! in [`Event::ClipboardWrite`] and [`Request::Paste`]. A page to snapshot
 //! always travels in one, as does the image [`Event::Snapshot`] returns.
 //!
-//! Panes are named by the UI and never reused within a host's life, so a
+//! Panes are named by the UI and never reused while it is connected, so a
 //! message about a pane that has closed is recognizably stale. Buffers are
 //! named by pane, pool generation and index: the host replaces a pane's pool
 //! when the frame size outgrows it or the pane is hidden, and the UI keeps a
@@ -114,8 +114,8 @@ pub const MAX_SNAPSHOT_PAGE: usize = 1024 * 1024;
 /// The most bytes of the PNG image [`Event::Snapshot`] returns.
 pub const MAX_SNAPSHOT_IMAGE: usize = 32 * 1024 * 1024;
 
-/// The most downloads the person's panes may have under way at once across the
-/// host (including retired panes finishing their downloads); starting more has
+/// The most downloads the person's panes may have under way at once across a
+/// window (including retired panes finishing their downloads); starting more has
 /// them refused, with [`DownloadState::Refused`].
 pub const MAX_DOWNLOADS: usize = 16;
 
@@ -137,8 +137,8 @@ impl PaneId {
 
 /// A pane the host opened for a page: see [`Event::Popup`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Opened {
-    pub pane: PaneId,
+pub struct Opened<P = PaneId> {
+    pub pane: P,
     /// The page asked for a window of its own rather than a tab, as sign-ins
     /// do, and most likely waits for its answer.
     pub window: bool,
@@ -345,10 +345,14 @@ pub enum Cursor {
     ZoomOut,
 }
 
-/// What the UI asks of the host.
+/// What the UI asks of the host, about a pane by its number.
+pub type Request = RequestFor<PaneId>;
+
+/// A [`Request`] that names panes by `P`: the host has names of its own, in
+/// [`crate::panes`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum Request {
+pub enum RequestFor<P> {
     /// The first message: the protocol version and where frames go.
     /// Without a display, the compositor imports no DMA-BUF the host could
     /// write, and every frame comes in shared memory.
@@ -359,7 +363,7 @@ pub enum Request {
     /// Opens a browser for a pane at `url`, `size` physical pixels at
     /// `scale` physical pixels per CSS pixel.
     Open {
-        pane: PaneId,
+        pane: P,
         url: String,
         size: Size,
         scale: f32,
@@ -387,7 +391,7 @@ pub enum Request {
         scroll: Option<Scroll>,
     },
     Navigate {
-        pane: PaneId,
+        pane: P,
         url: String,
         /// As a fresh [`Request::Reload`] is, but the workers forgotten are the
         /// new address's origin's.
@@ -395,13 +399,13 @@ pub enum Request {
         fresh: bool,
     },
     Back {
-        pane: PaneId,
+        pane: P,
     },
     Forward {
-        pane: PaneId,
+        pane: P,
     },
     Reload {
-        pane: PaneId,
+        pane: P,
         /// Forget the page's origin's service workers first, and load past
         /// the cache: an agent's page the person took over may have left
         /// one there to serve the page again as the agent chose.
@@ -412,12 +416,12 @@ pub enum Request {
         past_cache: bool,
     },
     Stop {
-        pane: PaneId,
+        pane: P,
     },
     /// Finds `text` in the page and selects its first match, answered with
     /// [`Event::Found`].
     Find {
-        pane: PaneId,
+        pane: P,
         text: String,
         match_case: bool,
         forward: bool,
@@ -427,26 +431,26 @@ pub enum Request {
     },
     /// Forgets what [`Request::Find`] found, leaving the match selected.
     StopFinding {
-        pane: PaneId,
+        pane: P,
     },
     /// Shows the page one step larger (`1`) or smaller (`-1`), or at its own
     /// size (`0`), answered with [`Event::Zoomed`].
     Zoom {
-        pane: PaneId,
+        pane: P,
         step: i8,
     },
     Resize {
-        pane: PaneId,
+        pane: P,
         size: Size,
         scale: f32,
     },
     /// A hidden pane paints nothing and gives up its buffers.
     SetHidden {
-        pane: PaneId,
+        pane: P,
         hidden: bool,
     },
     SetFocus {
-        pane: PaneId,
+        pane: P,
         focused: bool,
     },
     /// Whether the compositor imported the buffer of [`Event::FrameCheck`].
@@ -455,13 +459,13 @@ pub enum Request {
     },
     /// The compositor released a buffer, so the host may paint into it again.
     Released {
-        pane: PaneId,
+        pane: P,
         pool: u32,
         index: u32,
     },
     /// Closes a pane's browser; the host answers with [`Event::Closed`].
     Close {
-        pane: PaneId,
+        pane: P,
     },
     /// Retires a pane's browser when its card closes while downloads are under
     /// way: hides and mutes it, drops its frame buffers, navigates to
@@ -471,7 +475,7 @@ pub enum Request {
     /// and sends [`Event::Closed`]. If the pane has no active downloads, it
     /// closes immediately.
     Retire {
-        pane: PaneId,
+        pane: P,
     },
     /// The UI runs no browser in agent profile `profile` any more. A
     /// hibernated pane runs none either, so this follows its hibernation
@@ -488,7 +492,7 @@ pub enum Request {
     },
     /// The pointer at `x`, `y` physical pixels from the pane's top left.
     Pointer {
-        pane: PaneId,
+        pane: P,
         x: f32,
         y: f32,
         action: Pointer,
@@ -497,7 +501,7 @@ pub enum Request {
     /// pane's top left. `id` names the finger from its press to its release
     /// or cancel, and may name another finger after that.
     Touch {
-        pane: PaneId,
+        pane: P,
         id: i32,
         x: f32,
         y: f32,
@@ -506,7 +510,7 @@ pub enum Request {
     /// The person is dragging files from outside the pane over it, at physical
     /// pixels from its top left, or no longer is.
     DragFiles {
-        pane: PaneId,
+        pane: P,
         at: Option<(f32, f32)>,
     },
     /// The person dropped files from outside the pane at `x`, `y` physical
@@ -514,7 +518,7 @@ pub enum Request {
     /// each; empty with a memfd attached when longer than
     /// [`MAX_INLINE_TEXT`].
     DropFiles {
-        pane: PaneId,
+        pane: P,
         x: f32,
         y: f32,
         paths: String,
@@ -522,7 +526,7 @@ pub enum Request {
     /// A scroll of `dx`, `dy` physical pixels with the pointer at `x`, `y`.
     /// Positive values scroll up and to the left, the way the wheel turned.
     Wheel {
-        pane: PaneId,
+        pane: P,
         x: f32,
         y: f32,
         dx: f32,
@@ -532,7 +536,7 @@ pub enum Request {
     /// the key means in the current layout, such as `"a"` or `"Enter"`, and
     /// where it is on the keyboard, such as `"KeyA"`.
     Key {
-        pane: PaneId,
+        pane: P,
         pressed: bool,
         key: String,
         code: String,
@@ -541,7 +545,7 @@ pub enum Request {
         repeat: bool,
     },
     Ime {
-        pane: PaneId,
+        pane: P,
         ime: Ime,
     },
     /// Whether an agent drives the pane, which runs in its profile: the
@@ -550,7 +554,7 @@ pub enum Request {
     /// writes the system clipboard, so nothing an agent does in it reaches
     /// the person's desktop.
     SetDriven {
-        pane: PaneId,
+        pane: P,
         driven: bool,
     },
     /// Whether an agent's DevTools connection has a session on the pane now.
@@ -561,7 +565,7 @@ pub enum Request {
     /// pane no agent is connected to: a `beforeunload` lets the page go and
     /// the others answer as cancelled.
     SetConnected {
-        pane: PaneId,
+        pane: P,
         connected: bool,
     },
     /// The system clipboard's text, answering [`Event::ClipboardRead`] or,
@@ -569,7 +573,7 @@ pub enum Request {
     /// when it holds none or the person refused. Empty with a memfd attached when longer
     /// than [`MAX_INLINE_TEXT`].
     Paste {
-        pane: PaneId,
+        pane: P,
         id: u64,
         text: Option<String>,
     },
@@ -577,14 +581,14 @@ pub enum Request {
     /// asked for. A command for a menu the pane has since forgotten, after
     /// a newer menu or a navigation, does nothing.
     ContextMenu {
-        pane: PaneId,
+        pane: P,
         id: u64,
         command: MenuCommand,
     },
     /// The person's answer to the dialog [`Event::Dialog`] named `id`. One the
     /// page no longer waits on is ignored.
     AnswerDialog {
-        pane: PaneId,
+        pane: P,
         id: u64,
         accept: bool,
         /// What they typed for [`DialogKind::Prompt`], or none to give back
@@ -627,7 +631,7 @@ pub enum Request {
     /// its partial file removed. A decision for a download the pane no
     /// longer has does nothing.
     DownloadDecision {
-        pane: PaneId,
+        pane: P,
         id: u32,
         decision: DownloadDecision,
     },
@@ -637,7 +641,7 @@ pub enum Request {
     /// The host answers with [`Event::DownloadRetry`] once it has started
     /// Chromium's download (waiting for pane creation if needed) or refused it.
     StartDownload {
-        pane: PaneId,
+        pane: P,
         #[serde(default)]
         retry: u64,
         url: String,
@@ -648,7 +652,7 @@ pub enum Request {
     /// [`Event::PdfFetch`] for `job`. Starting another for `pane` cancels
     /// any previous one.
     FetchPdf {
-        pane: PaneId,
+        pane: P,
         job: u64,
         url: String,
         /// The navigation request's `User-Agent` header, when set.
@@ -661,7 +665,7 @@ pub enum Request {
     },
     /// Cancels an active [`Request::FetchPdf`] `job` for `pane`.
     CancelPdfFetch {
-        pane: PaneId,
+        pane: P,
         job: u64,
     },
 }
@@ -958,10 +962,13 @@ impl FrameMode {
     }
 }
 
-/// What the host tells the UI.
+/// What the host tells the UI, about a pane by its number.
+pub type Event = EventFor<PaneId>;
+
+/// An [`Event`] that names panes by `P`, as [`RequestFor`] does.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum Event {
+pub enum EventFor<P> {
     /// The answer to [`Request::Hello`].
     Ready {
         protocol: u32,
@@ -983,7 +990,7 @@ pub enum Event {
     /// One buffer of a pane's pool, with its descriptors attached. The
     /// pool's buffers all precede its first [`Event::Frame`].
     Buffer {
-        pane: PaneId,
+        pane: P,
         pool: u32,
         index: u32,
         size: Size,
@@ -1003,34 +1010,34 @@ pub enum Event {
     /// The pane no longer paints into this pool. The UI destroys its buffers
     /// as the compositor releases them.
     PoolRetired {
-        pane: PaneId,
+        pane: P,
         pool: u32,
     },
     /// A frame is ready in a buffer. `content` is the painted part, from the
     /// buffer's origin; `damage` is what changed since the last frame the host
     /// sent for this pane.
     Frame {
-        pane: PaneId,
+        pane: P,
         pool: u32,
         index: u32,
         content: Size,
         damage: Vec<Rect>,
     },
     Address {
-        pane: PaneId,
+        pane: P,
         url: String,
     },
     /// The title the page wrote, with each document and each change; `None`
     /// for a page without one, which the engine would name by its address.
     Title {
-        pane: PaneId,
+        pane: P,
         title: Option<String>,
     },
     /// Match `current` of `total` is selected in the page, counted from one;
     /// none has been until `current` is. Counts grow as a long page is
     /// searched.
     Found {
-        pane: PaneId,
+        pane: P,
         current: u32,
         total: u32,
     },
@@ -1038,24 +1045,24 @@ pub enum Event {
     /// for each site, so zooming one pane says so for every pane on the site,
     /// and a pane that goes to another site may change size.
     Zoomed {
-        pane: PaneId,
+        pane: P,
         percent: u32,
     },
     Loading {
-        pane: PaneId,
+        pane: P,
         loading: bool,
     },
     /// The main frame began loading a new document, which ends the scripts
     /// of the one before it. A navigation within the document is none.
     Document {
-        pane: PaneId,
+        pane: P,
         arrival: Arrival,
     },
     /// The pane's session history. `first` is the index in the browser's
     /// list of the first entry carried: a list too long for a message
     /// leaves out its oldest entries.
     History {
-        pane: PaneId,
+        pane: P,
         entries: Vec<String>,
         current: usize,
         #[serde(default, skip_serializing_if = "is_zero")]
@@ -1064,12 +1071,12 @@ pub enum Event {
     /// The page's main frame was scrolled to `scroll`, said once the
     /// scrolling pauses.
     Scrolled {
-        pane: PaneId,
+        pane: P,
         scroll: Scroll,
     },
     /// The pointer's shape over the page changed.
     Cursor {
-        pane: PaneId,
+        pane: P,
         cursor: Cursor,
     },
     /// Whether a text field has the page's focus, and where its caret is in
@@ -1077,7 +1084,7 @@ pub enum Event {
     /// A `secure` field takes a password, which no input method should
     /// compose or remember.
     TextInput {
-        pane: PaneId,
+        pane: P,
         caret: Option<Rect>,
         secure: bool,
     },
@@ -1085,7 +1092,7 @@ pub enum Event {
     /// `primary` the person selected it, for the primary selection. Empty
     /// with a memfd attached when longer than [`MAX_INLINE_TEXT`].
     ClipboardWrite {
-        pane: PaneId,
+        pane: P,
         text: String,
         primary: bool,
     },
@@ -1093,7 +1100,7 @@ pub enum Event {
     /// middle click, the primary selection: the UI answers with
     /// [`Request::Paste`].
     ClipboardRead {
-        pane: PaneId,
+        pane: P,
         id: u64,
         primary: bool,
     },
@@ -1104,7 +1111,7 @@ pub enum Event {
     /// `None` if not. `embedder` is the page's own origin when the frame
     /// asking is embedded from another.
     ClipboardPermission {
-        pane: PaneId,
+        pane: P,
         id: u64,
         origin: String,
         embedder: Option<String>,
@@ -1114,7 +1121,7 @@ pub enum Event {
     /// [`Request::AnswerDialog`]. An agent answers the dialogs of a pane it
     /// drives over DevTools instead, and the UI hears of none.
     Dialog {
-        pane: PaneId,
+        pane: P,
         dialog: Option<Dialog>,
     },
     /// The person asked for a context menu over the page, which the page
@@ -1124,7 +1131,7 @@ pub enum Event {
     /// it, if any, clipped to [`MAX_MENU_URL`]. An agent's driven pane asks for
     /// none.
     ContextMenu {
-        pane: PaneId,
+        pane: P,
         id: u64,
         x: u32,
         y: u32,
@@ -1139,7 +1146,7 @@ pub enum Event {
     /// The document the menu [`Event::ContextMenu`] `id` was asked over is
     /// gone, in the page or in the frame that held it, so the menu closes.
     ContextMenuGone {
-        pane: PaneId,
+        pane: P,
         id: u64,
     },
     /// The page asked to open a window. The person's page has it open
@@ -1148,19 +1155,19 @@ pub enum Event {
     /// `window.opener`. The UI shows that pane or closes it. An agent's page
     /// has nothing open; its agent's daemon decides.
     Popup {
-        pane: PaneId,
+        pane: P,
         url: Option<String>,
         /// The person asked for it behind the page, as a middle click on a
         /// link does, and goes on reading there.
         background: bool,
-        opened: Option<Opened>,
+        opened: Option<Opened<P>>,
     },
     /// The person asked an agent's pane to go to, or open a window at, an
     /// address of `scheme` that it may not: by the address bar, or a press
     /// or key in the page. A page's own attempts are refused unannounced,
     /// so a page can't repeat them at the person.
     Refused {
-        pane: PaneId,
+        pane: P,
         /// As [`scheme`] gives it; empty when the address has none.
         scheme: String,
         /// It would have opened a window.
@@ -1170,7 +1177,7 @@ pub enum Event {
     /// its viewer, an extension page an agent's pane doesn't load: the UI
     /// shows the document itself.
     Pdf {
-        pane: PaneId,
+        pane: P,
         url: String,
         /// The type its server sent it as.
         content_type: String,
@@ -1181,13 +1188,13 @@ pub enum Event {
     /// reports once its browser exists, for the DevTools pipe. Its page
     /// keeps the target across navigations.
     Target {
-        pane: PaneId,
+        pane: P,
         target: String,
     },
     /// The pane can't go on: its page's process ended, or its frames can't
     /// be shown. `reason` is for the person using the app.
     Terminated {
-        pane: PaneId,
+        pane: P,
         reason: String,
     },
     /// The pane's frames can't be shown through the GPU: no frame arrived
@@ -1195,19 +1202,19 @@ pub enum Event {
     /// reopens the pane, and those it opens later, with
     /// [`Request::Open`]'s `software`. `reason` is for the log.
     SoftwareNeeded {
-        pane: PaneId,
+        pane: P,
         reason: String,
     },
     /// The pane's browser is gone, after [`Request::Close`] or by itself.
     Closed {
-        pane: PaneId,
+        pane: P,
     },
     Pong {
         serial: u64,
     },
     /// Something failed, for one pane or for the host.
     Failed {
-        pane: Option<PaneId>,
+        pane: Option<P>,
         message: String,
     },
     /// Sent instead of [`Event::Ready`], before the host exits: another host
@@ -1237,19 +1244,19 @@ pub enum Event {
     /// Download `id` of the person's pane, by Chromium's numbering, which no
     /// other download of the host's life shares.
     Download {
-        pane: PaneId,
+        pane: P,
         id: u32,
         state: DownloadState,
     },
     /// The host's acceptance or refusal of [`Request::StartDownload`] `retry`.
     DownloadRetry {
-        pane: PaneId,
+        pane: P,
         retry: u64,
         started: bool,
     },
     /// Progress or outcome of [`Request::FetchPdf`] `job` for an agent pane.
     PdfFetch {
-        pane: PaneId,
+        pane: P,
         job: u64,
         state: PdfFetchState,
     },
