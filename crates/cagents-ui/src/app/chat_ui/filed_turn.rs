@@ -42,10 +42,12 @@ struct Wish {
 }
 
 impl State {
-    /// The chat won't open here, so nobody is to be brought to its turn should
-    /// it open later.
-    pub(super) fn forget(&mut self) {
-        self.wish = None;
+    /// The chat whose ID starts with `prefix` won't open here, so nobody is to
+    /// be brought to its turn should it open later. What was asked for in
+    /// another chat since still counts.
+    pub(super) fn forget(&mut self, prefix: &str) {
+        self.wish
+            .take_if(|wish| wish.session.to_string().starts_with(prefix));
     }
 }
 
@@ -468,7 +470,12 @@ mod tests {
             drop(app.open_filed_turn(session.id, Some("item-205".into())));
             assert!(waits(&app));
             app.resume_ui.open = true;
-            drop(app.session_link_resolved(resolve(session.clone())));
+            let link = session.id.to_string();
+            // Another link's late answer says nothing about this chat.
+            let other = TerminalId::new().to_string();
+            drop(app.session_link_resolved(&other, resolve(session.clone())));
+            assert!(waits(&app));
+            drop(app.session_link_resolved(&link, resolve(session.clone())));
             assert!(!waits(&app));
 
             app.chat_runtime_mut(target).unwrap().session = session;

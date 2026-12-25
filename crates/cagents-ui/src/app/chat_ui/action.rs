@@ -383,7 +383,8 @@ pub enum Action {
     /// Brings forward the tab of the agent whose ID starts with the given
     /// one, as the CLI printed it when a conversation started the agent.
     OpenAgent(String),
-    SessionResolved(Result<session_links::Destination, String>),
+    /// Where the session that the link's ID, or start of one, names is.
+    SessionResolved(String, Result<session_links::Destination, String>),
     SessionLinkOpened(Result<(), String>),
     SessionLinkWindowBackend(String, TerminalId, bool),
     SessionLinkToken(String, TerminalId, Option<String>),
