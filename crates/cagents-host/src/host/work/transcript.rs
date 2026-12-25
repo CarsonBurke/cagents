@@ -43,6 +43,28 @@ pub(super) struct Found {
     pub origin: Origin,
 }
 
+impl Found {
+    /// Where a conversation started in `from` did this, when only that says
+    /// which repository or branch it means.
+    pub fn place(&self, from: &Path) -> Option<PathBuf> {
+        let went = match &self.signal.reference {
+            Reference::CurrentBranch { directory } => directory,
+            Reference::Number(_)
+            | Reference::Branch {
+                repository: None, ..
+            } => &self.signal.directory,
+            Reference::Branch {
+                repository: Some(_),
+                ..
+            }
+            | Reference::PullRequest(_)
+            | Reference::Issue(_)
+            | Reference::Bare { .. } => return None,
+        };
+        Some(self.origin.place(from, went.as_deref()))
+    }
+}
+
 /// When and where a signal's work was done, as far as the transcript says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Origin {

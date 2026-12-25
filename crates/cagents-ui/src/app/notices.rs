@@ -77,6 +77,9 @@ pub(super) enum NoticeKey {
     ChatAttach(CardId),
     /// Saving the account that one sign-in produced.
     SignIn(uuid::Uuid),
+    /// This account is listed, but needs signing in again before it can be
+    /// used. Opening its sign-in withdraws this.
+    AccountSignIn(crate::account::AccountId),
     /// Adding an existing account home from the accounts table.
     AccountLink,
     /// Removing or forgetting this account.
@@ -87,6 +90,9 @@ pub(super) enum NoticeKey {
     GitCommit(ActiveWorktreeKey),
     /// Pushing from this exact worktree identity.
     GitPush(ActiveWorktreeKey),
+    /// Creating a worktree, which ended without one. Dismissing its row, and
+    /// creating it again from what was typed, withdraw this.
+    WorktreeCreate(crate::model::OperationId),
     /// Deleting this worktree, which is still there. Deleting it again, and
     /// keeping it, withdraw this.
     WorktreeDelete(crate::model::WorktreeId),
@@ -182,7 +188,10 @@ pub(super) enum NoticeKey {
     /// Opening the image the app stores itself with this digest, read
     /// from the device, in another app.
     StoredImageOpen(String),
-    /// Worktrees whose deletion saved unsaved work, and bringing them back.
+    /// Worktrees deleted with nothing left to bring back. The report of the
+    /// next one names them all, so it takes this one's place.
+    WorktreesDeleted,
+    /// Worktrees whose deletion saved what they held, and bringing them back.
     WorktreeRestore(uuid::Uuid),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),

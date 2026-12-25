@@ -257,6 +257,7 @@ for line in sys.stdin:
     let timed_out = run_forced(
         claude.clone(),
         cache.clone(),
+        Reuse::Refresh,
         None,
         Duration::from_millis(75),
     )

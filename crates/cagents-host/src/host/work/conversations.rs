@@ -550,7 +550,7 @@ pub(super) struct Described {
     pub(super) finished_at_unix_ms: Option<u64>,
     /// Why GitHub could not be asked just now. Without a reason, having no
     /// `pull_request` means that GitHub shows none, which it also says of a
-    /// repository that was renamed or that this account can't see.
+    /// repository that was deleted or that this account can't see.
     pub(super) error: Option<String>,
 }
 
@@ -695,8 +695,42 @@ struct Located {
     format: Format,
     directory: PathBuf,
     transcript: PathBuf,
+    /// The files Codex left behind each time the person went back to an
+    /// earlier message, oldest first, and how much of each still counts.
+    earlier: Vec<(PathBuf, u64)>,
+    /// Some of what came before `transcript` is not in `earlier`.
+    lacks_earlier: bool,
     /// Where Claude Code keeps this conversation's subagent transcripts.
     subagents: Option<PathBuf>,
+}
+
+impl Located {
+    fn codex(directory: PathBuf, transcript: PathBuf) -> Self {
+        let (mut earlier, missing) =
+            crate::chat::protocol::codex::rollout::earlier_of_thread(&transcript);
+        // As far back as the first read of one file would go.
+        let newest = std::fs::metadata(&transcript).map_or(0, |metadata| metadata.len());
+        let mut left = FIRST_READ.saturating_sub(newest);
+        let near = earlier
+            .iter()
+            .take_while(|(_, bytes)| {
+                let reached = left > 0;
+                left = left.saturating_sub(*bytes);
+                reached
+            })
+            .count();
+        let lacks_earlier = missing || near < earlier.len();
+        earlier.truncate(near);
+        earlier.reverse();
+        Self {
+            format: Format::Codex,
+            directory,
+            transcript,
+            earlier,
+            lacks_earlier,
+            subagents: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -831,8 +865,9 @@ impl Watched {
 
     /// Records what a read found. A command run on "the current branch" is
     /// pinned to the branch checked out now, so a later switch does not move
-    /// it to another branch's pull request, and a number or branch that names
-    /// no repository to the one it was used in.
+    /// it to another branch's pull request. A number or branch named in
+    /// another repository's checkout is that repository's, and nothing to list
+    /// when the board doesn't know which that is.
     ///
     /// Work read only later is left out where `places` can't say that this is
     /// the branch it was done on.
@@ -842,34 +877,51 @@ impl Watched {
                 self.record(found);
                 continue;
             };
-            if !places.name_repository(&mut found, facts) {
-                continue;
-            }
-            let Reference::CurrentBranch { directory } = &found.signal.reference else {
+            let Some(directory) = found.place(&facts.directory) else {
                 self.record(found);
                 continue;
             };
-            let directory = facts.directory_of(directory.as_deref());
-            let place = places.current.get(&directory);
-            if matches!(place, Some(Place::Gone)) {
+            let place = places.0.get(&directory);
+            if !matches!(found.signal.reference, Reference::CurrentBranch { .. }) {
+                match place.map(|place| &place.whose) {
+                    None | Some(Whose::Own) => self.record(found),
+                    Some(Whose::Other(repository)) => {
+                        found.signal.reference = in_repository(found.signal.reference, repository);
+                        self.record(found);
+                    }
+                    Some(Whose::Unknown) => {}
+                }
                 continue;
             }
+            let directory = match place {
+                Some(Place {
+                    directory: None, ..
+                }) => continue,
+                Some(Place {
+                    directory: Some(directory),
+                    ..
+                }) => directory.clone(),
+                None => directory,
+            };
             let worktree = facts
                 .project
                 .as_ref()
                 .and_then(|project| project.worktree(&directory));
+            found.signal.reference = match worktree.and_then(|worktree| worktree.branch.clone()) {
+                Some(name) => Reference::Branch {
+                    repository: None,
+                    name,
+                },
+                None => Reference::CurrentBranch {
+                    directory: Some(directory.to_string_lossy().into_owned()),
+                },
+            };
             if found.signal.relation == Relation::Edited {
                 let depth = worktree.map(|worktree| worktree.path.components().count());
                 self.edited_in(directory, found.by_subagent, depth);
             }
             if place.is_some_and(|place| place.switched_since(&found)) {
                 continue;
-            }
-            if let Some(branch) = worktree.and_then(|worktree| worktree.branch.clone()) {
-                found.signal.reference = Reference::Branch {
-                    repository: None,
-                    name: branch,
-                };
             }
             self.record(found);
         }
@@ -993,24 +1045,12 @@ impl Facts {
             |directory| lexically_normal(&self.directory.join(directory)),
         )
     }
-
-    /// Where the command that `found` was read from ran.
-    fn used_in(&self, found: &transcript::Found) -> PathBuf {
-        found
-            .origin
-            .place(&self.directory, found.signal.directory.as_deref())
-    }
 }
 
-/// How the directories stand that newly read work was done in. Read before
-/// any lock is taken.
+/// How the directories stand that newly read work was done in, where only that
+/// says what it was done on. Read before any lock is taken.
 #[derive(Default)]
-struct Places {
-    /// Those of work on "the current branch".
-    current: HashMap<PathBuf, Place>,
-    /// Those where a number or branch was used without its repository.
-    repositories: HashMap<PathBuf, Whose>,
-}
+struct Places(HashMap<PathBuf, Place>);
 
 /// Whose repository a directory is in.
 enum Whose {
@@ -1023,44 +1063,36 @@ enum Whose {
 }
 
 impl Whose {
+    /// Whose `directory` is, in the checkout whose common Git directory is
+    /// `git`, if any. One removed since is, as far as can be told, in the
+    /// checkout around it.
+    ///
     /// `github` names the GitHub repository of an open project, by its
     /// common Git directory.
     fn at(
         directory: &Path,
+        exists: bool,
+        git: Option<&Path>,
         facts: &Facts,
         github: impl FnOnce(&Path) -> Option<RepoKeyOrd>,
     ) -> Self {
-        // A worktree removed since was, as far as can be told, of the
-        // checkout around it.
-        let repository = |directory: &Path| {
-            directory
-                .ancestors()
-                .find(|directory| directory.is_dir())?
-                .ancestors()
-                .find_map(git_directories)
-                .map(|git| git.common)
-        };
         if directory == facts.directory {
             return Self::Own;
         }
-        let Some(found) = repository(directory) else {
+        let Some(git) = git else {
             // One that is gone, with no checkout around it, was most likely a
             // worktree beside the conversation's. Its work stays listed.
-            return if directory.is_dir() {
-                Self::Unknown
-            } else {
-                Self::Own
-            };
+            return if exists { Self::Unknown } else { Self::Own };
         };
         let project = facts.project.as_ref();
-        let own = project.map_or_else(
-            || repository(&facts.directory),
-            |project| Some(project.git_directory.clone()),
-        );
-        if own.as_ref() == Some(&found) {
+        let own = match project {
+            Some(project) => Some(project.git_directory.clone()),
+            None => common_git_directory(&facts.directory),
+        };
+        if own.as_deref() == Some(git) {
             return Self::Own;
         }
-        match github(&found) {
+        match github(git) {
             // Another clone of the same repository.
             Some(named)
                 if project
@@ -1075,88 +1107,88 @@ impl Whose {
     }
 }
 
-/// Whether `reference` leaves its repository to the directory it was used in.
-fn names_no_repository(reference: &Reference) -> bool {
-    matches!(
-        reference,
-        Reference::Number(_)
-            | Reference::Branch {
-                repository: None,
-                ..
-            }
-    )
+/// The common Git directory of the checkout `directory` is in, or was in
+/// before it was removed.
+fn common_git_directory(directory: &Path) -> Option<PathBuf> {
+    let held = directory.ancestors().find(|held| held.is_dir())?;
+    let held = std::fs::canonicalize(held).unwrap_or_else(|_| held.to_owned());
+    held.ancestors()
+        .find_map(git_directories)
+        .map(|git| git.common)
 }
 
-enum Place {
-    /// Removed since. What held it, such as the checkout around a worktree,
-    /// is not where the work was done.
-    Gone,
+struct Place {
+    /// The directory without symlinks, as the board names worktrees. `None`
+    /// once it was removed: what held it, such as the checkout around a
+    /// worktree, is not where the work was done.
+    directory: Option<PathBuf>,
     /// Since when its branch is checked out, where that can be told.
-    On { since_unix_ms: Option<u64> },
+    since_unix_ms: Option<u64>,
+    whose: Whose,
 }
 
 impl Places {
+    /// `github` names the GitHub repository of an open project, by its
+    /// common Git directory.
     fn of(
         found: &[transcript::Found],
         facts: &Facts,
         github: impl Fn(&Path) -> Option<RepoKeyOrd>,
     ) -> Self {
-        let mut places = Self::default();
-        for found in found {
-            if let Reference::CurrentBranch { directory } = &found.signal.reference {
-                places
-                    .current
-                    .entry(facts.directory_of(directory.as_deref()))
-                    .or_insert_with_key(|directory| Place::at(directory));
-            } else if names_no_repository(&found.signal.reference) {
-                places
-                    .repositories
-                    .entry(facts.used_in(found))
-                    .or_insert_with_key(|directory| Whose::at(directory, facts, &github));
-            }
+        let mut places = HashMap::new();
+        for directory in found
+            .iter()
+            .filter_map(|found| found.place(&facts.directory))
+        {
+            places
+                .entry(directory)
+                .or_insert_with_key(|directory| Place::at(directory, facts, &github));
         }
-        places
+        Self(places)
     }
+}
 
-    /// Names the repository of a number or branch that was used in another
-    /// than the conversation's own, which it would otherwise be read in.
-    /// False when nothing says which repository that is.
-    fn name_repository(&self, found: &mut transcript::Found, facts: &Facts) -> bool {
-        if !names_no_repository(&found.signal.reference) {
-            return true;
-        }
-        let other = match self.repositories.get(&facts.used_in(found)) {
-            None | Some(Whose::Own) => return true,
-            Some(Whose::Unknown) => return false,
-            Some(Whose::Other(other)) => other.clone(),
-        };
-        match &mut found.signal.reference {
-            Reference::Branch { repository, .. } => *repository = Some(other),
-            reference => {
-                if let Reference::Number(number) = *reference {
-                    *reference = Reference::PullRequest(PullRequestKeyOrd {
-                        repository: other,
-                        number,
-                    });
-                }
-            }
-        }
-        true
+/// `reference`, a number or branch, as `repository`'s.
+fn in_repository(reference: Reference, repository: &RepoKeyOrd) -> Reference {
+    match reference {
+        Reference::Number(number) => Reference::PullRequest(PullRequestKeyOrd {
+            repository: repository.clone(),
+            number,
+        }),
+        Reference::Branch { name, .. } => Reference::Branch {
+            repository: Some(repository.clone()),
+            name,
+        },
+        other => other,
     }
 }
 
 impl Place {
-    fn at(directory: &Path) -> Self {
-        if !directory.is_dir() {
-            return Self::Gone;
-        }
-        Self::On {
-            since_unix_ms: directory
-                .ancestors()
-                .find_map(git_directories)
+    fn at(
+        directory: &Path,
+        facts: &Facts,
+        github: impl FnOnce(&Path) -> Option<RepoKeyOrd>,
+    ) -> Self {
+        let held = directory.ancestors().find(|held| held.is_dir());
+        let exists = held == Some(directory);
+        let held = held.map(|held| std::fs::canonicalize(held).unwrap_or_else(|_| held.to_owned()));
+        let git = held
+            .as_deref()
+            .and_then(|held| held.ancestors().find_map(git_directories));
+        Self {
+            since_unix_ms: git
+                .as_ref()
                 .and_then(|git| std::fs::metadata(git.private.join("HEAD")).ok())
                 .as_ref()
                 .and_then(crate::host::file_revision::modified_unix_ms),
+            whose: Whose::at(
+                directory,
+                exists,
+                git.as_ref().map(|git| git.common.as_path()),
+                facts,
+                github,
+            ),
+            directory: held.filter(|_| exists),
         }
     }
 
@@ -1166,10 +1198,7 @@ impl Place {
         /// A command may switch branches itself before the work it is known
         /// for, and when each was done is known only roughly.
         const COMMAND_RUNS_MS: u64 = 2 * 60 * 1000;
-        let Self::On {
-            since_unix_ms: Some(since),
-        } = self
-        else {
+        let Some(since) = self.since_unix_ms else {
             return false;
         };
         let slack = if found.signal.relation == Relation::Edited {
@@ -1180,7 +1209,7 @@ impl Place {
         found
             .origin
             .at_unix_ms
-            .is_some_and(|at| *since > at.saturating_add(slack))
+            .is_some_and(|at| since > at.saturating_add(slack))
     }
 }
 
@@ -1854,14 +1883,12 @@ impl Handle {
                 }
             };
             // Work on "the current branch" is pinned to the branch checked
-            // out as it is read, and a number to the repository it was used
-            // in.
+            // out as it is read, and a number to the repository it was in.
             if !watched
-                && scanned.found.iter().any(|found| {
-                    let reference = &found.signal.reference;
-                    matches!(reference, Reference::CurrentBranch { .. })
-                        || names_no_repository(reference)
-                })
+                && scanned
+                    .found
+                    .iter()
+                    .any(|found| found.place(Path::new("")).is_some())
             {
                 facts.insert(
                     *conversation,
@@ -3599,62 +3626,21 @@ fn locate(
                 Source::Located(Located {
                     format: Format::Claude,
                     directory,
+                    earlier: Vec::new(),
+                    lacks_earlier: false,
                     subagents: Some(transcript.with_extension("").join("subagents")),
                     transcript,
                 }),
             )
         }
-        Provider::Codex => match codex_rollout(&root.join("sessions"), &id) {
-            Some(transcript) => Location::Found(
-                id,
-                Source::Located(Located {
-                    format: Format::Codex,
-                    directory,
-                    transcript,
-                    subagents: None,
-                }),
-            ),
-            None => Location::Missed,
+        Provider::Codex => match crate::agent::codex_rollout(&root, &id) {
+            Ok(transcript) => {
+                Location::Found(id, Source::Located(Located::codex(directory, transcript)))
+            }
+            Err(_) => Location::Missed,
         },
         Provider::Omp | Provider::Antigravity | Provider::Muse => Location::Unchanged,
     }
-}
-
-/// Codex names a thread's rollout `rollout-<time>-<thread id>.jsonl` under
-/// dated directories; the newest are searched first.
-fn codex_rollout(sessions: &Path, id: &str) -> Option<PathBuf> {
-    fn newest_first(directory: &Path) -> Vec<PathBuf> {
-        let mut entries = std::fs::read_dir(directory)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .collect::<Vec<_>>();
-        entries.sort_by(|a, b| b.cmp(a));
-        entries
-    }
-    let suffix = format!("-{id}.jsonl");
-    let mut visited = 0;
-    for year in newest_first(sessions).into_iter().take(4) {
-        for month in newest_first(&year) {
-            for day in newest_first(&month) {
-                for file in newest_first(&day) {
-                    visited += 1;
-                    if visited > 50_000 {
-                        return None;
-                    }
-                    if file
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(&suffix))
-                    {
-                        return Some(file);
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Reads what each of the conversation's transcript files gained since the
@@ -3758,8 +3744,33 @@ fn scan(source: &Source, cursors: &mut BTreeMap<PathBuf, Cursor>) -> Scanned {
         }
         Source::Located(located) => located.clone(),
     };
-    let mut files = vec![(located.transcript.clone(), false)];
-    let mut capped = false;
+    let mut found = Vec::new();
+    let mut complete = true;
+    let mut capped = located.lacks_earlier;
+    for (path, end) in &located.earlier {
+        if cursors
+            .get(path)
+            .is_some_and(|cursor| cursor.offset == *end)
+        {
+            continue;
+        }
+        match read_file(cursors, path, Some(*end), located.format, false, &mut found) {
+            Ok(true) => {}
+            // What was done later is read later, so that it counts as newer.
+            Ok(false) => {
+                complete = false;
+                break;
+            }
+            Err(error) => {
+                tracing::debug!(%error, "An earlier part of a Codex thread could not be read");
+                capped = true;
+            }
+        }
+    }
+    let mut files = Vec::new();
+    if complete {
+        files.push((located.transcript.clone(), false));
+    }
     let mut readable = true;
     if let Some(subagents) = &located.subagents {
         let entries = std::fs::read_dir(subagents);
@@ -3779,7 +3790,7 @@ fn scan(source: &Source, cursors: &mut BTreeMap<PathBuf, Cursor>) -> Scanned {
             })
             .collect::<Vec<_>>();
         // The newest subagents are read when there are too many to read.
-        capped = children.len() > SUBAGENTS;
+        capped |= children.len() > SUBAGENTS;
         children.sort_by_cached_key(|path| {
             std::cmp::Reverse(
                 std::fs::metadata(path)
@@ -3794,12 +3805,10 @@ fn scan(source: &Source, cursors: &mut BTreeMap<PathBuf, Cursor>) -> Scanned {
                 .map(|path| (path, true)),
         );
     }
-    let mut complete = true;
     let mut whole_lines = true;
     let mut unavailable = None;
-    let mut found = Vec::new();
     for (path, subagent) in files {
-        match read_file(cursors, &path, located.format, subagent, &mut found) {
+        match read_file(cursors, &path, None, located.format, subagent, &mut found) {
             Ok(caught_up) => {
                 complete &= caught_up;
                 let cursor = &cursors[&path];
@@ -3829,10 +3838,12 @@ fn scan(source: &Source, cursors: &mut BTreeMap<PathBuf, Cursor>) -> Scanned {
     }
 }
 
-/// Reads the new part of one file, and reports whether it reached the end.
+/// Reads the new part of one file, up to `end` if only so much of it counts,
+/// and reports whether it reached the end.
 fn read_file(
     cursors: &mut BTreeMap<PathBuf, Cursor>,
     path: &Path,
+    end: Option<u64>,
     format: Format,
     subagent: bool,
     found: &mut Vec<transcript::Found>,
@@ -3846,7 +3857,7 @@ fn read_file(
         ));
     }
     let identity = (metadata.dev(), metadata.ino());
-    let size = metadata.len();
+    let size = end.map_or(metadata.len(), |end| end.min(metadata.len()));
     let cursor = cursors.entry(path.to_owned()).or_insert_with(|| {
         let start = size.saturating_sub(FIRST_READ);
         // Starting mid-file, the first line is whole only when the byte

@@ -283,6 +283,43 @@ fn a_dispatched_notice_survives_notices_raised_by_its_caller() {
     projection_oracle::assert_projected(&mut app);
 }
 
+/// A message turned away before its handler projects nothing, and what it
+/// says stands in the window when its own update ends, once. One turned away
+/// without a word says nothing.
+#[test]
+fn a_refused_message_says_why_in_its_own_update() {
+    let (mut app, first, _) = two_pane_app();
+    app.settings_ui.reset_confirm = true;
+    app.notices.clear();
+    let before = projections();
+    let filed = |app: &Cagents| {
+        assert_eq!(app.status, None, "nothing waits for another update");
+        app.notices
+            .recent()
+            .map(|entry| entry.notice.message.clone())
+            .collect::<Vec<_>>()
+    };
+
+    drop(app.update(Message::ResetSettings));
+    assert_eq!(filed(&app), Vec::<String>::new());
+
+    drop(app.update(Message::CloseCard(first)));
+    let said = filed(&app);
+    assert!(
+        matches!(said.as_slice(), [only] if only.contains("open dialog first")),
+        "{said:?}"
+    );
+    assert_eq!(
+        app.notice_control_severity(),
+        Some(NoticeSeverity::Warning),
+        "the window shows it"
+    );
+
+    drop(app.update(Message::ResetSettings));
+    assert_eq!(filed(&app), said);
+    assert_eq!(projections(), before, "a refusal projects nothing");
+}
+
 /// A shortcut is held to the gates of the message it stands for, which its
 /// own key event or command does not pass through: a focus move waits out
 /// a save in the focused editor and an update being prepared.
