@@ -45,7 +45,7 @@ use crate::{
     chat::{self, asked::Asked},
     host::{
         agent_execution,
-        model::automation_prompts::{Answerer, route},
+        model::automation_prompts::{Answerer, Settled, route},
         state::{ClientId, HostLock, SharedHost},
         wake::Wake,
     },
@@ -69,6 +69,8 @@ const PROGRESS_SAMPLE: Duration = Duration::from_secs(30);
 /// starts. Longer than [`SETTLED_RETENTION_MS`], since nothing kept the ones
 /// still waiting fresh while the daemon was down.
 const RESTORED_RETENTION_MS: u64 = 30 * SETTLED_RETENTION_MS;
+/// How often the settled prompts too old to remember are forgotten.
+const FORGET_EVERY: Duration = Duration::from_secs(60 * 60);
 const STALLED: &str = "The automation's run stopped responding";
 const LOST: &str = "The automation's run could not be read";
 const UNREAD: &str = "The session's latest messages could not be read";
@@ -272,6 +274,10 @@ struct Work {
     /// Why each automation that couldn't move to an open project last
     /// failed, so a failure repeated at every look is reported once.
     move_failures: BTreeMap<Uuid, String>,
+    /// When it last forgot the settled prompts too old to remember. The first
+    /// time is a while after it starts, once the sessions still showing
+    /// theirs are back.
+    forgot_ms: Option<u64>,
     /// Prompts left for the person because no run could decide them, whose
     /// sessions are still to say so.
     undecided: Vec<(chat::Request, Decision)>,
@@ -356,6 +362,20 @@ impl Work {
             .filter(|(owner, _, _)| !resuming && fresh.contains(owner))
             .map(|(_, session, request)| (*session, request.clone()));
         self.ledger.settle_untracked(waiting, now)
+    }
+
+    /// Has the store forget the settled prompts too old to remember, which
+    /// otherwise waits for the next one settled.
+    fn forget_settled(&mut self, registry: &agent_execution::SharedRegistry, now: u64) {
+        let last = *self.forgot_ms.get_or_insert(now);
+        if u128::from(now.saturating_sub(last)) < FORGET_EVERY.as_millis() {
+            return;
+        }
+        self.forgot_ms = Some(now);
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(error) = registry.forget_settled_prompts(now, SETTLED_RETENTION_MS) {
+            tracing::warn!(%error, "cannot forget the permission prompts settled long ago");
+        }
     }
 
     /// Keeps watching for one that moved, as the edit it now is, and
@@ -450,21 +470,25 @@ impl Handle {
     fn run(&self) {
         let restored = now().and_then(|now| {
             let host = self.0.host.upgrade().ok_or("The daemon is stopping")?;
-            agent_execution::registry(&host)?
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .settled_prompts(now, RESTORED_RETENTION_MS)
+            let registry = agent_execution::registry(&host)?;
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            if let Err(error) = registry.forget_settled_prompts(now, RESTORED_RETENTION_MS) {
+                tracing::warn!(%error, "cannot forget the permission prompts settled long ago");
+            }
+            let (settled, complete) = registry.settled_prompts(now, RESTORED_RETENTION_MS)?;
+            Ok((settled, complete, now))
         });
         match restored {
-            Ok((settled, complete)) => {
+            Ok((settled, complete, now)) => {
                 let mut work = self.work();
-                work.ledger.restore(settled.into_iter().map(|prompt| {
+                let settled = settled.into_iter().map(|prompt| {
                     (
-                        (prompt.session, prompt.request.id.clone()),
+                        (prompt.session, prompt.request_id),
                         prompt.request,
                         prompt.at_ms,
                     )
-                }));
+                });
+                work.ledger.restore(settled, now);
                 // Without all of them it can't tell which waiting prompts
                 // were left for the person, so all of them stay theirs.
                 work.looked = !complete;
@@ -596,13 +620,15 @@ impl Handle {
             .store(!answerers.is_empty(), Ordering::Release);
         if answerers.is_empty() {
             work.looked = true;
-            return Ok(Tick::Wait(None));
+            work.forget_settled(&registry, now);
+            return Ok(Tick::Wait(Some(FORGET_EVERY)));
         }
         let (pending, withheld) = scan(host, &registry, &answerers, &opt_outs)?;
         let settled = work.arm(&answerers, &pending, now);
         keep_settled(&registry, &settled, now);
         let observed = work.ledger.observe(pending, withheld, now);
         keep_settled(&registry, &observed, now);
+        work.forget_settled(&registry, now);
         // A confirmed update holds new runs and ends those in flight; the
         // prompts wait for it.
         let held = agent_execution::mailbox::defers_for_update(host);
@@ -1570,19 +1596,13 @@ fn keep_settled(
     }
 }
 
-/// The settled prompts their sessions still show, unchanged: those left for
+/// The settled prompts their sessions still show: those left for
 /// the person now. A prompt answered since, or another one that took its
 /// ID, is not among them.
-fn still_shown(
-    host: &SharedHost,
-    settled: Vec<crate::host::model::automation_prompts::Settled>,
-) -> Vec<PromptRef> {
-    let mut sessions: BTreeMap<TerminalId, Vec<chat::Request>> = BTreeMap::new();
+fn still_shown(host: &SharedHost, settled: Vec<Settled>) -> Vec<PromptRef> {
+    let mut sessions: BTreeMap<TerminalId, Vec<Settled>> = BTreeMap::new();
     for prompt in settled {
-        sessions
-            .entry(prompt.session)
-            .or_default()
-            .push(prompt.request);
+        sessions.entry(prompt.session).or_default().push(prompt);
     }
     // Read the actors outside the host lock, as `scan` does.
     let handles: Vec<_> = {
@@ -1600,10 +1620,15 @@ fn still_shown(
                 .remove(&session)
                 .unwrap_or_default()
                 .into_iter()
-                .filter(move |request| shown.contains(request))
-                .map(move |request| PromptRef {
+                .filter(move |prompt| {
+                    shown.iter().any(|request| {
+                        request.id == prompt.request_id
+                            && ledger::is_settled(&prompt.request, request)
+                    })
+                })
+                .map(move |prompt| PromptRef {
                     session,
-                    request_id: request.id,
+                    request_id: prompt.request_id,
                 })
         })
         .collect()

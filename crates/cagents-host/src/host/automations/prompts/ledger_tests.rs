@@ -308,11 +308,19 @@ fn a_prompt_left_long_before_a_restart_stays_the_persons_while_it_waits() {
     let session = TerminalId::new();
     let prompt = request("r1", "Push");
     let mut ledger = Ledger::default();
-    ledger.restore([((session, "r1".into()), prompt.clone(), 0)]);
+    ledger.restore(
+        [((session, "r1".into()), SettledRequest::of(&prompt), 0)],
+        0,
+    );
     let now = 3 * SETTLED_RETENTION_MS;
     let kept = ledger.observe(to_a([(session, prompt)]), none(), now);
     assert_eq!(kept.len(), 1, "kept fresh in the store again");
     assert!(due_for(&ledger, A).is_empty());
+}
+
+/// As a release before digests kept `request`.
+fn whole(request: chat::Request) -> SettledRequest {
+    SettledRequest::Whole(Box::new(request))
 }
 
 /// A Codex command approval as 0.2.19 kept it, and as this version shows it.
@@ -346,7 +354,7 @@ fn a_prompt_left_for_the_person_before_an_update_reworded_it_stays_theirs() {
     let key = || (session, "7".to_owned());
     let (kept, shown) = reworded("git push");
     let mut ledger = Ledger::default();
-    ledger.restore([(key(), kept.clone(), 0)]);
+    ledger.restore([(key(), whole(kept.clone()), 0)], 0);
     let stored = ledger.observe(to_a([(session, shown.clone())]), none(), 1);
     assert!(due_for(&ledger, A).is_empty());
     assert_eq!(stored, [(key(), shown.clone())], "kept as it reads now");
@@ -362,7 +370,7 @@ fn a_prompt_left_for_the_person_before_an_update_reworded_it_stays_theirs() {
         subject.literal = literal.into();
         subject.unshown = unshown.into();
         let mut ledger = Ledger::default();
-        ledger.restore([(key(), kept, 0)]);
+        ledger.restore([(key(), whole(kept), 0)], 0);
         ledger.observe(to_a([(session, shown)]), none(), 1);
         assert!(due_for(&ledger, A).is_empty(), "{literal:?}");
     }
@@ -378,16 +386,135 @@ fn a_prompt_left_for_the_person_before_an_update_reworded_it_stays_theirs() {
     });
     renamed.description.push_str("\nAsked for by a server.");
     let mut ledger = Ledger::default();
-    ledger.restore([(key(), kept.clone(), 0)]);
+    ledger.restore([(key(), whole(kept.clone()), 0)], 0);
     ledger.observe(to_a([(session, renamed)]), none(), 1);
     assert!(due_for(&ledger, A).is_empty());
 
     // Another command under the same ID is a prompt of its own.
     let (_, other) = reworded("git tag");
     let mut ledger = Ledger::default();
-    ledger.restore([(key(), kept, 0)]);
+    ledger.restore([(key(), whole(kept), 0)], 0);
     ledger.observe(to_a([(session, other)]), none(), 1);
     assert_eq!(due_for(&ledger, A).len(), 1);
+}
+
+#[test]
+fn a_prompt_left_for_the_person_stays_theirs_in_another_versions_words() {
+    let session = TerminalId::new();
+    let key = || (session, "r1".to_owned());
+    for kept in [
+        r#"{"sha256":"00","version":"0.2.20"}"#,
+        r#"{"sha256":"00"}"#,
+    ] {
+        let mut ledger = Ledger::default();
+        ledger.restore([(key(), serde_json::from_str(kept).unwrap(), 0)], 0);
+        let shown = request("r1", "Push");
+        let stored = ledger.observe(to_a([(session, shown.clone())]), none(), 1);
+        assert!(due_for(&ledger, A).is_empty(), "{kept}");
+        assert_eq!(stored, [(key(), shown)], "kept as this version words it");
+        // From then on another request that takes its ID is a new prompt.
+        ledger.observe(to_a([(session, request("r1", "Tag"))]), none(), 2);
+        assert_eq!(due_for(&ledger, A).len(), 1, "{kept}");
+    }
+}
+
+#[test]
+fn a_prompt_left_for_the_person_stays_theirs_under_the_id_an_update_gives_it() {
+    let made = |digit: &str| format!("r{}", digit.repeat(32));
+    let digest = serde_json::from_str(r#"{"sha256":"00","version":"0.2.20"}"#).unwrap();
+    for kept in [
+        whole(request("0", "Push")),
+        digest,
+        SettledRequest::of(&request("0", "Push")),
+    ] {
+        let (session, other) = (TerminalId::new(), TerminalId::new());
+        let mut ledger = Ledger::default();
+        ledger.restore([((session, "0".into()), kept.clone(), 0)], 0);
+        let left = request(&made("a"), "Push");
+        let asked = request(&made("b"), "Push");
+        // Long after, as when the daemon was down meanwhile.
+        let now = 3 * SETTLED_RETENTION_MS;
+        let stored = ledger.observe(
+            to_a([(session, left.clone()), (other, asked.clone())]),
+            none(),
+            now,
+        );
+        assert_eq!(
+            stored,
+            [((session, left.id.clone()), left.clone())],
+            "{kept:?}"
+        );
+        assert_eq!(due_for(&ledger, A), [((other, asked.id.clone()), asked)]);
+        // Another in the same words may be the one kept, shown a little later.
+        let twin = request(&made("c"), "Push");
+        let both = [(session, left.clone()), (session, twin.clone())];
+        ledger.observe(to_a(both.clone()), none(), now + 1);
+        assert!(due_for(&ledger, A).is_empty(), "{kept:?}");
+        // They stay the person's, and what the chat asks later is decided.
+        let next = request(&made("d"), "Push");
+        let all = both.into_iter().chain([(session, next.clone())]);
+        ledger.observe(to_a(all), none(), now + RENAMED_FOR_MS);
+        assert_eq!(due_for(&ledger, A), [((session, next.id.clone()), next)]);
+    }
+    // One that is plainly another prompt was never left to the person.
+    let session = TerminalId::new();
+    let mut ledger = Ledger::default();
+    ledger.restore([((session, "0".into()), whole(request("0", "Push")), 0)], 0);
+    ledger.observe(to_a([(session, request(&made("a"), "Tag"))]), none(), 1);
+    assert_eq!(due_for(&ledger, A).len(), 1);
+}
+
+#[test]
+fn a_tool_approval_left_for_the_person_stays_theirs_once_it_names_the_tool() {
+    let choice = |id: &str| chat::Choice {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+    };
+    // As 0.2.19 kept it, and as this version words the same frame.
+    let kept = chat::Request {
+        kind: chat::RequestKind::Consent,
+        title: "MCP server request".into(),
+        description: "Allow deploy?".into(),
+        actions: ["accept", "cancel", "decline"].map(choice).into(),
+        ..request("0", "")
+    };
+    let shown = |reason: &str| chat::Request {
+        kind: chat::RequestKind::Approval,
+        title: "MCP tool deploy".into(),
+        description: format!("{reason}\nTool: deploy"),
+        actions: ["accept", chat::ALLOW_TOOL_IN_CHAT, "cancel", "decline"]
+            .map(choice)
+            .into(),
+        subject: Some(Box::new(chat::Subject {
+            reason: reason.into(),
+            ..chat::Subject::default()
+        })),
+        ..request(&format!("r{}", "a".repeat(32)), "")
+    };
+    for (now, left) in [("Allow deploy?", true), ("Allow another?", false)] {
+        let session = TerminalId::new();
+        let mut ledger = Ledger::default();
+        ledger.restore([((session, "0".into()), whole(kept.clone()), 0)], 0);
+        ledger.observe(to_a([(session, shown(now))]), none(), 1);
+        assert_eq!(due_for(&ledger, A).is_empty(), left, "{now}");
+    }
+}
+
+#[test]
+fn what_was_settled_before_a_long_stop_waits_for_a_session_slow_to_return() {
+    let session = TerminalId::new();
+    let prompt = request("r1", "Push");
+    let start = 3 * SETTLED_RETENTION_MS;
+    let mut ledger = Ledger::default();
+    ledger.restore(
+        [((session, "r1".into()), SettledRequest::of(&prompt), 0)],
+        start,
+    );
+    ledger.observe(nothing(), none(), start);
+    let kept = ledger.observe(to_a([(session, prompt)]), none(), start + 1);
+    assert_eq!(kept.len(), 1, "kept fresh in the store again");
+    assert!(due_for(&ledger, A).is_empty());
 }
 
 #[test]
@@ -401,10 +528,32 @@ fn a_large_change_left_for_the_person_stays_theirs_in_its_new_file() {
         }));
         request
     };
-    let mut ledger = Ledger::default();
-    ledger.restore([((session, "r1".into()), in_file("before"), 0)]);
-    ledger.observe(to_a([(session, in_file("after"))]), none(), 1);
-    assert!(due_for(&ledger, A).is_empty());
+    let before = in_file("before");
+    for kept in [SettledRequest::of(&before), whole(before)] {
+        let mut ledger = Ledger::default();
+        ledger.restore([((session, "r1".into()), kept, 0)], 0);
+        ledger.observe(to_a([(session, in_file("after"))]), none(), 1);
+        assert!(due_for(&ledger, A).is_empty());
+    }
+}
+
+/// How much of a large request is shown depends on what else waits.
+#[test]
+fn a_prompt_left_for_the_person_cut_short_stays_theirs_when_shown_whole() {
+    let session = TerminalId::new();
+    let id = format!("r{}", "a".repeat(32));
+    let described = |description: &str| chat::Request {
+        description: description.into(),
+        ..request(&id, "File change approval")
+    };
+    let cut = described("The first lines");
+    let shown_whole = described("The first lines and the rest");
+    for kept in [SettledRequest::of(&cut), whole(cut)] {
+        let mut ledger = Ledger::default();
+        ledger.restore([((session, id.clone()), kept, 0)], 0);
+        ledger.observe(to_a([(session, shown_whole.clone())]), none(), 1);
+        assert!(due_for(&ledger, A).is_empty());
+    }
 }
 
 #[test]
@@ -412,7 +561,10 @@ fn what_waits_at_turning_on_is_the_persons_though_its_id_was_settled_before() {
     let session = TerminalId::new();
     let waiting = request("1", "Delete the branch");
     let mut ledger = Ledger::default();
-    ledger.restore([((session, "1".into()), request("1", "Read a file"), 0)]);
+    ledger.restore(
+        [((session, "1".into()), whole(request("1", "Read a file")), 0)],
+        0,
+    );
     let settled = ledger.settle_untracked([(session, waiting.clone())], 1);
     assert_eq!(settled.len(), 1);
     ledger.observe(to_a([(session, waiting)]), none(), 2);
@@ -438,7 +590,18 @@ fn a_prompt_left_for_the_person_stays_theirs_when_it_reappears() {
     assert!(due_for(&ledger, A).is_empty());
     // Nor after the daemon restarts, from what the store kept.
     let mut restarted = Ledger::default();
-    restarted.restore([((session, "r1".into()), prompt.clone(), 1_000)]);
+    restarted.restore(
+        [((session, "r1".into()), SettledRequest::of(&prompt), 1_000)],
+        0,
+    );
+    // Another request that took its ID is a new prompt.
+    let mut reused = Ledger::default();
+    reused.restore(
+        [((session, "r1".into()), SettledRequest::of(&prompt), 1_000)],
+        0,
+    );
+    reused.observe(to_a([(session, request("r1", "Tag"))]), none(), 4_000);
+    assert_eq!(due_for(&reused, A).len(), 1);
     restarted.observe(shown(), none(), 4_000);
     assert!(due_for(&restarted, A).is_empty());
 }

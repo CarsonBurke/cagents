@@ -458,7 +458,7 @@ mod claude {
                     if rule.is_empty()
                         || rule.starts_with('-')
                         || rule.contains('\0')
-                        || holds_secret(rule)
+                        || holds_secret(rule.strip_suffix(":*)").unwrap_or(rule))
                     {
                         continue;
                     }

@@ -1279,6 +1279,7 @@ fn relaunch() -> Result<(), String> {
         .arg("ui")
         .env_remove(cagents::instance::UI_LAUNCH_HANDSHAKE_ENV)
         .env_remove(cagents::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
+        .env(cagents::instance::UI_LAUNCH_FROM_APP_ENV, "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

@@ -61,6 +61,7 @@ use projection::{
 };
 #[cfg(test)]
 use projection::{apply_event, subagent, trim_subagents};
+pub use request_ids::names_one_prompt;
 #[cfg(target_os = "linux")]
 mod provider_exec;
 pub use handle::CompactionOwner;

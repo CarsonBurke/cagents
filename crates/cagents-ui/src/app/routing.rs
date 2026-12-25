@@ -343,6 +343,8 @@ pub(super) fn background_poll(message: &Message) -> bool {
                     | phone_ui::Action::ConnectionsObserved { .. }
                     | phone_ui::Action::Probed(_)
                     | phone_ui::Action::Progressed(..)
+                    | phone_ui::Action::AskDevices
+                    | phone_ui::Action::Withdrawn(_)
             )
             // Starts a background read of the Changes panel and nothing
             // else; the read's answer is projected when it lands.

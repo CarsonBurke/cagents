@@ -145,7 +145,8 @@ fn opt_outs_decisions_and_settled_prompts_persist() {
         (
             vec![Settled {
                 session,
-                request: request("r1"),
+                request_id: "r1".into(),
+                request: SettledRequest::of(&request("r1")),
                 at_ms: 1_500,
             }],
             true
@@ -181,14 +182,96 @@ fn an_unreadable_settled_prompt_makes_the_list_incomplete() {
     registry
         .db
         .execute(
-            "UPDATE automation_prompt_settled SET record = '{}' WHERE record LIKE '%r2%'",
+            "UPDATE automation_prompt_settled SET record = '{}' WHERE request_id = 'r2'",
             [],
         )
         .unwrap();
     let (settled, complete) = registry.settled_prompts(1_000, 1_000).unwrap();
     assert_eq!(settled.len(), 1);
-    assert_eq!(settled[0].request, request("r1"));
+    assert_eq!(settled[0].request, SettledRequest::of(&request("r1")));
     assert!(!complete);
+}
+
+/// The settled prompts' rows as the store holds them.
+fn settled_rows(registry: &Registry) -> Vec<(String, i64, String)> {
+    registry
+        .db
+        .prepare(
+            "SELECT request_id, at_ms, record FROM automation_prompt_settled ORDER BY request_id",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn a_settled_prompt_is_kept_without_what_it_asked() {
+    let (registry, _directory, _) = fixture();
+    let session = TerminalId::new();
+    let asked = |id: &str| chat::Request {
+        description: "curl -u me:hunter2".into(),
+        ..request(id)
+    };
+    // As the release before digests kept it.
+    registry
+        .db
+        .execute(
+            "INSERT INTO automation_prompt_settled(session, request_id, at_ms, record)
+             VALUES (?1, 'old', 900, ?2)",
+            [
+                session.to_string(),
+                serde_json::to_string(&asked("old")).unwrap(),
+            ],
+        )
+        .unwrap();
+    // It is read whole, to be known in the words it has now.
+    let (kept, complete) = registry.settled_prompts(1_000, 1_000).unwrap();
+    assert!(complete);
+    assert_eq!(
+        kept,
+        [Settled {
+            session,
+            request_id: "old".into(),
+            request: SettledRequest::Whole(Box::new(asked("old"))),
+            at_ms: 900,
+        }]
+    );
+    // Shown again, it is kept as a new one is.
+    for id in ["old", "new"] {
+        registry
+            .settle_prompt(session, &asked(id), 1_000, 1_000)
+            .unwrap();
+    }
+    let (kept, complete) = registry.settled_prompts(1_000, 1_000).unwrap();
+    assert!(complete);
+    for prompt in kept {
+        let asked = asked(&prompt.request_id);
+        assert_eq!(prompt.request, SettledRequest::of(&asked));
+    }
+    let rows = settled_rows(&registry);
+    assert_eq!(rows.len(), 2);
+    for (id, _, record) in rows {
+        assert!(!record.contains("hunter2"), "{id}: {record}");
+        // The release before digests must not take it for a request.
+        assert!(serde_json::from_str::<chat::Request>(&record).is_err());
+    }
+}
+
+#[test]
+fn settled_prompts_are_forgotten_by_age_without_another_settling() {
+    let (registry, _directory, _) = fixture();
+    let session = TerminalId::new();
+    for (id, at_ms) in [("r1", 1_000), ("r2", 1_500)] {
+        registry
+            .settle_prompt(session, &request(id), at_ms, 1_000)
+            .unwrap();
+    }
+    registry.forget_settled_prompts(2_000, 1_000).unwrap();
+    let rows = settled_rows(&registry);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "r2");
 }
 
 #[test]
@@ -202,7 +285,8 @@ fn a_builtin_is_added_once_with_what_it_kept_and_stays_removed() {
         decisions: vec![decision(session, None, 5)],
         settled: vec![Settled {
             session,
-            request: request("waiting"),
+            request_id: "waiting".into(),
+            request: SettledRequest::of(&request("waiting")),
             at_ms: 7,
         }],
     };

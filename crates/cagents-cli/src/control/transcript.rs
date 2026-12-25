@@ -2,7 +2,7 @@
 //! from its provider's saved history, compact by default.
 use super::*;
 use cagents::agent_execution::{
-    Authority, Operation, Reply,
+    Operation, Reply,
     directory::Member,
     transcript::{Content, DEFAULT_LIMIT, Entry, Page, Query, Text, ToolRun, cursor},
 };
@@ -53,10 +53,7 @@ fn page(client: &mut ControlClient, query: &Query) -> Result<Page, AppError> {
 }
 
 fn request(client: &mut ControlClient, query: &Query) -> Result<Reply, ControlError> {
-    client.agent(
-        Authority::from_environment(),
-        Operation::Transcript(query.clone()),
-    )
+    client.agent(effective_authority(), Operation::Transcript(query.clone()))
 }
 
 /// `error` as the command reports it. A daemon still running an earlier build

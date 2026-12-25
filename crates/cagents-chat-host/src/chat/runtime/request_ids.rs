@@ -157,6 +157,17 @@ pub(super) fn bind_published(
         .collect()
 }
 
+/// Whether `id` was made here. Prompts were shown under their provider's own
+/// ids before.
+pub fn names_one_prompt(id: &str) -> bool {
+    id.strip_prefix('r').is_some_and(|digest| {
+        digest.len() == 32
+            && digest
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 /// `times` counts the earlier times `provider` asked just this. 128 bits, as
 /// an agent chooses much of what it asks and could look for two prompts that
 /// share a shorter one.
@@ -244,6 +255,8 @@ mod tests {
         assert_eq!(ids.resolve("0"), Some(second.clone()));
         let (third, _) = ids.bind(&request);
         assert!(shown != second && second != third && shown != third);
+        assert!([&shown, &second, &third].map(|id| names_one_prompt(id)) == [true; 3]);
+        assert!(!["0", "\"0\"", "r0", ""].into_iter().any(names_one_prompt));
         assert_eq!(ids.raw(&shown), None);
         assert_eq!(ids.raw(&second), None);
         assert_eq!(ids.raw(&third), Some("0"));

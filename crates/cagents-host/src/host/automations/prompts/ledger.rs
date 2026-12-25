@@ -14,7 +14,8 @@ use uuid::Uuid;
 use super::written::Shown;
 use crate::{
     automations::prompts::{MAX_DETAILS_BYTES, MAX_PROMPTS_PER_TURN, PromptRef},
-    chat,
+    chat::{self, runtime::names_one_prompt},
+    host::model::automation_prompts::{RequestDigest, SettledRequest},
     model::TerminalId,
 };
 
@@ -25,6 +26,11 @@ pub(super) type Key = (TerminalId, String);
 /// session shows it, in case it reappears, as across a handover or a
 /// restart. One still shown is remembered for as long as it waits.
 pub(in crate::host::automations) const SETTLED_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// How long what was settled under a provider's own ID goes on serving once an
+/// update showed one such prompt under another. A session shows those it waits
+/// on one after another, and two can be in the same words.
+const RENAMED_FOR_MS: u64 = 5 * 60 * 1000;
 
 /// How long prompts wait after each failed run before their next, and the last
 /// for every one after.
@@ -99,7 +105,10 @@ pub(super) struct Ledger {
     prompts: BTreeMap<Key, Tracked>,
     /// Prompts no automation will take up, and when they were settled. Kept
     /// whether or not the session shows it, until [`SETTLED_RETENTION_MS`].
-    settled: BTreeMap<Key, (chat::Request, u64)>,
+    settled: BTreeMap<Key, (SettledRequest, u64)>,
+    /// Those kept under a provider's own ID that a prompt shown under another
+    /// was found to be, and when the first was.
+    renamed: BTreeMap<Key, u64>,
     turns: BTreeMap<Uuid, Turn>,
     /// When the prompts of each automation's failed turns are, or were, ready
     /// to be tried again.
@@ -108,6 +117,33 @@ pub(super) struct Ledger {
 
 fn keyed((session, request): (TerminalId, chat::Request)) -> (Key, chat::Request) {
     ((session, request.id.clone()), request)
+}
+
+/// Whether `shown` is the prompt that was settled as `kept` under the ID it
+/// has now.
+pub(super) fn is_settled(kept: &SettledRequest, shown: &chat::Request) -> bool {
+    // Such an ID is made from the whole request. What is shown of a large one
+    // may be cut shorter, by how much else waits.
+    if names_one_prompt(&shown.id) {
+        return true;
+    }
+    match kept {
+        // Another version may word the same prompt otherwise, which a digest
+        // can't tell from another prompt: either is left to the person.
+        SettledRequest::Digest(kept) => {
+            !kept.is_of_this_version() || *kept == RequestDigest::of(shown)
+        }
+        SettledRequest::Whole(kept) => same_prompt(kept, shown),
+    }
+}
+
+/// Whether `shown` may be the prompt that was settled as `kept` under its
+/// provider's own ID. A digest covers that ID, so it can't tell.
+fn may_be_settled(kept: &SettledRequest, shown: &chat::Request) -> bool {
+    match kept {
+        SettledRequest::Digest(_) => true,
+        SettledRequest::Whole(kept) => same_prompt(kept, shown),
+    }
 }
 
 /// Whether `shown` is the prompt kept as `kept`, though an update or a
@@ -119,6 +155,9 @@ fn same_prompt(kept: &chat::Request, shown: &chat::Request) -> bool {
     }
     // The names and terms of the answers may change, and answers be added.
     let offered = |kept: &chat::Choice| shown.actions.iter().any(|now| now.id == kept.id);
+    if is_tool_approval_before_it_said_so(kept, shown) {
+        return kept.actions.iter().all(offered);
+    }
     if kept.kind != shown.kind
         || kept.title != shown.title
         || kept.fields != shown.fields
@@ -153,10 +192,34 @@ fn same_prompt(kept: &chat::Request, shown: &chat::Request) -> bool {
     }
 }
 
+/// Whether `kept` is Codex's request to use an MCP tool as 0.2.19 and earlier
+/// worded it, by its message alone, and `shown` the same one, which now says
+/// which tool it is.
+fn is_tool_approval_before_it_said_so(kept: &chat::Request, shown: &chat::Request) -> bool {
+    const CHILD: &str = "Child agent · ";
+    kept.kind == chat::RequestKind::Consent
+        && shown.kind == chat::RequestKind::Approval
+        && kept.title.trim_start_matches(CHILD) == "MCP server request"
+        && kept.title.starts_with(CHILD) == shown.title.starts_with(CHILD)
+        && kept.fields.is_empty()
+        && shown.fields.is_empty()
+        && shown
+            .subject
+            .as_ref()
+            .is_some_and(|now| now.reason.trim() == kept.description.trim())
+}
+
 impl Ledger {
-    /// Starts from prompts settled before, as the store kept them.
-    pub(super) fn restore(&mut self, settled: impl IntoIterator<Item = (Key, chat::Request, u64)>) {
+    /// Starts from prompts settled before, as the store kept them. Nothing
+    /// kept them fresh while the daemon was down, so each has a while from
+    /// `now_ms` for its session to show it again.
+    pub(super) fn restore(
+        &mut self,
+        settled: impl IntoIterator<Item = (Key, SettledRequest, u64)>,
+        now_ms: u64,
+    ) {
         for (key, request, at_ms) in settled {
+            let at_ms = at_ms.max(now_ms.saturating_sub(SETTLED_RETENTION_MS / 2));
             self.settled.insert(key, (request, at_ms));
         }
     }
@@ -183,7 +246,13 @@ impl Ledger {
             })
             .collect();
         let withheld: BTreeMap<Key, chat::Request> = withheld.into_iter().map(keyed).collect();
-        let mut newly_settled = Vec::new();
+        let mut newly_settled = self.take_renamed(
+            pending
+                .iter()
+                .map(|(key, (_, request))| (key, request))
+                .chain(&withheld),
+            now_ms,
+        );
         // A provider may reuse an ID for a later request, as a restarted
         // adapter can; that is a new prompt, so only the same request stays
         // what it was, in the words it has now. One still shown stays settled
@@ -196,14 +265,17 @@ impl Ledger {
         };
         self.settled
             .retain(|key, (request, at_ms)| match shown(key) {
-                Some(current) if same_prompt(request, current) => {
-                    // Kept fresh in the store too, which forgets by age.
-                    if *current != *request
-                        || now_ms.saturating_sub(*at_ms) >= SETTLED_RETENTION_MS / 2
-                    {
-                        request.clone_from(current);
+                Some(current) if is_settled(request, current) => {
+                    // Kept fresh in the store too, which forgets by age and
+                    // needs only this version's digest of what is shown again.
+                    let as_kept_now = matches!(
+                        request,
+                        SettledRequest::Digest(kept) if kept.is_of_this_version()
+                    );
+                    if !as_kept_now || now_ms.saturating_sub(*at_ms) >= SETTLED_RETENTION_MS / 2 {
+                        *request = SettledRequest::of(current);
                         *at_ms = now_ms;
-                        newly_settled.push((key.clone(), request.clone()));
+                        newly_settled.push((key.clone(), current.clone()));
                     }
                     true
                 }
@@ -217,7 +289,8 @@ impl Ledger {
                 continue;
             }
             self.prompts.remove(&key);
-            self.settled.insert(key.clone(), (request.clone(), now_ms));
+            self.settled
+                .insert(key.clone(), (SettledRequest::of(&request), now_ms));
             newly_settled.push((key, request));
         }
         for (key, (owner, request)) in pending {
@@ -242,6 +315,55 @@ impl Ledger {
         newly_settled
     }
 
+    /// Keeps settled each of `shown` that was settled under its provider's own
+    /// ID, before an update showed it under one made for it, and returns them.
+    fn take_renamed<'a>(
+        &mut self,
+        shown: impl IntoIterator<Item = (&'a Key, &'a chat::Request)>,
+        now_ms: u64,
+    ) -> Vec<(Key, chat::Request)> {
+        let settled = &mut self.settled;
+        self.renamed.retain(|key, since_ms| {
+            let serves = now_ms.saturating_sub(*since_ms) < RENAMED_FOR_MS;
+            if !serves {
+                settled.remove(key);
+            }
+            serves
+        });
+        let mut newly_settled = Vec::new();
+        for (key, request) in shown {
+            if !names_one_prompt(&key.1)
+                || self.settled.contains_key(key)
+                || self.prompts.contains_key(key)
+            {
+                continue;
+            }
+            let kept: Vec<Key> = self
+                .settled
+                .range((key.0, String::new())..)
+                .take_while(|((session, _), _)| *session == key.0)
+                .filter(|((_, id), (kept, _))| {
+                    !names_one_prompt(id) && may_be_settled(kept, request)
+                })
+                .map(|(kept, _)| kept.clone())
+                .collect();
+            if kept.is_empty() {
+                continue;
+            }
+            for kept in kept {
+                // However old, it serves for that while.
+                if let Some((_, at_ms)) = self.settled.get_mut(&kept) {
+                    *at_ms = now_ms;
+                }
+                self.renamed.entry(kept).or_insert(now_ms);
+            }
+            self.settled
+                .insert(key.clone(), (SettledRequest::of(request), now_ms));
+            newly_settled.push((key.clone(), request.clone()));
+        }
+        newly_settled
+    }
+
     /// Settles each of `shown` that no automation tracks or settled yet,
     /// without deciding it, as when an automation is turned on: what
     /// already waits is the person's.
@@ -256,11 +378,12 @@ impl Ledger {
             let known = self
                 .settled
                 .get(&key)
-                .is_some_and(|(kept, _)| same_prompt(kept, &request));
+                .is_some_and(|(kept, _)| is_settled(kept, &request));
             if known || self.prompts.contains_key(&key) {
                 continue;
             }
-            self.settled.insert(key.clone(), (request.clone(), now_ms));
+            self.settled
+                .insert(key.clone(), (SettledRequest::of(&request), now_ms));
             settled.push((key, request));
         }
         settled
@@ -468,12 +591,13 @@ impl Ledger {
     pub(super) fn claim(&mut self, key: &Key, expected: &chat::Request, now_ms: u64) -> Claim {
         if self.is_current(key, expected) {
             let tracked = self.prompts.remove(key).expect("current");
-            self.settled.insert(key.clone(), (tracked.request, now_ms));
+            self.settled
+                .insert(key.clone(), (SettledRequest::of(&tracked.request), now_ms));
             Claim::Current
         } else if self
             .settled
             .get(key)
-            .is_some_and(|(request, _)| request == expected)
+            .is_some_and(|(request, _)| is_settled(request, expected))
         {
             Claim::Settled
         } else {
@@ -490,7 +614,8 @@ impl Ledger {
             .is_some_and(|tracked| tracked.request == *expected);
         if waiting {
             self.prompts.remove(key);
-            self.settled.insert(key.clone(), (expected.clone(), now_ms));
+            self.settled
+                .insert(key.clone(), (SettledRequest::of(expected), now_ms));
         }
         waiting
     }
@@ -514,7 +639,8 @@ impl Ledger {
             false
         });
         for (key, request) in &settled {
-            self.settled.insert(key.clone(), (request.clone(), now_ms));
+            self.settled
+                .insert(key.clone(), (SettledRequest::of(request), now_ms));
         }
         (turn, settled)
     }

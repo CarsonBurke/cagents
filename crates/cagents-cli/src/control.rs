@@ -5,6 +5,7 @@ use std::{
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
+    sync::OnceLock,
     thread,
     time::{Duration, Instant},
 };
@@ -649,7 +650,10 @@ where
     let refusal_message = if hosted && let Some(message) = daemon_lifecycle_refusal {
         Some(message)
     } else if let Some(message) = liftable_user_only_message
-        && (legacy_caller || (hosted && !caller_is_person_in_shell()))
+        && (legacy_caller
+            || (matches!(&cli.command, TopCommand::RestartWindows { .. })
+                && window_would_end_with_session())
+            || (hosted && !caller_is_person_in_shell()))
     {
         Some(std::borrow::Cow::Borrowed(message))
     } else {
@@ -1107,7 +1111,7 @@ where
     }
     if cagents::device::is_remote()
         && !matches!(cli.command, TopCommand::Ui { .. })
-        && let Err(error) = cagents::device::prepare()
+        && let Err(error) = cagents::device::prepare_with(effective_authority())
     {
         if cagents::device::daemon_absent(&error) {
             if stopping_daemon {
@@ -1495,6 +1499,9 @@ fn launch_ui(
     source: Option<&str>,
     caller_reports_startup_failure: bool,
 ) -> Result<CommandOutput, AppError> {
+    // What the application menu's entry runs.
+    #[cfg(target_os = "linux")]
+    let plain = !new_window && slot.is_none();
     let remote_new_window = new_window && cagents::device::is_remote();
     let new_window = new_window && !remote_new_window;
     // A window switched to a device reopens there, unless this computer was
@@ -1542,6 +1549,30 @@ fn launch_ui(
     {
         return Ok(already_running_ui_output());
     }
+    // A window that switches device or opens another reports a failure itself,
+    // and the startup error dialog and the tray mark theirs. Only a command
+    // someone runs in a session is told to open the window elsewhere.
+    let from_app = caller_reports_startup_failure
+        || std::env::var_os(instance::UI_LAUNCH_FROM_APP_ENV).is_some();
+    if !from_app && window_would_end_with_session() {
+        // The entry gets here too, from a panel or launcher that was itself
+        // started in a session.
+        #[cfg(target_os = "linux")]
+        if plain && human_output() {
+            cagents::control::tell_desktop(
+                "cagents was asked to open from inside one of its own terminals or chats, and \
+                 the window would close with that session. If you used a panel or launcher, it \
+                 was started from a terminal inside cagents: restart it outside cagents, or run \
+                 `cagents ui` in a system terminal.",
+            );
+        }
+        return Err(AppError::new(
+            "permission_denied",
+            "A window can't be opened from a terminal or chat inside cagents, because it would \
+             close with that session. Open cagents from the application menu, or run this command \
+             in a system terminal outside cagents.",
+        ));
+    }
     let executable = cagents::companion::Product::Ui
         .beside_current()
         .map_err(|error| AppError::new("launch", error))?;
@@ -1587,6 +1618,13 @@ fn launch_ui(
         data: json!({ "launched": true, "executable": executable }),
         human: "cagents-ui started".to_owned(),
     })
+}
+
+/// Whether a window started by this process would belong to the cagents
+/// session it runs in, and so end with it. On Linux a window stays in the
+/// session's scope and process tree; on macOS it leaves both.
+fn window_would_end_with_session() -> bool {
+    cfg!(target_os = "linux") && std::env::var_os(cagents::agent_execution::AUTHORITY_ENV).is_some()
 }
 
 /// The saved device that window `slot` of this computer last switched to.
@@ -2882,7 +2920,15 @@ fn limit_reached(
 /// runs directly inside an interactive shell the person opened (#7871). Any
 /// missing/malformed authority, absent daemon lease, or connection/handshake
 /// failure fails closed (`false`) without touching an unserved socket.
+///
+/// Asked once per process: a command makes several requests, which must all
+/// carry the same identity.
 fn caller_is_person_in_shell() -> bool {
+    static PERSON: OnceLock<bool> = OnceLock::new();
+    *PERSON.get_or_init(local_daemon_confirms_person)
+}
+
+fn local_daemon_confirms_person() -> bool {
     let valid_authority = std::env::var_os(cagents::agent_execution::AUTHORITY_ENV)
         .and_then(|value| value.into_string().ok())
         .is_some_and(|value| !value.is_empty());
@@ -2904,7 +2950,9 @@ fn caller_is_person_in_shell() -> bool {
 
 /// The authority to present to the active daemon: when a command runs from the
 /// person's local cagents shell against a remote `--device`, omit the local
-/// shell's session token so the remote daemon treats it as the person.
+/// shell's session token so the remote daemon treats it as the person. An
+/// agent's command, or one the local daemon can't confirm, keeps the token and
+/// needs a link that allows agents.
 fn effective_authority() -> Authority {
     if cagents::device::is_remote() && caller_is_person_in_shell() {
         Authority::default()
@@ -2923,19 +2971,9 @@ struct ServiceRequestContext {
 
 impl ServiceRequestContext {
     fn capture() -> Self {
-        let person_in_shell = if cagents::device::is_remote() {
-            Some(caller_is_person_in_shell())
-        } else {
-            None
-        };
-        let authority = if person_in_shell == Some(true) {
-            Authority::default()
-        } else {
-            Authority::from_environment()
-        };
         Self {
-            authority,
-            person_in_shell,
+            authority: effective_authority(),
+            person_in_shell: cagents::device::is_remote().then(caller_is_person_in_shell),
         }
     }
 
@@ -2972,7 +3010,7 @@ struct ProjectChannelContext {
 impl ProjectChannelContext {
     fn capture() -> Self {
         Self {
-            authority: Authority::from_environment(),
+            authority: effective_authority(),
             no_start: daemon_autostart_disabled(),
         }
     }
@@ -3788,8 +3826,9 @@ fn project_directory(path: Option<PathBuf>) -> Result<PathBuf, AppError> {
     let from =
         absolute_working_directory(path).map_err(|error| AppError::new("repository", error))?;
     if cagents::device::is_remote() {
-        return match cagents::device_service::request(
+        return match cagents::device_service::request_with(
             cagents::device_service::Operation::Discover { path: from },
+            effective_authority(),
         ) {
             Ok(cagents::device_service::Reply::Project { path, .. }) => Ok(path),
             Ok(_) => Err(AppError::new(
@@ -3949,10 +3988,13 @@ fn resolve_named_project(
     let primary = if location.kind == ProjectKind::Folder {
         Some(key.clone())
     } else if cagents::device::is_remote() {
-        match cagents::device_service::request(Operation::ProjectNavigation {
-            repository: from,
-            kind: location.kind,
-        }) {
+        match cagents::device_service::request_with(
+            Operation::ProjectNavigation {
+                repository: from,
+                kind: location.kind,
+            },
+            effective_authority(),
+        ) {
             Ok(Reply::ProjectNavigation(navigation)) if navigation.repository == *key => navigation
                 .separate_primary_checkout()
                 .map(Path::to_path_buf),
@@ -3987,10 +4029,11 @@ fn resolve_project_at(
                 kind: project.kind,
             });
         }
-        return match cagents::device_service::request(
+        return match cagents::device_service::request_with(
             cagents::device_service::Operation::Discover {
                 path: from.to_path_buf(),
             },
+            effective_authority(),
         ) {
             Ok(cagents::device_service::Reply::Project { key, kind, .. }) => {
                 Ok(cagents::project_location::ProjectLocation { key, kind })
@@ -4028,7 +4071,7 @@ fn absolute_working_directory(cwd: Option<PathBuf>) -> io::Result<PathBuf> {
                 "remote working directory must be absolute",
             )),
             None => {
-                cagents::device::prepare()?;
+                cagents::device::prepare_with(effective_authority())?;
                 cagents::device::home()
                     .cloned()
                     .ok_or_else(|| io::Error::other("remote HOME is unavailable"))

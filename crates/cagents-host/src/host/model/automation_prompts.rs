@@ -2,7 +2,10 @@
 //! the prompts they are done with, the sessions answering is turned off for,
 //! and which built-in defaults were added.
 
+use std::borrow::Cow;
+
 use rusqlite::{OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::Registry;
@@ -145,8 +148,60 @@ pub(crate) fn route<'a>(
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Settled {
     pub(crate) session: TerminalId,
-    pub(crate) request: chat::Request,
+    pub(crate) request_id: String,
+    pub(crate) request: SettledRequest,
     pub(crate) at_ms: u64,
+}
+
+/// What tells a settled prompt from another its provider gives the same ID.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum SettledRequest {
+    /// All that is kept from now on: a request says what an agent was about to
+    /// do in full, which can hold a password.
+    Digest(RequestDigest),
+    /// As releases before digests kept it, until its session shows it, in the
+    /// words it has now, or it is forgotten.
+    Whole(Box<chat::Request>),
+}
+
+impl SettledRequest {
+    pub(crate) fn of(request: &chat::Request) -> Self {
+        Self::Digest(RequestDigest::of(request))
+    }
+}
+
+/// Of a [`SettledRequest`]. Releases before it can't read it: after a
+/// downgrade they leave the prompts then waiting to the person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RequestDigest {
+    sha256: String,
+    /// The cagents that made it. Only that one is sure to make the same digest
+    /// of the same prompt.
+    #[serde(default)]
+    version: Option<String>,
+}
+
+impl RequestDigest {
+    pub(crate) fn of(request: &chat::Request) -> Self {
+        let mut request = Cow::Borrowed(request);
+        // Each daemon writes a change too large to carry to a file anew.
+        let in_file = |subject: &chat::Subject| subject.whole.is_some();
+        if request.subject.as_deref().is_some_and(in_file)
+            && let Some(subject) = &mut request.to_mut().subject
+        {
+            subject.whole = None;
+        }
+        let request = serde_json::to_vec(&request).expect("a request is plain data");
+        Self {
+            sha256: crate::digest::sha256_hex(request),
+            version: Some(crate::version().into()),
+        }
+    }
+
+    pub(crate) fn is_of_this_version(&self) -> bool {
+        self.version.as_deref() == Some(crate::version())
+    }
 }
 
 /// What the Permission reviewer kept before it was an automation, read from
@@ -269,14 +324,32 @@ impl Registry {
         at_ms: u64,
         retention_ms: u64,
     ) -> Result<(), String> {
-        let oldest = at_ms.saturating_sub(retention_ms) as i64;
+        self.forget_settled_prompts(at_ms, retention_ms)?;
+        settle_in(
+            &self.db,
+            &Settled {
+                session,
+                request_id: request.id.clone(),
+                request: SettledRequest::of(request),
+                at_ms,
+            },
+        )
+    }
+
+    /// Forgets the prompts settled `retention_ms` before `now_ms` or earlier.
+    pub(crate) fn forget_settled_prompts(
+        &self,
+        now_ms: u64,
+        retention_ms: u64,
+    ) -> Result<(), String> {
+        let oldest = now_ms.saturating_sub(retention_ms) as i64;
         self.db
             .execute(
                 "DELETE FROM automation_prompt_settled WHERE at_ms <= ?1",
                 [oldest],
             )
-            .map_err(|error| error.to_string())?;
-        settle_in(&self.db, session, request, at_ms)
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 
     /// The prompts settled within `retention_ms` of `now_ms`, and whether
@@ -287,23 +360,27 @@ impl Registry {
         retention_ms: u64,
     ) -> Result<(Vec<Settled>, bool), String> {
         let oldest = now_ms.saturating_sub(retention_ms) as i64;
-        let rows: Vec<(String, i64, String)> = self
+        let rows: Vec<(String, String, i64, String)> = self
             .db
             .prepare_cached(
-                "SELECT session, at_ms, record FROM automation_prompt_settled WHERE at_ms > ?1",
+                "SELECT session, request_id, at_ms, record FROM automation_prompt_settled
+                 WHERE at_ms > ?1",
             )
             .and_then(|mut statement| {
                 statement
-                    .query_map([oldest], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .query_map([oldest], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })?
                     .collect::<rusqlite::Result<_>>()
             })
             .map_err(|error| error.to_string())?;
         let kept = rows.len();
         let settled: Vec<Settled> = rows
             .into_iter()
-            .filter_map(|(session, at_ms, record)| {
+            .filter_map(|(session, request_id, at_ms, record)| {
                 Some(Settled {
                     session: session.parse().ok()?,
+                    request_id,
                     request: serde_json::from_str(&record).ok()?,
                     at_ms: u64::try_from(at_ms).ok()?,
                 })
@@ -397,7 +474,7 @@ impl Registry {
             record_decision(&tx, &decision)?;
         }
         for settled in &legacy.settled {
-            settle_in(&tx, settled.session, &settled.request, settled.at_ms)?;
+            settle_in(&tx, settled)?;
         }
         tx.execute(
             "INSERT OR IGNORE INTO automation_builtins_added(key, added_ms) VALUES (?1, ?2)",
@@ -670,20 +747,15 @@ fn record_decision(db: &rusqlite::Connection, decision: &Decision) -> Result<(),
     .map_err(|error| error.to_string())
 }
 
-fn settle_in(
-    db: &rusqlite::Connection,
-    session: TerminalId,
-    request: &chat::Request,
-    at_ms: u64,
-) -> Result<(), String> {
+fn settle_in(db: &rusqlite::Connection, settled: &Settled) -> Result<(), String> {
     db.execute(
         "INSERT OR REPLACE INTO automation_prompt_settled(session, request_id, at_ms, record)
          VALUES (?1, ?2, ?3, ?4)",
         params![
-            session.to_string(),
-            request.id,
-            at_ms as i64,
-            encode(request)?
+            settled.session.to_string(),
+            settled.request_id,
+            settled.at_ms as i64,
+            encode(&settled.request)?
         ],
     )
     .map(drop)

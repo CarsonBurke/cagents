@@ -1459,7 +1459,9 @@ finishes. Agents may read plans, but only you can remove a worktree.
 
 `cagents ui --new-window` opens another independently movable window, and
 `cagents ui --window NAME` opens or activates a named durable window. Plain
-`cagents ui` activates the primary window.
+`cagents ui` activates the primary window. On Linux, a terminal inside cagents
+can bring an open window forward but not start one: use the application menu or
+a system terminal.
 
 A new window starts as a copy of the one it came from, then keeps its own
 selection, pane widths, inspector and scroll positions. Every window shows the same

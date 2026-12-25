@@ -1726,6 +1726,41 @@ fn topology_and_rollup_human_format_nested_sessions_and_usage() {
 }
 
 #[test]
+fn tree_and_rollup_show_control_characters_in_names_as_spaces() {
+    let mut named = entry();
+    named.title = Some("Fix\u{1b}[2Jit\u{9b}now".into());
+    named.delegation = None;
+    named.state = ActivityState::Approval;
+    named.project = Some(PathBuf::from("/repos/cagents"));
+    named.project_name = Some("cag\u{1b}ents".into());
+    named.worktree = Some(PathBuf::from("/repos/cagents/.worktrees/fe\u{9b}at"));
+    let mut member = live(named);
+    member.request = Some(cagents::chat::RequestSummary {
+        kind: cagents::chat::RequestKind::Approval,
+        summary: "approve cargo test".into(),
+        id: "req-1".into(),
+        token: "tok-1".into(),
+        quick: Vec::new(),
+    });
+    let sessions = Sessions {
+        caller: None,
+        scope: Scope::All,
+        sessions: vec![member],
+    };
+    let tree = topology_human(&cagents::agent_execution::topology::build_topology(
+        &sessions,
+    ));
+    let rollup = rollup_human(&cagents::agent_execution::topology::build_rollup(&sessions));
+    // In its own line and among the pending approvals.
+    assert_eq!(tree.matches("Fix [2Jit now").count(), 2, "{tree}");
+    assert!(rollup.contains("cag ents"), "{rollup}");
+    assert!(rollup.contains("fe at"), "{rollup}");
+    for shown in [tree, rollup] {
+        assert!(!shown.contains(['\u{1b}', '\u{9b}']), "{shown:?}");
+    }
+}
+
+#[test]
 fn ls_grammar_accepts_provider_and_attention_filters_across_views() {
     use clap::Parser;
     let cli = cagents::control::grammar::Cli::try_parse_from([
