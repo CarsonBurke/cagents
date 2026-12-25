@@ -1250,11 +1250,15 @@ impl AutomationState {
                     faint: lower_first(state.label()),
                     full: state.label().into(),
                 },
-                // For a slot, usage or a sign-in: the reply doesn't say which.
-                Some(FiringState::Accepted) => Self {
+                // About to start, or kept from going on, for want of usage
+                // say: the reply tells neither which nor why.
+                Some(state @ FiringState::Accepted) => Self {
                     icon: Icon::AgentBackground,
-                    faint: "waiting".into(),
-                    full: "Waiting; open it to see what for".into(),
+                    faint: lower_first(state.label()),
+                    full: format!(
+                        "{}; open it to see if it waits for something",
+                        state.label()
+                    ),
                 },
                 Some(state @ FiringState::Prechecking) => Self {
                     icon: Icon::AgentWorking,
@@ -1313,7 +1317,7 @@ fn last_run(state: crate::automations::FiringState) -> &'static str {
     use crate::automations::FiringState;
     match state {
         FiringState::Prechecking => "checking",
-        FiringState::Accepted => "waiting",
+        FiringState::Accepted => "queued",
         FiringState::Running => "running",
         FiringState::Waiting => "waiting for input",
         FiringState::Succeeded => "finished",
@@ -2350,7 +2354,10 @@ mod tests {
         for (state, expected) in [
             (FiringState::Running, "running now"),
             (FiringState::Waiting, "waiting for input"),
-            (FiringState::Accepted, "waiting; open it to see what for"),
+            (
+                FiringState::Accepted,
+                "queued; open it to see if it waits for something",
+            ),
             (FiringState::Prechecking, "checking"),
         ] {
             assert_eq!(says(held(state, true, None)), (expected.into(), false));
