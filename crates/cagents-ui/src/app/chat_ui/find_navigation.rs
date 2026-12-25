@@ -1096,6 +1096,21 @@ impl Cagents {
         };
         Task::batch([navigation, whole])
     }
+
+    /// Shows `selected`'s transcript, or the conversation's own with `None`,
+    /// and searches it for what Find has open. The reader stays where they are.
+    pub(super) fn show_subagent(
+        &mut self,
+        target: Target,
+        selected: Option<String>,
+    ) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.select_subagent(selected);
+        self.resume_current_find(target, true)
+    }
+
     /// Counts the matches in the reader's row again, once all that was being
     /// added to it is there.
     fn recount_find(&mut self, target: Target) -> Task<Message> {
