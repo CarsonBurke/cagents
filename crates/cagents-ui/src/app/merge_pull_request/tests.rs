@@ -886,7 +886,7 @@ fn a_second_press_puts_nothing_else_into_the_message() {
         // However long the frames before it took.
         let put = &mut dialog(window.app).put;
         assert!(put.is_some());
-        *put = Some(Instant::now() + SEEN);
+        *put = Some(Instant::now() + Duration::from_secs(60));
         window.click(&other);
         assert_eq!(shows(window.app), message("Mine (#1)", "One."));
     }
@@ -948,7 +948,7 @@ fn a_press_meant_for_a_message_button_does_not_merge() {
         // However long the frames before it took.
         let put = &mut dialog(window.app).put;
         assert!(put.is_some());
-        *put = Some(Instant::now() + SEEN);
+        *put = Some(Instant::now() + Duration::from_secs(60));
         window.click(&confirm_focus_id());
         assert_eq!(dialog(window.app).doing, Doing::Waiting);
         window.focus(&confirm_focus_id());
@@ -985,6 +985,25 @@ fn a_part_never_edited_follows_github_in_every_edit() {
     }
 }
 
+/// One that can't merge yet still has both texts to choose from.
+#[test]
+fn a_held_merge_keeps_offering_an_edit_that_does_not_show() {
+    let held = || Question {
+        standing: question(Vec::new(), Some(Held::Conflicts)).standing,
+        ..saying("Warm (#1)", "One.")
+    };
+    let mut app = asked(held());
+    send(&mut app, Action::Title("Mine (#1)".into()));
+    send(&mut app, Action::Dismiss);
+    ask_again(&mut app, held());
+    let mut window = crate::app::tests::Keyboard::new(&mut app);
+    window.click(&use_suggested_focus_id());
+    assert_eq!(shows(window.app), message("Warm (#1)", "One."));
+    dialog(window.app).put = None;
+    window.click(&use_edit_focus_id());
+    assert_eq!(shows(window.app), message("Mine (#1)", "One."));
+}
+
 /// Where GitHub changed one of two parts the person edited, the message is
 /// said to be theirs only in part.
 #[test]
@@ -1010,6 +1029,8 @@ fn an_edited_message_goes_when_its_pull_request_is_seen_merged_elsewhere() {
     let mut app = asked(question(Vec::new(), None));
     send(&mut app, Action::Title("Mine (#1)".into()));
     send(&mut app, Action::Dismiss);
+    app.save_snapshot();
+    assert!(!app.durable.unsent_text.merges.is_empty());
     for (at, number, state, kept) in [
         (1, 1, "OPEN", true),
         (2, 1, "CLOSED", true),
@@ -1024,6 +1045,11 @@ fn an_edited_message_goes_when_its_pull_request_is_seen_merged_elsewhere() {
             !app.unsent_text().merges.is_empty(),
             kept,
             "{number} {state}"
+        );
+        assert_eq!(
+            !app.durable.unsent_text.merges.is_empty(),
+            kept,
+            "{number} {state}, after a restart"
         );
     }
 }

@@ -969,7 +969,10 @@ impl Dialog {
                 Some(held) => {
                     rows.push(notice_body(held.reason(&question.standing.base)));
                     // What was typed isn't lost to a merge that has to wait.
-                    if self.edited && !matches!(held, Held::Merged | Held::Closed) {
+                    // An edit that doesn't show is offered beside the message.
+                    if (self.edited || !self.earlier.is_empty())
+                        && !matches!(held, Held::Merged | Held::Closed)
+                    {
                         rows.push(self.message());
                     }
                 }

@@ -380,7 +380,7 @@ impl Cagents {
             return false;
         }
         let seen = &self.pull_request_observations;
-        self.merge_pull_request.forget_merged(seen);
+        let forgot = self.merge_pull_request.forget_merged(seen);
         for project in &mut self.sidebar_model.projects {
             project.show_newest_pull_requests(seen);
         }
@@ -401,6 +401,10 @@ impl Cagents {
                 }
                 _ => {}
             }
+        }
+        // Else a restart would bring back the edit of one that has merged.
+        if forgot {
+            self.save_snapshot();
         }
         true
     }

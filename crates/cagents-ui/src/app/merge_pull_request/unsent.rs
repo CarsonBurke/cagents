@@ -146,13 +146,16 @@ impl State {
     }
 
     /// Lets go of what was written for pull requests `seen` to have merged,
-    /// wherever they did. A closed one may be opened again, so its edit stays.
+    /// wherever they did, and answers whether there was any. A closed one may
+    /// be opened again, so its edit stays.
     pub(in crate::app) fn forget_merged(
         &mut self,
         seen: &crate::pull_request_observations::Observations,
-    ) {
+    ) -> bool {
+        let kept = self.unsent.len();
         self.unsent
             .retain(|unsent| !seen.has_merged(&unsent.pull_request));
+        self.unsent.len() < kept
     }
 }
 
