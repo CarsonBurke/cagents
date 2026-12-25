@@ -2833,7 +2833,7 @@ fn a_failed_fetch_is_not_told_as_why_a_creation_stopped() {
             "{journal:?}"
         );
         let unexplained = "The branch offline/new was left without a worktree. \
-             Create the worktree again to use that branch.";
+             Create the worktree again, with the base left empty, to use that branch.";
         fixture
             .service
             .reconcile_quiescent_worktree_journal(&mut journal);
