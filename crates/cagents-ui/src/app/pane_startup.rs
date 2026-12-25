@@ -603,6 +603,8 @@ impl Cagents {
                 // result reaches the UI. Adopt and drain it before sending
                 // commands, which could otherwise mask a permanent failure
                 // as a closed visibility channel.
+                let scrolled = self.lost_scroll(card, &handle);
+                self.drop_lost_screen(card);
                 self.cards.insert(card, CardRuntime::Terminal(handle));
                 tasks.push(self.drain_terminal(card, 0));
                 if self.ended_terminal(card).is_some() {
@@ -653,6 +655,13 @@ impl Cagents {
                 } else {
                     handle.hide()
                 };
+                // The device keeps where a terminal is scrolled to with each
+                // connection, so a new one starts at the end.
+                if let Some(row) = scrolled
+                    && let Err(error) = handle.scroll_to_row(row)
+                {
+                    tracing::debug!(%card, %error, "a terminal couldn't return to where it was scrolled");
+                }
                 match visibility {
                     Ok(()) => {
                         if self.finish_initial_hydration(card, Ok(())) {

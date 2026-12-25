@@ -945,6 +945,9 @@ struct Session {
     /// while it is the newest.
     #[cfg(feature = "ui")]
     kept: Option<Arc<crate::device_service::kept::Kept>>,
+    /// Which link this session is to those.
+    #[cfg(feature = "ui")]
+    kept_link: u64,
 }
 
 /// Why a session's waiting connections go elsewhere when it ends.
@@ -963,6 +966,8 @@ impl Session {
         Ok(Self {
             #[cfg(feature = "ui")]
             kept: Some(transport.kept.clone()),
+            #[cfg(feature = "ui")]
+            kept_link: transport.kept.link(),
             ..Self::with_link(link)?
         })
     }
@@ -997,6 +1002,8 @@ impl Session {
             output_done: false,
             #[cfg(feature = "ui")]
             kept: None,
+            #[cfg(feature = "ui")]
+            kept_link: 0,
         })
     }
 
@@ -1271,9 +1278,12 @@ impl Session {
     /// Notes whether the device answers on one of the `newer` sessions since
     /// this one fell silent. What it said on them before proves nothing: the
     /// whole network may have paused.
+    ///
+    /// The person's reads needn't sit out [`REPLACED_GRACE`] with the rest:
+    /// they change nothing, so they are made again on the newer session.
     fn compare(&mut self, newer: &[Session], now: Instant) {
         let silent = self.silent_at().filter(|_| self.strands(now));
-        self.outlived = silent.and_then(|silent| {
+        let outlived = silent.and_then(|silent| {
             self.outlived.or_else(|| {
                 newer
                     .iter()
@@ -1281,6 +1291,14 @@ impl Session {
                     .then_some(now)
             })
         });
+        #[cfg(feature = "ui")]
+        if outlived.is_some()
+            && self.outlived.is_none()
+            && let Some(kept) = &self.kept
+        {
+            kept.give_up(self.kept_link);
+        }
+        self.outlived = outlived;
     }
 
     /// When this session lets go of its connections, so that their owners

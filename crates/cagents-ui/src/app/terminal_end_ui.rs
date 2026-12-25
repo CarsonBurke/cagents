@@ -619,7 +619,7 @@ pub(super) fn left_running_footer_view<'a>(
     )
 }
 
-fn footer_surface(content: Element<'_, Message>) -> Element<'_, Message> {
+pub(super) fn footer_surface(content: Element<'_, Message>) -> Element<'_, Message> {
     widget::container(content)
         .padding([space::S, space::L])
         .width(Length::Fill)

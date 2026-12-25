@@ -10,11 +10,15 @@
 //! Only a [`Read`] goes on a kept connection. One can die unnoticed while it
 //! is kept, and then the read is made again on a new connection, which must
 //! never happen to a change.
+//!
+//! For the same reason a read under way on a link that has gone silent needn't
+//! wait for that link to be given up: once the device answers on another, the
+//! read is made again there (see [`Kept::give_up`]).
 
 use super::{GitOperation, Operation, Reply, editor};
 use crate::agent_execution::Authority;
 use crate::control::{ControlClient, ControlError, DEVICE_OPERATION_DEADLINE};
-use crate::process::clock::since_boot;
+use crate::process::{CancellationToken, clock::since_boot};
 use crate::repository::RepositoryRequest;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -207,6 +211,11 @@ struct State {
     /// Counts the links to the device: a connection made over an earlier one
     /// isn't kept.
     link: u64,
+    /// The reads that wait for an answer, each with the link it went over and
+    /// what ends its wait.
+    waiting: Vec<(u64, u64, CancellationToken)>,
+    /// Tells one of those from the next.
+    asked: u64,
     closed: bool,
     /// A thread is waiting to close the idle ones.
     closing: bool,
@@ -248,6 +257,36 @@ impl Kept {
     /// connection made before this isn't kept after it.
     pub(crate) fn renew(&self) {
         self.empty(|state| state.link += 1);
+    }
+
+    /// The link that connections made from now on go over.
+    pub(crate) fn link(&self) -> u64 {
+        self.state().link
+    }
+
+    /// The device answers on a newer link than `link`, which went silent: the
+    /// reads still waiting on that one are made again over the newer.
+    pub(crate) fn give_up(&self, link: u64) {
+        let waiting: Vec<_> = self
+            .state()
+            .waiting
+            .iter()
+            .filter(|(_, over, _)| *over == link)
+            .map(|(_, _, wait)| wait.clone())
+            .collect();
+        for wait in waiting {
+            wait.cancel();
+        }
+    }
+
+    /// Lets [`Self::give_up`] end the wait of a read over `link`, for as long
+    /// as the answer is held.
+    pub(crate) fn wait(&self, link: u64, wait: &CancellationToken) -> Wait<'_> {
+        let mut state = self.state();
+        state.asked += 1;
+        let asked = state.asked;
+        state.waiting.push((asked, link, wait.clone()));
+        Wait { kept: self, asked }
     }
 
     /// How many connections wait for a read.
@@ -339,6 +378,19 @@ impl Kept {
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
         }
+    }
+}
+
+/// A read that waits for its answer.
+pub(crate) struct Wait<'a> {
+    kept: &'a Kept,
+    asked: u64,
+}
+
+impl Drop for Wait<'_> {
+    fn drop(&mut self) {
+        let mut state = self.kept.state();
+        state.waiting.retain(|(asked, ..)| *asked != self.asked);
     }
 }
 
@@ -452,9 +504,10 @@ impl Reader {
 
     /// The answer to `operation`, by `deadline` if there is one. A kept
     /// connection found dead is replaced once by the one `connect` makes,
-    /// for a [`Read`] while there is time left. Where connections are kept,
-    /// anything else is sent only on one that `connect` makes for it, even
-    /// after a read was answered here.
+    /// for a [`Read`] while there is time left, and so is any whose link was
+    /// given up meanwhile. Where connections are kept, anything else is sent
+    /// only on one that `connect` makes for it, even after a read was answered
+    /// here.
     pub(super) fn request<E>(
         &mut self,
         operation: Operation,
@@ -496,7 +549,8 @@ impl Reader {
     }
 
     /// `send`, which changes nothing on the device, once more on a new
-    /// connection if a kept one turns out dead before `limit`.
+    /// connection if a kept one turns out dead, or its link is given up,
+    /// before `limit`.
     fn read<T, E>(
         &mut self,
         limit: Instant,
@@ -505,8 +559,18 @@ impl Reader {
         describe: impl FnOnce(ControlError) -> E,
     ) -> Result<T, E> {
         let place = self.place.take();
-        let mut result = send(self.client_mut());
-        if std::mem::take(&mut self.unproven)
+        let given_up = CancellationToken::new();
+        let mut result = {
+            let _wait = place
+                .as_ref()
+                .map(|place| place.kept.wait(place.link, &given_up));
+            // Without it the read only waits as long as its link does.
+            let _hang_up = place
+                .as_ref()
+                .and_then(|_| self.client_mut().hang_up_on(&given_up).ok());
+            send(self.client_mut())
+        };
+        if (std::mem::take(&mut self.unproven) || given_up.is_cancelled())
             && result.as_ref().is_err_and(died)
             && Instant::now() < limit
         {

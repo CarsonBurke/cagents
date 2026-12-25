@@ -33,6 +33,9 @@ pub(super) struct RecoveryState {
     /// Terminals waiting to rejoin what the daemon still hosts, and those
     /// rejoining now (see `terminal_rejoin`).
     pub(super) rejoins: Rejoins,
+    /// The last screen of each terminal that lost its connection and comes
+    /// back by itself, which its pane shows meanwhile.
+    lost_screens: HashMap<CardId, TerminalSurface>,
     /// Closed panes' terminals the window is releasing in the background
     /// (see `terminal_release`).
     pub(super) releases: terminal_release::Releases,
@@ -70,6 +73,7 @@ mod recovery_state_tests {
     fn default_recovery_state_starts_empty() {
         let state = RecoveryState::default();
         assert!(state.recovery_attempts.is_empty());
+        assert!(state.lost_screens.is_empty());
         assert!(state.retained_outputs.is_empty());
         assert!(state.pending_handoffs.is_empty());
         assert!(state.handoffs_since_commit.is_empty());
@@ -232,6 +236,80 @@ impl Cagents {
         self.terminal_rejoin_state(card) == Some(TerminalRejoin::Waiting)
     }
 
+    /// Keeps what `card`'s terminal last showed, as its connection is given
+    /// up, if its pane rejoins by itself.
+    pub(super) fn keep_lost_screen(&mut self, card: CardId) {
+        if !self.pane_rejoins_by_itself(&self.card_endpoint(card)) {
+            return;
+        }
+        let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
+            return;
+        };
+        let frame = handle.frame();
+        if !frame.detached && !frame.lines.is_empty() {
+            let handle = handle.clone();
+            self.terminal_recovery.lost_screens.insert(card, handle);
+        }
+    }
+
+    /// What `card`'s terminal showed before its connection was lost, while
+    /// the window brings it back by itself, and how that stands. The pane's
+    /// own first attempt counts as reconnecting. Once the daemon answered
+    /// without the terminal there is none: the pane offers Retry.
+    pub(super) fn lost_screen(&self, card: CardId) -> Option<(&TerminalSurface, TerminalRejoin)> {
+        let screen = self.terminal_recovery.lost_screens.get(&card)?;
+        let CardKind::Terminal(session) = &self.card_state(card)?.kind else {
+            return None;
+        };
+        if session.id != screen.terminal_id() {
+            return None;
+        }
+        let state = match self.cards.get(&card)? {
+            CardRuntime::Loading
+                if self
+                    .terminal_close_state
+                    .uncertain_proofs
+                    .contains_key(&card)
+                    && !self.shared_views.quarantined.contains(&card)
+                    && !self.terminal_recovery.rejoins.answered.contains_key(&card) =>
+            {
+                TerminalRejoin::Reconnecting { attempting: true }
+            }
+            CardRuntime::Failed(_) => self.terminal_rejoin_state(card)?,
+            _ => return None,
+        };
+        Some((screen, state))
+    }
+
+    /// Lets go of the screen kept for `card`: its terminal is back, or its
+    /// pane is gone.
+    pub(super) fn drop_lost_screen(&mut self, card: CardId) {
+        if let Some(screen) = self.terminal_recovery.lost_screens.remove(&card) {
+            self.retire_terminal_surface(screen, false);
+        }
+    }
+
+    /// The row `handle`, a new connection to the terminal `card` lost, has to
+    /// be scrolled to for the reader to be where they were, unless that was
+    /// at the end. Rows the terminal dropped since are no longer counted.
+    pub(super) fn lost_scroll(&self, card: CardId, handle: &TerminalSurface) -> Option<u64> {
+        let screen = self.terminal_recovery.lost_screens.get(&card)?;
+        if screen.terminal_id() != handle.terminal_id() {
+            return None;
+        }
+        let was = screen.frame().scroll;
+        if !was.scrollable() || was.offset >= was.max_offset() {
+            return None;
+        }
+        let now = handle.frame().scroll;
+        Some(was.top().saturating_sub(now.pruned.max(was.pruned)))
+    }
+
+    /// The name of the device `card`'s terminal is on.
+    pub(super) fn terminal_device_name(&self, card: CardId) -> String {
+        device_name(&self.card_endpoint(card))
+    }
+
     /// The reader would rather not wait for `card`'s next look: it is
     /// rejoined now, as the window would, attaching only to what the device
     /// still hosts.
@@ -389,6 +467,30 @@ fn terminal_rejoin_card<'a>(
         .max_width(STATUS_SURFACE_MAX_WIDTH)
         .padding(space::XL)
         .into()
+}
+
+/// What the rejoin card says, beneath the last screen of the terminal it is
+/// about. The button keeps its place while a look is out or the device is
+/// away, so the screen above doesn't move as they come and go.
+pub(super) fn terminal_rejoin_footer_view<'a>(
+    card: CardId,
+    state: TerminalRejoin,
+    device: &str,
+) -> Element<'a, Message> {
+    let now = state == TerminalRejoin::Reconnecting { attempting: false };
+    terminal_end_ui::footer_surface(
+        widget::row::with_children(vec![
+            widget::container(terminal_rejoin_words(state, device))
+                .width(Length::Fill)
+                .into(),
+            crate::ui_controls::button::secondary("Reconnect now")
+                .on_press_maybe(now.then_some(Message::TerminalRejoinNow(card)))
+                .into(),
+        ])
+        .spacing(space::L)
+        .align_y(Alignment::Center)
+        .into(),
+    )
 }
 
 /// What a rejoin card naming `device` says in `state`.
@@ -667,6 +769,15 @@ impl Cagents {
         let rejoins = &mut self.terminal_recovery.rejoins;
         rejoins.unreached.retain(|card| open.contains(card));
         rejoins.answered.retain(|card, _| open.contains(card));
+        let screens = &self.terminal_recovery.lost_screens;
+        let closed = screens
+            .keys()
+            .filter(|card| !open.contains(card))
+            .copied()
+            .collect::<Vec<_>>();
+        for card in closed {
+            self.drop_lost_screen(card);
+        }
         let waiting = self
             .terminal_recovery
             .rejoins
@@ -825,6 +936,112 @@ mod tests {
                 since: std::time::SystemTime::now(),
             },
         )));
+    }
+
+    /// A screen scrolled up in its history.
+    fn screen() -> crate::terminal::RenderSnapshot {
+        let mut screen = crate::terminal::RenderSnapshot::empty();
+        screen.columns = 1;
+        screen.rows = 1;
+        screen.scroll.total = 100;
+        screen.scroll.offset = 40;
+        screen.scroll.len = 1;
+        screen.scroll.pruned = 5;
+        screen.lines = vec![Arc::new(crate::terminal::RowSnapshot {
+            cells: vec![crate::terminal::CellSnapshot {
+                text: crate::terminal::CellText::new("Z"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })]
+        .into();
+        screen
+    }
+
+    /// What a terminal showed stays in its pane while it is away, with what
+    /// it waits for beneath, and it comes back scrolled to where it was.
+    #[test]
+    fn a_lost_terminal_keeps_its_screen_until_it_is_back() {
+        use super::super::pane_retention::TerminalFooterProps;
+
+        let (mut app, card, mut peer) = fixture();
+        app.terminal_recovery.rejoins.device_window = true;
+        peer.show(screen());
+        let input = app.card_keyboard_focus(card);
+        app.keep_lost_screen(card);
+        let (session, proof) = lose(&mut app, card, &peer);
+        unreachable(&mut app);
+
+        let (shown, state) = app.lost_screen(card).expect("it is still shown");
+        assert_eq!(shown.frame().lines[0].cells[0].text.as_str(), "Z");
+        assert_eq!(state, TerminalRejoin::Waiting);
+        assert!(!app.terminal_takes_input(card));
+        assert_eq!(app.card_keyboard_focus(card), input, "focus stays put");
+        assert!(matches!(
+            app.terminal_footer_props(card, false, false),
+            Some(TerminalFooterProps::Rejoining {
+                state: TerminalRejoin::Waiting,
+                ..
+            })
+        ));
+
+        // The pane's own attempt to start it again is out.
+        let failed = app.cards.insert(card, CardRuntime::Loading).unwrap();
+        assert_eq!(
+            app.lost_screen(card).map(|(_, state)| state),
+            Some(TerminalRejoin::Reconnecting { attempting: true })
+        );
+        app.cards.insert(card, failed);
+
+        drop(app.rejoin_lost_terminals());
+        assert!(app.lost_screen(card).is_some());
+        let hosted = Peer::new(session.clone(), proof);
+        let handle = TerminalSurface::from(hosted.handle.clone());
+        assert_eq!(app.lost_scroll(card, &handle), Some(40));
+        drop(app.update(Message::TerminalRejoined {
+            card,
+            terminal: session.id,
+            result: Ok(Box::new(StartedTerminal {
+                handle,
+                session: session.clone(),
+                spawned: false,
+                save_failure: None,
+            })),
+        }));
+        assert!(app.terminal_recovery.lost_screens.is_empty());
+        assert!(app.lost_screen(card).is_none());
+        assert!(app.terminal_takes_input(card));
+    }
+
+    /// Once the device answers without the terminal its old screen would only
+    /// hide that, and one at its end has no place to return to.
+    #[test]
+    fn a_lost_screen_goes_when_its_terminal_wont_come_back() {
+        let (mut app, card, mut peer) = fixture();
+        peer.show(screen());
+        app.keep_lost_screen(card);
+        assert!(
+            app.terminal_recovery.lost_screens.is_empty(),
+            "a pane on this computer keeps Retry"
+        );
+
+        app.terminal_recovery.rejoins.device_window = true;
+        let mut end = screen();
+        end.scroll.offset = end.scroll.max_offset();
+        peer.show(end);
+        app.keep_lost_screen(card);
+        assert_eq!(app.lost_scroll(card, &peer.handle.clone().into()), None);
+        let (session, _) = lose(&mut app, card, &peer);
+        drop(app.rejoin_lost_terminals());
+        assert!(app.lost_screen(card).is_some());
+        refuse(
+            &mut app,
+            card,
+            &session,
+            Refused::Answered("no such terminal".into()),
+        );
+        assert!(app.lost_screen(card).is_none(), "the pane offers Retry");
+        assert_eq!(app.terminal_rejoin_state(card), None);
     }
 
     /// The card keeps its width as its device goes away and comes back, so

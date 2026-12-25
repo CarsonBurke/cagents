@@ -180,6 +180,7 @@ impl Cagents {
         self.ended_terminal(id).is_none()
             && !self.program_left_something_running(id)
             && !self.terminal_close_pending(id)
+            && self.lost_screen(id).is_none()
     }
 
     /// Renames a card to the title its own runtime reported, and answers whether
@@ -1396,6 +1397,7 @@ impl Cagents {
         self.held_workspace_resizes.remove(&card);
         self.terminal_adoption.crash_notices.remove(&card);
         self.terminal_close_state.uncertain_proofs.remove(&card);
+        self.drop_lost_screen(card);
         self.stop_preparing_pr_checkout(card);
         self.terminal_close_state.hidden.remove(&card);
         self.terminal_close_state.closed_cards.remove(&card);

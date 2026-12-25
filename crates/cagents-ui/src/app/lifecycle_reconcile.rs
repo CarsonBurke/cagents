@@ -1059,6 +1059,7 @@ impl Cagents {
                     {
                         self.terminal_close_state.uncertain_proofs.insert(card, proof);
                         self.forget_terminal_rejoin(card);
+                        self.keep_lost_screen(card);
                         rejoin_look = self.look_for_terminal_lost_off_the_primary(card);
                     }
                     if operation == "connect to cagents daemon"

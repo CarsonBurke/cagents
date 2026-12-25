@@ -2039,11 +2039,15 @@ impl Cagents {
             return card_control_id(card, "inspector.toggle");
         }
         match self.cards.get(&card) {
-            Some(CardRuntime::Terminal(_)) => self
-                .card_chrome
-                .get(&card)
-                .map(|chrome| chrome.focus_id.clone())
-                .unwrap_or_else(|| workspace_widget::card_focus_id(card)),
+            runtime
+                if matches!(runtime, Some(CardRuntime::Terminal(_)))
+                    || self.lost_screen(card).is_some() =>
+            {
+                self.card_chrome
+                    .get(&card)
+                    .map(|chrome| chrome.focus_id.clone())
+                    .unwrap_or_else(|| workspace_widget::card_focus_id(card))
+            }
             // Until its input is drawn the pane's title holds the keyboard
             // in its place: a focus aimed at a control that is not in the
             // tree blurs every widget instead. See `focus_pane_keyboard`.

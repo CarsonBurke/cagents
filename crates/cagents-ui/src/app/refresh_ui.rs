@@ -2230,6 +2230,108 @@ mod tests {
         assert!(!app.source_read_failed(&other));
     }
 
+    /// The device coming back, or this computer waking, reads what failed
+    /// meanwhile at once, rather than up to half a minute later.
+    #[test]
+    fn a_failed_panel_is_read_as_the_device_returns_and_as_the_computer_wakes() {
+        use crate::daemon_health::State;
+
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_failed_panel_is_read_as_the_device_returns_and_as_the_computer_wakes",
+        ) {
+            return;
+        }
+        let (mut app, _, bound, other) = showing_two_device_folders();
+        land_folders(&mut app, &bound, &other, "");
+        let fail = |app: &mut Cagents| {
+            drop(app.reload_secondary_source_control(&other));
+            drop(app.update(Message::SecondaryDirectoryFilesLoaded {
+                key: other.clone(),
+                request: app.inspector_sources.entries[&other].generation,
+                result: Err("Lost the connection to poll-test.".into()),
+            }));
+            let due = app.inspector_sources.read_due().unwrap();
+            assert!(due > Instant::now() + Duration::from_secs(20));
+        };
+        let due_now = |app: &Cagents| {
+            app.inspector_sources.read_due().unwrap() <= Instant::now()
+                && app.refresh_ui.source_reload.due().unwrap() <= Instant::now()
+        };
+
+        fail(&mut app);
+        drop(app.daemon_returned());
+        assert!(due_now(&app));
+
+        fail(&mut app);
+        drop(app.computer_woke(Duration::from_secs(600)));
+        assert!(due_now(&app));
+
+        // One known to be away is asked once it answers.
+        fail(&mut app);
+        app.daemon_health_ui.health = State::Unreachable {
+            since: std::time::SystemTime::now(),
+        };
+        drop(app.computer_woke(Duration::from_secs(600)));
+        assert!(!due_now(&app));
+    }
+
+    /// Every other pane's folder falls due as the device comes back. They are
+    /// read two at a time, one in view before the rest.
+    #[test]
+    fn other_panes_folders_are_read_a_few_at_a_time() {
+        if !in_a_device_window(
+            "app::refresh_ui::tests::other_panes_folders_are_read_a_few_at_a_time",
+        ) {
+            return;
+        }
+        let (mut app, _, bound, other) = showing_two_device_folders();
+        land_folders(&mut app, &bound, &other, "");
+        for name in ["one", "two", "three"] {
+            let key = ActiveWorktreeKey {
+                worktree_id: crate::model::WorktreeId::new(),
+                canonical_path: format!("/remote/{name}").into(),
+                ..other.clone()
+            };
+            app.inspector_sources.store_demoted(
+                key.clone(),
+                SourceControlModel::loading(key),
+                false,
+            );
+        }
+        let now = Instant::now();
+        for (key, entry) in &mut app.inspector_sources.entries {
+            // The one in view fell due last.
+            let ago = Duration::from_millis(if *key == other { 0 } else { 5 });
+            entry.read_at = Some(now.checked_sub(ago).unwrap());
+        }
+        let reading = |app: &Cagents| {
+            let entries = &app.inspector_sources.entries;
+            entries
+                .iter()
+                .filter(|(_, entry)| entry.cancel.is_some())
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let due = app.inspector_sources.read_due().unwrap();
+        drop(app.update_refresh(Action::SecondarySourcesDue(due)));
+        let first = reading(&app);
+        assert_eq!(first.len(), 2);
+        assert!(first.contains(&other), "the one in view goes first");
+        assert_eq!(app.inspector_sources.read_due(), None, "no more for now");
+
+        // Each answer lets another go.
+        let answered = first.into_iter().find(|key| *key != other).unwrap();
+        let request = app.inspector_sources.entries[&answered].generation;
+        drop(app.secondary_source_control_loaded(answered.clone(), request, Err("Lost it".into())));
+        let due = app.inspector_sources.read_due().expect("the rest are due");
+        assert!(due <= now);
+        drop(app.update_refresh(Action::SecondarySourcesDue(due)));
+        let next = reading(&app);
+        assert_eq!(next.len(), 2);
+        assert!(!next.contains(&answered));
+    }
+
     /// Every pane shares one filter. Clearing it in one reads the folder of
     /// the other again, whose rows are only what the filter found.
     #[test]

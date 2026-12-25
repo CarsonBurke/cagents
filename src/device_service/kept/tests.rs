@@ -651,35 +651,146 @@ fn a_connection_kept_through_a_sleep_is_not_used() {
     }
 }
 
+/// Runs `test`, of these, again in a process of its own, as the health it
+/// looks at belongs to the process. Returns whether this is that process.
+fn in_a_process_of_its_own(test: &str) -> bool {
+    const CHILD: &str = "CAGENTS_TEST_KEPT_CONNECTION_HEALTH";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let root = tempfile::Builder::new().prefix("kr-").tempdir().unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("device_service::kept::tests::{test}"),
+            "--nocapture",
+        ])
+        .env_clear()
+        .env(CHILD, "1")
+        .env("CAGENTS_NO_START", "1")
+        .env("HOME", root.path())
+        .env("XDG_RUNTIME_DIR", root.path())
+        .output()
+        .unwrap();
+    let output = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && output.contains("1 passed"),
+        "{output}{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    false
+}
+
+/// A read whose link went silent is made again as soon as the device answers
+/// on another, though its own connection was new and still stands.
+#[test]
+fn a_read_whose_link_is_given_up_is_made_again_once() {
+    for file in [false, true] {
+        let device =
+            Device::supporting(
+                Some(Capabilities::supported()),
+                |connection, _| match connection {
+                    0 => Does::Nothing,
+                    _ => Does::Answer,
+                },
+            );
+        let kept = Arc::<Kept>::default();
+        thread::scope(|scope| {
+            let read = scope.spawn(|| {
+                if file {
+                    device.file(&kept, "one").unwrap();
+                } else {
+                    device.read(&kept, "/one").unwrap();
+                }
+            });
+            assert!(eventually(|| device.went_on() == [0]));
+            // The other link's end is none of its business.
+            kept.give_up(kept.link() + 1);
+            assert_eq!(kept.state().waiting.len(), 1);
+            assert!(!kept.state().waiting[0].2.is_cancelled());
+
+            kept.give_up(kept.link());
+            read.join().unwrap();
+        });
+        assert_eq!(device.went_on(), [0, 1]);
+        assert!(kept.state().waiting.is_empty());
+        kept.close();
+    }
+}
+
+/// Whether the device took a change is unknown until it answers, so nothing
+/// may end the wait for that and send it again.
+#[test]
+fn a_change_whose_link_is_given_up_is_not_sent_again() {
+    let device = Device::new(|_, _| Does::Nothing);
+    let kept = Arc::<Kept>::default();
+    thread::scope(|scope| {
+        let change = scope.spawn(|| {
+            let mut reader = device.open(&kept);
+            device.ask(&mut reader, write(), Duration::from_millis(300))
+        });
+        assert!(eventually(|| !device.went_on().is_empty()));
+        assert!(kept.state().waiting.is_empty(), "nothing can end its wait");
+        kept.give_up(kept.link());
+        let error = change.join().unwrap().unwrap_err();
+        assert!(!error.is_connection_closed(), "{error}");
+    });
+    assert_eq!(device.went_on().len(), 1);
+}
+
+/// Opening a file says how the device is, as every other request does.
+#[test]
+fn a_file_that_hangs_or_is_lost_says_so_of_the_device() {
+    use crate::daemon_health::{self, State};
+    if !in_a_process_of_its_own("a_file_that_hangs_or_is_lost_says_so_of_the_device") {
+        return;
+    }
+    let socket = crate::terminal::ipc::daemon_socket_path().unwrap();
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let device =
+        Device::at(
+            socket,
+            Some(Capabilities::supported()),
+            |connection, _| match connection {
+                0 => Does::Nothing,
+                2 => Does::Close,
+                _ => Does::Answer,
+            },
+        );
+    let mut health = daemon_health::subscribe();
+    let kept = Arc::<Kept>::default();
+
+    let mut client = device.connect(Carries::Reads).unwrap();
+    let hung = client.request_named_prompt(
+        editor::Request::Read {
+            root: "/checkout".into(),
+            path: "one".into(),
+        },
+        Instant::now() + Duration::from_millis(100),
+    );
+    assert!(hung.is_err());
+    assert!(matches!(
+        *health.borrow_and_update(),
+        State::Unresponsive { .. }
+    ));
+    drop(client);
+    assert_eq!(device.file(&kept, "two").unwrap(), "two");
+    assert!(matches!(*health.borrow_and_update(), State::Responsive));
+
+    kept.close();
+    device.file(&kept, "three").unwrap_err();
+    assert!(matches!(
+        *health.borrow_and_update(),
+        State::Unreachable { .. }
+    ));
+}
+
 /// A person isn't told that the device can't be reached when only a kept
 /// connection to it had ended.
 #[test]
 fn a_dead_kept_connection_says_nothing_about_the_device() {
     use crate::daemon_health::{self, State};
-    const CHILD: &str = "CAGENTS_TEST_DEAD_KEPT_CONNECTION";
-
-    // The health belongs to the process, so this has one of its own.
-    if std::env::var_os(CHILD).is_none() {
-        let root = tempfile::Builder::new().prefix("kr-").tempdir().unwrap();
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "device_service::kept::tests::a_dead_kept_connection_says_nothing_about_the_device",
-                "--nocapture",
-            ])
-            .env_clear()
-            .env(CHILD, "1")
-            .env("CAGENTS_NO_START", "1")
-            .env("HOME", root.path())
-            .env("XDG_RUNTIME_DIR", root.path())
-            .output()
-            .unwrap();
-        let output = String::from_utf8_lossy(&child.stdout);
-        assert!(
-            child.status.success() && output.contains("1 passed"),
-            "{output}{}",
-            String::from_utf8_lossy(&child.stderr)
-        );
+    if !in_a_process_of_its_own("a_dead_kept_connection_says_nothing_about_the_device") {
         return;
     }
 

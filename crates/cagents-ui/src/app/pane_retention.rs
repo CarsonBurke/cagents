@@ -107,6 +107,8 @@ pub(super) struct TerminalContentProps {
     pub(super) width_settled: bool,
     pub(super) working_directory: PathBuf,
     pub(super) read_only: bool,
+    /// The terminal is out of reach, and this is the last it showed.
+    pub(super) paused: bool,
     pub(super) relaunch_on_submit: bool,
     pub(super) accepts_file_drop: bool,
     pub(super) selection_reset: u64,
@@ -131,6 +133,12 @@ pub(super) enum TerminalFooterProps {
     /// Preformatted local timestamp caption (`"Last scheduled run at …"`) so
     /// the pure builder never reads `TimeZone::system()`.
     LastScheduled(String),
+    /// The terminal lost its connection to `device` and comes back by itself,
+    /// beneath the last it showed.
+    Rejoining {
+        state: terminal_rejoin::TerminalRejoin,
+        device: String,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -233,6 +241,7 @@ pub(super) fn build_terminal_content(
             )
             .working_directory(props.working_directory.clone())
             .read_only(props.read_only)
+            .paused(props.paused)
             .on_read_only_submit(
                 props
                     .relaunch_on_submit
@@ -375,6 +384,9 @@ pub(super) fn build_terminal_footer(
             widget::container(design::caption(caption.clone()))
                 .padding([space::XXS, space::S])
                 .into()
+        }
+        TerminalFooterProps::Rejoining { state, device } => {
+            terminal_rejoin::terminal_rejoin_footer_view(id, *state, device)
         }
     }
 }
@@ -624,6 +636,7 @@ impl Cagents {
             working_directory,
             read_only: !takes_input
                 || ((card_focused || self.landed_on(id)) && self.automation_pane_needs_open(id)),
+            paused: self.lost_screen(id).is_some(),
             relaunch_on_submit: ended && !close_pending,
             accepts_file_drop: takes_input && !self.pane_content_inputs_blocked(id),
             selection_reset: find_entry.map_or(0, |find| find.selection_reset),
@@ -647,6 +660,11 @@ impl Cagents {
             Some(TerminalFooterProps::Ended(Box::new(
                 self.ended_terminal_footer_props(id, session, pane_offers_actions),
             )))
+        } else if let Some((_, state)) = self.lost_screen(id).filter(|_| !closing_terminal) {
+            Some(TerminalFooterProps::Rejoining {
+                state,
+                device: self.terminal_device_name(id),
+            })
         } else if let Some(session) = self.terminal_left_running(id).filter(|_| !closing_terminal) {
             Some(TerminalFooterProps::LeftRunning {
                 headline: terminal_end_ui::left_running_headline(session),
@@ -725,7 +743,12 @@ impl Cagents {
         };
         let _part = tracing.then(|| crate::ui_trace::part(crate::ui_trace::Phase::View, label));
 
-        let element = if let Some(CardRuntime::Terminal(handle)) = self.cards.get(&id)
+        let surface = match self.cards.get(&id) {
+            Some(CardRuntime::Terminal(handle)) => Some(handle),
+            // The same pane, so what was selected in it stays.
+            _ => self.lost_screen(id).map(|(handle, _)| handle),
+        };
+        let element = if let Some(handle) = surface
             && self.saved_terminal_view(id).is_none()
         {
             // A drag that closed the inspector still holds its handle.

@@ -821,6 +821,24 @@ impl ControlClient {
         self.request_named_within(request, sign_here, deadline)
     }
 
+    /// [`Self::request_named_until`] for a request the daemon answers as
+    /// promptly as an ordinary one, so that its end says how the daemon is.
+    /// Others can take as long as what they ask for.
+    #[cfg(feature = "ui")]
+    pub(crate) fn request_named_prompt<R: Operation>(
+        &mut self,
+        request: R,
+        deadline: Instant,
+    ) -> Result<Option<R::Reply>, ControlError> {
+        let begun = crate::daemon_health::begin();
+        let result = self.request_named_until(request, deadline);
+        // `None` was never sent.
+        if !matches!(result, Ok(None)) {
+            self.record_health(&result, begun);
+        }
+        result
+    }
+
     fn request_named_within<R: Operation>(
         &mut self,
         request: R,

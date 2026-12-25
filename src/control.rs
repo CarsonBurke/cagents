@@ -4168,6 +4168,18 @@ impl ControlClient {
                 error
             });
         #[cfg(feature = "ui")]
+        self.record_health(&result, health_request);
+        result
+    }
+
+    /// What `result` of a request says of the daemon's health, unless its end
+    /// was the caller's doing or expected.
+    #[cfg(feature = "ui")]
+    fn record_health<T>(
+        &self,
+        result: &Result<T, ControlError>,
+        begun: crate::daemon_health::Request,
+    ) {
         if !matches!(result, Err(ControlError::DeviceReadTimeout))
             && !self
                 .given_up
@@ -4178,9 +4190,8 @@ impl ControlClient {
                     .as_ref()
                     .is_err_and(ControlError::is_connection_closed))
         {
-            crate::daemon_health::request(&self.stream, &result, health_request);
+            crate::daemon_health::request(&self.stream, result, begun);
         }
-        result
     }
 
     fn take_request_id(&mut self) -> u64 {

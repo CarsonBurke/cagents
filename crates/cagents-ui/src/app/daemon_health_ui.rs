@@ -75,6 +75,8 @@ impl Cagents {
         // next turn.
         self.device_ui.probe.returned(Instant::now());
         self.device_transcripts_returned();
+        // Changes and Files keep what they had, and are read again now.
+        self.device_source_activity(true);
         Task::batch([
             // The terminals that lost their connection to it.
             self.terminal_daemon_health_changed(true),

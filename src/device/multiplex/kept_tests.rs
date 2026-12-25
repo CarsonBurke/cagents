@@ -4,6 +4,7 @@
 use super::*;
 use crate::control::{ControlClient, ControlError};
 use crate::device_service::request_tests::{proof, reply};
+use crate::process::CancellationToken;
 use crate::terminal_ipc::{ClientEnvelope, ServerMessage, ServerResponse, read_frame};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,6 +15,8 @@ struct FixtureCarrier {
     links: Arc<AtomicUsize>,
     /// The first link takes no more connections.
     replaced: Arc<AtomicBool>,
+    /// The device hears nothing more over the first link.
+    silent: Arc<AtomicBool>,
     /// The device hears nothing more, and can't be reached again.
     down: Arc<AtomicBool>,
 }
@@ -45,11 +48,12 @@ impl Carrier for FixtureCarrier {
         let file = |stream: UnixStream| File::from(OwnedFd::from(stream));
         let (input, mut sent) = UnixStream::pair().unwrap();
         let (mut delivered, device_input) = UnixStream::pair().unwrap();
-        let down = self.down.clone();
+        let (down, silent) = (self.down.clone(), self.silent.clone());
         thread::spawn(move || {
             let mut bytes = [0; 4096];
             while let Ok(read @ 1..) = sent.read(&mut bytes) {
-                if !down.load(Ordering::SeqCst) && delivered.write_all(&bytes[..read]).is_err() {
+                let lost = down.load(Ordering::SeqCst) || first && silent.load(Ordering::SeqCst);
+                if !lost && delivered.write_all(&bytes[..read]).is_err() {
                     break;
                 }
             }
@@ -185,5 +189,30 @@ fn what_was_kept_over_a_link_goes_when_the_device_stops_answering() {
         stream.failure.lock().unwrap().unreachable,
         Some(UnreachableReason::TimedOut)
     ));
+    bridge.end();
+}
+
+/// A read under way over a link that fell silent is let go once the device
+/// answers over another, and one over that other isn't.
+#[test]
+fn a_read_over_a_silent_link_is_let_go_as_the_device_answers_on_another() {
+    let carrier = FixtureCarrier::default();
+    let bridge = Bridge::over(carrier.clone());
+    let kept = &bridge.transport.kept;
+    let given_up = CancellationToken::new();
+    let _reading = bridge.connect().unwrap();
+    let first = kept.link();
+    let _wait = kept.wait(first, &given_up);
+
+    carrier.silent.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + PING_INTERVAL + PING_DEADLINE + Duration::from_secs(10);
+    let mut others = Vec::new();
+    while !given_up.is_cancelled() {
+        assert!(Instant::now() < deadline, "it still waits");
+        others.extend(bridge.connect());
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(carrier.links.load(Ordering::SeqCst), 2);
+    assert_ne!(kept.link(), first);
     bridge.end();
 }

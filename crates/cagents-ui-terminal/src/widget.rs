@@ -39,9 +39,10 @@ use cosmic::{
 };
 
 use cagents::terminal::{
-    CellSnapshot, CursorShape, KeyAction, KeyInput, KeyModifiers, KeypadKey, ModifierKey,
-    MouseAction, MouseButton, MouseInput, PasteOrigin, RenderSnapshot, Rgb, RowSnapshot,
-    ScrollSnapshot, SearchMatch, TerminalKey, TerminalSendError, TerminalSize, Underline,
+    CellSnapshot, CursorShape, CursorSnapshot, KeyAction, KeyInput, KeyModifiers, KeypadKey,
+    ModifierKey, MouseAction, MouseButton, MouseInput, PasteOrigin, RenderSnapshot, Rgb,
+    RowSnapshot, ScrollSnapshot, SearchMatch, TerminalKey, TerminalSendError, TerminalSize,
+    Underline,
 };
 use cagents_terminal_client::TerminalSurface;
 
@@ -1244,6 +1245,8 @@ struct WidgetState {
     history_pruned: u64,
     history_end: u64,
     completed_read_only: bool,
+    /// Whether the last view was of a terminal out of reach.
+    paused: bool,
     shortcut_keys: Vec<keyboard::key::Physical>,
     select_all_request: u64,
     selection_reset: u64,
@@ -1315,6 +1318,43 @@ struct WidgetState {
     /// Shaped text, reused across frames. Mutated through `&self` because
     /// `draw` is the only place that knows which rows are actually visible.
     shaped: RefCell<ShapeCache>,
+}
+
+/// `snapshot` in at most `rows` rows. The ones left out are above, except
+/// blank ones beneath everything written, which go first.
+fn lowest_rows(snapshot: Arc<RenderSnapshot>, rows: u16) -> Arc<RenderSnapshot> {
+    let rows = usize::from(rows);
+    if snapshot.lines.len() <= rows {
+        return snapshot;
+    }
+    let cursor = snapshot
+        .cursor
+        .map_or(0, |cursor| usize::from(cursor.row) + 1);
+    let written = snapshot
+        .lines
+        .iter()
+        .rposition(|line| {
+            line.cells
+                .iter()
+                .any(|cell| !cell.text.as_str().trim().is_empty())
+        })
+        .map_or(0, |last| last + 1)
+        .max(cursor)
+        .min(snapshot.lines.len());
+    let above = written.saturating_sub(rows);
+    let mut shown = (*snapshot).clone();
+    shown.lines = Arc::from(&snapshot.lines[above..above + rows]);
+    shown.rows = rows as u16;
+    shown.scroll.offset += above as u64;
+    shown.scroll.len = shown.scroll.len.min(rows as u64);
+    shown.cursor = shown.cursor.and_then(|cursor| {
+        let row = usize::from(cursor.row).checked_sub(above)?;
+        Some(CursorSnapshot {
+            row: row as u16,
+            ..cursor
+        })
+    });
+    Arc::new(shown)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1412,6 +1452,22 @@ impl WidgetState {
         self.selecting = true;
         self.edge_drag = None;
         true
+    }
+
+    /// Drops what this view told one attachment of the terminal, or owes it:
+    /// the next has yet to hear its size and focus, and took none of the
+    /// presses. What the reader selected isn't the attachment's, and stays.
+    fn forget_attachment(&mut self) {
+        self.pty_size = PtySize::default();
+        self.focused = None;
+        self.child_keys = held_keys::HeldKeys::default();
+        self.held_buttons.clear();
+        self.last_motion_cell = None;
+        self.selection_click = None;
+        self.scrollbar_drag = None;
+        self.owed_scroll = None;
+        self.pending_paste = None;
+        self.preedit = None;
     }
 
     /// Drops the selection and any gesture still making one.
@@ -1794,6 +1850,7 @@ pub struct TerminalWidget<Message> {
     on_review: Option<Box<dyn Fn(bool) -> Message>>,
     terminal_identity: cagents::model::TerminalId,
     read_only: bool,
+    paused: bool,
     handle: TerminalSurface,
     #[cfg(test)]
     snapshot_override: Option<Arc<RenderSnapshot>>,
@@ -1852,6 +1909,7 @@ impl<Message> TerminalWidget<Message> {
             on_review: None,
             terminal_identity,
             read_only: false,
+            paused: false,
             handle,
             #[cfg(test)]
             snapshot_override: None,
@@ -1892,6 +1950,17 @@ impl<Message> TerminalWidget<Message> {
             return Arc::clone(snapshot);
         }
         self.handle.frame()
+    }
+
+    /// What this view shows, in the rows it has. A paused terminal isn't
+    /// resized to fewer rows, so its lowest written ones stay in view instead.
+    fn shown_snapshot(&self, geometry: TerminalGeometry) -> Arc<RenderSnapshot> {
+        let snapshot = self.current_snapshot();
+        if self.paused {
+            lowest_rows(snapshot, geometry.rows)
+        } else {
+            snapshot
+        }
     }
 
     /// Names the input surface for focus handoffs from tabs and other panes.
@@ -2015,6 +2084,15 @@ impl<Message> TerminalWidget<Message> {
     /// Retain the final grid and selection after a successful process exit.
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
+        self
+    }
+
+    /// Shows the last screen of a terminal that is out of reach for now. It
+    /// can be read, selected and copied from, and takes and sends nothing.
+    /// What the reader had selected stays, here and once the terminal is back.
+    pub fn paused(mut self, paused: bool) -> Self {
+        self.paused = paused;
+        self.read_only |= paused;
         self
     }
 
@@ -2194,6 +2272,10 @@ impl<Message> TerminalWidget<Message> {
         error: TerminalSendError,
         shell: &mut Shell<'_, Message>,
     ) {
+        // Its pane already says the terminal is out of reach.
+        if self.paused {
+            return;
+        }
         if let Some(mapper) = &self.on_command_error {
             shell.publish(mapper(command, error));
         }
@@ -2298,6 +2380,9 @@ impl<Message> TerminalWidget<Message> {
         geometry: TerminalGeometry,
         shell: &mut Shell<'_, Message>,
     ) {
+        if self.paused {
+            return;
+        }
         match state.pty_size.observe(
             geometry.terminal_size(),
             Instant::now(),
@@ -2548,15 +2633,15 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             A11yNode, A11yTree,
             accesskit::{Action, Node, Rect, Role},
         };
-        let snapshot = self.current_snapshot();
+        let bounds = layout.bounds() - layout.virtual_offset();
+        let geometry = self.geometry(bounds);
+        let snapshot = self.shown_snapshot(geometry);
         if snapshot.detached {
             return A11yTree::default();
         }
         let Some(id) = &self.id else {
             return A11yTree::default();
         };
-        let bounds = layout.bounds() - layout.virtual_offset();
-        let geometry = self.geometry(bounds);
         let state = tree.state.downcast_ref::<WidgetState>();
         let mut a11y = state.a11y.borrow_mut();
         a11y.barrier = self.review_input_barrier.clone();
@@ -2773,10 +2858,14 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
     ) {
-        let snapshot = self.current_snapshot();
         let bounds = layout.bounds();
         let geometry = self.geometry(bounds);
+        let snapshot = self.shown_snapshot(geometry);
         let state = tree.state.downcast_mut::<WidgetState>();
+        if state.paused != self.paused {
+            state.paused = self.paused;
+            state.forget_attachment();
+        }
         {
             let mut a11y = state.a11y.borrow_mut();
             a11y.barrier = self.review_input_barrier.clone();
@@ -2885,18 +2974,23 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         }
         // Rows keep their names while the history only grows and drops its
         // oldest. Anything else is another grid, whose rows the selection
-        // doesn't name.
-        if snapshot.scroll.pruned < state.history_pruned
-            || snapshot.scroll.end() < state.history_end
-            || (self.read_only && !state.completed_read_only)
+        // doesn't name. A terminal just attached has no grid at all yet.
+        let has_grid = snapshot.scroll != ScrollSnapshot::default();
+        let completed = self.read_only && !self.paused;
+        if (has_grid
+            && (snapshot.scroll.pruned < state.history_pruned
+                || snapshot.scroll.end() < state.history_end))
+            || (completed && !state.completed_read_only)
             || self.selection_reset != state.selection_reset
         {
             state.clear_selection();
         }
         state.selection_reset = self.selection_reset;
-        state.history_pruned = snapshot.scroll.pruned;
-        state.history_end = snapshot.scroll.end();
-        state.completed_read_only = self.read_only;
+        if has_grid {
+            state.history_pruned = snapshot.scroll.pruned;
+            state.history_end = snapshot.scroll.end();
+        }
+        state.completed_read_only = completed;
         if let Some(selection) = state.selection {
             state.selection = selection.among_kept(snapshot.scroll.pruned);
             if state.selection.is_none() {
@@ -2938,7 +3032,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         self.synchronize_focus(state, shell);
         // Switching to or from the alternate screen replaces the whole grid,
         // and scrollback coordinates do not carry across that swap.
-        if state.alternate_screen != snapshot.scroll.alternate_screen {
+        if has_grid && state.alternate_screen != snapshot.scroll.alternate_screen {
             state.alternate_screen = snapshot.scroll.alternate_screen;
             state.clear_selection();
         }
@@ -3036,7 +3130,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 if let Some(chord) = clipboard_chord(key, *physical_key, *modifiers) {
                     match chord {
                         ClipboardChord::Copy => {
-                            if let Some(callback) = &self.on_copy
+                            // Only the rows kept here can be copied while the
+                            // terminal, which has the rest, is out of reach.
+                            if !self.paused
+                                && let Some(callback) = &self.on_copy
                                 && let Some(range) = Self::selected_range(state)
                             {
                                 shell.publish(callback(range));
@@ -3374,7 +3471,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     .is_some_and(|selection| selection.is_click())
                 {
                     state.selection = None;
-                } else if let Some(callback) = &self.on_select
+                } else if !self.paused
+                    && let Some(callback) = &self.on_select
                     && let Some(range) = Self::selected_range(state)
                     && Self::leaves_the_view(&snapshot, range)
                 {
@@ -3716,14 +3814,14 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let snapshot = self.current_snapshot();
+        let bounds = layout.bounds();
+        let geometry = self.geometry(bounds);
+        let snapshot = self.shown_snapshot(geometry);
         if snapshot.detached {
             self.handle.acknowledge_redraw(snapshot.generation);
             return;
         }
 
-        let bounds = layout.bounds();
-        let geometry = self.geometry(bounds);
         let Some(widget_clip) = bounds.intersection(viewport) else {
             self.handle.acknowledge_redraw(snapshot.generation);
             return;
@@ -4016,7 +4114,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         _viewport: &Rectangle,
         _renderer: &Renderer,
     ) -> mouse::Interaction {
-        let snapshot = self.current_snapshot();
+        let snapshot = self.shown_snapshot(self.geometry(layout.bounds()));
         if self.model_focused
             && TerminalScrollbar::new(self.scrollbar_bounds(layout.bounds()), snapshot.scroll)
                 .is_some_and(|bar| cursor.is_over(bar.track))

@@ -16,6 +16,9 @@ const DEVICE_SOURCE_READ_FAILED: Duration = Duration::from_secs(30);
 /// How often it reads what a device reports the changes of, for what no
 /// watcher sees, such as a new ignored file.
 const DEVICE_SOURCE_READ_WATCHED: Duration = Duration::from_secs(5 * 60);
+/// How many worktrees of other panes a device is asked for at once as they
+/// fall due: all of them do when it comes back.
+const DEVICE_SOURCE_READS: usize = 2;
 
 /// Additional worktree source-control models kept live for open inspectors
 /// viewing worktrees other than the window's primary bound worktree
@@ -101,12 +104,22 @@ pub(super) fn follows_changes(source: &SourceControlModel, reading: bool, query:
 }
 
 impl InspectorSources {
-    /// When the first of them is next read from the device.
+    /// When the first of them is next read from the device. None is while
+    /// as many as may be are under way.
     pub(super) fn read_due(&self) -> Option<Instant> {
+        if self.reads_left() == 0 {
+            return None;
+        }
         self.entries
             .values()
             .filter_map(|entry| entry.read_at)
             .min()
+    }
+
+    /// How many more may be read now.
+    fn reads_left(&self) -> usize {
+        let reading = self.entries.values().filter(|entry| entry.cancel.is_some());
+        DEVICE_SOURCE_READS.saturating_sub(reading.count())
     }
 
     /// The device's files changed. The results of a folder's filter, `query`,
@@ -461,8 +474,10 @@ impl Cagents {
 
     /// Returning to a device window catches up immediately. Actions in
     /// Changes restore the normal interval, without delaying a sooner read
-    /// or interrupting one in flight.
-    pub(super) fn device_source_activity(&mut self, regained_focus: bool) {
+    /// or interrupting one in flight. The device coming back, or the computer
+    /// waking, is as good as returning: a read that failed meanwhile may be
+    /// long from its next turn.
+    pub(super) fn device_source_activity(&mut self, returned: bool) {
         if !crate::device::is_remote() || !self.workspace_shown() {
             return;
         }
@@ -471,7 +486,7 @@ impl Cagents {
         // While the device reports changes, what is shown is current or its
         // read is owed already, unless the last one failed.
         let reports = self.refresh_ui.device_source_watch.reports();
-        if regained_focus {
+        if returned {
             for entry in self.inspector_sources.entries.values_mut() {
                 if searched(&entry.model) && entry.cancel.is_none() {
                     // Nothing else reads a filter's results again.
@@ -484,7 +499,7 @@ impl Cagents {
         }
         // A folder's filter results are not polled, so nothing is owed to
         // bring forward: returning searches the device again.
-        if regained_focus
+        if returned
             && self.refresh_ui.source_cancel.is_none()
             && self
                 .sidebar_model
@@ -493,10 +508,10 @@ impl Cagents {
                 .is_some_and(searched)
         {
             self.refresh_ui.source_reload.poll(now);
-        } else if reports && !(regained_focus && self.refresh_ui.source_failed) {
+        } else if reports && !(returned && self.refresh_ui.source_failed) {
             return;
         }
-        let delay = if regained_focus {
+        let delay = if returned {
             Duration::ZERO
         } else {
             self.refresh_ui
@@ -797,10 +812,19 @@ impl Cagents {
     /// Deduplicated set of worktree keys required by open, visible inspectors
     /// other than the window's primary bound worktree.
     pub(super) fn needed_secondary_inspector_keys(&self) -> HashSet<ActiveWorktreeKey> {
+        self.secondary_inspector_keys(|_| true)
+    }
+
+    /// Those of them in panes that `shown` picks by where they are.
+    fn secondary_inspector_keys(
+        &self,
+        shown: impl Fn(VisibilityClass) -> bool,
+    ) -> HashSet<ActiveWorktreeKey> {
         let mut keys = HashSet::new();
         let primary = self.sidebar_state.active_worktree();
-        for (card, _) in self.workspace.mounted_visibility() {
-            if !self.pane_inspectors.is_visible(card)
+        for (card, class) in self.workspace.mounted_visibility() {
+            if !shown(class)
+                || !self.pane_inspectors.is_visible(card)
                 || !self.workspace_open(card)
                 || self.card_elsewhere(card)
             {
@@ -905,7 +929,7 @@ impl Cagents {
     }
 
     /// Reads the other panes' worktrees that the device is due to be asked
-    /// for again.
+    /// for again, those in view first. The rest go as these are answered.
     pub(super) fn secondary_sources_due(&mut self, deadline: Instant) -> Task<Message> {
         // A read or a closed pane may have replaced what this wake was for.
         if self.inspector_sources.read_due() != Some(deadline) || !self.workspace_shown() {
@@ -922,12 +946,19 @@ impl Cagents {
                 entry.read_at = Some(now + DEVICE_SOURCE_READ_FOCUSED);
                 continue;
             }
-            entry.poll.started();
-            due.push(key.clone());
+            due.push((entry.read_at, key.clone()));
+        }
+        let in_view = self.secondary_inspector_keys(|class| class == VisibilityClass::Visible);
+        due.sort_by_key(|(at, key)| (!in_view.contains(key), *at));
+        due.truncate(self.inspector_sources.reads_left());
+        for (_, key) in &due {
+            if let Some(entry) = self.inspector_sources.entries.get_mut(key) {
+                entry.poll.started();
+            }
         }
         Task::batch(
             due.into_iter()
-                .map(|key| self.secondary_source_snapshot_task(key)),
+                .map(|(_, key)| self.secondary_source_snapshot_task(key)),
         )
     }
 

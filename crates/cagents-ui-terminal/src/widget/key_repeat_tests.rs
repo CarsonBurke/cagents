@@ -672,3 +672,130 @@ fn command_errors_name_the_gesture_and_suppress_self_retrying_backpressure() {
         "read_only resize Closed must stay silent: {messages:?}"
     );
 }
+
+/// Rows of text, `offset` rows into a history of a hundred.
+fn grid(rows: &[&str], offset: u64) -> RenderSnapshot {
+    let cells = |text: &str| {
+        text.chars()
+            .map(|character| CellSnapshot {
+                text: cagents::terminal::CellText::new(&character.to_string()),
+                ..CellSnapshot::default()
+            })
+            .collect()
+    };
+    RenderSnapshot {
+        generation: 1,
+        columns: 5,
+        rows: rows.len() as u16,
+        scroll: ScrollSnapshot {
+            total: 100,
+            offset,
+            len: rows.len() as u64,
+            pruned: 7,
+            ..ScrollSnapshot::default()
+        },
+        lines: rows
+            .iter()
+            .map(|text| {
+                Arc::new(RowSnapshot {
+                    cells: cells(text),
+                    ..RowSnapshot::default()
+                })
+            })
+            .collect(),
+        ..RenderSnapshot::empty()
+    }
+}
+
+/// A terminal that is out of reach can still be read and copied from. It is
+/// sent nothing meanwhile, and once it is back the new connection is told
+/// what the old one was.
+#[test]
+fn a_selection_outlasts_the_time_its_terminal_is_out_of_reach() {
+    let redraw = || Event::Window(window::Event::RedrawRequested(Instant::now()));
+    let mut terminal = Mounted::new();
+    let screen = Arc::new(grid(&["hello"], 40));
+    terminal.widget.snapshot_override = Some(screen.clone());
+    terminal.send(redraw());
+    terminal.peer.fence();
+    let shown = TerminalWidget::<()>::selection_grid(&screen);
+    let selected = Selection::new(
+        SelectionCell { row: 47, column: 0 },
+        SelectionMode::Character,
+        shown,
+    )
+    .extended_to(SelectionCell { row: 47, column: 4 }, shown);
+    terminal.state().selection = Some(selected);
+    assert_eq!(terminal.state().focused, Some(true));
+
+    terminal.widget.paused = true;
+    terminal.widget.read_only = true;
+    terminal.send(redraw());
+    terminal.send(down(
+        keyboard::Key::Character("x".into()),
+        keyboard::key::Code::KeyX,
+        keyboard::Modifiers::empty(),
+        false,
+    ));
+    terminal.send(redraw());
+    assert!(terminal.peer.fence().is_empty(), "it is sent nothing");
+    let copied = TerminalWidget::<()>::selected_text(&screen, terminal.state());
+    assert_eq!(copied.as_deref(), Some("hello"));
+
+    // Attached again, before its first screen has come.
+    terminal.widget.paused = false;
+    terminal.widget.read_only = false;
+    terminal.widget.snapshot_override = Some(Arc::new(RenderSnapshot::empty()));
+    terminal.send(redraw());
+    assert_eq!(terminal.state().focused, Some(true), "told its focus again");
+    assert!(terminal.state().selection.is_some());
+    terminal.widget.snapshot_override = Some(screen);
+    terminal.send(redraw());
+    assert!(terminal.state().selection.is_some());
+
+    // Another grid's rows aren't what was selected.
+    let mut other = grid(&["other"], 0);
+    other.scroll.total = 1;
+    terminal.widget.snapshot_override = Some(Arc::new(other));
+    terminal.send(redraw());
+    assert!(terminal.state().selection.is_none());
+}
+
+#[test]
+fn a_terminal_out_of_reach_shows_its_lowest_written_rows() {
+    let shown = |rows: &[&str], room, cursor| {
+        let mut snapshot = grid(rows, 40);
+        snapshot.cursor = Some(CursorSnapshot {
+            column: 0,
+            row: cursor,
+            shape: CursorShape::Block,
+            color: Rgb::default(),
+            visible: true,
+            blinking: false,
+        });
+        let shown = lowest_rows(Arc::new(snapshot), room);
+        let text = shown
+            .lines
+            .iter()
+            .map(|line| line.cells.iter().map(|cell| cell.text.as_str()).collect())
+            .collect::<Vec<String>>();
+        (
+            text,
+            shown.scroll.top(),
+            shown.cursor.map(|cursor| cursor.row),
+        )
+    };
+    let strings = |rows: &[&str]| rows.iter().map(ToString::to_string).collect::<Vec<_>>();
+
+    // The prompt is at the end, and a row is known by the same name.
+    assert_eq!(
+        shown(&["a", "b", "c"], 2, 2),
+        (strings(&["b", "c"]), 48, Some(1))
+    );
+    // Room is taken from the blank rows first.
+    assert_eq!(
+        shown(&["a", "b", " ", ""], 2, 1),
+        (strings(&["a", "b"]), 47, Some(1))
+    );
+    assert_eq!(shown(&["a"], 2, 0), (strings(&["a"]), 47, Some(0)));
+}

@@ -3099,6 +3099,15 @@ impl Cagents {
                 .startup_terminal_tab_status(id)
                 .flatten()
                 .map(from_pair),
+            // The pane keeps the terminal's last screen while its first try
+            // to reconnect is out, and says so.
+            Some(CardRuntime::Loading) if self.lost_screen(id).is_some() => {
+                let (_, state) = self.lost_screen(id).expect("checked above");
+                Some(TabStatus {
+                    label: Cow::Owned(self.terminal_rejoin_title(id, state)),
+                    mark: TabMark::Own,
+                })
+            }
             None | Some(CardRuntime::Loading) => Some(busy(starting)),
             // A terminal waiting for its device keeps its own mark, as a
             // waiting chat does: nothing in it went wrong, and the pane

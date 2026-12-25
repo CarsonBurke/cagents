@@ -2354,7 +2354,7 @@ fn editor_read_on(
         root: root.clone(),
         path: path.clone(),
     };
-    match client.request_named_until(request, deadline)? {
+    match client.request_named_prompt(request, deadline)? {
         Some(editor::Reply::Read(loaded)) => Ok(loaded),
         Some(editor::Reply::Saved(_)) => Err(unexpected("a saved file")),
         None => match client.device_operation_until(Operation::Read { root, path }, deadline)? {

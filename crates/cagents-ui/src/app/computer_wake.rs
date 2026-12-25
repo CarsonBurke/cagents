@@ -63,6 +63,10 @@ impl Cagents {
         // that did rejoin what their daemon still hosts.
         if crate::device::is_remote() {
             self.device_ui.probe.returned(now);
+            // A device known to be away has its panels read as it answers.
+            if !self.daemon_health_ui.health.unavailable() {
+                self.device_source_activity(true);
+            }
         }
         // Sleep can silently sever an idle board-watch socket or pause a
         // backoff wait; replace the watch immediately if the board is visible.

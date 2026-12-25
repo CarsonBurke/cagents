@@ -610,6 +610,8 @@ impl Cagents {
             && self.chat_offers_fresh_conversation(id);
         let content: Element<'a, Message> = if let Some(view) = self.saved_terminal_view(id) {
             view
+        } else if let Some((handle, _)) = self.lost_screen(id) {
+            self.terminal_content_view(id, handle, card, chrome, card_focused)
         } else {
             match self.cards.get(&id) {
             Some(CardRuntime::Chat(_)) => self.chat_view(id).map(move |message| match message {

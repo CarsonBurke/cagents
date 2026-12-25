@@ -332,18 +332,21 @@ impl Peer {
         peer
     }
     fn publish(&mut self, event: Option<WireTerminalEvent>) -> u64 {
-        self.sequence += 1;
-        let id = self.handle.terminal_id();
         if let Some(event) = event {
             self.send
                 .send(ServerMessage::Event {
-                    terminal_id: id,
-                    sequence: self.sequence,
+                    terminal_id: self.handle.terminal_id(),
+                    sequence: self.sequence + 1,
                     event,
                 })
                 .unwrap();
         }
-        let mut snapshot = RenderSnapshot::empty();
+        self.show(RenderSnapshot::empty())
+    }
+    /// Shows `snapshot` as the terminal's next screen.
+    pub(super) fn show(&mut self, mut snapshot: RenderSnapshot) -> u64 {
+        self.sequence += 1;
+        let id = self.handle.terminal_id();
         snapshot.generation = self.sequence;
         snapshot.activity = Some(crate::model::TerminalOutputActivity {
             sequence: self.sequence,

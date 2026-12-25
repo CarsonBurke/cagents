@@ -338,10 +338,18 @@ When the connection is
 lost, as when this computer sleeps or changes network, a banner says so, and
 open terminals and chats reconnect by themselves once the device answers. Chats
 and terminals rejoin only what still runs there; otherwise a chat keeps
-**Reconnect** and a terminal **Retry**. When this computer wakes, a window asks
+**Reconnect** and a terminal **Retry**. A terminal keeps its last screen
+meanwhile, with what it waits for beneath. You can select and copy the rows in
+view, but not scroll, search or type until it is back, and then it is where you
+had scrolled to. Changes and Files keep their rows, and are read again as the
+device answers or this computer wakes.
+
+When this computer wakes, a window asks
 the device at once whether their connection still works, and tries another
 after three seconds without an answer. One that does answer is kept, with
-everything under way on it. Startup failures identify the selected device and include
+everything under way on it. Once the device answers on another, what the window
+was reading over the silent one is read again there. A change is never sent a
+second time: if its connection is lost, its pane says so. Startup failures identify the selected device and include
 SSH diagnostics. When SSH itself cannot reach the device (no answer within its
 15-second connect timeout, a name that does not resolve, a refused login), the
 window or command says so after that one attempt, with SSH's reason. A device
