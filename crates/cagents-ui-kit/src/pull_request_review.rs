@@ -274,7 +274,8 @@ pub enum Action {
         generation: u64,
         order: u64,
         draft_version: Option<String>,
-        result: Result<(), String>,
+        /// Whether the change to the drafts was kept.
+        result: Result<bool, String>,
     },
     RetryCacheSave,
     /// A shell without its own list asks it to (re)load.
@@ -440,6 +441,9 @@ pub enum Effect {
     /// A discussion of the whole file opened above the first diff row, so
     /// the diff scrolls back to it.
     RevealFileDiscussion,
+    /// A discussion of this line of the new version opened, so the diff
+    /// scrolls to it, once there is one.
+    RevealLineDiscussion(u32),
     /// Descriptions are to be shown with every section open, or folded, from
     /// now on.
     DescriptionsOpen(bool),
@@ -932,6 +936,8 @@ pub struct State {
     refreshing: bool,
     context: Option<ReviewContext>,
     loaded_snapshot: Option<Arc<Loaded>>,
+    /// The next read brings the discussion too, whether or not GitHub says it
+    /// changed.
     force_conversation: bool,
     authority_revision: u64,
     range: Option<PullRequestRange>,
@@ -1135,6 +1141,9 @@ impl State {
             .then(|| uuid::Uuid::new_v4().to_string());
         snapshot.drafts_changed = draft_version.is_some();
         snapshot.drafts_version = draft_version.clone();
+        if let Some(version) = &draft_version {
+            self.drafts_saving(version.clone());
+        }
         let order = self.next_cache_order();
         let generation = self.generation;
         ActionTask::perform(
@@ -1427,11 +1436,6 @@ impl State {
         self.notice = Some(format!("Could not prepare PR checkout. {error}"));
     }
 
-    /// The pane's notice, as text.
-    pub fn notice_text(&self) -> Option<&str> {
-        self.notice.as_deref()
-    }
-
     pub fn target(&self) -> Option<&ReviewTarget> {
         self.target.as_ref()
     }
@@ -1559,7 +1563,7 @@ pub struct AppliedRepositoryEffects {
 impl State {
     /// Drains all accumulated [`Effect`]s, applies the repository-runtime
     /// effects (`OpenFile`, `NextChange`, `PreviousChange`, `CloseFile`,
-    /// `RevealFileDiscussion`) directly to `runtime`, and returns the
+    /// `RevealFileDiscussion`, `RevealLineDiscussion`) directly to `runtime`, and returns the
     /// remaining shell-level actions (URLs, checkout, selection persistence).
     ///
     /// Shared by both `cagents-ui` and `ceditor` so review-to-diff routing stays
@@ -1611,6 +1615,9 @@ impl State {
                 Effect::RevealFileDiscussion => applied
                     .repository_tasks
                     .push(runtime.update(RepositoryAction::RevealDiffTop { card })),
+                Effect::RevealLineDiscussion(line) => applied
+                    .repository_tasks
+                    .push(runtime.update(RepositoryAction::RevealDiffLine { card, line })),
                 Effect::OpenUrl(url) => applied.open_urls.push(url),
                 Effect::Checkout(target) => applied.checkout = Some(target),
                 Effect::OpenCheckout(path) => applied.open_checkout = Some(path),
@@ -1813,11 +1820,19 @@ impl State {
                 draft_version,
                 result,
             } => {
+                if generation == self.generation
+                    && let Some(version) = &draft_version
+                {
+                    match &result {
+                        Ok(kept) => self.draft_version_saved(version, *kept),
+                        Err(_) => self.drafts_not_saved(version),
+                    }
+                }
                 if generation == self.generation && order == self.cache_order {
                     match result {
-                        Ok(()) => {
+                        Ok(_) => {
                             self.cache_save_error = None;
-                            self.drafts_cache_saved(draft_version);
+                            self.drafts_cache_saved();
                         }
                         Err(error) => {
                             self.cache_save_error = Some(error);
@@ -2023,7 +2038,6 @@ impl State {
                                     && loaded.discussion_stamp == previous.discussion_stamp
                                     && same_diff_authority(&loaded.context, &previous.context)
                             });
-                        self.force_conversation = false;
                         self.loaded_snapshot = Some(loaded.clone());
                         self.adopt(&loaded);
                         self.look_for_pictures_again();
@@ -2976,6 +2990,7 @@ impl State {
         self.review_catch_up_due = None;
         self.load_generation = self.load_generation.wrapping_add(1);
         self.pages.hidden_reread = true;
+        self.discussion.loading = false;
         self.viewed_after_load.clear();
         self.pages.loading = false;
         let generation = self.generation;
@@ -3447,14 +3462,6 @@ impl State {
                 .on_press_maybe((!modal_open).then_some(Action::Close))
                 .into(),
         ]);
-        if self.unsaved_draft_reason().is_some() {
-            controls.insert(
-                0,
-                crate::ui_controls::button::secondary("Retry saving draft")
-                    .on_press_maybe((!modal_open).then(|| self.fenced(Action::RetryCacheSave)))
-                    .into(),
-            );
-        }
         let controls = crate::ui_controls::toolbar_actions(controls);
         widget::row::with_children(vec![
             identity,
@@ -3570,8 +3577,9 @@ impl State {
     /// beneath it are named, and a notice that appeared as a new child would
     /// shift them by an index under a click already in flight.
     pub fn notice(&self, modal_open: bool) -> Element<'_, Action> {
-        widget::column::with_capacity(3)
+        widget::column::with_capacity(4)
             .push_maybe(self.discussion_notice(modal_open))
+            .push_maybe(self.cancelled_notice(modal_open))
             .push_maybe(self.unsaved_draft_reason().map(|reason| {
                 // This row says what a refused press would, with the reason.
                 let held = if self.held_by_unsaved_draft() {
@@ -3583,7 +3591,8 @@ impl State {
                     Cow::Owned(format!(
                         "Your review draft couldn't be saved{held}. {reason}"
                     )),
-                    widget::Space::new(),
+                    crate::ui_controls::button::quiet("Retry saving draft")
+                        .on_press_maybe((!modal_open).then(|| self.fenced(Action::RetryCacheSave))),
                 )
             }))
             .push(self.pane_notice(modal_open))
@@ -5181,10 +5190,11 @@ fn viewed_outcome(
         Ok(ReviewMutationOutcome::OutcomeUnknown { failure }) => {
             ViewedOutcome::Unknown(failure.message)
         }
-        // Validation and process failures never reached GitHub; anything else
-        // may have.
+        // Validation and process failures never reached GitHub, and a rate limit
+        // is its refusal; anything else may have been applied.
         Err(
             error @ (crate::github::GitHubError::Validation(_)
+            | crate::github::GitHubError::RateLimited { .. }
             | crate::github::GitHubError::Process(_)),
         ) => ViewedOutcome::NotApplied(error.to_string()),
         Err(error) => ViewedOutcome::Unknown(error.to_string()),

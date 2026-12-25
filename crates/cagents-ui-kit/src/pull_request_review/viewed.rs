@@ -390,6 +390,7 @@ impl Sender {
         {
             refused = Some(match failure {
                 discussion::Outcome::Refused(message)
+                | discussion::Outcome::Declined(message)
                 | discussion::Outcome::Unsent(message)
                 | discussion::Outcome::Unknown(message) => message,
                 discussion::Outcome::Applied => unreachable!(),

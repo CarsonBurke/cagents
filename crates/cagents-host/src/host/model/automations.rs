@@ -2410,7 +2410,7 @@ impl Registry {
         now_ms: u64,
     ) -> Result<Automation, String> {
         if enabled && !confirmed {
-            return Err("Confirm unattended execution before enabling this automation".into());
+            return Err(crate::automations::CONFIRM_ENABLING.into());
         }
         let tx = self
             .db

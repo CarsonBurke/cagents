@@ -155,13 +155,15 @@ impl Cagents {
         }
         main.push(design::horizontal_rule());
         let in_review = move |action| Message::PullRequestReview { card: id, action };
+        if collapsed && review.is_open() {
+            main.push(review.notice(modal_open).map(in_review));
+        }
         if let Some(opening) = review.opening_page(collapsed, modal_open) {
             main.push(opening.map(in_review));
         } else if review.shows_description() {
-            // Without the side panel, what it says about the review comes
-            // before the description.
+            // Without the side panel, the summary it holds comes before the
+            // description.
             let (above, page_width) = if collapsed {
-                main.push(review.notice(modal_open).map(in_review));
                 (Some(review.summary(modal_open)), width)
             } else {
                 (None, width - panel_width)
