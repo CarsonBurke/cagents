@@ -147,7 +147,7 @@ impl Context {
         let activity = Activity::automation(&request);
         let scoped = self.is_scoped();
         self.connect(activity)?
-            .request(request)
+            .request_with_visibility(request)
             .map_err(|error| super::super::request_failure::message(error, activity, scoped))
     }
 
