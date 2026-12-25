@@ -1,4 +1,3 @@
-#![cfg(target_os = "linux")]
 //! A daemon that ends unasked comes back by itself, on the socket it had. One
 //! that was told to stop stays away.
 
@@ -19,6 +18,74 @@ use std::{
 };
 
 pub(crate) const SOON: Duration = Duration::from_secs(30);
+const SUPERVISOR: &str = "cagents-keeper";
+
+/// What the system knows about running processes.
+#[cfg(target_os = "linux")]
+mod processes {
+    use std::{fs, path::Path};
+
+    /// The number and name of each process that was started with `variable`.
+    pub(super) fn with_variable(variable: &str) -> Vec<(u32, String)> {
+        fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| {
+                let pid = entry.file_name().to_str()?.parse().ok()?;
+                let environment = fs::read(entry.path().join("environ")).ok()?;
+                environment
+                    .split(|byte| *byte == 0)
+                    .any(|own| own == variable.as_bytes())
+                    .then_some(())?;
+                let name = fs::read_to_string(entry.path().join("comm")).ok()?;
+                Some((pid, name.trim().to_owned()))
+            })
+            .collect()
+    }
+
+    /// Whether process `pid` has `file` open.
+    pub(super) fn holds(pid: u32, file: &Path) -> bool {
+        fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|held| {
+            held.flatten()
+                .any(|held| fs::read_link(held.path()).is_ok_and(|held| held == file))
+        })
+    }
+}
+
+/// Darwin tells the same through its own tools. It doesn't name a process, so
+/// what it was started as is its name.
+#[cfg(target_os = "macos")]
+mod processes {
+    use std::{path::Path, process::Command};
+
+    fn output(program: &str, arguments: &[&str]) -> String {
+        let output = Command::new(program).args(arguments).output().unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    pub(super) fn with_variable(variable: &str) -> Vec<(u32, String)> {
+        output("/bin/ps", &["-axwwE", "-o", "pid=,command="])
+            .lines()
+            .filter_map(|line| {
+                let mut words = line.split_whitespace();
+                let pid = words.next()?.parse().ok()?;
+                let name = words.next()?;
+                words
+                    .any(|word| word == variable)
+                    .then(|| (pid, name.to_owned()))
+            })
+            .collect()
+    }
+
+    pub(super) fn holds(pid: u32, file: &Path) -> bool {
+        let Ok(file) = file.canonicalize() else {
+            return false;
+        };
+        output("/usr/sbin/lsof", &["-a", "-p", &pid.to_string(), "-Fn"])
+            .lines()
+            .any(|line| line.strip_prefix('n').map(Path::new) == Some(&*file))
+    }
+}
 
 /// A daemon with its supervisor, and whatever takes the place of either.
 pub(crate) struct Service {
@@ -90,37 +157,18 @@ impl Service {
     /// Every process of this service, by its environment.
     fn processes(&self) -> Vec<(u32, String)> {
         let home = format!("HOME={}", self.fixture.root.path().join("home").display());
-        fs::read_dir("/proc")
-            .unwrap()
-            .flatten()
-            .filter_map(|entry| {
-                let pid = entry.file_name().to_str()?.parse().ok()?;
-                let environment = fs::read(entry.path().join("environ")).ok()?;
-                environment
-                    .split(|byte| *byte == 0)
-                    .any(|variable| variable == home.as_bytes())
-                    .then_some(())?;
-                let name = fs::read_to_string(entry.path().join("comm")).ok()?;
-                Some((pid, name.trim().to_owned()))
-            })
-            .collect()
+        processes::with_variable(&home)
     }
 
     /// The supervisor, once it holds what the next daemon needs.
     pub fn supervisor(&self) -> u32 {
         let lease = self.socket().with_file_name("cagentsd.lock");
-        let holds_lease = |pid: u32| {
-            fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|held| {
-                held.flatten()
-                    .any(|held| fs::read_link(held.path()).is_ok_and(|held| held == lease))
-            })
-        };
         let deadline = Instant::now() + SOON;
         loop {
             if let Some((pid, _)) = self
                 .processes()
                 .into_iter()
-                .find(|(pid, name)| name == "cagents-keeper" && holds_lease(*pid))
+                .find(|(pid, name)| name == SUPERVISOR && processes::holds(*pid, &lease))
             {
                 return pid;
             }

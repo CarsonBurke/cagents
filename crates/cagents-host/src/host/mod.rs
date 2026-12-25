@@ -1841,18 +1841,14 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let mut local_publication = standby
         .as_mut()
         .and_then(daemon::standby::Activated::take_local_publication);
-    // Inherited Ready custody must reserve its listener before selecting a
-    // staged build or claiming permission to change the workspace.
-    #[cfg(target_os = "macos")]
-    let reserved_listener = ready_admission
-        .as_ref()
-        .map(|_| reserve_serving_listener(&paths))
-        .transpose()?;
-    #[cfg(not(target_os = "macos"))]
-    let reserved_listener = supervision
-        .successor()
-        .map(|place| place.listener(&paths, || reserve_serving_listener(&paths)))
-        .transpose()?;
+    let reserved_listener = match supervision.successor() {
+        Some(place) => Some(place.listener(&paths, || reserve_serving_listener(&paths))?),
+        // Inherited Ready custody must reserve its listener before selecting a
+        // staged build or claiming permission to change the workspace.
+        #[cfg(target_os = "macos")]
+        None if ready_admission.is_some() => Some(reserve_serving_listener(&paths)?),
+        None => None,
+    };
     #[cfg(target_os = "macos")]
     let mut parked_installed = if let Some(ready) = &ready_admission
         && local_publication.is_some()

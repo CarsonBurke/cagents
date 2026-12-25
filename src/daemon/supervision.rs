@@ -96,7 +96,7 @@ impl Supervision {
                 channel,
                 LEAVING.as_ptr().cast(),
                 LEAVING.len(),
-                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                crate::descriptor_frame::SEND_FLAGS,
             );
         }
         errno::set_errno(saved);

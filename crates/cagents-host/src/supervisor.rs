@@ -53,9 +53,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A daemon on macOS can't be started again from its own image yet.
-const AVAILABLE: bool = cfg!(target_os = "linux");
-
 const SUPERVISE: &str = "--supervise";
 /// Starts a daemon that goes on where one that ended left off.
 pub const SUPERVISED: &str = "--supervised";
@@ -254,7 +251,8 @@ enum Ends {
     ByItself,
 }
 
-/// Whether this thread's process is told to stop when its parent ends.
+/// Whether this thread's process is told to stop when its parent ends. Only
+/// Linux tells it; elsewhere [`Channel::ended`] is asked in time.
 fn end_with_parent(told: bool) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     // SAFETY: prctl takes scalar arguments and is async-signal-safe.
@@ -291,9 +289,10 @@ impl Channel {
         ends: Ends,
     ) -> io::Result<(Self, Child)> {
         let (ours, theirs) = UnixStream::pair()?;
-        let image = crate::process::own_image()?;
-        let mut command =
-            crate::descriptor_limit::companion(program.unwrap_or_else(|| image.path()));
+        let mut command = crate::descriptor_limit::companion(match program {
+            Some(program) => program.to_owned(),
+            None => own_program()?,
+        });
         command
             .arg0(name)
             .args(arguments)
@@ -342,6 +341,22 @@ impl Channel {
         .map_err(io::Error::other)
     }
 
+    /// Whether the other end has ended. What it said before may still wait.
+    fn ended(&self) -> io::Result<bool> {
+        let mut other = [libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        loop {
+            match crate::descriptor::poll_with_slack(&mut other, 0, Duration::ZERO) {
+                Ok(_) => return Ok(other[0].revents & libc::POLLHUP != 0),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// Waits for the next word as long as it takes.
     ///
     /// # Errors
@@ -359,6 +374,20 @@ impl Channel {
         .map_err(io::Error::other)?;
         let kept = Kept::from_descriptors(&word.descriptors, descriptors)?;
         Ok((word, kept))
+    }
+}
+
+/// What starts this very program again.
+///
+/// Linux starts the running image, whatever became of its file. Darwin only
+/// starts files. The clone that [`crate::process::own_image`] makes there
+/// wouldn't do: a daemon finds its installation by where its program is. An
+/// installed version's files never change.
+fn own_program() -> io::Result<PathBuf> {
+    if cfg!(target_os = "linux") {
+        Ok("/proc/self/exe".into())
+    } else {
+        crate::process::current_executable()
     }
 }
 
@@ -930,7 +959,7 @@ pub struct Successor {
 impl Supervision {
     /// For a daemon that was started by anything but a supervisor.
     pub fn from_environment() -> Self {
-        if AVAILABLE && std::env::var_os(SUPERVISOR_ENV).is_none_or(|value| value != "off") {
+        if std::env::var_os(SUPERVISOR_ENV).is_none_or(|value| value != "off") {
             Self::Wanted
         } else {
             Self::None
@@ -1058,7 +1087,8 @@ impl Successor {
         // The lease names this daemon now. If the supervisor ends from here on,
         // the daemon starts another.
         end_with_parent(false)?;
-        if daemon::termination_requested() {
+        // Until now, whoever stopped the daemon stopped the supervisor.
+        if daemon::termination_requested() || self.channel.ended()? {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "the daemon was told to stop before it served",
@@ -1070,7 +1100,6 @@ impl Successor {
 
     /// The listener clients may already be waiting at, or what `bind` answers
     /// if nobody can find that one any more. The caller holds the lease.
-    #[cfg(not(target_os = "macos"))]
     pub(crate) fn listener(
         &self,
         paths: &RuntimePaths,
@@ -1091,7 +1120,6 @@ impl Successor {
         Ok(listener)
     }
 
-    #[cfg(not(target_os = "macos"))]
     fn kept_listener(&self, paths: &RuntimePaths) -> io::Result<Option<UnixListener>> {
         use std::os::unix::fs::FileTypeExt;
 

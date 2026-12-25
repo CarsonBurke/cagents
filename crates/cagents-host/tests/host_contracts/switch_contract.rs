@@ -1,4 +1,3 @@
-#![cfg(target_os = "linux")]
 //! Another version of the daemon takes the place of a running one. Nobody is
 //! turned away meanwhile, what runs goes on, and a version that doesn't do
 //! leaves the one from before in its place.
@@ -26,7 +25,8 @@ use std::{
 const LOOK_AGAIN: Duration = Duration::from_millis(20);
 
 /// The folder of a version, beside the program under test so that a link to it
-/// is enough.
+/// is enough. Darwin tells a process only one of its program's names, so there
+/// each version has a file of its own.
 struct Version(tempfile::TempDir);
 
 impl Version {
@@ -44,7 +44,11 @@ impl Version {
     fn that_works() -> Self {
         Self::new(|program| {
             let built = crate::cli::cagentsd().canonicalize().unwrap();
-            fs::hard_link(built, program).unwrap();
+            if cfg!(target_os = "macos") {
+                fs::copy(built, program).unwrap();
+            } else {
+                fs::hard_link(built, program).unwrap();
+            }
         })
     }
 
