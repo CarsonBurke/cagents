@@ -2144,6 +2144,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
         supervised
     };
+    let from_supervisor = supervision.successor().is_some();
     let mut supervision = Some(supervision);
     let mut supervised = None;
     // Who serves and how far the start has come needs nothing from the saved
@@ -2672,6 +2673,13 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     // One that ends before this couldn't start, though it answered clients.
     // Whoever sees that the start is finished can rely on this being said.
     host.services().supervisor().started();
+    if !recovery_only
+        && !from_supervisor
+        && let Ok(broken_current) = std::env::var(crate::install::REPLACED_CURRENT_ENV)
+        && !broken_current.is_empty()
+    {
+        kept::recover_from_broken_current(&host, broken_current);
+    }
     taking_up::again::start(&host);
     host.lifecycle().taking_up().open();
 

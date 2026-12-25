@@ -12,6 +12,9 @@ pub(crate) const NAME: &str = "start";
 const TEXT: &str = include_str!("start.sh");
 /// What a program ends with to say that this version cannot run here.
 pub const CANNOT_RUN: u8 = 70;
+/// Set only when `start` or daemon startup falls back to `previous` because
+/// `current` could not run at all, naming that broken `current` folder.
+pub const REPLACED_CURRENT_ENV: &str = "CAGENTS_REPLACED_CURRENT";
 
 /// Whether a program that ended like this could not run at all, so that the
 /// version before it is to be started instead. One that somebody ended could.
@@ -85,11 +88,12 @@ mod tests {
         assert_eq!(start().0.code(), Some(70));
         write_program(
             &trees[0].program("cagents"),
-            "#!/bin/sh\necho older \"$@\"\n",
+            "#!/bin/sh\necho \"older ${CAGENTS_REPLACED_CURRENT-} $*\"\n",
         );
 
         install.keep(&lock, &trees[1]).unwrap();
         assert_eq!(start().1, "0.2.21 daemon a b\n");
+        let broken_name = trees[1].name().to_owned();
         for (ends, passed_over) in [
             ("exit 0", false),
             ("exit 1", false),
@@ -113,17 +117,17 @@ mod tests {
             let (status, text) = start();
             assert_eq!(status.success(), passed_over || ends == "exit 0", "{ends}");
             let expected = if passed_over {
-                "older daemon a b\n"
+                format!("older {broken_name} daemon a b\n")
             } else {
-                ""
+                String::new()
             };
             assert_eq!(text, expected, "{ends}");
         }
         for damaged in ["#!/none\n", ""] {
             write_program(&new, damaged);
-            assert_eq!(start().1, "older daemon a b\n");
+            assert_eq!(start().1, format!("older {broken_name} daemon a b\n"));
         }
         fs::remove_file(&new).unwrap();
-        assert_eq!(start().1, "older daemon a b\n");
+        assert_eq!(start().1, format!("older {broken_name} daemon a b\n"));
     }
 }

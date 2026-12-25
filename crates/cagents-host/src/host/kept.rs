@@ -1,14 +1,24 @@
 //! This version has gone on for its first minute in the place of another, so
 //! from now on it is the one that starts.
 
+use super::state::SharedHost;
 use crate::{
+    daemon::supervision::TRIAL_ENV,
     install::{Install, Result, Tree},
     supervisor::Line,
+    terminal_ipc::StartupState,
 };
-use std::{sync::Arc, thread, time::Duration};
+use std::{
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 /// How long after a try that didn't work, such as on a full disk.
 const TRY_AGAIN: Duration = Duration::from_secs(30);
+/// How long a fallback service runs healthy before replacing a broken `current`.
+const FALLBACK_TRIAL: Duration = Duration::from_secs(60);
+const POLL: Duration = Duration::from_millis(250);
 
 /// The version selected when this daemon began serving, so an independent
 /// installation (`install.sh`) during the trial minute is not overwritten when
@@ -102,10 +112,123 @@ fn keep_if_unchanged(
     Ok(Kept::Selected)
 }
 
+/// Started in place of `broken_name`, which could not run at all: once this
+/// version (`previous`) has served healthily for a minute, refuses `broken_name`
+/// and selects this version as `current` so the computer can update again.
+pub(super) fn recover_from_broken_current(host: &SharedHost, broken_name: String) {
+    let Ok((install, running)) = Install::of_running() else {
+        return;
+    };
+    let matches_fallback = install
+        .previous()
+        .ok()
+        .flatten()
+        .is_some_and(|previous| previous.name() == running.name())
+        && current_link_name(&install).as_deref() == Some(broken_name.as_str())
+        && running.name() != broken_name;
+    if !matches_fallback {
+        return;
+    }
+    let host = Arc::clone(host);
+    let spawned = thread::Builder::new()
+        .name("cagents-kept-fallback".into())
+        .spawn(move || {
+            let started = Instant::now();
+            let wait = fallback_trial();
+            while started.elapsed() < wait {
+                if host.is_shutting_down() {
+                    return;
+                }
+                thread::sleep(POLL.min(wait.saturating_sub(started.elapsed())));
+            }
+            if host.is_shutting_down() || host.startup_state() != StartupState::Ready {
+                return;
+            }
+            let mut warned = false;
+            loop {
+                match replace_broken_current(&install, &running, &broken_name) {
+                    Ok(true) => {
+                        tracing::info!(
+                            version = running.version(),
+                            broken = broken_name,
+                            "the selected version could not run, so this version is what starts now"
+                        );
+                        if let Some(next) = host.services().next_version() {
+                            next.changed().notify();
+                        }
+                        return;
+                    }
+                    Ok(false) => return,
+                    Err(error) => {
+                        if !std::mem::replace(&mut warned, true) {
+                            tracing::warn!(
+                                %error,
+                                broken = broken_name,
+                                "could not replace the version that could not run; trying again"
+                            );
+                        }
+                    }
+                }
+                let paused = Instant::now();
+                while paused.elapsed() < TRY_AGAIN {
+                    if host.is_shutting_down() {
+                        return;
+                    }
+                    thread::sleep(POLL.min(TRY_AGAIN.saturating_sub(paused.elapsed())));
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "could not watch fallback start to replace broken current");
+    }
+}
+
+fn fallback_trial() -> Duration {
+    std::env::var(TRIAL_ENV)
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+        .map_or(FALLBACK_TRIAL, Duration::from_secs)
+}
+
+fn replace_broken_current(install: &Install, running: &Tree, broken_name: &str) -> Result<bool> {
+    let lock = install.lock()?;
+    let Some(current_name) = current_link_name(install) else {
+        return Ok(false);
+    };
+    let is_previous = install
+        .previous()?
+        .is_some_and(|previous| previous.name() == running.name());
+    if current_name != broken_name || !is_previous || running.name() == broken_name {
+        return Ok(false);
+    }
+    let broken_version = install
+        .current()
+        .ok()
+        .map(|tree| tree.version().to_owned())
+        .unwrap_or_else(|| crate::install::version_in(broken_name).to_owned());
+    install.refuse_named(
+        &lock,
+        broken_name,
+        &broken_version,
+        "it could not start on this computer",
+        None,
+    )?;
+    install.keep(&lock, running)?;
+    Ok(true)
+}
+
+fn current_link_name(install: &Install) -> Option<String> {
+    if let Ok(tree) = install.current() {
+        return Some(tree.name().to_owned());
+    }
+    let target = std::fs::read_link(install.prefix().join("current")).ok()?;
+    let name = target.strip_prefix("versions").ok()?.to_str()?;
+    (!name.is_empty() && !name.contains('/')).then(|| name.to_owned())
+}
+
 fn selected(install: &Install) -> Option<String> {
     install.current().ok().map(|tree| tree.name().to_owned())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +302,31 @@ mod tests {
             Kept::Selected
         );
         assert_eq!(install.current().unwrap().name(), "0.2.21");
+    }
+
+    #[test]
+    fn replaces_broken_current_with_previous_and_refuses_broken_version() {
+        let (_dir, install, trees) = fixture(&["0.2.20", "0.2.21"]);
+        install.keep(&install.lock().unwrap(), &trees[1]).unwrap();
+        assert_eq!(install.current().unwrap().name(), "0.2.21");
+        assert_eq!(install.previous().unwrap().unwrap().name(), "0.2.20");
+
+        assert!(replace_broken_current(&install, &trees[0], "0.2.21").unwrap());
+        assert_eq!(install.current().unwrap().name(), "0.2.20");
+        assert!(install.previous().unwrap().is_none());
+        assert!(install.state().refuses("0.2.21", "0.2.21"));
+    }
+
+    #[test]
+    fn does_not_replace_current_when_running_is_not_previous_or_current_changed() {
+        let (_dir, install, trees) = fixture(&["0.2.20", "0.2.21", "0.2.22"]);
+        install.keep(&install.lock().unwrap(), &trees[1]).unwrap();
+        // Hand-started tree that is not `previous` changes nothing.
+        assert!(!replace_broken_current(&install, &trees[2], "0.2.21").unwrap());
+        assert_eq!(install.current().unwrap().name(), "0.2.21");
+        // Another version already became `current` meanwhile.
+        assert!(!replace_broken_current(&install, &trees[0], "0.2.19").unwrap());
+        assert_eq!(install.current().unwrap().name(), "0.2.21");
+        assert!(install.state().failed.is_empty());
     }
 }
