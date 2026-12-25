@@ -20595,3 +20595,306 @@ fn an_attachments_close_shows_in_every_theme() {
         );
     }
 }
+
+/// The permissions popover centers above its trigger chip (or the blocked-
+/// permissions notice when no mode chip is shown) instead of the full-width
+/// footer, and falls back to the footer when neither or both toggles exist.
+#[test]
+fn permissions_popover_anchors_to_its_trigger_and_falls_back_to_footer() {
+    use super::super::{PERMISSION_PICKER_CONTROL, PERMISSION_RESOLVE_CONTROL};
+    use iced::advanced::widget::{
+        Operation,
+        operation::{Focusable, Scrollable},
+    };
+    use iced::advanced::{Layout, layout, widget::Tree};
+
+    struct FindControl {
+        id: widget::Id,
+        rect: Option<iced::Rectangle>,
+    }
+    impl Operation for FindControl {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: &mut dyn Focusable,
+        ) {
+            if id == Some(&self.id) {
+                self.rect = Some(bounds);
+            }
+        }
+    }
+
+    struct FindScrollable {
+        id: widget::Id,
+        rect: Option<iced::Rectangle>,
+    }
+    impl Operation for FindScrollable {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: iced::Rectangle,
+            _: iced::Vector,
+            _: &mut dyn Scrollable,
+        ) {
+            if id == Some(&self.id) {
+                self.rect = Some(bounds);
+            }
+        }
+    }
+
+    let measure_overlay = |runtime: &Runtime, width: f32, control: Option<&str>| {
+        let renderer = crate::app::tests::headless_renderer();
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let mut element = view_with(runtime, &shortcuts, width);
+        let mut tree = Tree::new(element.as_widget());
+        let viewport = iced::Rectangle::with_size(iced::Size::new(width, 900.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+        );
+        let trigger = control.map(|role| {
+            operated(
+                &mut element,
+                &mut tree,
+                &node,
+                &renderer,
+                FindControl {
+                    id: card_control_id(runtime.target.card, role),
+                    rect: None,
+                },
+            )
+            .rect
+            .unwrap_or_else(|| panic!("{role} should be mounted"))
+        });
+        let mut overlay = element
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                iced::Vector::ZERO,
+            )
+            .expect("open permissions popover draws an overlay");
+        let popup_node = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+        let mut found = FindScrollable {
+            id: card_control_id(runtime.target.card, "chat-permissions-scroll"),
+            rect: None,
+        };
+        overlay
+            .as_overlay_mut()
+            .operate(Layout::new(&popup_node), &renderer, &mut found);
+        let scroll = found
+            .rect
+            .expect("permissions popover scroll area should be laid out");
+        (trigger, scroll)
+    };
+
+    // Normal mode chip (no blocked notice): centers on the permissions chip,
+    // not the middle of the wide footer.
+    let (mut runtime, _handle) = furnished_runtime();
+    runtime.permission_picker = true;
+    let (trigger, scroll) = measure_overlay(&runtime, 1200.0, Some(PERMISSION_PICKER_CONTROL));
+    let trigger = trigger.unwrap();
+    assert!(
+        (scroll.center_x() - trigger.center_x()).abs() <= 1.5,
+        "popover should center on its trigger chip: scroll={scroll:?}, trigger={trigger:?}"
+    );
+    assert!(
+        scroll.center_x() > 600.0 + 100.0,
+        "popover should sit over the trailing chip rather than the footer's center: {scroll:?}"
+    );
+
+    // Narrower viewport: clamps cleanly inside the pane while still covering
+    // the trigger.
+    let (narrow_trigger, narrow_scroll) =
+        measure_overlay(&runtime, 720.0, Some(PERMISSION_PICKER_CONTROL));
+    let narrow_trigger = narrow_trigger.unwrap();
+    assert!(
+        narrow_scroll.x >= crate::ui_controls::SCROLLING_FRAME - 0.5
+            && narrow_scroll.x + narrow_scroll.width + crate::ui_controls::SCROLLING_FRAME <= 720.5,
+        "clamped popover should stay inside the pane: {narrow_scroll:?}"
+    );
+    assert!(
+        narrow_scroll.x <= narrow_trigger.center_x()
+            && narrow_trigger.center_x() <= narrow_scroll.x + narrow_scroll.width,
+        "clamped popover should still span its trigger: {narrow_scroll:?} vs {narrow_trigger:?}"
+    );
+
+    // No mode chip, only blocked notice: centers on the resolve notice.
+    let (mut resolve_only, _handle) = furnished_runtime();
+    resolve_only.permission_picker = true;
+    let snapshot = Arc::make_mut(&mut resolve_only.snapshot);
+    snapshot.capabilities.permission_modes.clear();
+    snapshot.permission_denials.push(chat::PermissionDenial {
+        tool_use_id: "toolu_1".into(),
+        tool_name: "Bash".into(),
+        tool_input: None,
+        reason: "Not allowed".into(),
+        reason_type: None,
+        agent_id: None,
+    });
+    let (resolve, resolve_scroll) =
+        measure_overlay(&resolve_only, 1200.0, Some(PERMISSION_RESOLVE_CONTROL));
+    let resolve = resolve.unwrap();
+    assert!(
+        (resolve_scroll.center_x() - resolve.center_x()).abs() <= 1.5,
+        "popover should center on the resolve notice when no mode chip exists: {resolve_scroll:?} vs {resolve:?}"
+    );
+
+    // No mode chip and no blocked notice: still opens via the footer fallback.
+    let (mut fallback, _handle) = furnished_runtime();
+    fallback.permission_picker = true;
+    Arc::make_mut(&mut fallback.snapshot)
+        .capabilities
+        .permission_modes
+        .clear();
+    let (_, fallback_scroll) = measure_overlay(&fallback, 1200.0, None);
+    assert!(fallback_scroll.width > 0.0 && fallback_scroll.height > 0.0);
+}
+
+/// The default-choice footer gives its caption the full popover width and
+/// stacks the action beneath it so neither the model nor permission menu wraps
+/// a trailing orphan word.
+#[test]
+fn default_footer_stacks_caption_above_action_without_orphan_wrap() {
+    use super::super::make_default::{DefaultPart, Press};
+    use iced::advanced::widget::{Operation, operation::Focusable};
+
+    struct FindButton {
+        id: widget::Id,
+        rect: Option<iced::Rectangle>,
+    }
+    impl Operation for FindButton {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: &mut dyn Focusable,
+        ) {
+            if id == Some(&self.id) {
+                self.rect = Some(bounds);
+            }
+        }
+    }
+
+    let renderer = crate::app::tests::headless_renderer();
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let button_id = card_control_id(target.card, "chat-make-default");
+
+    for (width, part, caption_text) in [
+        (
+            design::MODEL_POPUP_WIDTH,
+            DefaultPart::Model,
+            "New chats start with what you used last.",
+        ),
+        (
+            crate::ui_controls::scrolling_width(design::PERMISSIONS_POPOVER_WIDTH)
+                - design::SCROLLBAR_GUTTER,
+            DefaultPart::PermissionMode,
+            "New Claude Code chats start with what you used last.",
+        ),
+    ] {
+        let mut footer = DefaultFooter {
+            part,
+            text: caption_text.into(),
+            warns: false,
+            press: Some(Press::Make),
+        }
+        .view(target);
+        let (mut tree, node) = laid_out(&mut footer, &renderer, iced::Size::new(width, 200.0));
+        let texts = operated(
+            &mut footer,
+            &mut tree,
+            &node,
+            &renderer,
+            PlacedTexts(vec![]),
+        )
+        .0;
+        let caption = texts
+            .iter()
+            .find(|(text, _)| text == caption_text)
+            .map(|(_, rect)| *rect)
+            .expect("footer caption should be laid out");
+        let button = operated(
+            &mut footer,
+            &mut tree,
+            &node,
+            &renderer,
+            FindButton {
+                id: button_id.clone(),
+                rect: None,
+            },
+        )
+        .rect
+        .expect("Make default button should be laid out");
+        assert!(
+            caption.height <= design::LINE_CAPTION + 1.0,
+            "caption should stay on one line at {width}px: {caption:?}"
+        );
+        assert!(
+            button.y >= caption.y + caption.height,
+            "action should sit beneath the caption: button={button:?}, caption={caption:?}"
+        );
+        assert_eq!(button.x, design::POPOVER_ROW_INSET_X);
+    }
+
+    // Quiet Remove default aligns its label with the caption while keeping its
+    // outdented hit target inside the popover inset.
+    let mut remove = DefaultFooter {
+        part: DefaultPart::PermissionMode,
+        text: "Default for new Claude Code chats\nAsk before edits".into(),
+        warns: false,
+        press: Some(Press::Remove),
+    }
+    .view(target);
+    let (mut tree, node) = laid_out(&mut remove, &renderer, iced::Size::new(364.0, 200.0));
+    let texts = operated(
+        &mut remove,
+        &mut tree,
+        &node,
+        &renderer,
+        PlacedTexts(vec![]),
+    )
+    .0;
+    let label = texts
+        .iter()
+        .find(|(text, _)| text == "Remove default")
+        .map(|(_, rect)| *rect)
+        .expect("Remove default label should be laid out");
+    let button = operated(
+        &mut remove,
+        &mut tree,
+        &node,
+        &renderer,
+        FindButton {
+            id: button_id,
+            rect: None,
+        },
+    )
+    .rect
+    .expect("Remove default button should be laid out");
+    assert!(
+        button.x >= 0.0,
+        "outdented button should stay in bounds: {button:?}"
+    );
+    assert!(
+        (label.x - design::POPOVER_ROW_INSET_X).abs() <= 0.5,
+        "Remove default label should align with the caption: {label:?}"
+    );
+}
