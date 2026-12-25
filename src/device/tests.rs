@@ -1549,17 +1549,19 @@ fn a_name_given_to_another_computer_is_noticed() {
     assert_eq!(check(None), Ok(Some(id(1))));
 
     // An edited host keeps the ID saved for the last one, and the bindings
-    // file gives it back if it was dropped. Neither says who answers there.
+    // file gives it back if it was dropped. Neither says who answers there, but
+    // only the connection is known to be another.
     save("studio.vpn", Some(id(1)));
-    assert_eq!(check(Some(id(1))), refused(NameMoved::Unverified));
+    assert_eq!(check(Some(id(1))), refused(NameMoved::Reconnected));
     assert_eq!(check(None), refused(NameMoved::Unverified));
     assert_eq!(check(Some(id(2))), refused(NameMoved::Another));
     save("studio.vpn", None);
     let bindings = path.with_file_name(DEVICE_BINDINGS_FILE_NAME);
     let bound = serde_json::json!({ "bindings": { "studio": id(1).to_string() } });
     fs::write(&bindings, bound.to_string()).unwrap();
-    assert_eq!(check(Some(id(1))), refused(NameMoved::Unverified));
+    assert_eq!(check(Some(id(1))), refused(NameMoved::Reconnected));
     fs::remove_file(&bindings).unwrap();
+    assert_eq!(check(Some(id(1))), refused(NameMoved::Unverified));
 
     // Added again, and not connected since.
     save("studio.lan", None);

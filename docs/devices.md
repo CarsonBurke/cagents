@@ -285,8 +285,9 @@ computer appears once this window has reached it.
 A row belongs to the computer it was listed for, not to its name. If the name
 is another computer's in the meantime, or its host, user or command was
 changed, pressing the row opens nothing and says why. That holds even if the
-change is only another way to the same computer. Reopen the window to list
-the device as it is saved now. An offer to update a computer whose row you
+change is only another way to the same computer. The window then lists the
+device again by itself, as it is saved now, and you can press the row there. If
+the name is another computer's, reopen the window to list that one. An offer to update a computer whose row you
 pressed is checked the same way when you accept it.
 
 What cagents compares is what is saved for the device: how it connects, and

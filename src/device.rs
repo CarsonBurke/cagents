@@ -1277,6 +1277,11 @@ pub enum NameMoved {
         "{0} was set up again and may be another computer now, so nothing was done there. Open {0} from the device menu, then reopen this window."
     )]
     Unverified(String),
+    /// Its ID is the one shown. Only the connection saved for it is another.
+    #[error(
+        "How {0} is reached was changed, so nothing was done there. Try again once {0} is listed as it is saved now."
+    )]
+    Reconnected(String),
     #[error("{0} isn’t one of your saved devices any more, so nothing was done there.")]
     Removed(String),
 }
@@ -1312,6 +1317,7 @@ fn still_named_in(
         // Added again since, and not connected to: nothing says who it is.
         (Some(_), None) => NameMoved::Unverified(name.to_owned()),
         (_, now) if device.is_some_and(|device| saved.connects_with(device)) => return Ok(now),
+        (Some(_), Some(_)) if device.is_some() => NameMoved::Reconnected(name.to_owned()),
         _ => NameMoved::Unverified(name.to_owned()),
     };
     Err(io::Error::other(moved))
