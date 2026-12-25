@@ -13,7 +13,8 @@ pub(in crate::host) enum Reconciliation {
     Idle,
     /// The exact owned provider is busy or changed before idle close; retain its slot.
     Busy,
-    /// The run is over, and subagents of it are still at work or being stopped.
+    /// The run is over, and subagents of it are still at work or being stopped,
+    /// or its agent may yet pass on what they found.
     /// Look again in a minute; nothing else need tell that they have ended.
     LeftAtWork,
     /// The provider finished and its console still has time to print the result.
@@ -409,6 +410,13 @@ fn lingering(ended: State, held: Duration, waiting: Option<Duration>) -> Lingeri
     }
 }
 
+/// A provider tells an agent what a subagent found in a turn of its own, which
+/// starts a while after the subagent ends. Closing the chat before that turn
+/// would lose the report.
+const LAST_REPORT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+
+const NOT_IDLE: &str = "The provider is not idle; automatic cleanup did not stop it";
+
 /// Management RPC variant; its caller already holds the daemon control gate.
 pub(in crate::host) fn reconcile_agent_run_under_control(
     host: &SharedHost,
@@ -570,10 +578,30 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 .ok_or("Provider state is unavailable")?;
             if snapshot.ready && snapshot.busy && !snapshot.waiting && snapshot.requests.is_empty()
             {
-                return Ok(Reconciliation::Busy);
+                if release != AutomationRelease::Fresh || expected.state != State::Succeeded {
+                    return Ok(Reconciliation::Busy);
+                }
+                let execution = host.execution();
+                let now = std::time::Instant::now();
+                // Perhaps already the turn that reads what a subagent found,
+                // which may be the last of them.
+                if snapshot
+                    .subagents
+                    .iter()
+                    .any(|agent| agent.background || agent.is_live())
+                {
+                    execution.expect_last_report(expected.id, now);
+                }
+                return match execution.turn_after_work(expected.id, now) {
+                    Some(held) if lingering(expected.state, held, None) == Lingering::GiveUp => {
+                        Err(NOT_IDLE.into())
+                    }
+                    Some(_) => Ok(Reconciliation::LeftAtWork),
+                    None => Ok(Reconciliation::Busy),
+                };
             }
             if !snapshot.ready || snapshot.waiting || !snapshot.requests.is_empty() {
-                return Err("The provider is not idle; automatic cleanup did not stop it".into());
+                return Err(NOT_IDLE.into());
             }
             // A turn can end with subagents still at work. A removal, or a run
             // they hold for too long, is told of them by the close below.
@@ -598,6 +626,14 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                     Lingering::Wait | Lingering::Stop => return Ok(Reconciliation::LeftAtWork),
                     Lingering::GiveUp => {}
                 }
+            } else if release == AutomationRelease::Fresh
+                && expected.state == State::Succeeded
+                && host
+                    .execution()
+                    .quiet_after_work(expected.id, std::time::Instant::now())
+                    .is_some_and(|quiet| quiet < LAST_REPORT)
+            {
+                return Ok(Reconciliation::LeftAtWork);
             }
             Some(snapshot.generation)
         } else if release == AutomationRelease::Reuse {

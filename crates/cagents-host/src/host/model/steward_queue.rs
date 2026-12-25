@@ -19,6 +19,13 @@ use crate::{
 /// says what became of what was marked without growing for good.
 const FINISHED_KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const FINISHED_KEPT: usize = 200;
+/// How long after its run a pull request is still looked for from the branch
+/// of an item that has none.
+const OPENED_WITHIN_MS: u64 = 24 * 60 * 60 * 1000;
+/// How long after its run another pull request may take the place of the one
+/// noted: GitHub is read every ten minutes while nobody looks. One opened later
+/// is other work, and what became of the run's own is kept.
+const REPLACED_WITHIN_MS: u64 = 15 * 60 * 1000;
 
 /// Schema 71. `attempt` names one try at an item: the run that gets it carries
 /// it, and an item queued again has another. A row with a `firing` and no
@@ -385,8 +392,15 @@ enum Standing {
 impl Standing {
     /// `said` is how the last of what the run's agent said reads on a line.
     fn of(automation: &Automation, firing: &Firing, said: Option<String>) -> Self {
-        let note = firing.diagnostic.clone();
+        let note = firing.note().map(str::to_owned);
         let finished_ms = firing.finished_ms.unwrap_or(automation.updated_ms);
+        // That a run ended is no proof that it did what it was asked, so what
+        // its agent said is given as its own words.
+        let with_said = |why: Option<String>| {
+            let said = said.map(|said| format!("When its run ended, its agent said: “{said}”"));
+            let notes: Vec<_> = why.into_iter().chain(said).collect();
+            (!notes.is_empty()).then(|| notes.join(". "))
+        };
         let ended = |state, note| Self::Ended {
             state,
             note,
@@ -404,20 +418,24 @@ impl Standing {
                 state: State::NeedsMe,
                 note,
             },
-            // That it ended is no proof that it did what it was asked, so
-            // what its agent said is given as its own words.
+            FiringState::Succeeded if firing.awaits_subagents() => Self::Held {
+                state: State::Running,
+                note: None,
+            },
             FiringState::Succeeded => {
                 let stopped =
                     note.filter(|note| note.starts_with(crate::automations::STOPPED_WITH_IT));
-                let said = said.map(|said| format!("When its run ended, its agent said: “{said}”"));
-                let notes: Vec<_> = stopped.into_iter().chain(said).collect();
-                ended(State::Done, (!notes.is_empty()).then(|| notes.join(". ")))
+                ended(State::Done, with_said(stopped))
             }
+            // As in the run's history, a reason of its own says it alone: an
+            // error can be the last of what the agent said too.
             FiringState::Interrupted => ended(
                 State::NeedsMe,
-                Some(note.unwrap_or_else(|| {
-                    "Its run was cut off. See how far it came, then queue it again".into()
-                })),
+                note.or_else(|| {
+                    with_said(Some(
+                        "Its run was cut off. See how far it came, then queue it again".into(),
+                    ))
+                }),
             ),
             FiringState::Skipped | FiringState::Failed | FiringState::Cancelled => {
                 let unwanted = !automation.enabled
@@ -435,8 +453,8 @@ impl Standing {
                     }
                 } else {
                     let note = note.or_else(|| {
-                        (firing.state == FiringState::Cancelled)
-                            .then(|| "Its run was stopped".into())
+                        let stopped = firing.state == FiringState::Cancelled;
+                        with_said(stopped.then(|| "Its run was stopped".into()))
                     });
                     ended(State::Failed, note)
                 }
@@ -778,13 +796,59 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
+    /// The items marked without a pull request that a run has or had lately,
+    /// with the one [`steward_item_opened`] noted.
+    ///
+    /// [`steward_item_opened`]: Self::steward_item_opened
+    pub(crate) fn steward_items_to_note(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<(Uuid, ItemRef)>, String> {
+        let items: Vec<(String, String)> = self
+            .db
+            .prepare_cached(
+                "SELECT id, item FROM automation_steward_queue
+                     WHERE firing IS NOT NULL
+                       AND ((json_extract(item, '$.pull_request') IS NULL
+                             AND (finished_ms IS NULL OR finished_ms >= ?1))
+                            OR (json_extract(item, '$.noted') IS NOT NULL
+                                AND (finished_ms IS NULL OR finished_ms >= ?2)))",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_map(
+                        [OPENED_WITHIN_MS, REPLACED_WITHIN_MS]
+                            .map(|within| now_ms.saturating_sub(within)),
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .map_err(|error| error.to_string())?;
+        items
+            .into_iter()
+            .map(|(id, item)| {
+                let item: ItemRef = serde_json::from_str(&item).map_err(|error| {
+                    format!("An item of the steward queue can't be read: {error}")
+                })?;
+                Ok((parse(id)?, item))
+            })
+            .collect()
+    }
+
     /// Has an item marked by its branch, and since taken by a run, known by the
-    /// pull request opened from it as well.
+    /// pull request opened from it as well. `noted` in its record tells that
+    /// from one the person marked, which stays; another may take its place.
+    /// One that is in the queue by itself is left to its own item.
     pub(crate) fn steward_item_opened(&mut self, id: Uuid, address: &str) -> Result<(), String> {
         self.db
             .execute(
-                "UPDATE automation_steward_queue SET item = json_set(item, '$.pull_request', ?2)
-                     WHERE id = ?1 AND json_extract(item, '$.pull_request') IS NULL",
+                "UPDATE automation_steward_queue
+                     SET item = json_set(item, '$.pull_request', ?2, '$.noted', json('true'))
+                     WHERE id = ?1
+                       AND (json_extract(item, '$.pull_request') IS NULL
+                            OR json_extract(item, '$.noted') IS NOT NULL)
+                       AND NOT EXISTS(SELECT 1 FROM automation_steward_queue
+                           WHERE json_extract(item, '$.pull_request') = ?2)",
                 params![id.to_string(), address],
             )
             .map(drop)

@@ -1,13 +1,16 @@
 //! Marking work for the steward queue, on a real repository's board.
 
-use super::{holders::tests::Daemon, *};
+use super::{
+    holders::tests::{Daemon, list, unmerged},
+    *,
+};
 use crate::{
-    agent_execution::Authority,
+    agent_execution::{Authority, mailbox::Seal},
     candidates::{
         items::ItemRef,
         steward::{Mode, Queue, Request, State},
     },
-    host::candidates::steward::process,
+    host::{agent_execution::mailbox::Courier, automations::merges, candidates::steward::process},
     terminal_ipc::ProtocolError,
     work::ItemKey,
 };
@@ -65,6 +68,64 @@ fn only_work_that_an_open_project_shows_is_marked() {
     assert!(refused(elsewhere).contains("open project"));
     let read = process(&daemon.host, &Authority::default(), Request::Read).unwrap();
     assert!(read.entries.is_empty());
+}
+
+/// Nobody has to read the queue for it: the pull request's page would offer to
+/// queue the work again until then.
+#[test]
+fn the_pull_request_a_run_opened_last_is_noted_as_github_is_read() {
+    let daemon = Daemon::new();
+    let repository = daemon.repository();
+    list(&daemon.work, &repository, Vec::new());
+    let registry = daemon.host.services().execution_registry().unwrap();
+    registry
+        .lock()
+        .unwrap()
+        .mark_for_steward(&[branch(&daemon, "fix/login")], Mode::Soft, now_unix_ms())
+        .unwrap();
+    // A run has it.
+    rusqlite::Connection::open(daemon.root.join("registry.sqlite3"))
+        .unwrap()
+        .execute(
+            "UPDATE automation_steward_queue SET state = 'running', firing = ?1",
+            [uuid::Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+    let noted = || {
+        let queue = registry.lock().unwrap().steward_queue().unwrap();
+        queue.entries[0].item.pull_request.clone()
+    };
+    // Without one, the watcher heeds the update lock of whoever runs the test.
+    let seal = Arc::new(Seal::new([7; 32]));
+    daemon.host.services().set_mailbox_seal(Some(seal));
+    let _courier = Courier::start(&daemon.host).unwrap();
+    let _watching = merges::start(&daemon.host).unwrap();
+    assert_eq!(noted(), None);
+
+    let mut listing = forge::Snapshot::clone(
+        daemon.work.shared().projects[&repository]
+            .snapshot
+            .as_ref()
+            .unwrap(),
+    );
+    for number in [9, 10] {
+        listing.pull_requests = vec![unmerged(number, "me", "fix/login")];
+        let mut shared = daemon.work.shared();
+        let tracked = shared.projects.get_mut(&repository).unwrap();
+        tracked.poll_requested = true;
+        drop(shared);
+        daemon
+            .work
+            .forge_tick(&mut tickets::Memory::default(), |_, _, _, _| {
+                forge::Outcome::Synced(listing.clone())
+            });
+        let address = format!("https://github.com/me/repo/pull/{number}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while noted().as_ref() != Some(&address) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(noted(), Some(address));
+    }
 }
 
 #[test]

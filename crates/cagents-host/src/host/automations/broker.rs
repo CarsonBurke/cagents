@@ -1574,6 +1574,10 @@ impl Handle {
             }
             _ => false,
         };
+        // Another daemon may have seen them, and closed before their report.
+        if detail.firing.awaits_subagents() {
+            host.execution().expect_last_report(run.id, Instant::now());
+        }
         // Read while its chat still runs: closing it ends these with it.
         let mut left_running = if release == AutomationRelease::Fresh && !agent.closed {
             let handle = agent.session.as_ref().and_then(|session| {
@@ -1603,11 +1607,26 @@ impl Handle {
         } else {
             agent_execution::reconcile_agent_run_under_control(host, &run, release)
         };
-        let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
         let closed = matches!(
             disposition,
             Ok(agent_execution::Reconciliation::Closed | agent_execution::Reconciliation::Idle)
         );
+        let said = if closed && detail.firing.awaits_subagents() {
+            agent_execution::said_after(host, &self.0.registry, &agent, &run).unwrap_or_else(
+                |error| {
+                    tracing::warn!(run = %run.id, %error, "cannot read what a run's agent said after its subagents ended");
+                    None
+                },
+            )
+        } else {
+            None
+        };
+        let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(said) = said
+            && let Err(error) = registry.automation_said_last(firing.id, said, now)
+        {
+            tracing::warn!(run = %run.id, %error, "what a run's agent said last could not be saved");
+        }
         if closed {
             left_running.extend(host.execution().none_left_at_work(run.id));
         }
@@ -1637,8 +1656,15 @@ impl Handle {
             }
             Ok(agent_execution::Reconciliation::AwaitingConsoleOutput) => return Ok(true),
             Ok(
-                agent_execution::Reconciliation::Busy | agent_execution::Reconciliation::LeftAtWork,
+                disposition @ (agent_execution::Reconciliation::Busy
+                | agent_execution::Reconciliation::LeftAtWork),
             ) => {
+                let marked = disposition == agent_execution::Reconciliation::LeftAtWork
+                    && registry.automation_awaits_subagents(firing.id, now)?;
+                if marked {
+                    drop(registry);
+                    agent_execution::announce(host, &self.0.registry);
+                }
                 // No cleanup receipt yet. Keep both the exact owner and the
                 // existing schedule; later deadlines skip overlap normally.
                 // Retry on the ordinary scheduler cadence without replaying

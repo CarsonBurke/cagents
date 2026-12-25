@@ -46,6 +46,8 @@ struct LeftAtWork {
     seen: Instant,
     /// The names of those asked to stop.
     stopped: Option<String>,
+    /// Since when neither they nor their agent have worked.
+    quiet: Option<Instant>,
 }
 
 #[derive(Clone, Default)]
@@ -212,13 +214,53 @@ impl ExecutionCoordination {
             waiting: None,
             seen: now,
             stopped: None,
+            quiet: None,
         });
         left.seen = now;
+        left.quiet = None;
         left.waiting = waiting.then(|| left.waiting.unwrap_or(now));
         (
             now.duration_since(left.since),
             left.waiting.map(|since| now.duration_since(since)),
         )
+    }
+
+    /// Has `run`'s chat stay open for the last report of subagents that may have
+    /// ended before anything saw them outlive the run's turn, unless they were
+    /// seen.
+    pub(in crate::host) fn expect_last_report(&self, run: RunId, now: Instant) {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.left_at_work.entry(run).or_insert(LeftAtWork {
+            since: now,
+            waiting: None,
+            seen: now,
+            stopped: None,
+            quiet: None,
+        });
+    }
+
+    /// Records that `run`'s agent has a turn again, perhaps to read what its
+    /// subagents reported. How long ago they were first seen, or `None` if none
+    /// outlived the run's turn.
+    pub(in crate::host) fn turn_after_work(&self, run: RunId, now: Instant) -> Option<Duration> {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = inner.left_at_work.get_mut(&run)?;
+        left.seen = now;
+        left.quiet = None;
+        Some(now.duration_since(left.since))
+    }
+
+    /// For how long both `run`'s subagents and its agent have been done.
+    /// `None` if no subagent outlived the run's turn, or they were stopped and
+    /// have nothing to report.
+    pub(in crate::host) fn quiet_after_work(&self, run: RunId, now: Instant) -> Option<Duration> {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = inner.left_at_work.get_mut(&run)?;
+        if left.stopped.is_some() {
+            return None;
+        }
+        left.seen = now;
+        Some(now.duration_since(*left.quiet.get_or_insert(now)))
     }
 
     /// Remembers the names of the subagents of `run` that were asked to stop.
@@ -398,11 +440,64 @@ mod tests {
                 (minutes(at), only_waited.map(minutes))
             );
         }
+        // Its agent may only now be told what they found.
+        assert_eq!(
+            execution.quiet_after_work(run, start + minutes(80)),
+            Some(minutes(0))
+        );
+        assert_eq!(
+            execution.quiet_after_work(run, start + minutes(81)),
+            Some(minutes(1))
+        );
+        assert_eq!(
+            execution.turn_after_work(run, start + minutes(85)),
+            Some(minutes(85))
+        );
+        assert_eq!(
+            execution.quiet_after_work(run, start + minutes(90)),
+            Some(minutes(0))
+        );
         execution.stopped_at_work(run, Some("“Server”".into()));
+        assert_eq!(execution.quiet_after_work(run, start + minutes(91)), None);
         assert_eq!(
             execution.none_left_at_work(run).as_deref(),
             Some("“Server”")
         );
         assert_eq!(execution.none_left_at_work(run), None);
+    }
+
+    #[test]
+    fn a_report_that_is_expected_is_waited_for_as_one_of_a_subagent_that_was_seen() {
+        let execution = super::ExecutionCoordination::default();
+        let run = RunId::new();
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        assert_eq!(execution.quiet_after_work(run, start), None);
+        execution.expect_last_report(run, start);
+        assert_eq!(execution.quiet_after_work(run, start), Some(Duration::ZERO));
+        // Asked for again on every look, it doesn't start over.
+        execution.expect_last_report(run, start + second);
+        assert_eq!(
+            execution.quiet_after_work(run, start + second),
+            Some(second)
+        );
+    }
+
+    /// The turn that reports may never end, so how long it is waited for counts
+    /// from when its subagents were first seen, whatever else goes on.
+    #[test]
+    fn a_report_that_never_ends_is_waited_for_no_longer_than_its_subagents() {
+        let execution = super::ExecutionCoordination::default();
+        let run = RunId::new();
+        let start = Instant::now();
+        let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
+        assert_eq!(execution.turn_after_work(run, start), None);
+        execution.expect_last_report(run, start);
+        for at in (0..=360).step_by(40) {
+            let now = start + minutes(at);
+            assert_eq!(execution.turn_after_work(run, now), Some(minutes(at)));
+            // Another run's subagents have those forgotten that nobody looks at.
+            execution.left_at_work(RunId::new(), false, now + minutes(30));
+        }
     }
 }

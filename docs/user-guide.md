@@ -1479,10 +1479,13 @@ chat stays in run history, and in the window while its pane is open.
 automation on.
 
 Subagents that a run with a chat of its own leaves at work when it ends may go on for
-up to six hours, and the run's chat closes once they are done. One that only waits for
-something it started, such as a server, is stopped after an hour. Those of a run you
-stopped, or that failed, are stopped at once, where the provider can. If one is still
-there five minutes later, the automation pauses and names it.
+up to six hours. Until they are done, the run says that its subagents are still at
+work, and its notification waits. The chat closes about a minute later, so the agent
+can still pass on what they found; the run then shows what its agent said last,
+followed by what it said before. A subagent that only waits for something it started,
+such as a server, is stopped after an hour. Those of a run you stopped, or that failed,
+are stopped at once, where the provider can. If one is still there five minutes later,
+the automation pauses and names it.
 
 **Session still closing** in the history means that a run's chat is being closed.
 If you take over the chat, cagents no longer closes or reuses it. Closing the
@@ -1651,9 +1654,12 @@ One item is taken at a time unless you raise **At once**, to at most 8. An
 item's row shows whether it is queued, running, finished, failed or needs you:
 because its run asks something, or was cut off and may have left work half done.
 One marked **Steward and merge** whose run finished without merging its pull
-request says **Finished · not merged**. Hovering over a finished row shows the
-last thing its agent said, and what it had left running, which stops when the run's
-chat closes.
+request says **Finished · not merged**, or **Finished · no pull request found** where
+GitHub was read since and none was found from its branch. One opened by another
+account can take half an hour to show. A run's chat closes when the run ends, which
+stops what its agent left running; the row then says **Finished · background work
+stopped**. Hovering over a row whose run ended shows what was stopped and the last
+thing its agent said, or why the run failed.
 
 Answer a run's question in its chat, or with `cagents agent requests` and `cagents
 agent answer`; other items go on meanwhile, with at most 8 runs open. An item waits
