@@ -456,6 +456,8 @@ pub enum Action {
     /// Keyboard to the pane's image viewer, as sending from its composer
     /// hands it back.
     FocusImage(Target),
+    /// What in the pane's image viewer has the keyboard now, if anything.
+    ImageKeyboard(Target, Option<images::ViewerFocus>),
     CloseImage(images::ViewerHost),
     /// The image dialog closing on its own Escape, which the window then
     /// leaves alone rather than also closing what it returns to.
@@ -647,6 +649,10 @@ pub enum Action {
     ),
     SelectionRequested(Target, Option<selection::CopyRequest>),
     SelectionPrepared(Target, selection::Prepared),
+    /// Copies what is selected in the transcript, or quotes it in the message.
+    TakeSelection(Target, selection::Purpose),
+    /// Puts words of the conversation in the message, to write about.
+    QuoteWords(Target, String),
     FindResume(Target, find_navigation::Intent),
     FindExpired(Target, find_navigation::Intent),
     FindIndexed(
@@ -753,6 +759,9 @@ pub enum Action {
     /// A key that must not answer a request or act in its place: one held
     /// down, pressed with others, or pressed again right after it did.
     RequestKeyIgnored,
+    /// A control that had the keyboard went and the composer has it, which
+    /// ignores a second press of the same key until it hears it is time.
+    ComposerRests,
     Choice(Target, String, String, String),
     Answer(Box<AnswerSubmission>),
     /// Turns answering its prompts off, or back on, for the conversation
@@ -925,6 +934,7 @@ impl Action {
             | Self::CompletionMove(target, ..)
             | Self::DropHover(target, ..)
             | Self::ClearCopied(target, ..)
+            | Self::ImageKeyboard(target, _)
             // A wheel turn over the viewer reports its zoom at input rate.
             | Self::ImageZoomed(images::ViewerHost::Pane(target), _) => {
                 Some(LocalScope::Card(target.card))
@@ -1147,6 +1157,7 @@ impl Action {
             Self::Figure(..) => "Figure",
             Self::ThumbnailLoaded(..) => "ThumbnailLoaded",
             Self::FocusImage(..) => "FocusImage",
+            Self::ImageKeyboard(..) => "ImageKeyboard",
             Self::CloseImage(..) => "CloseImage",
             Self::EscapeImageDialog => "EscapeImageDialog",
             Self::ImageNext(..) => "ImageNext",
@@ -1220,6 +1231,8 @@ impl Action {
             Self::FindHighlighted(..) => "FindHighlighted",
             Self::SelectionRequested(..) => "SelectionRequested",
             Self::SelectionPrepared(..) => "SelectionPrepared",
+            Self::TakeSelection(..) => "TakeSelection",
+            Self::QuoteWords(..) => "QuoteWords",
             Self::FindResume(..) => "FindResume",
             Self::FindExpired(..) => "FindExpired",
             Self::FindIndexed(..) => "FindIndexed",
@@ -1269,6 +1282,7 @@ impl Action {
             Self::RevealRequestAnswer(..) => "RevealRequestAnswer",
             Self::LinkCardClosed(..) => "LinkCardClosed",
             Self::RequestKeyIgnored => "RequestKeyIgnored",
+            Self::ComposerRests => "ComposerRests",
             Self::Choice(..) => "Choice",
             Self::Answer(..) => "Answer",
             Self::PromptAnswering(..) => "PromptAnswering",
@@ -1446,8 +1460,10 @@ impl Action {
                 // A read finishing is no input, so it lands in any viewer.
                 | Self::ViewerLoaded(..)
                 | Self::ResumeImageViewer(..)
-                // Nor is the canvas reporting what it draws.
+                // Nor is the canvas reporting what it draws, or the viewer
+                // that the keyboard came or went.
                 | Self::ImageZoomed(..)
+                | Self::ImageKeyboard(..)
                 | Self::ImageCopied(..)
         )
     }
@@ -1549,6 +1565,7 @@ impl Action {
             | Self::Dropped(target, _)
             | Self::RemoveAttachment(target, ..)
             | Self::Quote(target, _)
+            | Self::QuoteWords(target, _)
             | Self::RemoveQuote(target, ..)
             | Self::ComposerUndo(target, _)
             | Self::TakeBackQueued(target, _)
