@@ -2572,6 +2572,9 @@ impl Application for Cagents {
         if self.dispatching == 0 && !moves_only_camera && self.note_refused_starts() {
             self.owe_projection(OwedProjection::full());
         }
+        if self.dispatching == 0 {
+            self.settle_strip_move();
+        }
         // Whatever the update did to the strip, once every handler it ran
         // has finished, the workspace's slots follow it, and the strip
         // follows the mode. Scrolling and frames change neither.

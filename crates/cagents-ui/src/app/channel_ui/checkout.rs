@@ -2764,7 +2764,9 @@ mod tests {
             let durable = Arc::make_mut(&mut app.durable);
             durable.cards.insert(0, first.clone());
             durable.cards.push(second.clone());
-            durable.local_only_cards.extend([first.id, second.id]);
+            // As a terminal started from a shell is: no view lists it.
+            app.retain_local_pane(first.id);
+            app.retain_local_pane(second.id);
             drop(app.select_worktree(self.linked.clone(), false));
             drop(app.focus_workspace_card(first.id));
             app.status = None;
@@ -2781,6 +2783,69 @@ mod tests {
                 [first.id, second.id]
             );
             assert_eq!(app.workspace.focused(), Some(first.id));
+        }
+
+        /// The window shows the channel with the two terminals in it.
+        fn assert_moved(&self, case: &str) {
+            let app = &self.fixture.app;
+            assert_eq!(app.durable.active_channel, Some(self.channel), "{case}");
+            let cards = self.fixture.cards(self.channel);
+            for pane in &self.shown {
+                assert!(cards.contains(&pane.id), "{case}");
+            }
+            assert!(
+                app.status
+                    .as_ref()
+                    .is_none_or(|notice| !notice.message.contains("back where they were")),
+                "{case}"
+            );
+        }
+
+        fn open_terminal(&mut self) -> CardId {
+            let app = &mut self.fixture.app;
+            drop(app.update(Message::NewTerminal));
+            app.workspace
+                .focused()
+                .expect("the new terminal is focused")
+        }
+
+        /// The daemon refuses `new`, just opened in the channel.
+        fn refuse(&mut self, new: CardId) {
+            use crate::app::workspace_model_sync::ModelUpdate;
+            use crate::workspace_model::{
+                ModelEdit,
+                views::{Change, Scope},
+            };
+            let app = &mut self.fixture.app;
+            app.publish_view_changes();
+            let operation = std::iter::from_fn(|| self.requests.try_recv_request().ok())
+                .find_map(|request| match request.edit {
+                    ModelEdit::ChangeView {
+                        scope: Scope::Channel(id),
+                        operation,
+                        change: Change::Insert { pane, .. },
+                        ..
+                    } if id == self.channel && pane.id == new => Some(operation),
+                    _ => None,
+                })
+                .expect("the new pane is asked of the daemon");
+            drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
+                scope: Scope::Channel(self.channel),
+                operation,
+                error: "the pane limit is reached".into(),
+            }));
+        }
+
+        fn close(&mut self, id: CardId) {
+            let durable = Arc::make_mut(&mut self.fixture.app.durable);
+            let card = durable.cards.iter_mut().find(|card| card.id == id).unwrap();
+            card.existence = Existence::Closed {
+                tombstone: crate::model::Tombstone {
+                    operation_id: None,
+                    closed_at_unix_ms: 1,
+                    reason: Some("user closed".into()),
+                },
+            };
         }
     }
 
@@ -2844,33 +2909,10 @@ mod tests {
     /// with its reason. The channel keeps the pane that couldn't open.
     #[test]
     fn a_refused_new_pane_puts_the_strips_panes_back() {
-        use crate::app::workspace_model_sync::ModelUpdate;
-        use crate::workspace_model::{
-            ModelEdit,
-            views::{Change, Scope},
-        };
         let mut on_strip = OnStrip::new();
-        let app = &mut on_strip.fixture.app;
-        drop(app.update(Message::NewTerminal));
-        let new = app.workspace.focused().unwrap();
-        app.publish_view_changes();
-        let operation = std::iter::from_fn(|| on_strip.requests.try_recv_request().ok())
-            .find_map(|request| match request.edit {
-                ModelEdit::ChangeView {
-                    scope: Scope::Channel(id),
-                    operation,
-                    change: Change::Insert { pane, .. },
-                    ..
-                } if id == on_strip.channel && pane.id == new => Some(operation),
-                _ => None,
-            })
-            .expect("the new terminal is asked of the daemon");
+        let new = on_strip.open_terminal();
 
-        drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
-            scope: Scope::Channel(on_strip.channel),
-            operation,
-            error: "the pane limit is reached".into(),
-        }));
+        on_strip.refuse(new);
 
         on_strip.assert_on_strip();
         assert_eq!(
@@ -2914,6 +2956,195 @@ mod tests {
         on_strip.assert_on_strip();
         let notice = on_strip.fixture.app.status.as_ref().expect("it says why");
         assert_eq!(notice.details.as_deref(), Some("the project was closed"));
+    }
+
+    /// The same when the daemon refuses to take over the channel's panes.
+    #[test]
+    fn a_refused_view_of_the_channel_puts_the_strips_panes_back() {
+        use crate::app::workspace_model_sync::ModelUpdate;
+        use crate::workspace_model::views::Scope;
+        let mut on_strip = OnStrip::new();
+        let scope = Scope::Channel(on_strip.channel);
+        let app = &mut on_strip.fixture.app;
+        app.shared_views = crate::app::shared_views::State::for_workspace(&app.durable);
+        app.workspace_model.views.clear();
+        on_strip.open_terminal();
+        let app = &mut on_strip.fixture.app;
+        app.publish_view_changes();
+        let attempt = app.shared_views.seed_attempts[&scope];
+
+        drop(app.apply_workspace_model_update(ModelUpdate::SeedRefused {
+            scope,
+            attempt,
+            error: "the panes couldn't be stored".into(),
+        }));
+
+        on_strip.assert_on_strip();
+        let notice = on_strip.fixture.app.status.as_ref().expect("it says why");
+        assert_eq!(
+            notice.details.as_deref(),
+            Some("the panes couldn't be stored")
+        );
+    }
+
+    /// Once the daemon lists the new pane the move is over. A later refusal of
+    /// the channel, as from a daemon that lost its data, moves nothing.
+    #[test]
+    fn an_accepted_new_pane_ends_the_strips_move() {
+        use crate::app::workspace_model_sync::ModelUpdate;
+        use crate::workspace_model::views::{Pane, Scope};
+        let mut on_strip = OnStrip::new();
+        let new = on_strip.open_terminal();
+        let app = &mut on_strip.fixture.app;
+        let mut model = app.workspace_model.clone();
+        model.sequence += 1;
+        let revision = model.sequence;
+        let view = model
+            .views
+            .iter_mut()
+            .find(|view| view.scope == Scope::Channel(on_strip.channel))
+            .unwrap();
+        view.revision = revision;
+        view.panes
+            .push(Pane::from_card(app.card_state(new).unwrap(), None).unwrap());
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(
+            ModelUpdate::Read(model),
+        ))));
+        drop(app.focus_workspace_card(on_strip.shown[0].id));
+
+        drop(
+            app.apply_workspace_model_update(ModelUpdate::ChannelCreationRefused {
+                channel: on_strip.channel,
+                error: "the project was closed".into(),
+            }),
+        );
+
+        on_strip.assert_moved("a later refusal");
+    }
+
+    /// A pane opened later in the channel isn't the one the others moved for,
+    /// when that one never opened.
+    #[test]
+    fn a_later_pane_is_not_taken_for_one_that_never_opened() {
+        let mut on_strip = OnStrip::new();
+        let linked = on_strip.linked.clone();
+        let app = &mut on_strip.fixture.app;
+        assert!(matches!(
+            app.open_checkout_channel_for_new_pane(&linked),
+            NewPanePlace::Channel(_)
+        ));
+        // The update that would have opened the pane ends without it.
+        drop(app.update(Message::Frame(std::time::Instant::now())));
+
+        let later = on_strip.open_terminal();
+        on_strip.refuse(later);
+
+        on_strip.assert_moved("a later pane");
+    }
+
+    /// A refusal doesn't take the person out of what they are doing.
+    #[test]
+    fn a_refused_new_pane_leaves_a_window_in_use_where_it_is() {
+        type Use = fn(&mut OnStrip);
+        let uses: [(&str, Use); 2] = [
+            ("another pane of the channel", |on_strip| {
+                drop(on_strip.fixture.app.focus_workspace_card(on_strip.own));
+            }),
+            ("held for an update", |on_strip| {
+                on_strip.fixture.app.window_exit.update_prepared = true;
+            }),
+        ];
+        for (case, start) in uses {
+            let mut on_strip = OnStrip::new();
+            let new = on_strip.open_terminal();
+            start(&mut on_strip);
+            let focused = on_strip.fixture.app.workspace.focused();
+
+            on_strip.refuse(new);
+
+            on_strip.assert_moved(case);
+            assert_eq!(on_strip.fixture.app.workspace.focused(), focused, "{case}");
+        }
+
+        // A new chat goes on in this window when it can't be shared.
+        let mut on_strip = OnStrip::new();
+        let app = &mut on_strip.fixture.app;
+        drop(app.new_native_chat(crate::agent::Provider::Codex, None));
+        let chat = app.workspace.focused().unwrap();
+        app.publish_view_changes();
+        app.cards.insert(chat, crate::app::CardRuntime::Loading);
+        crate::app::chat_ui::leave_unsent_for_test(app, chat, "half a question");
+        on_strip.refuse(chat);
+        on_strip.assert_moved("a chat being written");
+    }
+
+    /// The pane the person is in stays in front as it goes back.
+    #[test]
+    fn a_pane_in_use_goes_back_in_front() {
+        let mut on_strip = OnStrip::new();
+        let new = on_strip.open_terminal();
+        let second = on_strip.shown[1].id;
+        drop(on_strip.fixture.app.focus_workspace_card(second));
+
+        on_strip.refuse(new);
+
+        let app = &on_strip.fixture.app;
+        assert_eq!(app.durable.active_channel, None);
+        assert_eq!(app.workspace.focused(), Some(second));
+    }
+
+    /// Only panes still open in the channel go back, and with none left the
+    /// window doesn't go to an empty strip.
+    #[test]
+    fn panes_closed_before_a_refusal_do_not_go_back() {
+        let mut on_strip = OnStrip::new();
+        let new = on_strip.open_terminal();
+        let [first, second] = on_strip.shown.each_ref().map(|pane| pane.id);
+        on_strip.close(first);
+        on_strip.refuse(new);
+        let app = &on_strip.fixture.app;
+        assert_eq!(app.durable.active_channel, None);
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), [second]);
+
+        let mut on_strip = OnStrip::new();
+        let new = on_strip.open_terminal();
+        for pane in on_strip.shown.each_ref().map(|pane| pane.id) {
+            on_strip.close(pane);
+        }
+        on_strip.refuse(new);
+        on_strip.assert_moved("all closed");
+    }
+
+    /// An editor the daemon refuses has only the window to say so, also when
+    /// the strip can't be held and the panes stay in the channel.
+    #[test]
+    fn a_refused_editor_is_told_of_when_the_strip_cannot_be_held() {
+        let mut on_strip = OnStrip::new();
+        let runtime = tempfile::tempdir().unwrap();
+        let app = &mut on_strip.fixture.app;
+        drop(app.update(Message::NewEditor));
+        let editor = app.workspace.focused().unwrap();
+        drop(app.focus_workspace_card(on_strip.shown[0].id));
+        app.status = None;
+        app.worktree_protections = Default::default();
+        app.worktree_protections
+            .use_fixture_runtime(runtime.path().into());
+        let _removing =
+            crate::worktree_cleanup::fixture_protection(runtime.path(), &on_strip.linked, true)
+                .unwrap();
+
+        on_strip.refuse(editor);
+
+        on_strip.assert_moved("not held");
+        assert_eq!(
+            on_strip
+                .fixture
+                .app
+                .status
+                .as_ref()
+                .map(|notice| &*notice.message),
+            Some(crate::app::shared_views::PANE_CHANGE_NOT_SAVED)
+        );
     }
 
     /// With the daemon out of reach nothing opens and nothing moves.

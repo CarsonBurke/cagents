@@ -877,7 +877,8 @@ pub struct State {
     /// workspace changes.
     pub(in crate::app) strip_left: Option<super::pane_follow::ShownStrip>,
     /// The strip panes last moved into a channel for a pane opened beside
-    /// them, so they can go back if the daemon refuses that pane.
+    /// them, while the daemon has yet to answer for that pane. They go back if
+    /// it refuses.
     pub(in crate::app) strip_move: Option<super::shared_views::StripMove>,
     /// The channels asked of the daemon for panes in no channel, by checkout.
     pub(super) strip_channels: HashMap<(ProjectId, Option<PathBuf>), StripChannel>,

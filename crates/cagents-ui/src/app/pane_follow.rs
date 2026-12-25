@@ -152,7 +152,7 @@ impl Cagents {
     /// Whether the window may change channel on its own: not while it is
     /// closing, saving or held still for an update, as when it goes to a
     /// pane asking for attention.
-    fn may_follow(&self) -> bool {
+    pub(super) fn may_follow(&self) -> bool {
         self.window_exit.exit.is_none()
             && !self.workspace_inputs_blocked()
             && !self.focused_repository_is_saving()

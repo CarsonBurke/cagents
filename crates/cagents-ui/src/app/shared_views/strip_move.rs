@@ -2,7 +2,9 @@
 //! pane opened from them has a place beside them: the strip takes no new one.
 use super::*;
 
-/// Strip panes this window moved into a channel for a pane opened there.
+/// Strip panes this window moved into a channel for a pane opened there, kept
+/// only until the daemon answers for that pane: see
+/// [`Cagents::settle_strip_move`] and [`Cagents::take_refused_strip_move`].
 #[derive(Clone, Debug)]
 pub(in crate::app) struct StripMove {
     strip: PathBuf,
@@ -10,6 +12,13 @@ pub(in crate::app) struct StripMove {
     cards: Vec<CardId>,
     /// The pane they moved for, once it is placed.
     opened: Option<CardId>,
+}
+
+/// A refused move whose panes go back.
+pub(in crate::app) struct StripReturn {
+    moved: StripMove,
+    /// The pane in front when the refusal came.
+    front: Option<CardId>,
 }
 
 impl StripMove {
@@ -95,51 +104,108 @@ impl Cagents {
         shown
     }
 
-    /// Whether the panes last moved into `channel` can go back to their strip
-    /// now that the daemon refused the channel, or `refused`, the pane they
-    /// moved for. Once the daemon lists one of them in the channel, every
-    /// window shows it there. A refusal for want of a connection is retried.
-    pub(in crate::app) fn strip_panes_can_return(
-        &self,
-        channel: ChannelId,
-        refused: Option<CardId>,
-    ) -> bool {
-        let scope = Scope::Channel(channel);
-        self.channel_ui.strip_move.as_ref().is_some_and(|moved| {
-            moved.channel == channel
-                && refused.is_none_or(|card| moved.opened == Some(card))
-                && !self.shared_views.transient_seed_failures.contains(&scope)
-                && !moved
-                    .cards
-                    .iter()
-                    .any(|&card| self.view_listed_pane(&scope, card))
-        })
+    /// Ends the last move once its new pane no longer waits for the daemon's
+    /// answer: the daemon lists it, it was closed, or none was placed. A later
+    /// refusal is about something else, and the panes stay where they went.
+    pub(in crate::app) fn settle_strip_move(&mut self) {
+        let waits = self.channel_ui.strip_move.as_ref().is_some_and(|moved| {
+            moved.opened.is_some_and(|card| {
+                self.open_in_channel(moved.channel, card) && !self.listed_in_registry(card)
+            })
+        });
+        if !waits {
+            self.channel_ui.strip_move = None;
+        }
     }
 
-    /// Puts the panes last moved into `channel` back in their strip, and the
-    /// window with them if it still shows the channel, saying why. The refused
-    /// pane stays in the channel, where it can be retried or closed: the strip
-    /// can't take it.
-    pub(in crate::app) fn return_refused_strip_panes(
+    fn open_in_channel(&self, channel: ChannelId, card: CardId) -> bool {
+        self.card_state(card)
+            .is_some_and(|state| state.existence.is_open())
+            && self
+                .durable
+                .channels
+                .iter()
+                .any(|candidate| candidate.id == channel && candidate.cards.contains(&card))
+    }
+
+    fn shows_channel(&self, channel: ChannelId) -> bool {
+        self.durable.active_channel == Some(channel) && !self.slots_shown()
+    }
+
+    /// Whether nothing is being done in `card`, a new pane the daemon refused:
+    /// a terminal that never started, or a chat with nothing written in it.
+    fn refused_pane_is_idle(&self, card: CardId) -> bool {
+        match self.card_state(card).map(|state| &state.kind) {
+            Some(CardKind::Terminal(_)) => self.terminal_never_started(card),
+            Some(CardKind::Chat(session)) => {
+                session.is_unstarted() && !self.shared_chat_has_local_work(card)
+            }
+            _ => false,
+        }
+    }
+
+    /// Ends the last move because the daemon refused its `channel`, or
+    /// `refused`, the pane it was for, and returns what
+    /// [`Self::return_strip_panes`] puts back: the panes still open there.
+    ///
+    /// `None` when they stay in the channel. Once the daemon lists one of
+    /// them, every window shows it there. Going back would take the person
+    /// out of another pane they are using, or the strip can't be held, where
+    /// its panes would be out of sight. A refusal for want of a connection is
+    /// retried, so the move goes on waiting.
+    pub(in crate::app) fn take_refused_strip_move(
         &mut self,
         channel: ChannelId,
         refused: Option<CardId>,
+    ) -> Option<StripReturn> {
+        let scope = Scope::Channel(channel);
+        if self.shared_views.transient_seed_failures.contains(&scope) {
+            return None;
+        }
+        let mut moved = self.channel_ui.strip_move.take_if(|moved| {
+            moved.channel == channel && refused.is_none_or(|card| moved.opened == Some(card))
+        })?;
+        moved
+            .cards
+            .retain(|&card| self.open_in_channel(channel, card));
+        if moved.cards.is_empty()
+            || moved
+                .cards
+                .iter()
+                .any(|&card| self.view_listed_pane(&scope, card))
+        {
+            return None;
+        }
+        let front = self.workspace.focused();
+        let in_use = front.is_some_and(|card| {
+            !moved.cards.contains(&card)
+                && !(moved.opened == Some(card) && self.refused_pane_is_idle(card))
+        });
+        if self.shows_channel(channel) && (in_use || !self.may_follow()) {
+            return None;
+        }
+        self.worktree_protections.protect_next(&moved.strip).ok()?;
+        Some(StripReturn { moved, front })
+    }
+
+    /// Puts the panes of a refused move back in their strip, and the window
+    /// with them if it still shows the channel, saying why. The refused pane
+    /// stays in the channel, where it can be retried or closed: the strip
+    /// can't take it.
+    pub(in crate::app) fn return_strip_panes(
+        &mut self,
+        StripReturn {
+            moved:
+                StripMove {
+                    strip,
+                    channel,
+                    cards,
+                    opened,
+                },
+            front,
+        }: StripReturn,
         error: String,
-    ) -> Option<Task<Message>> {
-        if !self.strip_panes_can_return(channel, refused) {
-            return None;
-        }
-        let StripMove {
-            strip,
-            cards,
-            opened,
-            ..
-        } = self.channel_ui.strip_move.take()?;
-        // Without its hold the strip can't be shown, and its panes would be
-        // out of sight there.
-        if self.worktree_protections.protect_next(&strip).is_err() {
-            return None;
-        }
+    ) -> Task<Message> {
         let scope = Scope::Channel(channel);
         if let Some(card) = opened.filter(|&card| {
             self.unsent_creation(card) && !self.shared_views.refused_creations.contains_key(&card)
@@ -158,8 +224,16 @@ impl Cagents {
         {
             channel.cards.retain(|card| !returning.contains(card));
         }
-        let shown = if self.durable.active_channel == Some(channel) && !self.slots_shown() {
-            self.sparing_default_chats(&cards, |app| app.select_worktree(strip, false))
+        let shown = if self.shows_channel(channel) {
+            self.sparing_default_chats(&cards, |app| {
+                match front.filter(|card| returning.contains(card)) {
+                    Some(card) => app.follow_unasked(card, |app| {
+                        let shown = app.select_worktree(strip, false);
+                        Task::batch([shown, app.focus_workspace_card(card)])
+                    }),
+                    None => app.unasked(|app| app.select_worktree(strip, false)),
+                }
+            })
         } else {
             Task::none()
         };
@@ -170,11 +244,11 @@ impl Cagents {
             TransientNotice::warning(
                 Raised::Asked,
                 format!(
-                    "The new pane couldn't open in “{name}”, so your panes are back where they were"
+                    "“{name}” couldn't take the new pane, so your other panes are back where they were"
                 ),
             )
             .with_workspace_error(error),
         );
-        Some(shown)
+        shown
     }
 }
