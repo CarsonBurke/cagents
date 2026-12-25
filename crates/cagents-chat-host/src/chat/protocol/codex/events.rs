@@ -1874,16 +1874,9 @@ impl Codex {
                     .named_turn
                     .take_if(|(named, _)| named.as_str() == turn_id)
                     .is_some();
+                let awaited = self.submissions.take_awaited_start(turn_id);
                 // While another turn is current it can't take over.
                 let no_current = self.turn_boundary.current().is_none();
-                let awaited = if method == "turn/started" && no_current {
-                    self.submissions.take_awaited_start(turn_id)
-                } else {
-                    if method == "turn/completed" {
-                        self.submissions.take_awaited_start(turn_id);
-                    }
-                    false
-                };
                 if method == "turn/started" {
                     self.live_turns.insert(turn_id.to_owned());
                     self.idle_retirement.refresh_goal();
@@ -1892,7 +1885,7 @@ impl Codex {
                     // another it began by itself; even if `named_turn` timed
                     // out or was superseded by another prompt, `submissions`
                     // still remembers that this turn's start is awaited once.
-                    let answered_before = (named && no_current) || awaited;
+                    let answered_before = (named || awaited) && no_current;
                     if !answered_before
                         && ((self.recent_model_turns.iter().any(|id| id == turn_id)
                             && !same_model_turn)

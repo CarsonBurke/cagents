@@ -468,6 +468,7 @@ impl Submissions {
     /// A turn ended without having been known for the one under way: only
     /// what was sent for it by name is its own.
     fn other_turn_ended(&mut self, over: Over) -> Vec<Told> {
+        self.take_awaited_start(&over.turn);
         self.remember(&over);
         let its = |sent: &mut Submission| sent.turn.as_deref() == Some(over.turn.as_str());
         let left = self.turn.taken.extract_if(.., its).collect();
@@ -1220,7 +1221,9 @@ mod tests {
         starts(&mut codex, &first, "turn-3");
         turn_is(&mut codex, "turn/completed", "turn-2", "completed");
         let second = send(&mut codex, "second", PromptMode::Send);
+        turn_is(&mut codex, "turn/started", "turn-2b", "inProgress");
         starts(&mut codex, &second, "turn-4");
+        turn_is(&mut codex, "turn/completed", "turn-2b", "completed");
         turn_is(&mut codex, "turn/started", "turn-3", "inProgress");
         assert_eq!(codex.turn(), Some("turn-3"));
         turn_is(&mut codex, "turn/completed", "turn-3", "completed");
