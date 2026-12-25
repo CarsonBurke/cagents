@@ -4452,6 +4452,7 @@ fn a_prompt_waits_for_a_persons_stopped_turn_to_go_on() {
     assert_eq!(agent.chat.prompts().len(), 2);
 
     agent.chat.account_is_back();
+    agent.chat.scan();
     let ended = run_ended(&agent.chat.host, waiting.run.id);
     assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
     let prompts = agent.chat.prompts();
@@ -4494,6 +4495,7 @@ fn a_prompt_nothing_would_carry_on_waits_for_the_reset() {
     assert_eq!(agent.chat.prompts().len(), 2);
 
     agent.chat.account_is_back();
+    agent.chat.scan();
     let ended = run_ended(&agent.chat.host, run.id);
     assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
     assert!(agent.chat.prompts()[2].contains("once it resets"));
