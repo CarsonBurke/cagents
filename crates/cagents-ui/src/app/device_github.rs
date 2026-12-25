@@ -257,6 +257,19 @@ impl Cagents {
         })
     }
 
+    /// Drops the pull requests and owner picture of a project whose repository
+    /// went from its folder.
+    pub(super) fn leave_device_github(&mut self, project_id: ProjectId) -> Task<Message> {
+        self.device_github_read(
+            project_id,
+            Ok(GitHubRead {
+                availability: GitHubAvailability::NotAssociated,
+                head_repositories: Vec::new(),
+                remotes: Some(Vec::new()),
+            }),
+        )
+    }
+
     pub(super) fn device_github_read(
         &mut self,
         project_id: ProjectId,
@@ -269,12 +282,19 @@ impl Cagents {
         state.reading = false;
         let again = std::mem::take(&mut state.again);
         let reread_after_return = std::mem::take(&mut state.reread_after_return);
-        if self.sidebar_model.project(project_id).is_none() {
+        let Some(project) = self.sidebar_model.project(project_id) else {
             self.device_github.projects.remove(&project_id);
             return Task::none();
-        }
+        };
         let mut remotes = None;
         let availability = match result {
+            // Asked before its repository went, and Git may have found the one
+            // around the folder.
+            _ if project.kind == ProjectKind::Folder => {
+                state.heads.clear();
+                remotes = Some(Vec::new());
+                GitHubAvailability::NotAssociated
+            }
             Ok(read) => {
                 state.transport_lost = false;
                 state.heads = read.head_repositories.into_iter().collect();
