@@ -233,6 +233,41 @@ fn isolated(name: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worktree_whose_folder_is_gone_names_a_way_on() {
+    let Some(root) = isolated("a_worktree_whose_folder_is_gone_names_a_way_on") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    fixture.plan("feature");
+    std::fs::remove_dir_all(fixture.repository.join(".worktrees/feature")).unwrap();
+    let refused = || {
+        fixture
+            .process(Request::RemovalPlan {
+                scope: Scope::All,
+                item: "feature".into(),
+                fetch: false,
+            })
+            .unwrap_err()
+    };
+    // Whether or not the board has seen it go.
+    for seen in [false, true] {
+        if seen {
+            fixture.refresh();
+        }
+        let error = refused();
+        assert!(error.contains("is gone"), "{error}");
+        assert!(error.contains("worktree remove -- "), "{error}");
+    }
+    // The command isn't given for what it would lose.
+    let admin = fixture.repository.join(".git/worktrees/feature");
+    std::fs::write(admin.join("MERGE_HEAD"), "").unwrap();
+    let error = refused();
+    assert!(error.contains("Git still keeps an unfinished"), "{error}");
+    assert!(!error.contains("which drops only"), "{error}");
+}
+
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
 #[test]
 fn a_clearing_plan_leaves_what_a_person_might_miss() {

@@ -331,6 +331,41 @@ pub(super) fn progress(
     Ok(progress)
 }
 
+/// What to say of the worktree `meant` where Git still has a record of it and
+/// its folder is gone. `None` if there is no such record.
+pub(super) fn gone(
+    repository: &Path,
+    meant: impl Fn(&WorktreeRecord) -> bool,
+    cancellation: &CancellationToken,
+) -> Result<Option<String>, String> {
+    let records = RepositoryService::system("git")
+        .list_worktrees(repository, cancellation)
+        .map_err(|error| error.to_string())?;
+    let Some(record) = records
+        .iter()
+        .skip(1) // The first record is the primary worktree.
+        .filter(|record| !record.bare && meant(record))
+        .find(|record| {
+            matches!(record.path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        })
+    else {
+        return Ok(None);
+    };
+    let refused = refuse_losing(
+        repository,
+        record,
+        "This removes only a worktree whose folder is there.",
+        cancellation,
+    );
+    Ok(Some(refused.err().unwrap_or_else(|| {
+        format!(
+            "The folder of the worktree at {} is gone. If it was moved, run `git worktree repair` in it. If it is on a disk that isn't connected, connect the disk first. If it is gone for good, run {}, which drops only Git's record of it. {ON_ANOTHER_DEVICE}",
+            record.path.display(),
+            remove_command(repository, &record.path)
+        )
+    })))
+}
+
 /// Refuses while Git's record of a later worktree in the same place, whose
 /// folder is gone, holds work: the snapshot is of the earlier one.
 fn refuse_losing_later(
@@ -342,20 +377,36 @@ fn refuse_losing_later(
     let Some(later) = later else {
         return Ok(());
     };
+    refuse_losing(
+        repository,
+        later,
+        &format!(
+            "To leave it as it is, run git stash apply --index {snapshot} in another worktree of the project instead."
+        ),
+        cancellation,
+    )
+}
+
+/// Refuses while the `record` of a worktree whose folder is gone holds work.
+/// `elsewhere` is as for [`MissingWorktree::check`].
+fn refuse_losing(
+    repository: &Path,
+    record: &WorktreeRecord,
+    elsewhere: &str,
+    cancellation: &CancellationToken,
+) -> Result<(), String> {
     let common = crate::project_location::common_directory(repository).ok_or_else(|| {
         format!(
             "Git still has a record of a worktree at {}, whose folder is gone, but the project's repository can't be read. Try again once it can",
-            later.path.display()
+            record.path.display()
         )
     })?;
     MissingWorktree::check_unsaved(
         &RepositoryService::system("git"),
         repository,
         &common,
-        later,
-        &format!(
-            "To leave it as it is, run git stash apply --index {snapshot} in another worktree of the project instead."
-        ),
+        record,
+        elsewhere,
         cancellation,
     )
 }

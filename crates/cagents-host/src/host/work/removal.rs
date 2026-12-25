@@ -21,7 +21,7 @@ pub(super) use landing::several_repositories;
 
 use super::{Handle, SharedHost, agent_execution, forge};
 use crate::{
-    repository::CancellationToken,
+    repository::{CancellationToken, WorktreeRecord},
     work::{Item, Keep, Removal, RemovalPlan, Removed, SavedSnapshot, Scope},
     worktree_cleanup::{Survey, WRITTEN_MEANWHILE},
     worktree_content::{self, FINISHED_REFS, Inspection, SNAPSHOT_REFS, Verdict},
@@ -312,15 +312,33 @@ impl Handle {
         {
             return Err(INVALID_BRANCH_NAME.into());
         }
-        let worktree = item
-            .worktree
-            .as_ref()
-            .ok_or_else(|| format!("{} has no worktree to remove", item.label()))?;
+        let gone = |meant: &dyn Fn(&WorktreeRecord) -> bool| {
+            restore::gone(&item.project, meant, &self.0.cancellation)
+        };
+        let Some(worktree) = &item.worktree else {
+            let none = format!("{} has no worktree to remove", item.label());
+            // The board leaves out one whose folder is gone.
+            let crate::work::ItemKey::Branch(identity) = &item.key else {
+                return Err(none);
+            };
+            let reference = format!(
+                "refs/heads/{}",
+                crate::work::branch_name(identity).to_string_lossy()
+            );
+            let told = gone(&|record| record.branch.as_deref() == Some(reference.as_str()))?;
+            return Err(told.unwrap_or(none));
+        };
         if worktree.primary {
             return Err("The primary worktree is never removed".into());
         }
-        let path = std::fs::canonicalize(&worktree.path)
-            .map_err(|error| format!("Cannot open {}: {error}", worktree.path.display()))?;
+        let path = match std::fs::canonicalize(&worktree.path) {
+            Ok(path) => path,
+            Err(error) => {
+                let unopened = format!("Cannot open {}: {error}", worktree.path.display());
+                let told = gone(&|record| record.path == worktree.path)?;
+                return Err(told.unwrap_or(unopened));
+            }
+        };
         let branch = match &item.key {
             crate::work::ItemKey::Branch(identity) => Some(crate::work::branch_name(identity)),
             crate::work::ItemKey::Worktree(_) => item.branch.as_deref().map(Into::into),
