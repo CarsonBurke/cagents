@@ -2566,14 +2566,14 @@ impl HostState {
         // Waiters for mail, such as a linked computer's relay, watch the
         // host's own signal, which every store opened since then shares.
         workspace.model.share_mail_posted(self.mail_posted.clone());
+        workspace.model.use_host_proof(self.proof.clone());
         for writer in [&workspace.workspace, &workspace.execution]
             .into_iter()
             .flatten()
         {
-            writer
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .share_mail_posted(self.mail_posted.clone());
+            let mut writer = writer.lock().unwrap_or_else(|p| p.into_inner());
+            writer.share_mail_posted(self.mail_posted.clone());
+            writer.use_host_proof(self.proof.clone());
         }
         self.mail_posted.notify();
         self.model = Some(workspace.model);

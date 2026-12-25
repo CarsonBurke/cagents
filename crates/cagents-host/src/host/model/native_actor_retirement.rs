@@ -801,36 +801,7 @@ impl Registry {
         &self,
         terminal: crate::model::TerminalId,
     ) -> Result<Vec<(Record, bool)>, String> {
-        // As above, the index only spares decoding other allocations' rows.
-        let mut statement = self
-            .db
-            .prepare_cached(
-                "SELECT o.actor,o.ownership,r.actor IS NOT NULL FROM native_actor_ownerships o
-                 LEFT JOIN native_actor_retirements r ON r.actor=o.actor
-                 WHERE o.allocation=?1 OR o.allocation IS NULL ORDER BY o.rowid",
-            )
-            .map_err(|e| e.to_string())?;
-        let mut rows = statement
-            .query([terminal.to_string()])
-            .map_err(|e| e.to_string())?;
-        let mut owners = Vec::new();
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            let actor: String = row.get(0).map_err(|e| e.to_string())?;
-            let encoded: String = row.get(1).map_err(|e| e.to_string())?;
-            let retired: bool = row.get(2).map_err(|e| e.to_string())?;
-            if encoded.len() > MAX_RECEIPT_BYTES {
-                return Err("Stored actor census exceeds its metadata bound".into());
-            }
-            let ownership: NativeActorOwnership =
-                serde_json::from_str(&encoded).map_err(|e| e.to_string())?;
-            if ownership.actor.to_string() != actor || ownership.actor.is_nil() {
-                return Err("Stored actor census key changed its identity".into());
-            }
-            if ownership.source.id == terminal || ownership.owner.terminal == terminal {
-                owners.push((ownership.owner, retired));
-            }
-        }
-        Ok(owners)
+        native_actor_owners_in(&self.db, terminal)
     }
 
     /// Call only after the authenticated handle's finish_retained_close proves
@@ -951,6 +922,43 @@ impl Registry {
             .map(|encoded| NativeActorRetirement::decode(actor, &encoded))
             .transpose()
     }
+}
+
+/// Every owner the census registered for allocation `terminal`, read through
+/// an existing connection or transaction.
+pub(super) fn native_actor_owners_in(
+    db: &rusqlite::Connection,
+    terminal: crate::model::TerminalId,
+) -> Result<Vec<(Record, bool)>, String> {
+    // As above, the index only spares decoding other allocations' rows.
+    let mut statement = db
+        .prepare_cached(
+            "SELECT o.actor,o.ownership,r.actor IS NOT NULL FROM native_actor_ownerships o
+             LEFT JOIN native_actor_retirements r ON r.actor=o.actor
+             WHERE o.allocation=?1 OR o.allocation IS NULL ORDER BY o.rowid",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows = statement
+        .query([terminal.to_string()])
+        .map_err(|e| e.to_string())?;
+    let mut owners = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let actor: String = row.get(0).map_err(|e| e.to_string())?;
+        let encoded: String = row.get(1).map_err(|e| e.to_string())?;
+        let retired: bool = row.get(2).map_err(|e| e.to_string())?;
+        if encoded.len() > MAX_RECEIPT_BYTES {
+            return Err("Stored actor census exceeds its metadata bound".into());
+        }
+        let ownership: NativeActorOwnership =
+            serde_json::from_str(&encoded).map_err(|e| e.to_string())?;
+        if ownership.actor.to_string() != actor || ownership.actor.is_nil() {
+            return Err("Stored actor census key changed its identity".into());
+        }
+        if ownership.source.id == terminal || ownership.owner.terminal == terminal {
+            owners.push((ownership.owner, retired));
+        }
+    }
+    Ok(owners)
 }
 
 #[cfg(test)]

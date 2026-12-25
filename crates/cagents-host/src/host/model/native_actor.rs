@@ -91,6 +91,7 @@ impl Registry {
     /// A typed loss is already durable in the authenticated helper. Commit all
     /// affected runs together before its separate loss ACK permits recovery.
     /// Repeating this transaction cannot replace a committed terminal outcome.
+    #[cfg(test)]
     pub(in crate::host) fn commit_native_actor_loss(
         &mut self,
         actor: Uuid,
@@ -100,6 +101,26 @@ impl Registry {
         reason: &str,
         now_ms: u64,
     ) -> Result<bool, String> {
+        self.commit_native_actor_loss_with_provider_end(
+            actor, owner, source, runs, reason, now_ms, false,
+        )
+        .map(|(changed, _)| changed)
+    }
+
+    /// Same as [`Self::commit_native_actor_loss`], and when `provider_ended`
+    /// is true also marks any unacknowledged interruption of the agent's exact
+    /// bound process as having no remaining provider process in the same
+    /// transaction. Returns `(changed, interrupted_slot_freed)`.
+    pub(in crate::host) fn commit_native_actor_loss_with_provider_end(
+        &mut self,
+        actor: Uuid,
+        owner: &Record,
+        source: &chat::Session,
+        runs: &[RunId],
+        reason: &str,
+        now_ms: u64,
+        provider_ended: bool,
+    ) -> Result<(bool, bool), String> {
         if actor.is_nil()
             || runs.len() > 4096
             || reason.is_empty()
@@ -168,8 +189,21 @@ impl Registry {
             )?;
             changed = true;
         }
+        let mut freed_slot = false;
+        if provider_ended {
+            let expected = HostedSession::Chat(source.clone());
+            if let Some(agent) = execution::process_agent(&tx, &expected)?
+                && !agent.closed
+                && agent
+                    .session
+                    .as_ref()
+                    .is_some_and(|bound| bound.same_process(&expected))
+            {
+                freed_slot = execution::note_interrupted_process_gone_in(&tx, agent.id)?;
+            }
+        }
         tx.commit().map_err(|error| error.to_string())?;
-        Ok(changed)
+        Ok((changed, freed_slot))
     }
 
     /// `owner` and `source` must already be authenticated by the helper socket
@@ -179,6 +213,7 @@ impl Registry {
     /// entry is harmless after a crash between commit and the helper's ACK.
     /// Attention still needs its journal commit before the caller ACKs: poll
     /// the helper's UNACKNOWLEDGED outbox, never start after this DB cursor.
+    #[cfg(test)]
     pub(in crate::host) fn commit_native_actor_event(
         &mut self,
         actor: Uuid,
@@ -188,6 +223,26 @@ impl Registry {
         event: &NativeActorEvent,
         now_ms: u64,
     ) -> Result<bool, String> {
+        self.commit_native_actor_event_with_provider_end(
+            actor, owner, source, sequence, event, now_ms, false,
+        )
+        .map(|(changed, _)| changed)
+    }
+
+    /// Same as [`Self::commit_native_actor_event`], and when `provider_ended`
+    /// is true also marks any unacknowledged interruption of the agent's exact
+    /// bound process as having no remaining provider process in the same
+    /// transaction. Returns `(changed, interrupted_slot_freed)`.
+    pub(in crate::host) fn commit_native_actor_event_with_provider_end(
+        &mut self,
+        actor: Uuid,
+        owner: &Record,
+        source: &chat::Session,
+        sequence: u64,
+        event: &NativeActorEvent,
+        now_ms: u64,
+        provider_ended: bool,
+    ) -> Result<(bool, bool), String> {
         if actor.is_nil()
             || sequence == 0
             || sequence > i64::MAX as u64
@@ -227,7 +282,23 @@ impl Registry {
                         "Native actor reused a semantic sequence for different evidence".into(),
                     );
                 }
-                return Ok(false);
+                let mut freed_slot = false;
+                if provider_ended {
+                    let expected = HostedSession::Chat(source.clone());
+                    if let Some(agent) = execution::process_agent(&tx, &expected)?
+                        && !agent.closed
+                        && agent
+                            .session
+                            .as_ref()
+                            .is_some_and(|bound| bound.same_process(&expected))
+                    {
+                        freed_slot = execution::note_interrupted_process_gone_in(&tx, agent.id)?;
+                        if freed_slot {
+                            tx.commit().map_err(|error| error.to_string())?;
+                        }
+                    }
+                }
+                return Ok((false, freed_slot));
             }
             cursor
         } else {
@@ -281,11 +352,24 @@ impl Registry {
                 changed = true;
             }
         }
+        let mut freed_slot = false;
+        if provider_ended {
+            let expected = HostedSession::Chat(source.clone());
+            if let Some(agent) = execution::process_agent(&tx, &expected)?
+                && !agent.closed
+                && agent
+                    .session
+                    .as_ref()
+                    .is_some_and(|bound| bound.same_process(&expected))
+            {
+                freed_slot = execution::note_interrupted_process_gone_in(&tx, agent.id)?;
+            }
+        }
         tx.execute("INSERT INTO native_actor_cursors(actor, owner, sequence, digest) VALUES (?1, ?2, ?3, ?4)
             ON CONFLICT(actor) DO UPDATE SET sequence = excluded.sequence, digest = excluded.digest",
             params![actor.to_string(), identity, sequence, digest]).map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
-        Ok(changed)
+        Ok((changed, freed_slot))
     }
 }
 
@@ -877,5 +961,138 @@ mod tests {
         );
         assert_eq!(attention.attention().unwrap().1, Some(content));
         assert_eq!(registry.agent_run(accepted.run.id).unwrap(), done);
+    }
+
+    #[test]
+    fn retained_actor_interruption_frees_slot_only_when_provider_ended() {
+        for (index, via_loss) in [false, true].into_iter().enumerate() {
+            let directory = tempfile::tempdir().unwrap();
+            let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+            registry.use_concurrency(crate::agent_execution::concurrency::Setting::fixed(1));
+            let (run, source, owner) = started_in_a_retained_actor(&mut registry, directory.path());
+            registry.use_host_proof(std::sync::Arc::new(source.proof.clone().unwrap()));
+            let actor = Uuid::new_v4();
+            let probe = Submit {
+                name: None,
+                destination: Destination::New(Spec {
+                    provider: Provider::Claude,
+                    account: None,
+                    target: Target {
+                        repository: directory.path().into(),
+                        directory: directory.path().into(),
+                        placement: None,
+                    },
+                    surface: Surface::Chat,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                }),
+                prompt: "Next prompt".into(),
+                idempotency_key: format!("probe-live-{index}"),
+            };
+
+            // 1. Interruption while provider stays alive (`provider_ended = false`)
+            // keeps the concurrency slot.
+            let (changed, freed) = if via_loss {
+                registry
+                    .commit_native_actor_loss_with_provider_end(
+                        actor,
+                        &owner,
+                        &source,
+                        &[run.id],
+                        "Continuity lost while provider still runs",
+                        10,
+                        false,
+                    )
+                    .unwrap()
+            } else {
+                let interrupted = NativeActorEvent::Execution {
+                    run: run.id,
+                    update: Update::Finished {
+                        state: State::Interrupted,
+                        result: ResultSummary {
+                            diagnostic: Some("Turn interrupted while provider still runs".into()),
+                            ..Default::default()
+                        },
+                    },
+                };
+                registry
+                    .commit_native_actor_event_with_provider_end(
+                        actor,
+                        &owner,
+                        &source,
+                        1,
+                        &interrupted,
+                        10,
+                        false,
+                    )
+                    .unwrap()
+            };
+            assert_eq!((changed, freed), (true, false));
+            assert!(matches!(
+                registry.submit_agent(&Origin::User, &probe, 11),
+                Err(crate::agent_execution::AcceptanceError::LimitReached(_))
+            ));
+
+            // 2. When the provider is confirmed stopped (`provider_ended = true`),
+            // the same path frees the slot without setting `process_end`, while
+            // keeping the interrupted run unverified.
+            let mut freed_registry =
+                Registry::at(&directory.path().join("model-ended.sqlite3")).unwrap();
+            freed_registry.use_concurrency(crate::agent_execution::concurrency::Setting::fixed(1));
+            let (run2, source2, owner2) =
+                started_in_a_retained_actor(&mut freed_registry, directory.path());
+            freed_registry.use_host_proof(std::sync::Arc::new(source2.proof.clone().unwrap()));
+            let actor2 = Uuid::new_v4();
+            let (changed, freed) = if via_loss {
+                freed_registry
+                    .commit_native_actor_loss_with_provider_end(
+                        actor2,
+                        &owner2,
+                        &source2,
+                        &[run2.id],
+                        "Continuity lost after provider exited",
+                        10,
+                        true,
+                    )
+                    .unwrap()
+            } else {
+                let interrupted = NativeActorEvent::Execution {
+                    run: run2.id,
+                    update: Update::Finished {
+                        state: State::Interrupted,
+                        result: ResultSummary {
+                            diagnostic: Some(
+                                "The provider exited before reporting this prompt's final result"
+                                    .into(),
+                            ),
+                            ..Default::default()
+                        },
+                    },
+                };
+                freed_registry
+                    .commit_native_actor_event_with_provider_end(
+                        actor2,
+                        &owner2,
+                        &source2,
+                        1,
+                        &interrupted,
+                        10,
+                        true,
+                    )
+                    .unwrap()
+            };
+            assert_eq!((changed, freed), (true, true));
+            assert!(!freed_registry.agent_process_ended(run2.agent).unwrap());
+            assert!(freed_registry.agent_has_unverified_run(run2.agent).unwrap());
+            let mut probe2 = probe;
+            probe2.idempotency_key = format!("probe-ended-{index}");
+            assert!(
+                freed_registry
+                    .submit_agent(&Origin::User, &probe2, 12)
+                    .unwrap()
+                    .created
+            );
+        }
     }
 }

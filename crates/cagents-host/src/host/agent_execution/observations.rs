@@ -98,6 +98,7 @@ impl Queue {
 #[derive(Default)]
 struct PendingState {
     queues: BTreeMap<Source, Queue>,
+    ended_providers: BTreeMap<TerminalId, crate::chat::Session>,
     retrying: bool,
 }
 
@@ -148,6 +149,73 @@ pub(in crate::host) fn observed(
     }
 }
 
+/// Records that `session`'s provider process has exited or been retired from a
+/// callback where blocking on the registry mutex could invert a caller's lock.
+/// Persists immediately when the registry is uncontended and otherwise retries
+/// on the observation retry worker.
+pub(in crate::host) fn note_provider_ended(host: &SharedHost, session: crate::chat::Session) {
+    if host.services().execution_registry().is_none() {
+        return;
+    }
+    {
+        let mut pending = host.native_execution_observations().lock();
+        pending.ended_providers.insert(session.id, session);
+    }
+    if !drain_ended_providers(host, true) {
+        retry(host);
+    }
+}
+
+fn drain_ended_providers(host: &SharedHost, try_only: bool) -> bool {
+    let Some(registry) = host.services().execution_registry() else {
+        return false;
+    };
+    let mut store = if try_only {
+        match registry.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        }
+    } else {
+        registry.lock().unwrap_or_else(|p| p.into_inner())
+    };
+    let mut freed_any = false;
+    let mut all_done = true;
+    loop {
+        let next = host
+            .native_execution_observations()
+            .lock()
+            .ended_providers
+            .iter()
+            .next()
+            .map(|(&id, session)| (id, session.clone()));
+        let Some((id, session)) = next else {
+            break;
+        };
+        match store.note_interrupted_process_gone(&crate::agent_execution::HostedSession::Chat(
+            session.clone(),
+        )) {
+            Ok(freed) => {
+                freed_any |= freed;
+                let mut pending = host.native_execution_observations().lock();
+                if pending.ended_providers.get(&id) == Some(&session) {
+                    pending.ended_providers.remove(&id);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(chat = %id, %error, "cannot record that a stopped provider freed its slot; will retry");
+                all_done = false;
+                break;
+            }
+        }
+    }
+    drop(store);
+    if freed_any {
+        super::wake_slot_waiters(host);
+    }
+    all_done
+}
+
 /// Drain a joined local actor before removing its attachment or settling its
 /// remaining runs as stopped. Keep writes pending while storage is unavailable.
 pub(in crate::host) fn flush_observations(
@@ -176,6 +244,7 @@ fn drain(host: &SharedHost, source: Source) -> Result<(), String> {
         .as_ref()
         .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
     let mut changed = false;
+    let mut freed_slot = false;
     let result = (|| {
         loop {
             let Some(observation) = host
@@ -197,19 +266,22 @@ fn drain(host: &SharedHost, source: Source) -> Result<(), String> {
                     .remove(&source);
                 return Ok(());
             };
+            let provider_ended = handle.provider_confirmed_stopped();
             let result = match store.as_deref_mut() {
-                Some(store) => store.record_native_agent_run(
+                Some(store) => store.record_native_agent_run_with_provider_end(
                     &session,
                     observation.run,
                     &observation.update,
                     observation.at,
+                    provider_ended,
                 ),
                 None => Err(ExecutionError::Storage(
                     "The agent execution registry is unavailable".into(),
                 )),
             };
-            if let Ok(recorded) = &result {
+            if let Ok((recorded, freed)) = &result {
                 changed |= *recorded;
+                freed_slot |= *freed;
                 if *recorded && let Some(store) = store.as_deref() {
                     continuation::reported(
                         host,
@@ -305,6 +377,8 @@ fn drain(host: &SharedHost, source: Source) -> Result<(), String> {
     drop(store);
     if changed && let Some(registry) = registry {
         announce(host, &registry);
+    } else if freed_slot {
+        super::wake_slot_waiters(host);
     } else if result.is_ok() {
         // An already settled run can still leave its provider newly idle.
         automations::wake(host);
@@ -314,7 +388,7 @@ fn drain(host: &SharedHost, source: Source) -> Result<(), String> {
 
 fn retry(host: &SharedHost) {
     let mut pending = host.native_execution_observations().lock();
-    if pending.retrying || pending.queues.is_empty() {
+    if pending.retrying || (pending.queues.is_empty() && pending.ended_providers.is_empty()) {
         return;
     }
     let host = Arc::downgrade(host);
@@ -324,29 +398,33 @@ fn retry(host: &SharedHost) {
         };
         {
             let mut pending = host.native_execution_observations().lock();
-            if pending.queues.is_empty() {
+            if pending.queues.is_empty() && pending.ended_providers.is_empty() {
                 pending.retrying = false;
                 return service::Next::Stop;
             }
         }
         let shutting_down = host.shutting_down();
-        let sources = {
+        let (sources, has_ended) = {
             let mut pending = host.native_execution_observations().lock();
-            if shutting_down || pending.queues.is_empty() {
+            if shutting_down || (pending.queues.is_empty() && pending.ended_providers.is_empty()) {
                 pending.retrying = false;
                 return service::Next::Stop;
             }
             let at = Instant::now();
-            pending
+            let sources = pending
                 .queues
                 .iter()
                 .filter_map(|(&source, queue)| queue.ready(at).then_some(source))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (sources, !pending.ended_providers.is_empty())
         };
         for source in sources {
             // drain reports and schedules failed writes with the head still
             // locked to its registry transaction.
             let _ = drain(&host, source);
+        }
+        if has_ended {
+            let _ = drain_ended_providers(&host, false);
         }
         service::Next::Continue
     }) {

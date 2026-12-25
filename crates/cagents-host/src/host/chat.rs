@@ -69,7 +69,7 @@ mod lost_codex_owner_close_tests;
 mod native_cleanup;
 mod native_recovery;
 pub(super) use native_recovery::restore_ready_checkpoint;
-mod owned_listener;
+pub(in crate::host) mod owned_listener;
 pub(super) use owned_listener::{
     Roots as CodexListenerRoots, SharedRoots as SharedCodexListenerRoots,
     keep_legacy_listeners_fresh as keep_legacy_codex_listeners_fresh,
@@ -1102,6 +1102,7 @@ fn changed_for_instance(
         notifications.clear_session_waiting(id);
     }
     let proof = state.proof_handle();
+    let shutting_down = state.shutting_down();
     let HostState {
         chats,
         clients,
@@ -1121,6 +1122,29 @@ fn changed_for_instance(
     let provider_ended = completed && !handle.provider_running();
     if provider_ended {
         claude_settings.unwatch(id);
+    }
+    let mut ended_session = None;
+    let mut lost_helper_check = None;
+    if !shutting_down {
+        if handle.provider_confirmed_stopped() {
+            let mut stream = record.stream();
+            if !stream.provider_end_noted {
+                stream.provider_end_noted = true;
+                ended_session = Some(stream.session.clone());
+            }
+        } else if matches!(update, Update::Observed { .. })
+            && handle.lost_helper()
+            && let Some(identity) = handle.actor_identity()
+        {
+            let stream = record.stream();
+            if !stream.provider_end_noted {
+                lost_helper_check = Some((
+                    identity.record,
+                    stream.session.clone(),
+                    proof.as_ref().clone(),
+                ));
+            }
+        }
     }
     let released = completed && !record.handle().owns_work();
     // A phone goes on showing a conversation whose idle provider was let go,
@@ -1238,6 +1262,13 @@ fn changed_for_instance(
         .chat_presentation
         .set_has_unconfirmed_deliberate_closes(!state.unconfirmed_deliberate_closes.is_empty());
     drop(state);
+    if let Some(source) = ended_session {
+        super::agent_execution::note_provider_ended(&host, source);
+    } else if let Some((owner, source, host_proof)) = lost_helper_check
+        && Handle::inspect_abandoned_actor(&owner, &host_proof).unwrap_or(false)
+    {
+        super::agent_execution::note_provider_ended(&host, source);
+    }
     if withdraw_deliberate_close {
         super::state::forget_deliberate_close(&host, id);
     }

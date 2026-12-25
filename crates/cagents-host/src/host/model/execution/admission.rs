@@ -3,6 +3,7 @@
 //! caller's write transaction.
 
 use super::super::{
+    SlotLimit,
     command_runs::{self, AcceptedCommand, Prepared, SubmissionError},
     commands::remember_command_project_in,
     lineage, mailbox, repository_key, take_ordinal, views, worktree_repair,
@@ -71,7 +72,7 @@ impl Registry {
         acknowledge_interrupted: Option<RunId>,
         now_ms: u64,
     ) -> Result<Accepted, AcceptanceError> {
-        let slots = self.concurrency();
+        let slots = self.slot_limit();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -83,7 +84,7 @@ impl Registry {
             selection,
             acknowledge_interrupted,
             now_ms,
-            slots,
+            &slots,
         )?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(accepted)
@@ -98,7 +99,7 @@ impl Registry {
         request: &Submit,
         now_ms: u64,
     ) -> Result<Accepted, AcceptanceError> {
-        let slots = self.concurrency();
+        let slots = self.slot_limit();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -108,7 +109,7 @@ impl Registry {
             ..Default::default()
         };
         let accepted =
-            Self::submit_agent_selected_in(&tx, origin, request, selection, None, now_ms, slots)?;
+            Self::submit_agent_selected_in(&tx, origin, request, selection, None, now_ms, &slots)?;
         if accepted.created {
             requeue_behind(&tx, accepted.agent.id, accepted.run.id)?;
         }
@@ -129,7 +130,7 @@ impl Registry {
         prepared: &Prepared<'_>,
         now_ms: u64,
     ) -> Result<AcceptedCommand, SubmissionError> {
-        let slots = self.concurrency();
+        let slots = self.slot_limit();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -175,7 +176,7 @@ impl Registry {
         execution.idempotency_key =
             format!("{}{}", command_runs::COMMAND_RUN_KEY, uuid::Uuid::new_v4());
         let accepted = Self::submit_agent_selected_in(
-            &tx, origin, &execution, selection, None, now_ms, slots,
+            &tx, origin, &execution, selection, None, now_ms, &slots,
         )?;
         if accepted.agent.spec.target.repository != prepared.project {
             return Err(
@@ -203,7 +204,7 @@ impl Registry {
         request: &Submit,
         waits_for_slot: bool,
         now_ms: u64,
-        slots: usize,
+        slots: &SlotLimit,
     ) -> Result<Accepted, AcceptanceError> {
         Self::submit_agent_selected_in(
             tx,
@@ -226,7 +227,7 @@ impl Registry {
         selection: Selection<'_>,
         acknowledge_interrupted: Option<RunId>,
         now_ms: u64,
-        slots: usize,
+        slots: &SlotLimit,
     ) -> Result<Accepted, AcceptanceError> {
         request.validate()?;
         if let Some(previous) = previous_acceptance(tx, origin, request, acknowledge_interrupted)? {
@@ -412,7 +413,7 @@ impl Registry {
         // slot. One queued behind a run that waits for a slot takes the
         // agent's slot with it.
         let transfers_slot = match acknowledge_interrupted {
-            Some(interrupted) => !interrupted_process_gone(tx, agent.id, interrupted)?,
+            Some(interrupted) => !interrupted_process_gone(tx, agent.id, interrupted, slots)?,
             None => false,
         };
         let waits_for_slot = match ahead {
@@ -498,7 +499,7 @@ impl Registry {
     /// slot. One that waits for a slot takes a free one, for itself and what
     /// waits behind it.
     pub(crate) fn take_agent_slot(&mut self, run: RunId) -> Result<bool, String> {
-        let slots = self.concurrency();
+        let slots = self.slot_limit();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -513,7 +514,7 @@ impl Registry {
                 |row| row.get(0),
             )
             .map_err(|error| error.to_string())?;
-        if concurrency_refusal(&tx, &decode(&origin_json)?, slots)?.is_some() {
+        if concurrency_refusal(&tx, &decode(&origin_json)?, &slots)?.is_some() {
             return Ok(false);
         }
         tx.execute(
@@ -819,7 +820,7 @@ pub(super) fn run_waits_for_slot(db: &Connection, run: RunId) -> Result<bool, St
 fn concurrency_refusal(
     db: &Connection,
     origin: &Origin,
-    slots: usize,
+    slots: &SlotLimit,
 ) -> Result<Option<LimitReached>, String> {
     // The runs that hold every slot may themselves wait on the prompts such
     // an automation answers, and would then keep it waiting for good.
@@ -858,7 +859,7 @@ fn concurrency_refusal(
         .map_err(|error| error.to_string())?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|error| error.to_string())?;
-    if rows.len() < slots {
+    if rows.len() < slots.slots {
         return Ok(None);
     }
     let mut running = 0;
@@ -870,7 +871,7 @@ fn concurrency_refusal(
             state: State::from_key(&state).ok_or_else(|| format!("corrupt run state {state}"))?,
         };
         if holder.state == State::Interrupted
-            && interrupted_process_gone(db, holder.agent, holder.run)?
+            && interrupted_process_gone(db, holder.agent, holder.run, slots)?
         {
             continue;
         }
@@ -879,14 +880,14 @@ fn concurrency_refusal(
             holders.push(holder);
         }
     }
-    if running < slots {
+    if running < slots.slots {
         return Ok(None);
     }
     let yours = holders.len();
     holders.truncate(concurrency::MAX_NAMED_HOLDERS);
     Ok(Some(LimitReached {
         running,
-        limit: slots,
+        limit: slots.slots,
         yours,
         holders,
     }))
@@ -897,7 +898,7 @@ fn concurrency_refusal(
 pub(in crate::host::model) fn limit_reached(
     db: &Connection,
     origin: &Origin,
-    slots: usize,
+    slots: &SlotLimit,
 ) -> Result<bool, String> {
     Ok(concurrency_refusal(db, origin, slots)?.is_some())
 }

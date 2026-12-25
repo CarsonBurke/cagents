@@ -37,6 +37,7 @@ impl LocalHandle {
         assert!(retained.is_none());
         *retained = Some(holder);
         *self.0.failure.lock().unwrap() = Some(reason);
+        self.0.provider_stopped.store(false, Ordering::Release);
         self.0.completed.store(false, Ordering::Release);
     }
 
@@ -326,6 +327,7 @@ impl LocalHandle {
         let release_native = Arc::new(AtomicBool::new(false));
         let retain_cleanup_receipt = Arc::new(AtomicBool::new(false));
         let provider_parked = Arc::new(AtomicBool::new(false));
+        let provider_stopped = Arc::new(AtomicBool::new(false));
         let detached_work = Arc::new(DetachedDecision::default());
         let codex_parked_launch = captured_scope
             .as_ref()
@@ -371,6 +373,7 @@ impl LocalHandle {
             observe_next: observe_next.clone(),
             record_observer: record_observer.clone(),
             stop: stop.clone(),
+            provider_stopped: provider_stopped.clone(),
             completed: completed.clone(),
             exited_recovery_queue: exited_recovery_queue.clone(),
             stopped_continuity: stopped_continuity.clone(),
@@ -901,6 +904,9 @@ impl LocalHandle {
                 let without_usage = actor.adapter.execution_without_usage_at_exit();
                 let last_error =
                     super::execution::last_error_line(actor.stderr.make_contiguous());
+                if direct_closed && native_closed && !preserve_holder && !shared_websocket {
+                    provider_stopped.store(true, Ordering::Release);
+                }
                 for (run, update) in actor.execution.ended(
                     cancelled,
                     exit,
@@ -2100,6 +2106,7 @@ impl LocalHandle {
         };
         // A provider that outlived its worker might have consumed its queue.
         // Do not recover the actor's last unconfirmed copy of that input.
+        self.0.provider_stopped.store(true, Ordering::Release);
         self.0.completed.store(true, Ordering::Release);
         self.0.native_exit_pending.store(false, Ordering::Release);
         drop(worker);
@@ -2642,6 +2649,7 @@ impl LocalHandle {
                     .to_owned();
             // Even if the panic happened after the completion publication,
             // repeated closes must preserve the uncertain teardown outcome.
+            self.0.provider_stopped.store(false, Ordering::Release);
             self.0.completed.store(false, Ordering::Release);
             *self.0.failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(error.clone());
             return Err(error);
@@ -2674,6 +2682,7 @@ impl LocalHandle {
                     state.generation += 1;
                     state.generation
                 });
+                self.0.provider_stopped.store(true, Ordering::Release);
                 self.0.completed.store(true, Ordering::Release);
                 generation
             } else {

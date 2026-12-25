@@ -354,6 +354,76 @@ pub(super) enum ChatSourceEdit<'a> {
     Resume(&'a crate::chat::Session),
 }
 
+/// Process liveness probes used to judge whether an interrupted run from an
+/// earlier daemon incarnation of this kernel boot may still have a running
+/// provider. The default implementation inspects the live OS; unit tests
+/// install a deterministic implementation so they never read host PIDs.
+pub(crate) trait ProcessLiveness: Send + Sync {
+    fn native_holder_record(
+        &self,
+        session: crate::model::TerminalId,
+    ) -> Result<Option<crate::daemon::holder_registry::Record>, String>;
+
+    fn retained_actor_abandoned(
+        &self,
+        holder: &crate::daemon::holder_registry::Process,
+        root: &crate::daemon::holder_registry::Process,
+    ) -> Result<bool, String>;
+
+    fn codex_execution_abandoned(
+        &self,
+        holder: &crate::daemon::holder_registry::Process,
+        root: &crate::daemon::holder_registry::Process,
+    ) -> Result<bool, String>;
+
+    fn codex_listener_served(&self, endpoint: &std::path::Path) -> Result<bool, String>;
+}
+
+struct OsProcessLiveness;
+
+impl ProcessLiveness for OsProcessLiveness {
+    fn native_holder_record(
+        &self,
+        session: crate::model::TerminalId,
+    ) -> Result<Option<crate::daemon::holder_registry::Record>, String> {
+        let directory = crate::daemon::holder_registry::directory(
+            crate::daemon::holder_registry::Kind::Native,
+        )?;
+        let socket = crate::daemon::holder_registry::socket(&directory, session);
+        crate::daemon::holder_registry::execution_record(&socket)
+            .map_err(|error| format!("Cannot read holder record: {error}"))
+    }
+
+    fn retained_actor_abandoned(
+        &self,
+        holder: &crate::daemon::holder_registry::Process,
+        root: &crate::daemon::holder_registry::Process,
+    ) -> Result<bool, String> {
+        crate::chat::runtime::retained_actor_abandoned(holder, root)
+    }
+
+    fn codex_execution_abandoned(
+        &self,
+        holder: &crate::daemon::holder_registry::Process,
+        root: &crate::daemon::holder_registry::Process,
+    ) -> Result<bool, String> {
+        crate::chat::runtime::codex_execution_abandoned(holder, root)
+    }
+
+    fn codex_listener_served(&self, endpoint: &std::path::Path) -> Result<bool, String> {
+        Ok(crate::host::chat::owned_listener::is_listening(endpoint))
+    }
+}
+
+/// Snapshot of concurrency limit, running daemon proof, and process liveness
+/// probe captured before a write transaction.
+#[derive(Clone)]
+pub(in crate::host::model) struct SlotLimit {
+    pub(in crate::host::model) slots: usize,
+    pub(in crate::host::model) host_proof: Option<Arc<crate::model::HostSessionProof>>,
+    pub(in crate::host::model) liveness: Arc<dyn ProcessLiveness>,
+}
+
 pub(crate) struct Registry {
     db: Connection,
     path: PathBuf,
@@ -362,6 +432,13 @@ pub(crate) struct Registry {
     /// The agent concurrency limit, shared by every connection opened from
     /// this one.
     concurrency: std::sync::Arc<crate::agent_execution::concurrency::Setting>,
+    /// The running daemon's proof, once installed on a host. Shared by every
+    /// connection opened from this one so concurrency admission can tell
+    /// earlier daemon incarnations of this boot from the running one.
+    host_proof: Option<Arc<crate::model::HostSessionProof>>,
+    /// OS process liveness probes for earlier-incarnation interrupted runs.
+    /// Shared by every connection opened from this one.
+    process_liveness: Arc<dyn ProcessLiveness>,
     /// Signalled whenever a message is left, by any connection opened from
     /// this one.
     mail_posted: std::sync::Arc<mailbox::MailPosted>,
@@ -535,6 +612,8 @@ impl Registry {
             concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
                 crate::agent_execution::concurrency::DEFAULT_TOTAL,
             )),
+            host_proof: None,
+            process_liveness: Arc::new(OsProcessLiveness),
             mail_posted: Default::default(),
             write_turn: super::lock::WriteTurn::for_database(path),
             unsynced: std::sync::Arc::new(late_sync::Unsynced::new(path)),
@@ -591,6 +670,28 @@ impl Registry {
         self.concurrency.current()
     }
 
+    /// Associates this registry (and connections opened from it afterwards)
+    /// with the running daemon's proof so same-boot concurrency checks can
+    /// distinguish earlier daemon incarnations from this one.
+    pub(in crate::host) fn use_host_proof(&mut self, proof: Arc<crate::model::HostSessionProof>) {
+        self.host_proof = Some(proof);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_process_liveness(&mut self, liveness: Arc<dyn ProcessLiveness>) {
+        self.process_liveness = liveness;
+    }
+
+    /// The agent concurrency limit, daemon proof, and process liveness probe,
+    /// snapshotted before entering a write transaction.
+    pub(in crate::host::model) fn slot_limit(&self) -> SlotLimit {
+        SlotLimit {
+            slots: self.concurrency(),
+            host_proof: self.host_proof.clone(),
+            liveness: Arc::clone(&self.process_liveness),
+        }
+    }
+
     fn installed_path() -> Result<std::path::PathBuf, String> {
         let dirs = crate::instance::project_dirs()
             .ok_or_else(|| "the data directory is unavailable".to_owned())?;
@@ -625,6 +726,8 @@ impl Registry {
     pub(crate) fn execution_connection(&self) -> Result<Self, String> {
         let mut connection = Self::at(&self.path)?;
         connection.concurrency = self.concurrency.clone();
+        connection.host_proof = self.host_proof.clone();
+        connection.process_liveness = Arc::clone(&self.process_liveness);
         connection.mail_posted = self.mail_posted.clone();
         Ok(connection)
     }

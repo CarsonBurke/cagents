@@ -3369,7 +3369,7 @@ impl Registry {
         now_ms: u64,
     ) -> Result<Claimed, String> {
         use crate::automations::{SkipReason, Trigger};
-        let slots = self.concurrency();
+        let slots = self.slot_limit();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3591,7 +3591,7 @@ impl Registry {
                 &key,
                 route,
                 now_ms,
-                slots,
+                &slots,
             )?
         } else {
             None
@@ -3656,7 +3656,7 @@ impl Registry {
         now_ms: u64,
     ) -> Result<Option<crate::agent_execution::Accepted>, String> {
         use crate::{automations::SkipReason, host::automations::precheck::Outcome};
-        let slots = self.concurrency();
+        let slots = self.slot_limit();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3730,7 +3730,7 @@ impl Registry {
                 &key,
                 route,
                 now_ms,
-                slots,
+                &slots,
             )?
         };
         let was_enabled = automation.enabled;
@@ -3797,7 +3797,7 @@ impl Registry {
         // or whether what refused the run has passed.
         Ok(check_capacity
             && firing.waits_for() == Some(crate::automations::AWAITING_AGENT_SLOT)
-            && !super::execution::limit_reached(&self.db, &origin, self.concurrency())?)
+            && !super::execution::limit_reached(&self.db, &origin, &self.slot_limit())?)
     }
 
     #[cfg(test)]
@@ -3820,7 +3820,7 @@ impl Registry {
         route: &AccountRoute,
         now_ms: u64,
     ) -> Result<SlotRetry, String> {
-        let slots = self.concurrency();
+        let slots = self.slot_limit();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3845,7 +3845,7 @@ impl Registry {
                 &key,
                 route,
                 now_ms,
-                slots,
+                &slots,
             )?
         } else {
             firing.state = FiringState::Skipped;
@@ -3997,7 +3997,7 @@ fn accept_firing(
     key: &str,
     route: &AccountRoute,
     now_ms: u64,
-    slots: usize,
+    slots: &super::SlotLimit,
 ) -> Result<Option<crate::agent_execution::Accepted>, String> {
     use crate::{
         agent_execution::{Destination, Origin, Submit},

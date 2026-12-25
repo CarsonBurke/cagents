@@ -321,6 +321,34 @@ pub(super) fn served(endpoint: &Path) -> io::Result<bool> {
     served_before_retire(endpoint, || Ok(()))
 }
 
+/// Read-only check of whether `endpoint` still has a listening server,
+/// without removing a stopped socket or symlink. Fails closed (`true`) when
+/// the path is not in a private directory or its state cannot be proved.
+pub(in crate::host) fn is_listening(endpoint: &Path) -> bool {
+    let Ok(entry) = std::fs::symlink_metadata(endpoint) else {
+        return false;
+    };
+    let account = unsafe { libc::geteuid() };
+    let private = endpoint.parent().is_some_and(|directory| {
+        std::fs::symlink_metadata(directory).is_ok_and(|metadata| {
+            metadata.is_dir() && metadata.uid() == account && metadata.mode() & 0o777 == 0o700
+        })
+    });
+    let kind = entry.file_type();
+    if !private || entry.uid() != account || !(kind.is_socket() || kind.is_symlink()) {
+        return true;
+    }
+    match std::fs::metadata(endpoint) {
+        Ok(bound) if bound.file_type().is_socket() => {
+            !socket::connect(endpoint, bound.dev(), bound.ino())
+                .is_err_and(|failure| failure.not_listening)
+        }
+        Ok(_) => true,
+        // A symlink whose target is gone refuses nothing, yet is just as stopped.
+        Err(failure) => failure.kind() != io::ErrorKind::NotFound,
+    }
+}
+
 /// Check any additional execution evidence before retiring a stopped endpoint.
 /// In particular, a published symlink must remain available to that proof.
 pub(super) fn served_before_retire(

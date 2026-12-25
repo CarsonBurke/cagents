@@ -1147,7 +1147,7 @@ impl Registry {
     /// holds none while it waits.
     pub(in crate::host) fn held_run_has_slot(&self, run: RunId) -> Result<bool, String> {
         let agent = read_agent(&self.db, super::read_agent_run(&self.db, run)?.agent)?;
-        super::limit_reached(&self.db, &agent.origin, self.concurrency()).map(|reached| !reached)
+        super::limit_reached(&self.db, &agent.origin, &self.slot_limit()).map(|reached| !reached)
     }
 
     /// Has the firing of the held `run` say what it waits for. False where it

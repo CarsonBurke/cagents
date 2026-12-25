@@ -850,6 +850,22 @@ impl Handle {
         )
     }
 
+    /// Whether this attachment's provider process is confirmed to have exited
+    /// or been parked (never true for preserved holders, shared servers, or
+    /// read-only history attachments).
+    pub fn provider_confirmed_stopped(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => {
+                !local.is_read_only_history()
+                    && local
+                        .0
+                        .provider_stopped
+                        .load(std::sync::atomic::Ordering::Acquire)
+            }
+            Owner::Remote(_) => !self.provider_running(),
+        }
+    }
+
     pub fn provider_state(&self) -> ProviderState {
         match &self.0 {
             Owner::Remote(remote) => {

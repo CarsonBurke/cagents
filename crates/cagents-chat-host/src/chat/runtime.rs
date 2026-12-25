@@ -805,6 +805,7 @@ struct Inner {
     record_observer: Option<Arc<AtomicBool>>,
     stop: Arc<AtomicBool>,
     provider_parked: Arc<AtomicBool>,
+    provider_stopped: Arc<AtomicBool>,
     completed: Arc<AtomicBool>,
     exited_recovery_queue: Arc<Mutex<Option<Arc<[super::QueuedMessage]>>>>,
     stopped_continuity: Arc<Mutex<super::protocol::StoppedContinuity>>,

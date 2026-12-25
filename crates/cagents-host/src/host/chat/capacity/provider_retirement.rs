@@ -373,6 +373,7 @@ impl Retirement {
         }
         match retired {
             Ok(true) => {
+                agent_execution::provider_ended(host, self.fence.source());
                 if self.candidate.outdated_actor {
                     match retained_actor::finish_outdated_exited_attachment(
                         host,

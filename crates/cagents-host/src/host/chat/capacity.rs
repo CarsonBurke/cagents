@@ -596,6 +596,7 @@ fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
     match stopped {
         Ok(true) => {
             drop(stopping);
+            super::super::agent_execution::provider_ended(host, fence.source());
             if candidate.outdated
                 && let Err(error) = retained_actor::finish_outdated_exited_attachment(
                     host,
@@ -637,6 +638,10 @@ pub(super) struct Reservation {
 }
 
 impl Reservation {
+    pub(super) fn source(&self) -> &Session {
+        &self.source
+    }
+
     /// Fence teardown through durable retirement, including the interval after
     /// its resident record is removed and before its old authority is retired.
     pub(super) fn closing(
