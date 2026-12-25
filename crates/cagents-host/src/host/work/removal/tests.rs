@@ -139,11 +139,26 @@ impl Fixture {
     }
 
     fn plan(&self, item: &str) -> RemovalPlan {
-        match self.process(Request::RemovalPlan {
-            scope: Scope::All,
-            item: item.into(),
-            fetch: false,
-        }) {
+        self.plan_for(
+            item,
+            super::super::super::worktree_removal::RemovalCaller::Unknown,
+        )
+    }
+
+    fn plan_for(
+        &self,
+        item: &str,
+        caller: super::super::super::worktree_removal::RemovalCaller,
+    ) -> RemovalPlan {
+        match self.service.handle().process_for(
+            &self.host,
+            caller,
+            Request::RemovalPlan {
+                scope: Scope::All,
+                item: item.into(),
+                fetch: false,
+            },
+        ) {
             Ok(Response::RemovalPlan(plan)) => *plan,
             other => panic!("unexpected {other:?}"),
         }
@@ -156,17 +171,40 @@ impl Fixture {
         keep: Keep,
         delete_branch: bool,
     ) -> Result<Removed, String> {
-        self.process(Request::Remove(Box::new(Removal {
-            scope: Scope::All,
-            item: item.into(),
-            token: token.into(),
+        self.remove_for(
+            item,
+            token,
             keep,
             delete_branch,
-        })))
-        .map(|response| match response {
-            Response::Removed(removed) => *removed,
-            other => panic!("unexpected {other:?}"),
-        })
+            super::super::super::worktree_removal::RemovalCaller::Unknown,
+        )
+    }
+
+    fn remove_for(
+        &self,
+        item: &str,
+        token: &str,
+        keep: Keep,
+        delete_branch: bool,
+        caller: super::super::super::worktree_removal::RemovalCaller,
+    ) -> Result<Removed, String> {
+        self.service
+            .handle()
+            .process_for(
+                &self.host,
+                caller,
+                Request::Remove(Box::new(Removal {
+                    scope: Scope::All,
+                    item: item.into(),
+                    token: token.into(),
+                    keep,
+                    delete_branch,
+                })),
+            )
+            .map(|response| match response {
+                Response::Removed(removed) => *removed,
+                other => panic!("unexpected {other:?}"),
+            })
     }
 
     fn worktrees(&self) -> String {
@@ -1390,4 +1428,201 @@ fn unverified_removal_preserves_the_checkout_and_draft_without_creating_a_snapsh
     );
     assert!(fixture.worktrees().contains(".worktrees/feature"));
     assert!(git(&fixture.repository, &["for-each-ref", SNAPSHOT_REFS]).is_empty());
+}
+
+/// An external shell or editor with its working directory inside the worktree
+/// must block both the removal plan and the confirmed removal with the same
+/// refusal, so the plan never reports clean when `--yes` would refuse.
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
+fn removal_plan_and_removal_agree_on_external_process_blockers() {
+    let Some(root) = isolated("removal_plan_and_removal_agree_on_external_process_blockers") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let landed = fixture.repository.join(".worktrees/landed");
+
+    let mut resident = Command::new("sleep")
+        .arg("30")
+        .current_dir(&landed)
+        .spawn()
+        .unwrap();
+
+    let plan = fixture.plan("landed");
+    let expected = format!(
+        "sleep (process {}) is using this worktree; close it and retry",
+        resident.id()
+    );
+    assert_eq!(plan.blocker.as_deref(), Some(expected.as_str()));
+    let token = plan.inspection.token.clone().unwrap();
+    let refusal = fixture
+        .remove("landed", &token, Keep::Nothing, false)
+        .unwrap_err();
+    assert_eq!(refusal, expected);
+    assert!(landed.exists());
+
+    resident.kill().unwrap();
+    resident.wait().unwrap();
+
+    let clean_plan = fixture.plan("landed");
+    assert_eq!(clean_plan.blocker, None);
+    let removed = fixture
+        .remove(
+            "landed",
+            clean_plan.inspection.token.as_deref().unwrap(),
+            Keep::Nothing,
+            false,
+        )
+        .unwrap();
+    assert_eq!(removed.path, landed);
+    assert!(!landed.exists());
+}
+
+/// Host-only occupancy transitions (starting chats, chat-to-terminal handoffs,
+/// execution startups, and pending/unbound agents) and caller-attributed close
+/// commands must produce the exact same blocker on `RemovalPlan` as `--yes`.
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
+fn removal_plan_and_removal_agree_on_host_only_transitions_and_caller_ownership() {
+    use crate::{
+        agent::Provider,
+        agent_execution::{
+            Destination, HostedSession, Lineage, Origin, Spec, Submit, Surface, Target,
+        },
+        host::{
+            chat::{TerminalHandoff, capacity::Holder},
+            worktree_removal::RemovalCaller,
+        },
+        model::{LaunchRecipe, TerminalId},
+        terminal_ipc::TerminalDescriptor,
+    };
+    use std::time::{Duration, Instant};
+
+    let Some(root) =
+        isolated("removal_plan_and_removal_agree_on_host_only_transitions_and_caller_ownership")
+    else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let landed = fixture.repository.join(".worktrees/landed");
+    let clean_token = fixture.plan("landed").inspection.token.unwrap();
+
+    let assert_matches = |caller: RemovalCaller, needle: &str| -> String {
+        let plan = fixture.plan_for("landed", caller);
+        let plan_blocker = plan.blocker.clone().expect("plan must report host blocker");
+        assert!(plan_blocker.contains(needle), "{plan_blocker}");
+        let removal_err = fixture
+            .remove_for("landed", &clean_token, Keep::Nothing, false, caller)
+            .unwrap_err();
+        assert_eq!(
+            plan_blocker, removal_err,
+            "plan blocker and --yes refusal must match for {caller:?}"
+        );
+        plan_blocker
+    };
+
+    // 1. Starting chat (`chat_spawning`), visible only to the host.
+    let spawn_id = TerminalId::new();
+    let spawn_session = crate::chat::fresh_session(
+        Provider::Claude,
+        spawn_id,
+        landed.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    fixture
+        .host
+        .lock()
+        .unwrap()
+        .chat_spawning
+        .hold(spawn_id, spawn_session.clone(), Holder::Owner);
+    assert_matches(RemovalCaller::User, "A starting chat is running");
+    fixture.host.lock().unwrap().chat_spawning.remove(&spawn_id);
+
+    // 2. Chat handing off to a terminal (`chat_handoffs`), visible only to the host.
+    let replacement = TerminalDescriptor::relaunchable(
+        TerminalId::new(),
+        LaunchRecipe::shell(landed.clone()).unwrap(),
+        None,
+    )
+    .session;
+    fixture.host.lock().unwrap().chat_handoffs.insert(
+        spawn_id,
+        TerminalHandoff::new(
+            spawn_session.clone(),
+            replacement,
+            0,
+            Default::default(),
+            Instant::now() + Duration::from_secs(30),
+        ),
+    );
+    assert_matches(
+        RemovalCaller::User,
+        "A chat handing off to a terminal is running",
+    );
+    fixture.host.lock().unwrap().chat_handoffs.remove(&spawn_id);
+
+    // 3. Execution startup (`execution_startups`), visible only to the host.
+    let startup_agent = crate::model::AgentId::new();
+    fixture.host.lock().unwrap().execution_startups.insert(
+        startup_agent,
+        (
+            HostedSession::Chat(spawn_session),
+            Arc::new(crate::chat::protocol::ExecutionContext::capture(&landed).unwrap()),
+        ),
+    );
+    assert_matches(RemovalCaller::User, "A starting agent is running");
+    fixture
+        .host
+        .lock()
+        .unwrap()
+        .execution_startups
+        .remove(&startup_agent);
+
+    // 4. Pending/unbound agent in the registry: caller attribution matches `--yes`.
+    let registry = agent_execution::registry(&fixture.host).unwrap();
+    let accepted = registry
+        .lock()
+        .unwrap()
+        .submit_agent(
+            &Origin::User,
+            &Submit {
+                name: Some("metrics".into()),
+                destination: Destination::New(Spec {
+                    provider: Provider::Claude,
+                    account: None,
+                    target: Target {
+                        repository: fixture.repository.clone(),
+                        directory: landed.clone(),
+                        placement: None,
+                    },
+                    surface: Surface::Chat,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                }),
+                prompt: "Pending work".into(),
+                idempotency_key: "pending-work".into(),
+            },
+            1,
+        )
+        .unwrap();
+    let prefix: String = accepted.agent.id.to_string().chars().take(8).collect();
+    let user_msg = assert_matches(
+        RemovalCaller::User,
+        &format!("Close it with `cagents agent close {prefix}`"),
+    );
+    assert!(user_msg.contains("metrics"), "{user_msg}");
+
+    let other_msg = assert_matches(
+        RemovalCaller::Session(Lineage(TerminalId::new())),
+        "Ask the person before removing this worktree",
+    );
+    assert!(!other_msg.contains("agent close"), "{other_msg}");
+
+    let unknown_msg = assert_matches(
+        RemovalCaller::Unknown,
+        "Ask the person before removing this worktree",
+    );
+    assert!(!unknown_msg.contains("agent close"), "{unknown_msg}");
 }
