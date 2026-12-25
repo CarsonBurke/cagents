@@ -2833,10 +2833,11 @@ fn a_device_window_reviews_pull_requests_in_its_pane() {
 }
 
 /// A device channel's removed worktree, and the folder of a Work row,
-/// are on the device: Recreate has the device check the worktree's
-/// branch out again where it was, else offers its new-branch dialog, and
-/// Open folder browses the device's files, with nothing read from or
-/// opened on this computer.
+/// are on the device: Recreate opens the creation dialog there, whose
+/// creation can be cancelled. A device too old for it checks the worktree's
+/// branch out again where it was, else offers its new-branch dialog. Open
+/// folder browses the device's files, with nothing read from or opened on
+/// this computer.
 #[test]
 fn device_recreate_and_open_folder_stay_on_the_device() {
     const CHILD: &str = "CAGENTS_TEST_DEVICE_RECREATE";
@@ -2952,10 +2953,23 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
     load(&mut app, 2, vec![row(&main, "main")]);
     let missing = app.missing_checkout(channel).expect("missing");
     assert_eq!(missing.branch.as_deref(), Some("feat/reporting"));
-    let recreate = |app: &mut Cagents| {
+    let ask = |app: &mut Cagents| {
         drop(app.update(Message::MissingCheckout(
             channel_ui::missing_checkout::Action::Recreate(channel),
         )));
+        let dialog = app.dialogs.worktree.as_ref().expect("the creation dialog");
+        assert_eq!(dialog.draft.destination, linked.display().to_string());
+        assert!(dialog.draft.recreates.is_some());
+        dialog.id
+    };
+    // On a device too old to create worktrees for the dialog.
+    let recreate = |app: &mut Cagents| {
+        let dialog = ask(app);
+        drop(app.update(Message::WorktreeProjectLoaded {
+            dialog,
+            result: Err(Unanswered::Outdated("It needs an update.".into())),
+        }));
+        assert!(app.dialogs.worktree.is_none());
     };
     let answer = |app: &mut Cagents, result: Result<Reply, String>| {
         drop(app.update_device(Action::Loaded {
@@ -2986,10 +3000,21 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
             },
         })
     };
-    // The device checks the worktree's own branch out again where it was.
     let offered = controls(&app);
+    // The dialog has the worktree's own branch and folder, and closing it
+    // asks nothing of the device.
+    ask(&mut app);
+    assert_eq!(
+        app.dialogs.worktree.as_ref().unwrap().draft.branch,
+        "feat/reporting"
+    );
+    drop(app.update(Message::CancelDialog));
+    assert!(app.dialogs.worktree.is_none());
+    assert_eq!(app.device_ui.pending, None);
+    assert_eq!(controls(&app), offered);
+
+    // An older device checks the branch out again where it was.
     recreate(&mut app);
-    assert!(app.dialogs.worktree.is_none(), "not this computer's dialog");
     assert!(!app.device_ui.open, "nothing to ask");
     assert_eq!(app.device_ui.pending, in_place(Some("feat/reporting")));
     assert!(app.recreating_device_worktree(&linked));
@@ -3081,13 +3106,122 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
     // Once read again, without it, Recreate is offered again.
     load(&mut app, reload + 1, vec![row(&main, "main")]);
     assert_eq!(controls(&app), offered);
+    // Nor is it offered while the dialog's creation runs, until that is
+    // cancelled.
+    let request = |operation_id| crate::repository::CreateWorktreeRequest {
+        repository: main.join(".git"),
+        managed_root: main.join(".worktrees"),
+        managed_ignore_root: None,
+        destination: linked.clone(),
+        branch: crate::repository::ValidatedBranchName::parse("feat/reporting").unwrap(),
+        base: crate::repository::BaseRevision::object_id("a".repeat(40)).unwrap(),
+        track: false,
+        operation_id,
+        setup_intent: None,
+        resolution_warnings: Vec::new(),
+        replaces_missing: false,
+    };
+    let finish = |app: &mut Cagents, operation_id, state, outcome| {
+        drop(app.update(Message::WorktreeOperationFinished {
+            operation: operation_id,
+            generation: 1,
+            result: Ok(Box::new(crate::repository::WorktreeOperationReport {
+                operation_id,
+                generation: 1,
+                request: Some(request(operation_id)),
+                state,
+                outcome,
+                detail: "Settled".into(),
+                created_at_unix_ms: 1,
+            })),
+        }));
+    };
+    let latest = |app: &Cagents| app.repository_load.generations[&project_id];
+    let cancelled = crate::model::OperationId::new();
+    drop(app.start_worktree_operation(project_id, request(cancelled), None));
+    assert_eq!(controls(&app), waiting);
+    // Git lists it before its files are checked out.
+    let halfway = app.repository_load.next_generation(project_id);
+    load(
+        &mut app,
+        halfway,
+        vec![row(&main, "main"), row(&linked, "feat/reporting")],
+    );
+    assert_eq!(app.missing_checkout(channel), None);
+    drop(app.cancel_worktree_operation(cancelled));
+    assert!(
+        app.recreating_worktree(&linked),
+        "the device has yet to stop it"
+    );
+    let before = latest(&app);
+    finish(
+        &mut app,
+        cancelled,
+        crate::repository::WorktreeOperationState::NotCreated,
+        None,
+    );
+    assert!(!app.recreating_worktree(&linked));
+    // Its project is read again, so what was listed then doesn't stay.
+    let after = latest(&app);
+    assert_ne!(after, before);
+    load(&mut app, after, vec![row(&main, "main")]);
+    assert_eq!(controls(&app), offered);
+    // One that was made isn't offered again before a read asked for since
+    // lists it.
+    let created = crate::model::OperationId::new();
+    drop(app.start_worktree_operation(project_id, request(created), None));
+    finish(
+        &mut app,
+        created,
+        crate::repository::WorktreeOperationState::Created,
+        Some(crate::repository::WorktreeCreationOutcome::Created {
+            worktree: crate::repository::WorktreeRecord {
+                id: crate::repository::stable_worktree_id(&linked),
+                path: linked.clone(),
+                branch: Some("refs/heads/feat/reporting".into()),
+                head_oid: None,
+                detached: false,
+                bare: false,
+                lock: crate::repository::WorktreeLock {
+                    locked: false,
+                    reason: None,
+                },
+                prunable_reason: None,
+                created_at_unix_ms: None,
+            },
+            warnings: Vec::new(),
+        }),
+    );
+    assert_eq!(controls(&app), waiting);
+    let underway = latest(&app);
+    load(&mut app, underway, vec![row(&main, "main")]);
+    assert_eq!(controls(&app), waiting, "that read was asked for before");
+    // A project removed meanwhile has a new ID once it is opened again, so
+    // no read of it would end the wait.
+    let projects = std::mem::take(&mut app.sidebar_model.projects);
+    assert!(!app.recreating_worktree(&linked));
+    app.sidebar_model.projects = projects;
+    assert!(app.recreating_worktree(&linked));
+    let since = app.repository_load.next_generation(project_id);
+    load(
+        &mut app,
+        since,
+        vec![row(&main, "main"), row(&linked, "feat/reporting")],
+    );
+    assert_eq!(app.missing_checkout(channel), None);
+    assert!(!app.recreating_worktree(&linked));
+    // Removed once more, it can be recreated once more.
+    let removed = app.repository_load.next_generation(project_id);
+    load(&mut app, removed, vec![row(&main, "main")]);
+    assert_eq!(controls(&app), offered);
     // Nor does a project closed before its reload lands keep it.
     recreate(&mut app);
     reply(&mut app, made());
     assert!(app.recreating_device_worktree(&linked));
     app.repository_load.generations.remove(&project_id);
     assert!(!app.recreating_device_worktree(&linked));
-    load(&mut app, reload + 2, vec![row(&main, "main")]);
+    let reopened = app.repository_load.next_generation(project_id);
+    load(&mut app, reopened, vec![row(&main, "main")]);
 
     // A device that doesn't answer may have made it all the same: its
     // project is read again to tell, with no dialog and no Recreate until
@@ -3306,10 +3440,11 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
             .find(|entry| entry.notice.key == Some(NoticeKey::DeviceRecreate(other.clone())))
             .map(|entry| entry.notice.message.clone())
     };
-    let mut second = missing;
-    second.path.clone_from(&other);
-    second.branch = Some("feat/billing".into());
-    drop(app.recreate_device_worktree(second));
+    let second = WorktreeDraft {
+        destination: other.display().to_string(),
+        ..WorktreeDraft::branch("feat/billing")
+    };
+    drop(app.recreate_outdated_device_worktree(project_id, &second));
     drop(app.update(Message::Device(Action::Recreated {
         path: other.clone(),
         result: Err(Unanswered::Unreached(

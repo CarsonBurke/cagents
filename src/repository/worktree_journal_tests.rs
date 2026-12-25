@@ -2633,6 +2633,72 @@ fn cancellation_during_real_git_hook_preserves_reconciled_created_worktree() {
     );
 }
 
+/// A removed worktree made again, cancelled while its files are written, is
+/// taken back whole. Its branch stays where it was, so that it can be made
+/// again.
+#[test]
+fn a_cancelled_recreation_leaves_its_branch_and_no_half_made_worktree() {
+    // Removed with Git, and with only its folder deleted.
+    for registered in [false, true] {
+        let mut fixture = Fixture::new();
+        fs::write(
+            fixture.request.repository.join(".gitattributes"),
+            "tracked.txt filter=slow\n",
+        )
+        .unwrap();
+        fixture.git(&["add", ".gitattributes"]);
+        fixture.git(&["commit", "-m", "filter"]);
+        fixture.git(&["config", "filter.slow.smudge", "cat"]);
+        fixture.resolve(fixture.input("foo"));
+        let report = fixture.run(&CancellationToken::new());
+        assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+        let destination = fixture.request.destination.clone();
+        let folder = destination.to_str().unwrap().to_owned();
+        fixture.git(&["-C", &folder, "commit", "--allow-empty", "-m", "only here"]);
+        let tip = fixture.git(&["rev-parse", "foo"]);
+        if registered {
+            fs::remove_dir_all(&destination).unwrap();
+        } else {
+            fixture.git(&["worktree", "remove", &folder]);
+        }
+
+        let started = fixture.directory.path().join("filter-started");
+        let slow = format!(": > '{}'; sleep 60; cat", started.display());
+        fixture.git(&["config", "filter.slow.smudge", &slow]);
+        let again = |fixture: &Fixture| {
+            let mut input = fixture.input("foo");
+            input.destination.clone_from(&folder);
+            input
+        };
+        fixture.resolve(again(&fixture));
+        assert_eq!(fixture.request.replaces_missing, registered);
+        let cancellation = CancellationToken::new();
+        let cancel = cancellation.clone();
+        let waiter = thread::spawn(move || {
+            crate::test_timing::eventually("the checkout reaching its filter", || started.exists());
+            cancel.cancel();
+        });
+        let report = fixture.run(&cancellation);
+        waiter.join().unwrap();
+        assert_eq!(
+            report.state,
+            WorktreeOperationState::NotCreated,
+            "{report:?}"
+        );
+        assert!(!destination.exists());
+        let listed = fixture.git(&["worktree", "list", "--porcelain"]);
+        assert!(!listed.contains("refs/heads/foo"), "{listed}");
+        assert_eq!(fixture.git(&["rev-parse", "foo"]), tip);
+
+        fixture.git(&["config", "filter.slow.smudge", "cat"]);
+        fixture.resolve(again(&fixture));
+        let report = fixture.run(&CancellationToken::new());
+        assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+        assert_eq!(fixture.git(&["-C", &folder, "rev-parse", "HEAD"]), tip);
+        assert_eq!(fixture.git(&["-C", &folder, "status", "--porcelain"]), "");
+    }
+}
+
 /// A hook may start a watcher or a server and leave it running.
 #[test]
 fn what_a_hook_leaves_running_neither_holds_the_creation_nor_is_stopped() {

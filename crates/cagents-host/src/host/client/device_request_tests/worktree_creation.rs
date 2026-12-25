@@ -210,6 +210,56 @@ fn a_deleted_worktree_can_be_created_again_under_its_name() {
     });
 }
 
+/// A removed worktree being made again can be cancelled from the window, which
+/// can then make it again.
+#[test]
+fn a_cancelled_recreation_keeps_the_branch_and_leaves_no_folder() {
+    isolated(|window| {
+        let root = window.root.clone();
+        std::fs::write(root.join(".gitattributes"), "* filter=slow\n").unwrap();
+        git(&root, &["add", ".gitattributes"]);
+        git(&root, &["commit", "-q", "-m", "Filter"]);
+        git(&root, &["config", "filter.slow.smudge", "cat"]);
+        let request = window.resolve("another", "").unwrap();
+        let path = created(&window.create(&request));
+        git(&path, &["commit", "-q", "--allow-empty", "-m", "Only here"]);
+        let tip = git(&path, &["rev-parse", "HEAD"]);
+        git(
+            &root,
+            &["worktree", "remove", "--force", path.to_str().unwrap()],
+        );
+
+        let started = root.with_extension("filter-started");
+        let slow = format!(": > '{}'; sleep 60; cat", started.display());
+        git(&root, &["config", "filter.slow.smudge", &slow]);
+        let request = window.resolve("another", "").unwrap();
+        let start = window.ask(&Request::Start {
+            request: request.clone(),
+            consent: None,
+            issue: None,
+        });
+        assert!(matches!(start, Reply::Progress(_)), "{start:?}");
+        crate::test_timing::eventually("the checkout reaching its filter", || started.exists());
+        window.ask(&Request::Cancel {
+            operation: request.operation_id,
+        });
+        let report = window.create(&request);
+        assert_eq!(
+            report.state,
+            WorktreeOperationState::NotCreated,
+            "{}",
+            report.detail
+        );
+        assert!(!path.exists());
+        assert_eq!(git(&root, &["rev-parse", "another"]), tip);
+
+        git(&root, &["config", "filter.slow.smudge", "cat"]);
+        let request = window.resolve("another", "").unwrap();
+        assert_eq!(created(&window.create(&request)), path);
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), tip);
+    });
+}
+
 #[test]
 fn a_refused_input_names_what_to_correct() {
     isolated(|window| {

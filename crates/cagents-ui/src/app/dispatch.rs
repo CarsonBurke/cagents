@@ -715,8 +715,13 @@ impl Cagents {
                 generation,
                 result,
             } => {
+                let listed = result.is_ok()
+                    && self.repository_load.generations.get(&project_id) == Some(&generation);
                 let task = self.repository_loaded(open_cards, project_id, generation, result);
                 self.remember_worktree_branches(project_id);
+                if listed {
+                    self.created_worktrees_listed(project_id);
+                }
                 // A strip whose project's rows were still loading waits for them.
                 let followed = self.adopt_strip_cards_and_follow();
                 match task {
@@ -2770,7 +2775,14 @@ impl Cagents {
                         "The checkout is ready, but the pull request changed while it was being made. Look it over before you use it: {}",
                         worktree.path.display()
                     )));
-                    return Task::none();
+                    // It isn't opened, only listed.
+                    let listed = self
+                        .sidebar_model
+                        .project(origin.project)
+                        .map(|project| project.repository.clone());
+                    return listed.map_or_else(Task::none, |repository| {
+                        self.repository_load_task(repository, Some(origin.project), false)
+                    });
                 }
                 self.dispatch(Message::WorktreeCreated {
                     project_id: origin.project,
