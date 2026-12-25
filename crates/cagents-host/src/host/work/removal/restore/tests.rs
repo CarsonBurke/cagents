@@ -297,13 +297,14 @@ fn a_lock_nobody_holds_is_left_to_the_person() {
             format!("cagents is {doing} this worktree (6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a47)");
         git(&["worktree", "add", "-q", "../feature tree", "feature"]);
         git(&["worktree", "lock", "--reason", &reason, "../feature tree"]);
-        // Git wouldn't remove it before it is unlocked.
+        // Git wouldn't move it before it is unlocked.
         let error = fixture.restore(&snapshot).unwrap_err();
-        let (unlock, remove) = (
+        let (unlock, away) = (
             error.find("worktree unlock -- "),
-            error.find("remove --force"),
+            error.find("worktree move -- "),
         );
-        assert!(unlock.is_some() && unlock < remove, "{error}");
+        assert!(unlock.is_some() && unlock < away, "{error}");
+        assert!(!error.contains("remove --force"), "{error}");
         std::fs::remove_dir_all(&fixture.worktree).unwrap();
         let error = fixture.restore(&snapshot).unwrap_err();
         assert!(error.contains("worktree unlock -- "), "{error}");
@@ -316,7 +317,7 @@ fn a_lock_nobody_holds_is_left_to_the_person() {
     fixture.restore(&snapshot).unwrap();
 }
 
-/// What is in a worktree that no restore left is in no snapshot.
+/// What is in a later worktree is in no snapshot.
 #[test]
 fn a_later_worktree_is_moved_away_with_its_work() {
     for locked in [false, true] {

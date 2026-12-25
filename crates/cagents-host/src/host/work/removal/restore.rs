@@ -165,26 +165,19 @@ fn shell_word(path: &Path) -> String {
     crate::process::shell_quote(&path.to_string_lossy())
 }
 
-/// The way out for a worktree that is there without the snapshot's work. Only
-/// one that cagents locked can be what an earlier restore left. Any other is
-/// somebody's, so it is moved away with all it holds. Git does neither to one
-/// that is `locked`.
-fn start_over(repository: &Path, path: &Path, locked: bool, ours: bool) -> String {
+/// The way out for a worktree that is there already. Even one that cagents
+/// locked can hold somebody's files, so it is moved, not removed. Git moves
+/// none that is `locked`.
+fn start_over(repository: &Path, path: &Path, locked: bool) -> String {
     let (repository, path) = (shell_word(repository), shell_word(path));
     let unlock = if locked {
         format!("`git -C {repository} worktree unlock -- {path}`, then ")
     } else {
         String::new()
     };
-    if ours {
-        format!(
-            "If an earlier try left it unfinished and you have changed nothing there since, run {unlock}`git -C {repository} worktree remove --force -- {path}` and try again"
-        )
-    } else {
-        format!(
-            "To restore the removed worktree in its place, first move it away with everything in it: run {unlock}`git -C {repository} worktree move -- {path} NEW-PATH` and try again"
-        )
-    }
+    format!(
+        "To restore the removed worktree in its place, first move it away with everything in it: run {unlock}`git -C {repository} worktree move -- {path} NEW-PATH` and try again"
+    )
 }
 
 fn right_now(path: &Path) -> String {
@@ -364,11 +357,10 @@ fn ensure_free(
                     shell_word(repository),
                     shell_word(path)
                 ),
-                progress => start_over(
+                _ => start_over(
                     repository,
                     path,
                     registered.is_some_and(|record| record.lock.locked),
-                    progress.is_some(),
                 ),
             }
         )),
