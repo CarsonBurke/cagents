@@ -5433,7 +5433,47 @@ fn a_busy_refusal_of_a_removal_keeps_the_account() {
     assert_eq!(notice_messages(&app), [format!("{name} was removed.")]);
 }
 
-/// A row that goes, as its account is removed, hands the keyboard to Add
+/// The actions of an account go as its removal begins, and hand the keyboard
+/// to the row beside it, which has it still once the account is gone.
+#[test]
+fn a_removal_hands_the_keyboard_to_the_account_beside_it() {
+    use crate::app::tests::Keyboard;
+    let mut app = context_inspector_test_app(false);
+    for key in [25, 26, 27] {
+        app.account_ui.add_managed_fixture(Provider::Codex, key);
+    }
+    let rows = table::row_ids_for_test(&app.account_ui, Provider::Codex);
+    let [first, second, third] = &rows[..] else {
+        panic!("the accounts added are listed");
+    };
+    drop(app.update(Message::AccountUi(Action::OpenPane)));
+    drop(app.workspace.resize_viewport(1600.0));
+    let mut keyboard = Keyboard::new(&mut app);
+    for (removed, beside) in [(second, third), (third, first)] {
+        keyboard.focus(&table::menu_id(removed));
+        drop(
+            keyboard
+                .app
+                .remove_account_via(removed.clone(), |_| unreachable!("the task isn't run")),
+        );
+        assert_eq!(keyboard.focused(), Some(table::menu_id(beside)));
+    }
+    let mut remaining = keyboard.app.account_ui.registry.clone();
+    let key = keyboard
+        .app
+        .account_ui
+        .account(third)
+        .and_then(|state| state.account.registry_key())
+        .expect("a managed account");
+    remaining.unregister(key).unwrap();
+    drop(keyboard.app.update(Message::AccountUi(Action::Removed {
+        id: third.clone(),
+        result: Ok(Box::new((remaining, None))),
+    })));
+    assert_eq!(keyboard.focused(), Some(table::menu_id(first)));
+}
+
+/// A row that goes, as the last account is removed, hands the keyboard to Add
 /// account rather than leaving it nowhere.
 #[test]
 fn a_removed_account_hands_the_keyboard_to_add_account() {

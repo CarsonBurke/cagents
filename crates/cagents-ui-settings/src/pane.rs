@@ -89,6 +89,8 @@ pub struct UpdateSummary {
     pub status: String,
     /// Whether `status` reports a failed check or update.
     pub failed: bool,
+    /// Whether a notice reported that failure.
+    pub noticed: bool,
     /// The check button's label, when the page offers one: only to recover
     /// from a failure, or to check while automatic checks are off.
     pub check_label: Option<&'static str>,
@@ -319,7 +321,7 @@ fn setting_stepper<'a>(
             Icon::Minus,
             "decrease",
             format!("Decrease {label}"),
-            (current > min).then(|| current - step),
+            (current > min).then_some(current - step),
             "Already at its lowest",
         ),
         widget::container(widget::row::with_children(vec![
@@ -333,7 +335,7 @@ fn setting_stepper<'a>(
             Icon::Plus,
             "increase",
             format!("Increase {label}"),
-            (current < max).then(|| current + step),
+            (current < max).then_some(current + step),
             "Already at its highest",
         ),
     ])
@@ -789,11 +791,11 @@ fn settings_category_controls<'a>(
             } else {
                 status.into()
             };
-            // The answer to Check for updates. What went wrong has a notice,
-            // which says it.
-            let said = interaction::said_on_change(
+            // Where updates stand as the page opens, and the answer to Check
+            // for updates, unless a notice says it.
+            let said = interaction::said(
                 widget::Id::new("settings.updates.status"),
-                (!updates.failed).then(|| updates.status.clone()),
+                (!updates.noticed).then(|| updates.status.clone()),
             );
             let mut update_row: Vec<Element<'a, Action>> = vec![
                 widget::row::with_children(vec![status, said])
@@ -2193,13 +2195,19 @@ fn dictation_group<'a>(
             };
             let described = format!("{}. {state}", model.languages);
             // The keyboard is on the command, or elsewhere by the time a
-            // download ends. Why one failed is said beneath the models.
+            // download ends or is cancelled. Why one failed is said beneath
+            // the models.
             let said = interaction::said_on_change(
                 widget::Id::new(format!("settings.dictation.{}", model.id)),
                 if downloading.is_some() {
                     Some(format!("Downloading {}", model.name))
+                } else if installed {
+                    Some(format!("{} is downloaded", model.name))
                 } else {
-                    installed.then(|| format!("{} is downloaded", model.name))
+                    dictation
+                        .problem
+                        .is_none()
+                        .then(|| format!("{} isn’t downloaded", model.name))
                 },
             );
             let marker: Element<'a, Action> = if selected {
@@ -3296,6 +3304,7 @@ mod keyboard_table_tests {
             updates: UpdateSummary {
                 status: String::new(),
                 failed: false,
+                noticed: false,
                 check_label: None,
                 open_log: false,
                 can_check: false,
@@ -4469,19 +4478,33 @@ mod keyboard_table_tests {
     }
 
     /// What `page` says to a screen reader by itself, drawn over what `tree`
-    /// had before.
+    /// had before, and once what changed has stayed.
     fn said(
         tree: &mut iced::advanced::widget::Tree,
         page: &mut Element<'_, Action>,
     ) -> Vec<String> {
-        use iced::advanced::{Layout, layout, mouse};
+        use iced::advanced::{Layout, Shell, clipboard, layout, mouse};
         let renderer = ui_controls::accessibility_probe::headless_renderer();
+        let size = iced::Size::new(900.0, 4000.0);
         tree.diff(page.as_widget_mut());
         let node = page.as_widget_mut().layout(
             tree,
             &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 4000.0)),
+            &layout::Limits::new(iced::Size::ZERO, size),
         );
+        let now = std::time::Instant::now();
+        for frame in [now, now + std::time::Duration::from_secs(1)] {
+            page.as_widget_mut().update(
+                tree,
+                &iced::Event::Window(iced::window::Event::RedrawRequested(frame)),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &iced::Rectangle::with_size(size),
+            );
+        }
         let nodes =
             page.as_widget()
                 .a11y_nodes(Layout::new(&node), tree, mouse::Cursor::Unavailable);
@@ -4587,7 +4610,7 @@ mod keyboard_table_tests {
     }
 
     /// A model says its languages and where it stands, and the start and end
-    /// of its download, but not each megabyte of it.
+    /// of its download, cancelled or not, but not each megabyte of it.
     #[test]
     fn a_dictation_model_says_where_it_stands() {
         const MODEL: &str = "parakeet-tdt-0.6b-v3";
@@ -4600,6 +4623,7 @@ mod keyboard_table_tests {
             downloading,
             problem: None,
         };
+        let without = || vec![format!("{NAME} isn’t downloaded")];
         let page = |dictation| {
             let context = test_context(&invalid, dictation);
             settings_layout(SettingsCategory::NativeChat, &draft, "", &context, 900.0)
@@ -4612,11 +4636,19 @@ mod keyboard_table_tests {
                 dictation(&[], Some((MODEL, 10, 100))),
                 vec![started.clone()],
             ),
-            (dictation(&[], Some((MODEL, 90, 100))), vec![started]),
+            (
+                dictation(&[], Some((MODEL, 90, 100))),
+                vec![started.clone()],
+            ),
+            // Cancelled.
+            (dictation(&[], None), without()),
+            (dictation(&[], Some((MODEL, 10, 100))), vec![started]),
             (
                 dictation(&[MODEL], None),
                 vec![format!("{NAME} is downloaded")],
             ),
+            // Removed.
+            (dictation(&[], None), without()),
         ] {
             assert_eq!(said(&mut tree, &mut page(state)), heard);
         }
@@ -4638,33 +4670,33 @@ mod keyboard_table_tests {
         assert!(described(Some((MODEL, 10, 100))).ends_with(". Downloading"));
     }
 
-    /// Checking for updates leaves the keyboard on its button, so its answer
-    /// is said; opening About isn't a check, and a failed one has a notice.
+    /// About says where updates stand as it opens. Checking for them leaves
+    /// the keyboard on its button, so the answer is said too, unless a notice
+    /// says it.
     #[test]
     fn the_answer_to_an_update_check_is_said() {
         let draft = SettingsDraft::from_settings(&AppSettings::default());
         let invalid = HashMap::new();
-        let page = |status: &str, failed| {
+        let page = |status: &str, failed, noticed| {
             let mut context = test_context(&invalid, DictationSettings::default());
             context.updates.status = status.to_owned();
             context.updates.failed = failed;
+            context.updates.noticed = noticed;
             settings_layout(SettingsCategory::About, &draft, "", &context, 900.0)
         };
         let mut tree =
-            iced::advanced::widget::Tree::new(page("Not checked yet", false).as_widget());
-        for (status, failed, heard) in [
-            ("Not checked yet", false, None),
-            (
-                "cagents is up to date",
-                false,
-                Some("cagents is up to date"),
-            ),
-            ("Could not check for updates", true, None),
+            iced::advanced::widget::Tree::new(page("Not checked yet", false, false).as_widget());
+        for (status, failed, noticed) in [
+            ("Not checked yet", false, false),
+            ("cagents is up to date", false, false),
+            ("Could not check for updates", true, false),
+            ("Could not check for updates", true, true),
         ] {
+            let heard: &[&str] = if noticed { &[] } else { &[status] };
             assert_eq!(
-                said(&mut tree, &mut page(status, failed)),
-                heard.into_iter().collect::<Vec<_>>(),
-                "{status}"
+                said(&mut tree, &mut page(status, failed, noticed)),
+                heard,
+                "{status}, noticed: {noticed}"
             );
         }
     }

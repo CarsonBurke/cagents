@@ -1749,17 +1749,20 @@ pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
     } else {
         crate::ui_controls::activity_spinner(f32::from(design::ROW_ICON_SIZE), design::accent_color)
     };
-    // The sign-in stops here with the keyboard in its terminal or a menu. One
-    // that couldn't be discarded has a notice, which says so.
-    let blocked = (login.phase == LoginPhase::CallbackBlocked).then(|| phase.to_owned());
+    // The sign-in goes on, or stops, with the keyboard in its terminal or a
+    // menu. One that couldn't be discarded has a notice, which says so.
+    let region = widget::Id::new(format!("accounts.sign-in.{}", login.key));
+    let words = (login.phase != LoginPhase::DiscardFailed).then(|| phase.to_owned());
+    let said = if login.phase == LoginPhase::CallbackBlocked {
+        crate::interaction::said(region, words)
+    } else {
+        crate::interaction::said_on_change(region, words)
+    };
     let account = widget::column::with_children(vec![
         design::body(format!("New {} account", login.provider.label())).into(),
         widget::row::with_children(vec![
             crate::interaction::tooltip(crate::ui_controls::FadeText::caption(phase), phase),
-            crate::interaction::said(
-                widget::Id::new(format!("accounts.sign-in.{}", login.key)),
-                blocked,
-            ),
+            said,
         ])
         .into(),
     ])

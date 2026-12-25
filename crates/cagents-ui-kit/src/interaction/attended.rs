@@ -5,7 +5,10 @@
 //! is about to press its control, and one that appears away from the keyboard
 //! says nothing to a person who can't see it.
 
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
 
 use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
@@ -59,7 +62,8 @@ pub fn said<'a, Message: 'a>(id: Id, words: Option<String>) -> Element<'a, Messa
 
 /// [`said`], but for words drawn with what the person opened, such as a
 /// setting's value: a screen reader hears them once they change from what they
-/// were as the region came, and not as it comes.
+/// were as the region came, and not as it comes. Words that change again soon,
+/// as while a key is held, are heard once they stay.
 pub fn said_on_change<'a, Message: 'a>(id: Id, words: Option<String>) -> Element<'a, Message> {
     Element::new(Said {
         id,
@@ -74,11 +78,25 @@ struct Said {
     opens_quietly: bool,
 }
 
+/// How long the words of [`said_on_change`] stay before they are heard: more
+/// than a held key usually takes to begin repeating.
+const SETTLES: Duration = Duration::from_millis(700);
+
 struct SaidState {
     /// The region the words are of: another can be drawn in its place.
     id: Id,
     words: Option<String>,
-    audible: bool,
+    /// What a screen reader is given.
+    heard: Option<String>,
+    settling: Settling,
+}
+
+/// Where the words last drawn stand on their way to being heard.
+enum Settling {
+    Done,
+    /// They changed since the last frame.
+    Changed,
+    Until(Instant),
 }
 
 impl Said {
@@ -86,7 +104,8 @@ impl Said {
         SaidState {
             id: self.id.clone(),
             words: self.words.clone(),
-            audible: !self.opens_quietly,
+            heard: self.words.clone().filter(|_| !self.opens_quietly),
+            settling: Settling::Done,
         }
     }
 }
@@ -104,7 +123,41 @@ impl<Message> Widget<Message, Theme, Renderer> for Said {
             *state = self.opening();
         } else if state.words != self.words {
             state.words.clone_from(&self.words);
-            state.audible = true;
+            if self.opens_quietly && self.words.is_some() {
+                state.settling = Settling::Changed;
+            } else {
+                state.heard.clone_from(&self.words);
+                state.settling = Settling::Done;
+            }
+        }
+    }
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        _: Layout<'_>,
+        _: mouse::Cursor,
+        _: &Renderer,
+        _: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _: &Rectangle,
+    ) {
+        let Event::Window(window::Event::RedrawRequested(now)) = event else {
+            return;
+        };
+        let state = tree.state.downcast_mut::<SaidState>();
+        let due = match state.settling {
+            Settling::Done => return,
+            Settling::Changed => *now + SETTLES,
+            Settling::Until(due) => due,
+        };
+        if *now < due {
+            state.settling = Settling::Until(due);
+            shell.request_redraw_at(due);
+        } else {
+            // This frame's accessibility tree has them.
+            state.heard.clone_from(&state.words);
+            state.settling = Settling::Done;
         }
     }
     fn size(&self) -> Size<Length> {
@@ -127,9 +180,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Said {
     fn a11y_nodes(&self, _: Layout<'_>, tree: &Tree, _: mouse::Cursor) -> A11yTree {
         let mut node = Node::new(Role::Status);
         node.set_live(Live::Polite);
-        if tree.state.downcast_ref::<SaidState>().audible
-            && let Some(words) = &self.words
-        {
+        if let Some(words) = &tree.state.downcast_ref::<SaidState>().heard {
             node.set_label(words.as_str());
         }
         A11yTree::leaf(node, self.id.clone())
@@ -453,30 +504,49 @@ mod tests {
     }
 
     /// A page that opens with its values drawn doesn't read them all out, nor
-    /// does another page drawn in its place.
+    /// does another page drawn in its place. A value that runs on while a key
+    /// is held is heard once, where it stops.
     #[test]
-    fn words_that_open_quietly_are_heard_once_they_change() {
+    fn words_that_open_quietly_are_heard_once_they_change_and_stay() {
         let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let mut cache = Cache::new();
-        for (id, words, heard) in [
-            ("size", "14 px", None),
-            ("size", "14 px", None),
-            ("size", "15 px", Some("15 px")),
-            ("size", "15 px", Some("15 px")),
-            ("spacing", "8 px", None),
-            ("spacing", "10 px", Some("10 px")),
+        let start = Instant::now();
+        for (at, id, words, heard) in [
+            (0, "size", Some("14 px"), None),
+            (1_000, "size", Some("14 px"), None),
+            (1_100, "size", Some("15 px"), None),
+            (1_750, "size", Some("16 px"), None),
+            (1_800, "size", Some("17 px"), None),
+            (2_400, "size", Some("17 px"), None),
+            (2_600, "size", Some("17 px"), Some("17 px")),
+            (2_700, "size", Some("18 px"), Some("17 px")),
+            (2_800, "size", Some("17 px"), Some("17 px")),
+            (3_900, "size", Some("17 px"), Some("17 px")),
+            (4_000, "size", None, None),
+            (4_100, "spacing", Some("8 px"), None),
+            (4_200, "spacing", Some("10 px"), None),
+            (5_000, "spacing", Some("10 px"), Some("10 px")),
         ] {
-            let ui = UserInterface::build(
-                said_on_change::<()>(Id::new(id), Some(words.to_owned())),
+            let mut ui = UserInterface::build(
+                said_on_change::<()>(Id::new(id), words.map(str::to_owned)),
                 Size::new(400.0, 40.0),
                 std::mem::take(&mut cache),
                 &mut renderer,
+            );
+            let _ = ui.update(
+                &[Event::Window(window::Event::RedrawRequested(
+                    start + Duration::from_millis(at),
+                ))],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
             );
             let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
             let [node] = tree.root().as_slice() else {
                 panic!("one region");
             };
-            assert_eq!(node.node().label(), heard, "{id}, {words}");
+            assert_eq!(node.node().label(), heard, "{at} ms: {id}, {words:?}");
             cache = ui.into_cache();
         }
     }

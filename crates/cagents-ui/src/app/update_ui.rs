@@ -65,6 +65,8 @@ pub(super) struct State {
     /// background check's failure is only logged: a laptop that starts
     /// offline has not failed to update anything.
     check_error: Option<String>,
+    /// Whether a notice reported `check_error`.
+    check_noticed: bool,
     /// What started the check in flight, which decides where its failure
     /// goes.
     check_origin: CheckOrigin,
@@ -1948,6 +1950,12 @@ impl Cagents {
             (None, true) => next_check_label(state.check_failures),
             (None, false) => "Automatic checks are off.".into(),
         };
+        // A failed update has a notice wherever the person is.
+        let noticed = failed
+            && match &state.check_error {
+                Some(_) => state.check_noticed,
+                None => failed_job.is_some(),
+            };
         // Automatic checks keep the page current; a button is offered only
         // to recover from a failure, or to check when they are off.
         // A failed update is recovered from its log, not by checking again.
@@ -1967,6 +1975,7 @@ impl Cagents {
         UpdateSummary {
             status,
             failed,
+            noticed,
             check_label,
             open_log,
             can_check: !development && !state.checking && !state.updating(),
@@ -2093,6 +2102,7 @@ impl Cagents {
                             &error,
                         ));
                         self.update_ui.check_error = Some(error);
+                        self.update_ui.check_noticed = true;
                     }
                     // About shows its own failure; the background check's
                     // schedule and backoff stay its own. Keep passive About
@@ -2101,6 +2111,7 @@ impl Cagents {
                     Err(error) if origin == CheckOrigin::About => {
                         tracing::warn!(%error, "update check from About failed");
                         self.update_ui.check_error = Some(error);
+                        self.update_ui.check_noticed = false;
                     }
                     Err(error) => {
                         self.update_ui.check_failures =

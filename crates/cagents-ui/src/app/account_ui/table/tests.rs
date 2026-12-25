@@ -670,11 +670,30 @@ fn a_name_already_taken_is_said_as_it_is_typed() {
     assert_eq!(typed("Work"), [NAME_TAKEN]);
 }
 
-/// A sign-in that stops at a busy port says why by itself; one that goes on,
-/// or that a notice tells of, doesn't.
+/// A sign-in says each step that lasts as it comes to it, and at once why it
+/// stopped at a busy port. Its row opens with the terminal the person asked
+/// for, and a notice tells of one that couldn't be discarded.
 #[test]
-fn only_a_sign_in_blocked_at_its_port_is_said() {
-    let said_in = |phase| {
+fn a_sign_in_says_the_steps_it_goes_through() {
+    let mut listener = crate::app::tests::Listener::new();
+    let steps: [(LoginPhase, u64, &[&str]); 6] = [
+        (LoginPhase::Waiting, 1_000, &[]),
+        (LoginPhase::Verifying, 100, &[]),
+        (
+            LoginPhase::Verifying,
+            1_000,
+            &["Checking which account signed in…"],
+        ),
+        (
+            LoginPhase::CallbackBlocked,
+            100,
+            &[account::login::PORT_BUSY],
+        ),
+        (LoginPhase::CodeStarted, 1_000, &["Code sign-in started."]),
+        (LoginPhase::DiscardFailed, 1_000, &[]),
+    ];
+    for (phase, millis, heard) in steps {
+        let step = format!("{phase:?} for {millis} ms");
         let login = Login {
             phase,
             ..Login::new(
@@ -683,18 +702,11 @@ fn only_a_sign_in_blocked_at_its_port_is_said() {
                 "/cagents-fixture/accounts/codex".into(),
             )
         };
-        said(login_row(&login))
-    };
-    assert_eq!(
-        said_in(LoginPhase::CallbackBlocked),
-        [account::login::PORT_BUSY]
-    );
-    for phase in [
-        LoginPhase::Waiting,
-        LoginPhase::Verifying,
-        LoginPhase::DiscardFailed,
-    ] {
-        assert!(said_in(phase).is_empty());
+        assert_eq!(
+            listener.hears(login_row(&login), Duration::from_millis(millis)),
+            heard,
+            "{step}"
+        );
     }
 }
 

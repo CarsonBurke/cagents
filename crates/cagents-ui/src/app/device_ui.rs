@@ -1,6 +1,6 @@
 //! Native tools for remote files and source control. They never resolve a
 //! selected device's path through the local filesystem.
-use super::worktree_dialog::{error_note, field};
+use super::worktree_dialog::{error_note, error_text, field};
 use super::*;
 use crate::device_service::{FileSaveFailure, GitOperation, Operation, ReadFailure, Reply, editor};
 use crate::fs_safety::FileRevision;
@@ -3747,22 +3747,29 @@ impl Cagents {
         self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Device)
     }
 
-    /// What the banners about devices tell a screen reader as they come over
-    /// the status bar, with the keyboard still where it was.
-    pub(super) fn device_banners_said(&self) -> Option<String> {
-        let switch = self.device_ui.ready_switch.as_ref().map(|opened| {
-            format!(
-                "{}. {}",
-                switch_heading(opened),
-                self.device_switch_blocker().unwrap_or(FINISH_SWITCHING)
-            )
-        });
-        let said: Vec<String> = self
-            .device_update_said()
-            .into_iter()
-            .chain(switch)
-            .collect();
-        (!said.is_empty()).then(|| said.join(" "))
+    /// What holds the switch the banner is for, for as long as it does. A
+    /// switch finishing is itself a device operation, which isn't the
+    /// person's to resolve.
+    fn device_switch_held(&self) -> Option<&'static str> {
+        if self.device_ui.busy {
+            Some("Wait for the device operation to finish.")
+        } else {
+            self.device_switch_blocker()
+        }
+    }
+
+    /// What [`Self::device_switch_banner`] tells a screen reader as it comes
+    /// over the status bar with the keyboard still where it was: its heading,
+    /// and what it asks for, which changes under the same heading.
+    pub(super) fn device_switch_said(&self) -> (Option<String>, Option<String>) {
+        self.device_ui
+            .ready_switch
+            .as_ref()
+            .map(|opened| {
+                let advice = self.device_switch_held().unwrap_or(FINISH_SWITCHING);
+                (switch_heading(opened), advice.to_owned())
+            })
+            .unzip()
     }
 
     pub(super) fn device_switch_banner(&self) -> Element<'_, Message> {
@@ -3770,13 +3777,7 @@ impl Cagents {
             return iced::widget::Space::new().height(Length::Shrink).into();
         };
         let enabled = !self.device_ui.busy && !self.modal_is_open();
-        // What holds the switch, for as long as it does. A switch finishing
-        // is itself a device operation, which isn't the person's to resolve.
-        let blocker = if self.device_ui.busy {
-            Some("Wait for the device operation to finish.")
-        } else {
-            self.device_switch_blocker()
-        };
+        let blocker = self.device_switch_held();
         let description = widget::column::with_children(vec![
             design::heading(switch_heading(opened)).into(),
             design::body(blocker.unwrap_or(FINISH_SWITCHING))
@@ -4034,6 +4035,7 @@ impl Cagents {
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into()
             };
+            let name_problem = state.connection_name_problem();
             let mut rows = vec![
                 design::title("Connect to a device").into(),
                 design::body(
@@ -4062,12 +4064,23 @@ impl Cagents {
                         .name("Name")
                         .on_input(|value| Message::Device(Action::ConfigName(value)))
                         .on_submit_maybe(submit().map(|submit| move |_| submit.clone())),
-                    Some(match state.connection_name_problem() {
-                        Some(problem) => error_note(problem),
-                        None => note(
-                            "How cagents lists it. Up to 16 letters, digits, - or _.",
-                        ),
-                    }),
+                    Some(
+                        widget::column::with_children(vec![
+                            match name_problem {
+                                Some(problem) => Element::from(error_text(problem)),
+                                None => note(
+                                    "How cagents lists it. Up to 16 letters, digits, - or _.",
+                                ),
+                            },
+                            // Once typing pauses, rather than at each key
+                            // that brings or takes the problem.
+                            crate::interaction::said_on_change(
+                                widget::Id::new("dialog.device.name.problem"),
+                                name_problem.map(str::to_owned),
+                            ),
+                        ])
+                        .into(),
+                    ),
                 ),
                 field(
                     "Location of cagents on that device",

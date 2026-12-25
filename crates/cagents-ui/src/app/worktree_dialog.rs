@@ -1364,13 +1364,15 @@ pub(super) fn field<'a>(
 }
 
 pub(super) fn error_note(message: &str) -> Element<'_, Message> {
-    design::announced(
-        widget::text::caption(message)
-            .size(design::TEXT_CAPTION)
-            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-            .class(cosmic::theme::Text::Custom(design::destructive_text)),
-    )
-    .into()
+    design::announced(error_text(message)).into()
+}
+
+/// [`error_note`], but for what a region beside it says.
+pub(super) fn error_text(message: &str) -> iced::widget::Text<'_, cosmic::Theme, cosmic::Renderer> {
+    widget::text::caption(message)
+        .size(design::TEXT_CAPTION)
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        .class(cosmic::theme::Text::Custom(design::destructive_text))
 }
 
 /// The worktree dialog's first field, focused when it opens.

@@ -444,6 +444,27 @@ fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window
         Some("Finish saving or resolve your editor changes.")
     );
     assert_eq!(app.notices.recent().count(), 0);
+    // A screen reader hears the heading once, and what holds the switch as
+    // that changes.
+    let (heading, held) = app.device_switch_said();
+    assert!(
+        heading
+            .as_deref()
+            .is_some_and(|heading| heading.ends_with(" is open in another window"))
+    );
+    assert_eq!(
+        held.as_deref(),
+        Some("Finish saving or resolve your editor changes.")
+    );
+    app.device_ui.busy = true;
+    assert_eq!(
+        app.device_switch_said(),
+        (
+            heading,
+            Some("Wait for the device operation to finish.".to_owned())
+        )
+    );
+    app.device_ui.busy = false;
 
     // Selecting the same device again consults the retained switch, and says
     // why it can't finish.
@@ -6861,4 +6882,28 @@ fn a_localhost_link_in_a_device_window_opens_the_devices_port() {
         app.status.as_ref().unwrap().message,
         format!("Port {there} on links-test opens as port {here} on this computer.")
     );
+}
+
+/// A name that can't be used is said once typing pauses, and not at each key
+/// that makes it so or repairs it.
+#[test]
+fn a_device_name_that_cannot_be_used_is_said_once_typing_pauses() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.device_ui.open = true;
+    app.device_ui.configure = true;
+    let mut listener = super::super::tests::Listener::new();
+    let mut typed = |name: &str, millis| {
+        app.device_ui.config_name = name.to_owned();
+        listener.hears(app.device_dialog(), Duration::from_millis(millis))
+    };
+    let nothing: [&str; 0] = [];
+    assert_eq!(typed("", 1_000), nothing);
+    for name in ["build!", "build", "build!", "build!!"] {
+        assert_eq!(typed(name, 100), nothing, "{name}");
+    }
+    assert_eq!(
+        typed("build!!", 1_000),
+        ["Use up to 16 letters, digits, - or _."]
+    );
+    assert_eq!(typed("build", 100), nothing);
 }

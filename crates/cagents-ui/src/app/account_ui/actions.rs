@@ -2677,6 +2677,7 @@ impl Cagents {
                 let key = NoticeKey::AccountRemove(id.clone());
                 let notice = match result {
                     Ok((registry, left_behind)) => {
+                        self.account_ui.table.neighbour = table::neighbour(&self.account_ui, &id);
                         self.account_ui.set_registry(registry);
                         // It is forgotten; only what it left behind went
                         // wrong. A clean removal replaces what an earlier
@@ -2734,6 +2735,7 @@ impl Cagents {
                 self.account_ui.table.provider_menu = None;
                 self.account_ui.table.confirm_remove = None;
                 self.account_ui.table.add_menu = false;
+                self.account_ui.table.neighbour = None;
                 self.account_menu_focus()
             }
             Action::OwnCodexConfig(own) => {
@@ -2745,6 +2747,7 @@ impl Cagents {
                 if open {
                     self.account_ui.table.menu = None;
                     self.account_ui.table.provider_menu = None;
+                    self.account_ui.table.neighbour = None;
                 }
                 self.account_menu_focus()
             }
@@ -4474,6 +4477,7 @@ impl Cagents {
         {
             return Task::none();
         }
+        self.account_ui.table.neighbour = table::neighbour(&self.account_ui, &id);
         cosmic::task::future(async move {
             let remove_id = id.clone();
             let result = tokio::task::spawn_blocking(move || {
@@ -4538,6 +4542,7 @@ impl Cagents {
         if state.account(&id).is_none() || !state.removing.insert(id.clone()) {
             return Task::none();
         }
+        state.table.neighbour = table::neighbour(state, &id);
         let copied_to = move_to
             .as_ref()
             .and_then(|target| state.account(target))

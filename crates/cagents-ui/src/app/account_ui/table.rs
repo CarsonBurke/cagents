@@ -58,6 +58,9 @@ pub(in crate::app) struct Table {
     pub(in crate::app) confirm_chats: SavedChats,
     /// The account they are copied to first, rather than staying with it.
     pub(in crate::app) confirm_copy_to: Option<AccountId>,
+    /// The account beside the one being removed, whose row takes the keyboard
+    /// as that one's goes.
+    pub(in crate::app) neighbour: Option<AccountId>,
     pub(in crate::app) add_menu: bool,
     pub(in crate::app) own_codex_config: bool,
     /// The row being renamed, and the name typed so far.
@@ -79,6 +82,7 @@ impl Table {
         self.provider_menu = None;
         self.confirm_remove = None;
         self.add_menu = false;
+        self.neighbour = None;
     }
 
     pub(in crate::app) fn has_popup(&self) -> bool {
@@ -445,6 +449,44 @@ fn rows(state: &State, provider: Provider, sort: Sort) -> Vec<&AccountState> {
     rows
 }
 
+/// Whether `account`'s row has its actions control, and so can take the
+/// keyboard.
+fn has_menu(state: &State, account: &AccountState) -> bool {
+    !account.account.is_brokered() && !state.removing.contains(&account.id)
+}
+
+/// The account whose row takes the keyboard once `id`'s goes: the next one in
+/// its list, or the one before the last.
+pub(super) fn neighbour(state: &State, id: &AccountId) -> Option<AccountId> {
+    let provider = state.account(id)?.account.provider;
+    let rows = rows(state, provider, state.table.sort);
+    let at = rows.iter().position(|account| account.id == *id)?;
+    rows[at + 1..]
+        .iter()
+        .chain(rows[..at].iter().rev())
+        .find(|account| has_menu(state, account))
+        .map(|account| account.id.clone())
+}
+
+/// The control that takes the keyboard from a row that goes: the actions of
+/// the account beside one removed while they are drawn, or else Add account.
+fn leaving_focus(state: &State) -> widget::Id {
+    state
+        .table
+        .neighbour
+        .as_ref()
+        .and_then(|id| state.account(id))
+        .filter(|account| {
+            let provider = account.account.provider;
+            !state.table.collapsed.contains(&provider)
+                && has_menu(state, account)
+                && rows(state, provider, state.table.sort)
+                    .iter()
+                    .any(|row| row.id == account.id)
+        })
+        .map_or_else(add_id, |account| menu_id(&account.id))
+}
+
 #[cfg(test)]
 pub(super) fn providers_for_test(state: &State) -> Vec<Provider> {
     table_layout(state, 1_200.0).0
@@ -526,7 +568,7 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
             .spacing(space::XL)
             .max_width(MAX_WIDTH),
         crate::interaction::Watch::Leaving,
-        add_id(),
+        leaving_focus(state),
     );
     widget::scrollable(
         widget::container(sections)

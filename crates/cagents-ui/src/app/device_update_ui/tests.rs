@@ -409,22 +409,22 @@ fn a_failed_commands_message_is_what_a_failed_open_reports() {
 #[test]
 fn an_offer_and_a_failed_update_are_said_and_progress_is_not() {
     let mut app = app();
-    assert_eq!(app.device_banners_said(), None);
+    assert_eq!(app.device_update_said(), None);
     offer(&mut app, "rr", Need::Install);
     assert_eq!(
-        app.device_banners_said().as_deref(),
+        app.device_update_said().as_deref(),
         Some(
             "rr doesn't have cagents yet. Install this computer's version there over SSH to connect."
         )
     );
     running(&mut app, "rr", Need::Install);
-    assert_eq!(app.device_banners_said(), None);
+    assert_eq!(app.device_update_said(), None);
     drop(app.update_device_update(Action::Finished(Err(Failure {
         error: "ssh: no route".into(),
         report: None,
     }))));
     assert_eq!(
-        app.device_banners_said().as_deref(),
+        app.device_update_said().as_deref(),
         Some("Could not install cagents on rr. ssh: no route")
     );
 }
