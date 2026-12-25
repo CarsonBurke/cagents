@@ -3772,16 +3772,15 @@ mod tests {
         R: Operation + PartialEq + std::fmt::Debug,
         R::Reply: PartialEq + std::fmt::Debug,
     {
-        exchange_matches_the_recording_of(R::CAPABILITY, version, request, &[reply]);
+        exchange_matches_the_recording_of(R::CAPABILITY, version, request, reply);
     }
 
-    /// The same for each kind of answer that `R` gives only a client that
-    /// offered `recorded`.
+    /// The same for what `R` answers only a client that offered `recorded`.
     fn exchange_matches_the_recording_of<R>(
         recorded: Capability,
         version: u16,
         request: &R,
-        replies: &[&R::Reply],
+        reply: &R::Reply,
     ) where
         R: Operation + PartialEq + std::fmt::Debug,
         R::Reply: PartialEq + std::fmt::Debug,
@@ -3797,28 +3796,16 @@ mod tests {
         };
         let framed = NamedEnvelope::new(version, 46, proof.clone(), feature, request).unwrap();
         assert_eq!(&framed.decode_payload::<R>().unwrap(), request);
-        let frame = |envelope: NamedEnvelope| {
+        let response = NamedEnvelope::new(version, 46, proof, feature, reply).unwrap();
+        assert_eq!(&response.decode_payload::<R::Reply>().unwrap(), reply);
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), recorded.name().into());
+        for (name, envelope) in [("request", framed), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
-            hex(&bytes)
-        };
-        let responses = replies
-            .iter()
-            .map(|reply| {
-                let response =
-                    NamedEnvelope::new(version, 46, proof.clone(), feature, *reply).unwrap();
-                assert_eq!(&response.decode_payload::<R::Reply>().unwrap(), *reply);
-                frame(response)
-            })
-            .collect::<Vec<_>>();
-        let mut current = serde_json::json!({
-            "feature": recorded.name(),
-            "request": frame(framed),
-        });
-        match &responses[..] {
-            [response] => current["response"] = response.as_str().into(),
-            responses => current["responses"] = responses.into(),
+            frames.insert(name.into(), hex(&bytes).into());
         }
+        let current = serde_json::Value::Object(frames);
         if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
             let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
             std::fs::write(&path, &text).unwrap();
@@ -5890,9 +5877,28 @@ mod tests {
         assert_eq!(current, recorded);
     }
 
-    /// Both came before 0.2.20, the first release with this capability.
     #[test]
-    fn reviews_only_newer_clients_read_match_their_recording() {
+    fn a_review_of_a_disconnected_worktree_matches_its_recording() {
+        use crate::worktree_deletion::{Content, Reply, Request, Review};
+
+        let request = Request::Review {
+            repository: "/project".into(),
+            path: "/project/.worktrees/feature".into(),
+        };
+        let reply = Reply::Reviewed(Box::new(Review {
+            content: Content::Disconnected {
+                branch: Some("feature".into()),
+                token: "missing".into(),
+            },
+            merged_pull_request: None,
+            unpushed: Some(2),
+            sessions: Vec::new(),
+        }));
+        exchange_matches_the_recording_of(Capability::WorktreeDisconnected, 330, &request, &reply);
+    }
+
+    #[test]
+    fn a_review_that_names_discards_matches_its_recording() {
         use crate::{
             worktree_content::{Inspection, Verdict},
             worktree_deletion::{Content, Reply, Request, Review},
@@ -5902,19 +5908,7 @@ mod tests {
             repository: "/project".into(),
             path: "/project/.worktrees/feature".into(),
         };
-        let reviewed = |content| {
-            Reply::Reviewed(Box::new(Review {
-                content,
-                merged_pull_request: None,
-                unpushed: Some(2),
-                sessions: Vec::new(),
-            }))
-        };
-        let disconnected = reviewed(Content::Disconnected {
-            branch: Some("feature".into()),
-            token: "missing".into(),
-        });
-        let with_discards = reviewed(Content::WithDiscards {
+        let content = Content::WithDiscards {
             inspection: Inspection {
                 path: "/project/.worktrees/feature".into(),
                 branch: Some("feature".into()),
@@ -5932,13 +5926,14 @@ mod tests {
                 token: Some("token".into()),
             },
             discarded: "discarded".into(),
-        });
-        exchange_matches_the_recording_of(
-            Capability::WorktreeDisconnected,
-            330,
-            &request,
-            &[&disconnected, &with_discards],
-        );
+        };
+        let reply = Reply::Reviewed(Box::new(Review {
+            content,
+            merged_pull_request: None,
+            unpushed: Some(2),
+            sessions: Vec::new(),
+        }));
+        exchange_matches_the_recording_of(Capability::WorktreeDiscards, 330, &request, &reply);
     }
 
     #[test]
