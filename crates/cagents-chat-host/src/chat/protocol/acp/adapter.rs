@@ -458,7 +458,7 @@ impl Acp {
                 }
                 Ok(step)
             }
-            Command::ListBranches | Command::Branch { .. } => {
+            Command::ListBranches | Command::Branch { .. } | Command::BranchBefore { .. } => {
                 Err(format!("{label} cannot branch a conversation."))
             }
             Command::RefreshPermissions | Command::UpdatePermissionSettings { .. } => {

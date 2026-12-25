@@ -497,6 +497,14 @@ impl Actor {
                 #[cfg(test)]
                 (self.notify)(Update::LoginVerificationFinished { recovered });
             }
+            if closing.is_none()
+                && let Some(event) = self
+                    .branching
+                    .as_mut()
+                    .and_then(branching::Branching::completed)
+            {
+                self.apply(event);
+            }
             // A command or provider frame from the same poll can start a
             // turn or carry the very record a metadata check would find.
             if !frames_ready {
@@ -1475,6 +1483,7 @@ impl Actor {
                 | Command::StartQueued { .. }
                 | Command::SendQueuedNow
                 | Command::Branch { .. }
+                | Command::BranchBefore { .. }
                 | Command::SetPermissionMode { .. } => true,
                 Command::UpdatePermissionSettings { .. } => true,
                 // No turn, but the provider still spends the account on it.
@@ -1501,9 +1510,12 @@ impl Actor {
                 continue;
             }
             let loads_earlier = command == Command::LoadEarlier;
-            // A side question's refusal is its asker's to show beside the
-            // composer, not the conversation's error.
-            let side_question = matches!(command, Command::SideQuestion(_));
+            // A side question's refusal, or an edited message's, is its asker's
+            // to show beside the composer, not the conversation's error.
+            let asked_aside = matches!(
+                command,
+                Command::SideQuestion(_) | Command::BranchBefore { .. }
+            );
             let was_selecting_first_model = self.adapter.first_model_pending();
             let prepared = if scoped_interrupt {
                 self.adapter.interrupt_interactive_turn()
@@ -1559,6 +1571,16 @@ impl Actor {
                             let _ = refuse(error);
                             continue;
                         }
+                    }
+                    if let Some(branch) = self.adapter.take_branch()
+                        && let Err(error) = self
+                            .branching
+                            .as_mut()
+                            .ok_or_else(|| crate::chat::protocol::BRANCH_FAILED.to_owned())
+                            .and_then(|branching| branching.start(branch))
+                    {
+                        let _ = refuse(error);
+                        continue;
                     }
                     effects.possible();
                     if login_recovery.is_some() {
@@ -1642,7 +1664,7 @@ impl Actor {
                         tracing::debug!(%message, "the provider refused a courier steer");
                     } else if scheduled_run {
                         tracing::debug!(%message, "the provider refused a scheduled run");
-                    } else if !side_question && login_recovery.is_none() {
+                    } else if !asked_aside && login_recovery.is_none() {
                         self.apply(Event::Error {
                             message: message.clone(),
                             fatal: false,

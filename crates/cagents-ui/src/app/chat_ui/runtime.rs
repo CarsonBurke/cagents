@@ -2140,6 +2140,7 @@ impl Runtime {
             prose_layout: Arc::default(),
             fork_requested: false,
             fork_seen: None,
+            copying: Default::default(),
             file_suggestions: Default::default(),
             find: None,
             find_matches: Revised::default(),
@@ -2912,13 +2913,18 @@ impl Runtime {
     /// behind. Fork and its fork points are offered on these terms, so a
     /// press is never dropped for a reason they don't show.
     pub(in crate::app) fn can_fork(&self, transitioning: bool) -> bool {
+        self.snapshot.capabilities.branch && self.is_settled(transitioning)
+    }
+
+    /// Whether this conversation is between turns, with nothing of its own on
+    /// the way that another started from it would leave behind.
+    pub(in crate::app) fn is_settled(&self, transitioning: bool) -> bool {
         let snapshot = &self.snapshot;
         let parked = self.can_send_after_idle_resume();
         self.composer_available(transitioning)
             && (snapshot.ready || parked)
             && (!snapshot.exited || parked)
             && snapshot.read_only_reason.is_none()
-            && snapshot.capabilities.branch
             && self.commands.is_idle()
             && !self.turn_under_way()
     }

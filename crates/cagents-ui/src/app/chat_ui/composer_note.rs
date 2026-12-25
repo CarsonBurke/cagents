@@ -84,6 +84,8 @@ pub(super) enum Cause {
     ProviderStopped,
     /// Earlier messages are being loaded to find the reader's own in.
     FindingOwnMessage,
+    /// The chat that takes an edited message is being started.
+    StartingEdited,
 }
 
 /// A state of the pane the composer tells of until it ends.
@@ -573,6 +575,7 @@ impl Runtime {
             Cause::Sending(id) => self.followup_sending(id),
             Cause::ProviderStopped => self.provider_stopped(),
             Cause::FindingOwnMessage => self.loads_for_own_message(),
+            Cause::StartingEdited => self.starting_edited(),
         }
     }
 

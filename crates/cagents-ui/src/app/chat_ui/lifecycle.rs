@@ -2701,13 +2701,24 @@ impl Cagents {
     }
 
     pub(in crate::app) fn chat_fork_target(&self, card: CardId) -> Option<Target> {
+        self.settled_chat(card, |runtime| runtime.can_fork(false))
+    }
+
+    /// The chat of `card` while a message of it can be edited in a new one.
+    pub(super) fn chat_edit_target(&self, card: CardId) -> Option<Target> {
+        self.settled_chat(card, |runtime| {
+            runtime.edits_messages() && runtime.is_settled(false)
+        })
+    }
+
+    fn settled_chat(&self, card: CardId, ready: impl Fn(&Runtime) -> bool) -> Option<Target> {
         if self.workspace_holds_chat_start(card) {
             return None;
         }
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return None;
         };
-        (!self.chat_start_pending(card) && runtime.can_fork(false)).then_some(runtime.target)
+        (!self.chat_start_pending(card) && ready(runtime)).then_some(runtime.target)
     }
 
     pub(in crate::app) fn chat_changes_target(&self, card: CardId) -> Option<Target> {
@@ -3006,7 +3017,10 @@ impl Cagents {
         } else {
             self.select_worktree(session.launch.recipe.working_directory.clone(), false)
         };
-        let insert = self.insert_chat_card(session, Some(target.card), None);
+        let insert = match self.chat_ui.editing.remove(&target.card) {
+            Some(prompt) => self.insert_chat_with_draft(session, target.card, prompt),
+            None => self.insert_chat_card(session, Some(target.card), None),
+        };
         Task::batch([scope, insert])
     }
 

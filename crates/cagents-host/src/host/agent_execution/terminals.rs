@@ -514,6 +514,7 @@ fn chat_command(command: &crate::chat::Command) -> Access<'static> {
         | C::SetInterruptMode { .. }
         | C::ListBranches
         | C::Branch { .. }
+        | C::BranchBefore { .. }
         | C::LoadLater
         | C::LoadFileChanges { .. }
         | C::LoadFileChangePatches { .. }

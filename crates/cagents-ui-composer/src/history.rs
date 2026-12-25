@@ -515,10 +515,15 @@ impl<Editor> History<Editor> {
 /// the same message. Where their IDs don't say, a file goes with what it
 /// follows: an agent that speaks ACP shows a message's words, then its files.
 pub fn one_message(provider: Provider, earlier: &chat::Item, later: &chat::Item) -> bool {
-    match (
-        message_key(provider, &earlier.id),
-        message_key(provider, &later.id),
-    ) {
+    // Text too long for one row is shown in parts that name the item it is.
+    fn whole(id: &str) -> &str {
+        chat::TranscriptPart::parse(id).map_or(id, |part| part.item)
+    }
+    let (first, second) = (whole(&earlier.id), whole(&later.id));
+    if first == second {
+        return true;
+    }
+    match (message_key(provider, first), message_key(provider, second)) {
         (None, None) => matches!(later.content, ItemContent::Image { .. }),
         (earlier, later) => earlier == later,
     }
@@ -624,6 +629,19 @@ mod tests {
             items.insert(5, item("c:3", user, file("", None)));
             assert_eq!(last_sent(Provider::Claude, &items), None);
             assert_eq!(last_sent(Provider::Claude, &[]), None);
+            // Nor can a long message by the last of the parts it is shown in.
+            let part = chat::TranscriptPart {
+                item: "e:0",
+                index: 1,
+                layout: "a",
+                fields: [(9, 12), (0, 0)],
+            };
+            let parts = [
+                item("e:0", user, said("The start")),
+                item(&part.id(), user, said("end")),
+            ];
+            assert!(one_message(Provider::Claude, &parts[0], &parts[1]));
+            assert_eq!(last_sent(Provider::Claude, &parts), None);
 
             // IDs that don't group a message leave its files with its words.
             let picture = || {

@@ -361,6 +361,17 @@ pub fn before_request_subjects<T>(_: &T) -> bool {
     encoding_before(REQUEST_SUBJECTS)
 }
 
+/// The first protocol whose chats say whether they can be branched before one
+/// of the reader's messages (`chat::Capabilities::branches_before`) and why
+/// that failed (`chat::Snapshot::unbranched`), and which carries
+/// `chat::Command::BranchBefore`. A client reading an older daemon
+/// doesn't offer it.
+pub const BRANCHES_BEFORE: u16 = 331;
+
+pub fn before_branches_before<T>(_: &T) -> bool {
+    encoding_before(BRANCHES_BEFORE)
+}
+
 /// The first protocol whose snapshots say how many rows the history has
 /// dropped, and whose search results and copies name rows counting those.
 pub const TERMINAL_PRUNED_ROWS: u16 = 328;
@@ -757,6 +768,10 @@ mod tests {
             unknown_turn_stopped_by_reader: true,
             compacting: true,
             plan_turn: Some(4),
+            unbranched: Some(crate::chat::Unbranched {
+                attempt: 2,
+                reason: "Not saved".into(),
+            }),
             send_now: Some(SendNow::Requested),
             reasoning_observed_at: Some(std::sync::Arc::new(
                 [("model".into(), 5)].into_iter().collect(),
@@ -765,6 +780,7 @@ mod tests {
                 attachments: true,
                 refuses_images: true,
                 stops_schedule: true,
+                branches_before: true,
                 ..Default::default()
             },
             schedule: crate::chat::Schedule {
@@ -803,6 +819,8 @@ mod tests {
             KEPT_SCHEDULES,
             PLAN_TURN - 1,
             PLAN_TURN,
+            BRANCHES_BEFORE - 1,
+            BRANCHES_BEFORE,
         ] {
             let bytes = encoding_for(protocol, || {
                 postcard::to_stdvec(&(&snapshot, 42_u8)).unwrap()
@@ -841,6 +859,10 @@ mod tests {
             if protocol < OWNED_SCHEDULES {
                 expected.capabilities.stops_schedule = false;
                 expected.schedule.paused = false;
+            }
+            if protocol < BRANCHES_BEFORE {
+                expected.capabilities.branches_before = false;
+                expected.unbranched = None;
             }
             if protocol < KEPT_SCHEDULES {
                 expected.schedule.kept = false;

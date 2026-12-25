@@ -290,6 +290,11 @@ impl LocalHandle {
             .ok()
             .filter(|scope| scope.provider == crate::agent::Provider::Antigravity)
             .and_then(|scope| login_probe::Probe::new(&spec, scope, &wake).ok());
+        // Only Claude's conversations are copied by a process of their own.
+        let branching = (crate::agent::Provider::from_program(&spec.program)
+            == Some(crate::agent::Provider::Claude))
+        .then(|| branching::Branching::new(&spec, &wake).ok())
+        .flatten();
         let (commands, incoming) = crossbeam_channel::bounded(64);
         let state = Arc::new(Mutex::new(Snapshot {
             session_id,
@@ -475,6 +480,7 @@ impl LocalHandle {
                     login_recovery: None,
                     change_files: Default::default(),
                     login_probe,
+                    branching,
                     dirty: false,
                     activity: ActivityState::Idle,
                     background: None,

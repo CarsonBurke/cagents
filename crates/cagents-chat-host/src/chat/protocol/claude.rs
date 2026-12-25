@@ -370,13 +370,14 @@ fn create_inner(
         settings: ResumeSettings::default(),
     });
     let session_id = identity.session_id.clone();
-    let saved_source = saved_root.as_ref().and_then(|_| {
-        let (config, cwd) = match &transcript {
-            Some(((config, cwd), _)) => (config.clone(), cwd.clone()),
-            None => History::locate(launch, &session_id).ok()?,
-        };
-        Some(saved::Source::claude(config, cwd))
-    });
+    let transcripts = match &transcript {
+        Some((place, _)) => Some(place.clone()),
+        None => History::locate(launch, &session_id).ok(),
+    };
+    let saved_source = saved_root
+        .as_ref()
+        .and(transcripts.clone())
+        .map(|(config, cwd)| saved::Source::claude(config, cwd));
     let (history, history_error) = match transcript
         .map(|((config, cwd), id)| {
             let saved_root = saved_root.as_deref();
@@ -438,6 +439,7 @@ fn create_inner(
             history_error,
             saved_root,
             saved_source,
+            transcripts,
             titles: super::claude_titles::ClaudeTitles::new(launch),
             selected: launch_option("--model"),
             reasoning: launch_option("--effort"),
@@ -1711,6 +1713,11 @@ struct Claude {
     /// The running main turn produced something the transcript can show.
     turn_visible_content: bool,
     login: login::Login,
+    /// The account configuration and directory whose transcripts hold the
+    /// conversation, where the launch names them.
+    transcripts: Option<(PathBuf, PathBuf)>,
+    /// A copy of the conversation asked for and not begun.
+    branch: Option<branch::Branch>,
 }
 
 impl Claude {
@@ -3848,6 +3855,7 @@ use notifications::*;
 use tools::*;
 mod adapter;
 mod blocked_calls;
+pub(in crate::chat) mod branch;
 mod events;
 mod history;
 mod history_branches;
