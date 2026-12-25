@@ -2520,8 +2520,8 @@ impl Cagents {
                     }
                 }
             }
-            Action::OpenEdit(target, key, item, _card) => {
-                return self.open_edit_in_editor_pane(target, key, item);
+            Action::OpenEdit(target, key, item, control) => {
+                return self.open_edit_in_editor_pane(target, key, item, control);
             }
             Action::ReviewTurnEdits(target) => {
                 if !matches!(self.cards.get(&target.card), Some(CardRuntime::Chat(runtime)) if runtime.target == target)

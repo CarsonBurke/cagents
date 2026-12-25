@@ -11691,7 +11691,7 @@ mod repository_clone_navigation {
         let press = |app: &mut Cagents| {
             app.sidebar_model.source_control = Some(SourceControlModel::loading(key.clone()));
             app.refresh_ui.source_cancel = Some(Default::default());
-            drop(app.open_edited_file(target, path.clone(), Some(50)));
+            drop(app.open_edited_file(target, path.clone(), Some(50), None));
             assert!(app.held_edit_due().is_none());
             assert!(app.input_focus.held_edit.is_some(), "it waits");
         };
@@ -11724,7 +11724,7 @@ mod repository_clone_navigation {
         // A change made since the last read is read before the file opens.
         let other = fixture.root.join("other.txt");
         std::fs::write(&other, "changed\n").unwrap();
-        drop(app.open_edited_file(target, other.clone(), None));
+        drop(app.open_edited_file(target, other.clone(), None, None));
         assert!(app.refresh_ui.source_cancel.is_some(), "a read begins");
         assert!(app.held_edit_due().is_none(), "it waits");
         read(&mut app);
@@ -11737,7 +11737,7 @@ mod repository_clone_navigation {
         git(&fixture, &["checkout", "-q", "--", "other.txt"]);
         read(&mut app);
         app.status = None;
-        drop(app.open_edited_file(target, other, None));
+        drop(app.open_edited_file(target, other, None, None));
         read(&mut app);
         assert!(app.held_edit_due().is_some());
         drop(app.open_held_edit());
@@ -11762,7 +11762,7 @@ mod repository_clone_navigation {
         let press = |app: &mut Cagents| {
             app.sidebar_model.source_control = Some(SourceControlModel::loading(key.clone()));
             app.refresh_ui.source_cancel = Some(Default::default());
-            drop(app.open_edited_file(target, fixture.root.join("other.txt"), None));
+            drop(app.open_edited_file(target, fixture.root.join("other.txt"), None, None));
             assert!(app.held_edit_due().is_none());
             assert!(app.input_focus.held_edit.is_some(), "it waits");
         };
@@ -12111,6 +12111,184 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
         assert!(app.return_to_review_row().is_none(), "opened from a chat");
+    }
+
+    /// A comparison opened from an edit card goes back to its chat by Escape,
+    /// also after stepping to the next file, by going back and by closing it,
+    /// and only closing it takes its pane away.
+    #[tokio::test]
+    async fn a_comparison_opened_from_an_edit_card_goes_back_to_its_chat() {
+        use crate::agent::Provider;
+        use crate::app::chat_ui::tests::{chat_runtime_mut, live_chat_in};
+        use crate::chat::{FileChangeKey, FileChangeSource};
+        use crate::repository_widget::Travel;
+
+        let fixture = Fixture::new().await;
+        // Before the pane lists what has changed, which going back reads.
+        for name in ["current.txt", "other.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let (mut app, card) = fixture.app(false, false).await;
+        let chat = live_chat_in(&mut app, Provider::Claude, &fixture.root, Some("edits"));
+        let target = chat_runtime_mut(&mut app, chat).target;
+        let key = bind_sidebar(&mut app, &fixture, card);
+        let snapshot = RepositoryService::system("git")
+            .snapshot_with_options(
+                &fixture.root,
+                crate::repository::SnapshotOptions::default(),
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key, &snapshot));
+        let open = |app: &mut Cagents| {
+            drop(app.update(Message::FocusCard(chat)));
+            app.update(Message::ChatUi(chat_ui::Action::OpenEdit(
+                target,
+                FileChangeKey {
+                    source: FileChangeSource::Conversation,
+                    path: "current.txt".into(),
+                },
+                "e1".into(),
+                "edit-card.t1.e1.0".into(),
+            )))
+        };
+        let escape = || KeyPress::named(keyboard::key::Named::Escape).message(false);
+        let basis = DiffBasis::IndexToWorktree;
+
+        let task = open(&mut app);
+        settle(&mut app, task).await;
+        let diff = app.workspace.focused().unwrap();
+        assert_ne!(diff, chat);
+        assert_shows(&app, diff, "current.txt", &basis);
+        drop(app.update(escape()));
+        assert_eq!(app.workspace.focused(), Some(chat));
+        assert!(app.input_focus.reviewed.is_none(), "it returns once");
+        assert_shows(&app, diff, "current.txt", &basis);
+
+        let task = open(&mut app);
+        settle(&mut app, task).await;
+        assert_eq!(app.workspace.focused(), Some(diff));
+        let task = app.step_review_file(diff, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, diff, "other.txt", &basis);
+        drop(app.update(escape()));
+        assert_eq!(app.workspace.focused(), Some(chat), "stepped to");
+
+        // Back goes to the comparison stepped from, and from there to the
+        // chat, though the pane showed another file earlier.
+        let task = open(&mut app);
+        settle(&mut app, task).await;
+        let task = app.step_review_file(diff, true);
+        settle(&mut app, task).await;
+        assert!(app.can_travel(Travel::Back));
+        let task = app.travel(Travel::Back);
+        settle(&mut app, task).await;
+        assert_eq!(app.workspace.focused(), Some(diff));
+        assert_shows(&app, diff, "current.txt", &basis);
+        assert!(app.can_travel(Travel::Back));
+        drop(app.travel(Travel::Back));
+        assert_eq!(app.workspace.focused(), Some(chat));
+        assert_shows(&app, diff, "current.txt", &basis);
+
+        let task = open(&mut app);
+        settle(&mut app, task).await;
+        drop(app.update(Message::CloseCard(diff)));
+        drop(app.update(Message::CommitClose(diff)));
+        assert!(!app.card_state(diff).unwrap().existence.is_open());
+        assert_eq!(app.workspace.focused(), Some(chat));
+        assert!(app.input_focus.reviewed.is_none(), "its card was gone to");
+
+        // One who has carried on in the chat stays where they are.
+        type Goes = fn(&mut Cagents, chat_ui::Target);
+        let went: [(&str, Goes); 2] = [
+            ("scrolled", crate::app::chat_ui::tests::scroll_up),
+            ("pressed Send", |app, target| {
+                let mode = crate::chat::PromptMode::Send;
+                drop(app.update(Message::ChatUi(chat_ui::Action::Submit(target, mode))));
+            }),
+        ];
+        for (name, goes) in went {
+            let task = open(&mut app);
+            settle(&mut app, task).await;
+            let diff = app.workspace.focused().unwrap();
+            assert_ne!(diff, chat);
+            assert_eq!(app.edit_to_close_to(diff), Some(chat));
+            goes(&mut app, target);
+            drop(app.update(Message::CloseCard(diff)));
+            drop(app.update(Message::CommitClose(diff)));
+            assert!(!app.card_state(diff).unwrap().existence.is_open());
+            assert_eq!(app.workspace.focused(), Some(chat));
+            assert!(
+                app.input_focus.reviewed.is_some(),
+                "{name}: the chat wasn't brought back to the edit"
+            );
+        }
+    }
+
+    /// A comparison that waited for its worktree's changes to be read goes
+    /// back to its edit card too. Closing it leaves a chat its reader carried
+    /// on in meanwhile.
+    #[tokio::test]
+    async fn a_comparison_that_waited_goes_back_to_its_edit_card() {
+        use crate::agent::Provider;
+        use crate::app::chat_ui::tests::{chat_runtime_mut, live_chat_in, scroll_up};
+        use crate::chat::{FileChangeKey, FileChangeSource};
+
+        let fixture = Fixture::new().await;
+        std::fs::write(fixture.root.join("current.txt"), "changed\n").unwrap();
+        let (mut app, card) = fixture.app(false, false).await;
+        let chat = live_chat_in(&mut app, Provider::Claude, &fixture.root, Some("edits"));
+        let target = chat_runtime_mut(&mut app, chat).target;
+        let key = bind_sidebar(&mut app, &fixture, card);
+        let press = |app: &mut Cagents| {
+            drop(app.update(Message::FocusCard(chat)));
+            app.sidebar_model.source_control = Some(SourceControlModel::loading(key.clone()));
+            app.refresh_ui.source_cancel = Some(Default::default());
+            drop(app.handle_chat_ui(chat_ui::Action::OpenEdit(
+                target,
+                FileChangeKey {
+                    source: FileChangeSource::Conversation,
+                    path: "current.txt".into(),
+                },
+                "e1".into(),
+                "edit-card.t1.e1.0".into(),
+            )));
+            assert!(app.held_edit_due().is_none());
+            assert!(app.input_focus.held_edit.is_some(), "it waits");
+            assert_eq!(app.workspace.focused(), Some(chat));
+        };
+        let release = |app: &mut Cagents| {
+            app.refresh_ui.source_cancel = None;
+            app.sidebar_model.source_control =
+                Some(SourceControlModel::ready(key.clone(), &snapshot(&fixture)));
+            assert!(app.held_edit_due().is_some());
+            app.open_held_edit()
+        };
+
+        press(&mut app);
+        let task = release(&mut app);
+        settle(&mut app, task).await;
+        let diff = app.workspace.focused().unwrap();
+        assert_ne!(diff, chat);
+        assert_shows(&app, diff, "current.txt", &DiffBasis::IndexToWorktree);
+        assert_eq!(app.edit_to_close_to(diff), Some(chat));
+        drop(app.update(KeyPress::named(keyboard::key::Named::Escape).message(false)));
+        assert_eq!(app.workspace.focused(), Some(chat));
+        assert!(app.input_focus.reviewed.is_none(), "it was gone back to");
+
+        press(&mut app);
+        scroll_up(&mut app, target);
+        let task = release(&mut app);
+        settle(&mut app, task).await;
+        assert_eq!(app.workspace.focused(), Some(diff));
+        assert_eq!(app.edit_to_close_to(diff), None);
+        drop(app.update(Message::CloseCard(diff)));
+        drop(app.update(Message::CommitClose(diff)));
+        assert_eq!(app.workspace.focused(), Some(chat));
+        assert!(
+            app.input_focus.reviewed.is_some(),
+            "the chat was left alone"
+        );
     }
 
     /// Lines of a comparison opened from a chat's Changes panel go to whoever

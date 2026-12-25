@@ -68,7 +68,7 @@ impl Runtime {
 
     /// The place in the conversation of the loaded item `item`, and the ID of
     /// the first row it is drawn in.
-    fn loaded_place(&self, item: &str) -> Option<(u64, String)> {
+    pub(super) fn loaded_place(&self, item: &str) -> Option<(u64, String)> {
         self.window_items()
             .zip(self.snapshot.history.before..)
             .find_map(|(row, index)| {

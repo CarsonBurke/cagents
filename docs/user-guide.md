@@ -1929,8 +1929,11 @@ the moment an alert is sent can lose or repeat it.
   its language server does.
 - **Alt+Left**, or the mouse's back button, returns to where you were before a
   definition, a line or another file took you away, and **Alt+Right** goes forward
-  again. **Ctrl+G**, or a press on the line and column in the toolbar, asks for a
-  line to go to; `:42:7` in the command palette goes to line 42, column 7.
+  again. From a diff you opened from an edit in a chat, it goes back to that edit,
+  where you were reading, and so does **Escape**. Closing the diff does too, unless
+  you have scrolled or written in the chat since. **Ctrl+G**, or a press on the
+  line and column in the toolbar, asks for a line to go to; `:42:7` in the command
+  palette goes to line 42, column 7.
 
 ### Images and diffs in the editor
 

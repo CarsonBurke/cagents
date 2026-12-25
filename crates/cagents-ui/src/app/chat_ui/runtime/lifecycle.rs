@@ -144,7 +144,7 @@ impl Runtime {
         }
         let changed = self.visible.swap(visible, Ordering::Relaxed) != visible;
         if changed && !visible {
-            self.find_navigation.reader_moved();
+            self.find_navigation.went_out_of_sight();
         }
         if changed
             && !visible

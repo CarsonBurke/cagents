@@ -11796,6 +11796,12 @@ fn scrolled(app: &mut Cagents, target: Target, scroll: view::Scroll, page: Optio
     drop(app.handle_chat_ui(Action::Scrolled(target, None, scroll, page)));
 }
 
+/// The reader scrolls the chat at `target` up.
+pub(in crate::app) fn scroll_up(app: &mut Cagents, target: Target) {
+    let scroll = view::Scroll::new(100.0, 25_000.0, 600.0);
+    scrolled(app, target, scroll, Some(view::Page::Earlier));
+}
+
 /// Publishes `handle`'s snapshot one generation on, after `edit`.
 pub(super) fn republish(handle: &ClientHandle, edit: impl FnOnce(&mut Snapshot)) {
     let mut next = (*handle.snapshot()).clone();
