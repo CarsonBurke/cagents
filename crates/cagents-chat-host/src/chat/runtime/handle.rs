@@ -143,6 +143,14 @@ impl Handle {
             last, newest,
         )))
     }
+    /// The chat a retained fixture holds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_chat(&self) -> crate::model::TerminalId {
+        match &self.0 {
+            Owner::Remote(remote) => remote.chat_fixture(),
+            Owner::Local(_) => panic!("the chat fixture requires a retained actor"),
+        }
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_waiting_remote() -> Self {
         Self(Owner::Remote(RemoteActor::open_waiting_fixture()))
