@@ -5058,3 +5058,86 @@ fn requests_and_answer_commands_render_daemon_filtered_requests_without_extra_rp
     drop(session);
     server.join().unwrap();
 }
+
+#[test]
+fn requests_lines_and_json_include_wait_age_and_asked_at_ms_only_when_known() {
+    use cagents::chat::{Choice, Request, RequestKind};
+    let agent = AgentId::new();
+    let chat_id = TerminalId::new();
+    let other_chat = TerminalId::new();
+    let request = Request {
+        kind: RequestKind::Approval,
+        id: "r0123456789abcdef0123456789abcdef".into(),
+        title: "Bash: cargo test".into(),
+        description: "Run tests".into(),
+        fields: Vec::new(),
+        actions: vec![Choice {
+            id: "allow".into(),
+            label: "Allow".into(),
+            description: String::new(),
+        }],
+        subject: None,
+    };
+    let other = Request {
+        id: "rfedcba9876543210fedcba9876543210".into(),
+        title: "Bash: cargo clippy".into(),
+        ..request.clone()
+    };
+
+    let now = 20 * 60_000;
+    let asked_at_ms = 8 * 60_000;
+    let times = BTreeMap::from([
+        ((chat_id, request.id.clone()), asked_at_ms),
+        ((other_chat, "shared".into()), 1_000),
+        ((chat_id, "shared".into()), 2_000),
+    ]);
+
+    // Exact chat_id lookup resolves even when another chat shares a raw id;
+    // unique request_id fallback resolves when chat_id is None; ambiguous raw
+    // id with chat_id None is left unknown.
+    let matched = request_asked_at_for(&[request.clone(), other.clone()], &times, Some(chat_id));
+    assert_eq!(matched.get(&request.id), Some(&asked_at_ms));
+    assert_eq!(matched.get(&other.id), None);
+    let fallback = request_asked_at_for(&[request.clone()], &times, None);
+    assert_eq!(fallback.get(&request.id), Some(&asked_at_ms));
+    let shared = Request {
+        id: "shared".into(),
+        ..request.clone()
+    };
+    assert!(request_asked_at_for(&[shared.clone()], &times, None).is_empty());
+    assert_eq!(
+        request_asked_at_for(&[shared], &times, Some(chat_id)).get("shared"),
+        Some(&2_000)
+    );
+
+    // Human output appends ` (waiting {elapsed})` only when timestamp is known.
+    let with_age = requests_lines_at(
+        agent,
+        &[request.clone(), other.clone()],
+        Handles::default(),
+        &matched,
+        now,
+    );
+    assert!(
+        with_age.contains(&format!(
+            "request {}: Bash: cargo test (waiting 12 min)\n",
+            request.id
+        )),
+        "{with_age}"
+    );
+    assert!(
+        with_age.contains(&format!("request {}: Bash: cargo clippy\n", other.id)),
+        "{with_age}"
+    );
+
+    let without_age = requests_lines(agent, std::slice::from_ref(&request), Handles::default());
+    assert!(
+        without_age.starts_with(&format!("request {}: Bash: cargo test\n", request.id)),
+        "{without_age}"
+    );
+
+    // JSON includes `asked_at_ms` when known and omits it when absent.
+    let json_rows = requests_json(&[request, other], &matched);
+    assert_eq!(json_rows[0]["asked_at_ms"], json!(asked_at_ms));
+    assert!(json_rows[1].get("asked_at_ms").is_none());
+}

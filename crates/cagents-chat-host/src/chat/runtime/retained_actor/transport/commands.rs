@@ -1402,6 +1402,16 @@ impl RemoteActor {
             let state = self.state();
             snapshot.provider_parked = state.completed && state.provider_parked;
         }
+        if !snapshot.requests.is_empty() && snapshot.request_asked_at.is_empty() {
+            let state = self.state();
+            if !state.request_asked_at.is_empty() {
+                for request in &snapshot.requests {
+                    if let Some(&at) = state.request_asked_at.get(&request.id) {
+                        snapshot.request_asked_at.insert(request.id.clone(), at);
+                    }
+                }
+            }
+        }
         if let Some(frames) = self.0.frames.get() {
             frames.recognize_snapshot(snapshot);
         }

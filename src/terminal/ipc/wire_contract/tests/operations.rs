@@ -53,6 +53,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         ChatOwnWindow,
         ChatPendingRequests,
         ChatReopens,
+        ChatRequestTimes,
         ChatRunningCommands,
         ChatSent,
         ChatSettle,

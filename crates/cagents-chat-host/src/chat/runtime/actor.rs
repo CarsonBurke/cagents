@@ -1117,6 +1117,7 @@ impl Actor {
         }
         state.requests.clear();
         state.request_readings.clear();
+        state.request_asked_at.clear();
         state.generation = state.generation.saturating_add(1);
         self.dirty = true;
         self.resident_dirty = true;
@@ -3226,7 +3227,8 @@ impl Actor {
                 };
                 // Made from the whole request, before what is too large for
                 // it goes, so any difference makes another id.
-                let (shown, replaced) = self.request_ids.bind(request);
+                let (shown, replaced, asked_at_ms) =
+                    self.request_ids.bind(request, crate::chat::now_ms());
                 request.id = shown;
                 if let Some(replaced) = replaced
                     && let Some(old) = state.requests.iter_mut().find(|old| old.id == replaced)
@@ -3238,6 +3240,11 @@ impl Actor {
                 // size.
                 self.change_files.carry(request, &state.requests);
                 state.request_readings.insert(request.id.clone(), reading);
+                if let Some(asked_at_ms) = asked_at_ms {
+                    state
+                        .request_asked_at
+                        .insert(request.id.clone(), asked_at_ms);
+                }
             }
             Event::RequestResolved { id } => match self.request_ids.resolve(id) {
                 Some(shown) => *id = shown,
@@ -3292,6 +3299,12 @@ impl Actor {
             let requests = &state.requests;
             state
                 .request_readings
+                .retain(|id, _| requests.iter().any(|request| &request.id == id));
+        }
+        if !state.request_asked_at.is_empty() {
+            let requests = &state.requests;
+            state
+                .request_asked_at
                 .retain(|id, _| requests.iter().any(|request| &request.id == id));
         }
         name_changed

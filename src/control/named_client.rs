@@ -501,6 +501,29 @@ impl ControlClient {
             .collect())
     }
 
+    /// Unix milliseconds when each currently pending request was first
+    /// observed, keyed by `(chat_id, request_id)`; see
+    /// [`crate::terminal_ipc::named::ChatRequestTimes`]. Empty from a daemon
+    /// that predates it.
+    pub fn chat_request_times(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+    ) -> Result<std::collections::BTreeMap<(crate::model::TerminalId, String), u64>, ControlError>
+    {
+        use crate::terminal_ipc::named::ChatRequestTimes;
+        if !self.supports(ChatRequestTimes::CAPABILITY) {
+            return Ok(Default::default());
+        }
+        let authority = self.device_authority(authority)?;
+        let reply = self.request_named(ChatRequestTimes { authority })?;
+        Ok(reply
+            .unwrap_or_default()
+            .0
+            .into_iter()
+            .map(|entry| ((entry.chat_id, entry.request_id), entry.asked_at_ms))
+            .collect())
+    }
+
     /// Starts a new agent on the defaults the person set for new chats
     /// wherever `request` leaves something out, and says what stood in for
     /// one that is gone; see [`crate::terminal_ipc::named::StartAgent`]. A daemon that
