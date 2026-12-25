@@ -15421,16 +15421,18 @@ fn a_slow_push_can_be_cancelled_from_any_panel_and_ends_without_a_failure() {
     assert_eq!(notice.raised, Raised::Asked);
 }
 
-/// A device says whether it can stop a change as it takes the first one, which
-/// a slow link may hold up past the moment Cancel would appear.
+/// A device says whether it can stop a change as it takes one, which a slow
+/// link may hold up past the moment Cancel would appear. What it said before
+/// may predate an update.
 #[test]
 fn a_devices_mutation_is_cancellable_once_the_device_says_so() {
     let mut app = context_inspector_test_app(false);
     let key = install_panel(&mut app);
     app.active_workspace = Some(key.canonical_path.clone());
     let push = app.begin_mutation(&key, MutationKind::Push, None).unwrap();
-    for (said, cancellable) in [(None, false), (None, false), (Some(true), true)] {
-        drop(app.mutation_slow(&key, push, said));
+    for cancellable in [false, false, true] {
+        let look = app.mutation_slow(&key, push, cancellable);
+        assert_eq!(look.units() > 0, !cancellable, "until it does, look again");
         assert_eq!(
             source_control(&app).mutation_wait,
             sidebar::MutationWait::Long { cancellable }
@@ -15439,7 +15441,7 @@ fn a_devices_mutation_is_cancellable_once_the_device_says_so() {
     drop(app.update(Message::Sidebar(SidebarAction::CancelMutation {
         key: key.clone(),
     })));
-    drop(app.mutation_slow(&key, push, Some(true)));
+    drop(app.mutation_slow(&key, push, true));
     assert_eq!(
         source_control(&app).mutation_wait,
         sidebar::MutationWait::Cancelling,
@@ -15449,7 +15451,7 @@ fn a_devices_mutation_is_cancellable_once_the_device_says_so() {
 
     // One on an older cagents runs to its end, and Cancel would do nothing.
     let push = app.begin_mutation(&key, MutationKind::Push, None).unwrap();
-    drop(app.mutation_slow(&key, push, Some(false)));
+    drop(app.mutation_slow(&key, push, false));
     assert_eq!(
         source_control(&app).mutation_wait,
         sidebar::MutationWait::Long { cancellable: false }

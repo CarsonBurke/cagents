@@ -495,10 +495,29 @@ fn a_device_change_starts_only_with_most_of_its_time_left() {
         worktree: "/srv/demo".into(),
         remote: "origin".into(),
     };
-    let mut limits = DeadlineExecutor::for_request(&fetch).unwrap();
+    let mut limits = DeadlineExecutor::for_request(&fetch, Instant::now()).unwrap();
     assert!(!limits.waited_too_long());
     limits.latest_start = std::time::Instant::now() - std::time::Duration::from_millis(1);
     assert!(limits.waited_too_long());
+}
+
+/// The window's wait began when it asked, not once a daemon that was closing
+/// let the change in.
+#[test]
+fn a_device_changes_time_runs_from_its_arrival() {
+    let directory = tempfile::tempdir().unwrap();
+    git_output(directory.path(), &["init", "-q", "--template="]);
+    let fetch = RepositoryRequest::Fetch {
+        worktree: directory.path().canonicalize().unwrap(),
+        remote: "origin".into(),
+    };
+    let arrived = Instant::now() - std::time::Duration::from_secs(60);
+    let limits = DeadlineExecutor::for_request(&fetch, arrived).unwrap();
+    assert!(limits.deadline <= arrived + cagents::control::DEVICE_OPERATION_DEADLINE);
+
+    let request = serde_json::to_string(&fetch).unwrap();
+    let refused = change(&request, arrived, &CancellationToken::new()).unwrap_err();
+    assert!(refused.contains("wasn't started"), "{refused}");
 }
 
 #[test]
@@ -613,7 +632,7 @@ fn a_device_github_request_runs_under_a_deadline() {
         revalidate: true,
         branches: Vec::new(),
     };
-    let executor = DeadlineExecutor::for_request(&github).unwrap();
+    let executor = DeadlineExecutor::for_request(&github, Instant::now()).unwrap();
     let budget = executor
         .deadline
         .saturating_duration_since(std::time::Instant::now());
@@ -632,7 +651,7 @@ fn a_device_github_request_runs_under_a_deadline() {
             reviewers: Vec::new(),
         },
     };
-    assert!(DeadlineExecutor::for_request(&create).is_some());
+    assert!(DeadlineExecutor::for_request(&create, Instant::now()).is_some());
     // A commit's hooks end soon enough for the window to hear what they said.
     let commit = RepositoryRequest::Commit {
         request: cagents::repository::CommitRequest {
@@ -643,7 +662,7 @@ fn a_device_github_request_runs_under_a_deadline() {
         amends: None,
         shown: None,
     };
-    let commit = DeadlineExecutor::for_request(&commit).unwrap();
+    let commit = DeadlineExecutor::for_request(&commit, Instant::now()).unwrap();
     let budget = commit
         .deadline
         .saturating_duration_since(std::time::Instant::now());
@@ -1092,7 +1111,11 @@ fn a_reviews_commands_are_confined() {
         worktree: "/srv".into(),
         operation: cagents::repository::ReviewOperation::Remotes,
     };
-    assert!(DeadlineExecutor::for_request(&review).unwrap().review);
+    assert!(
+        DeadlineExecutor::for_request(&review, Instant::now())
+            .unwrap()
+            .review
+    );
 }
 
 #[test]
@@ -1406,7 +1429,7 @@ fn cancelled_in_its_hook(root: &std::path::Path, request: &RepositoryRequest) ->
     let request = serde_json::to_string(request).unwrap();
     let cancellation = CancellationToken::new();
     let reply = std::thread::scope(|scope| {
-        let changing = scope.spawn(|| change(&request, &cancellation));
+        let changing = scope.spawn(|| change(&request, Instant::now(), &cancellation));
         let running = eventually(|| root.join(".git/pids").exists() || changing.is_finished());
         cancellation.cancel();
         let reply = changing.join().unwrap().unwrap();
@@ -1493,7 +1516,7 @@ fn a_change_cancelled_while_it_waits_for_another_never_starts() {
     let request = serde_json::to_string(&commit_in(&root)).unwrap();
     let cancellation = CancellationToken::new();
     std::thread::scope(|scope| {
-        let changing = scope.spawn(|| change(&request, &cancellation));
+        let changing = scope.spawn(|| change(&request, Instant::now(), &cancellation));
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(!changing.is_finished(), "it waits for the other change");
         cancellation.cancel();
@@ -1516,6 +1539,6 @@ fn only_a_change_that_can_be_stopped_is_made_this_way() {
         },
     ))
     .unwrap();
-    let refused = change(&request, &CancellationToken::new()).unwrap_err();
+    let refused = change(&request, Instant::now(), &CancellationToken::new()).unwrap_err();
     assert!(crate::predates_request(&refused), "{refused}");
 }

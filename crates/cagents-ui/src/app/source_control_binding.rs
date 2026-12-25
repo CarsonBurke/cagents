@@ -1015,46 +1015,39 @@ impl Cagents {
         key: &ActiveWorktreeKey,
         operation: uuid::Uuid,
     ) -> Task<Message> {
-        let cancellable = if crate::device::is_remote() {
-            crate::device_service::repository_change::device_stops_changes()
-        } else {
-            Some(true)
-        };
+        let cancellable = !crate::device::is_remote()
+            || crate::device_service::repository_change::device_stops_changes();
         self.mutation_slow(key, operation, cancellable)
     }
 
-    /// `cancellable` is `None` while the device has yet to say whether it can
-    /// stop a mutation, which this then looks at again.
+    /// A mutation that isn't `cancellable` is looked at again: its device may
+    /// have yet to say that it is, over a slow link or since an update.
     pub(super) fn mutation_slow(
         &mut self,
         key: &ActiveWorktreeKey,
         operation: uuid::Uuid,
-        cancellable: Option<bool>,
+        cancellable: bool,
     ) -> Task<Message> {
-        let waiting = self
+        let shown = self
             .source_control_mutations
             .get(&key.canonical_path)
-            .is_some_and(|mutation| {
-                mutation.id == operation
-                    && matches!(
-                        mutation.wait,
-                        sidebar::MutationWait::Brief
-                            | sidebar::MutationWait::Long { cancellable: false }
-                    )
-            });
-        if !waiting {
+            .filter(|mutation| mutation.id == operation)
+            .map(|mutation| mutation.wait);
+        let Some(
+            shown @ (sidebar::MutationWait::Brief
+            | sidebar::MutationWait::Long { cancellable: false }),
+        ) = shown
+        else {
             return Task::none();
+        };
+        let wait = sidebar::MutationWait::Long { cancellable };
+        if shown != wait {
+            self.set_mutation_wait(key, wait);
         }
-        self.set_mutation_wait(
-            key,
-            sidebar::MutationWait::Long {
-                cancellable: cancellable == Some(true),
-            },
-        );
-        if cancellable.is_none() {
-            slow_after_a_moment(key.clone(), operation)
-        } else {
+        if cancellable {
             Task::none()
+        } else {
+            slow_after_a_moment(key.clone(), operation)
         }
     }
 

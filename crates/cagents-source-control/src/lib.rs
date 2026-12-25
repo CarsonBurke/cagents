@@ -508,25 +508,34 @@ pub fn answer_repository(
 }
 
 /// Has the device make a change that `cancellation` stops there. An error
-/// says that it wasn't made, or wasn't cancelled: one that was, and whose
-/// answer never came, is an outcome nobody knows.
+/// says that it wasn't made: one whose answer never came, or can't be read,
+/// is an outcome nobody knows.
 #[cfg(feature = "ui")]
 fn change_device(
     request: &RepositoryRequest,
     cancellation: &CancellationToken,
 ) -> Result<RepositoryReply, String> {
-    use cagents::device_service::repository_change::{Failure, change};
+    use cagents::device_service::repository_change::change;
 
     let encoded = serde_json::to_string(request).map_err(|error| error.to_string())?;
-    match change(encoded, cancellation) {
-        Ok(reply) => serde_json::from_str(&reply).or_else(|error| {
-            let message = format!("The device's answer could not be read: {error}");
-            if cancellation.is_cancelled() {
-                Ok(outcome_unknown(request, message))
-            } else {
-                Err(message)
-            }
-        }),
+    device_changed(request, change(encoded, cancellation))
+}
+
+/// What the device's `answer` to `request` says became of it.
+#[cfg(feature = "ui")]
+fn device_changed(
+    request: &RepositoryRequest,
+    answer: Result<String, cagents::device_service::repository_change::Failure>,
+) -> Result<RepositoryReply, String> {
+    use cagents::device_service::repository_change::Failure;
+
+    match answer {
+        Ok(reply) => Ok(serde_json::from_str(&reply).unwrap_or_else(|error| {
+            outcome_unknown(
+                request,
+                format!("The device's answer could not be read: {error}"),
+            )
+        })),
         Err(Failure::Unknown(reason)) => Ok(outcome_unknown(request, reason)),
         Err(Failure::Failed(message)) => Err(message),
     }

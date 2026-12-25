@@ -10,7 +10,8 @@ use crate::device_service::{
 use uuid::Uuid;
 
 /// How long a change waits for a daemon that is closing or updating, which
-/// ends sooner or refuses it. The window has two minutes for all of it.
+/// ends sooner or refuses it. This is part of the change's time: the window
+/// has two minutes for all of it.
 const ADMITTED_WITHIN: Duration = Duration::from_secs(30);
 
 fn refused(message: String) -> ProtocolError {
@@ -36,7 +37,9 @@ pub(super) fn answer(
         }
         Request::Cancel { operation } => {
             // Never waits for the gate, nor for a daemon that is closing: what
-            // both wait for may be the very change this stops.
+            // both wait for may be the very change this stops. Nor has its
+            // window authenticated, which waits for the gate; admission checks
+            // who it is.
             terminals::admit(host, client_id, &baseline())?;
             Reply::Cancel(host.services().repository_changes().cancel(operation))
         }
@@ -52,6 +55,7 @@ fn run(
     operation: Uuid,
     request: &str,
 ) -> Result<String, ProtocolError> {
+    let arrived = Instant::now();
     let baseline = baseline();
     // Only a caller that may make the change may have its name kept.
     terminals::admit(host, client_id, &baseline)?;
@@ -66,13 +70,11 @@ fn run(
     // the daemon doesn't close under Git. A connection that ends doesn't
     // cancel the change.
     let _shared = gate
-        .shared_until_while_connected(Instant::now() + ADMITTED_WITHIN, || {
-            cancellation.is_cancelled()
-        })
+        .shared_until_while_connected(arrived + ADMITTED_WITHIN, || cancellation.is_cancelled())
         .map_err(|failure| match failure {
             WaitFailure::Busy => control_gate::busy(),
             WaitFailure::Abandoned => refused("It was cancelled before it began.".into()),
         })?;
     admit_shared_request(host, client_id, &baseline)?;
-    cagents_source_control::device::change(request, cancellation).map_err(refused)
+    cagents_source_control::device::change(request, arrived, cancellation).map_err(refused)
 }

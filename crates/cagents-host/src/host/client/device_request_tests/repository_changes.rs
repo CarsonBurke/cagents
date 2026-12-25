@@ -4,17 +4,24 @@ use super::{
     *,
 };
 use crate::{
+    agent_execution::Authority,
     control::{ControlClient, ControlError},
     device_service::repository_change::{Cancel, Reply as Changed, Request},
     host::client::control_gate,
     repository::{CommitOutcome, CommitRequest, RepositoryReply, RepositoryRequest},
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
 /// Long before a request that should be answered isn't.
 const SOON: Duration = Duration::from_secs(60);
 
+/// Outlasts anything a test waits for, and ends by itself before the test's
+/// own process is given up on.
+const LONG_HOOK: &str = "exec sleep 90";
+
 /// Has commits in `root` run `script` first, with something staged for one.
+/// The hook writes down its process as it starts.
 fn staged_behind_hook(root: &Path, script: &str) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -24,8 +31,25 @@ fn staged_behind_hook(root: &Path, script: &str) {
     git(root, &["add", "file"]);
     let hook = root.join(".git/hooks/pre-commit");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(&hook, format!("#!/bin/sh\ntouch .git/hook-ran\n{script}\n")).unwrap();
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\necho $$ > .git/hook-ran\n{script}\n"),
+    )
+    .unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// [`wait_until`] for what a loaded machine may take long to do.
+fn eventually(ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + SOON;
+    while !ready() {
+        assert!(Instant::now() < deadline, "it never happened");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn hook_ran(root: &Path) -> bool {
+    root.join(".git/hook-ran").exists()
 }
 
 fn commit(root: &Path, operation: Uuid) -> Request {
@@ -65,23 +89,33 @@ fn outcome(reply: Changed) -> CommitOutcome {
         .unwrap()
 }
 
-/// A shutdown waits for the commit, and the cancel must not wait for that.
+/// A shutdown waits for the commit, and so does whoever authenticates after
+/// it. The cancel, which comes later still, must not.
 #[test]
 fn a_window_cancels_its_commit_from_another_connection_while_a_shutdown_waits() {
     isolated(|window| {
         let root = window.root.clone();
-        staged_behind_hook(&root, "exec sleep 600");
+        staged_behind_hook(&root, LONG_HOOK);
         let before = git(&root, &["rev-parse", "HEAD"]);
         let operation = Uuid::new_v4();
-        let (mut other, server) = connect(&window.host, 4);
-        let gate = control_gate(&window.host);
+        let host = Arc::clone(&window.host);
+        let gate = control_gate(&host);
+        let let_in = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let committing = scope
                 .spawn(|| ask(&mut window.client, &commit(&root, operation), SOON).map(outcome));
-            wait_until(|| root.join(".git/hook-ran").exists() || committing.is_finished());
+            eventually(|| hook_ran(&root) || committing.is_finished());
             let shutdown = scope.spawn(|| gate.exclusive_until(Instant::now() + SOON).is_some());
             assert!(gate.wait_for_queued_exclusive(SOON));
 
+            let (mut authenticating, authenticating_server) = connect(&host, 5);
+            let let_in = &let_in;
+            let authenticating = scope.spawn(move || {
+                let answer = authenticating.authenticate(Authority::default());
+                let_in.store(answer.is_ok(), Ordering::SeqCst);
+            });
+            // As the window connects to cancel.
+            let (mut other, server) = connect(&host, 4);
             let stranger = Request::Cancel {
                 operation: Uuid::new_v4(),
             };
@@ -90,6 +124,7 @@ fn a_window_cancels_its_commit_from_another_connection_while_a_shutdown_waits() 
                 Changed::Cancel(Cancel::NotRunning)
             );
             assert!(!committing.is_finished());
+            assert!(!let_in.load(Ordering::SeqCst), "it waits for the commit");
             assert_eq!(
                 ask(&mut other, &Request::Cancel { operation }, SOON).unwrap(),
                 Changed::Cancel(Cancel::Stopping)
@@ -100,12 +135,20 @@ fn a_window_cancels_its_commit_from_another_connection_while_a_shutdown_waits() 
                 "{committed:?}"
             );
             assert!(shutdown.join().unwrap());
+            authenticating.join().unwrap();
+            drop(other);
+            server.join().unwrap();
+            authenticating_server.join().unwrap();
+        });
+        let hook = std::fs::read_to_string(root.join(".git/hook-ran")).unwrap();
+        // Whoever adopted it may not have reaped it yet.
+        eventually(|| {
+            std::fs::read_to_string(format!("/proc/{}/stat", hook.trim()))
+                .map_or(true, |stat| stat.contains(") Z "))
         });
         assert_eq!(git(&root, &["rev-parse", "HEAD"]), before);
         assert_eq!(git(&root, &["diff", "--cached", "--name-only"]), "file");
         assert!(!root.join(".git/index.lock").exists());
-        drop(other);
-        server.join().unwrap();
     });
 }
 
@@ -114,7 +157,10 @@ fn a_window_cancels_its_commit_from_another_connection_while_a_shutdown_waits() 
 fn a_connection_that_ends_cancels_nothing() {
     isolated(|window| {
         let root = window.root.clone();
-        staged_behind_hook(&root, "while [ ! -e .git/go ]; do sleep 0.05; done");
+        staged_behind_hook(
+            &root,
+            "tries=0\nwhile [ ! -e .git/go ] && [ $tries -lt 900 ]; do sleep 0.1; tries=$((tries + 1)); done",
+        );
         let before = git(&root, &["rev-parse", "HEAD"]);
         let (mut client, server) = connect(&window.host, 4);
         let lost = ask(
@@ -126,10 +172,13 @@ fn a_connection_that_ends_cancels_nothing() {
             matches!(lost, Err(ControlError::ReplyTimeout { .. })),
             "{lost:?}"
         );
+        eventually(|| hook_ran(&root));
         drop(client);
+        // Long enough for a commit that did end with it to have ended.
+        std::thread::sleep(Duration::from_millis(500));
         std::fs::write(root.join(".git/go"), "").unwrap();
         server.join().unwrap();
-        assert_ne!(git(&root, &["rev-parse", "HEAD"]), before);
+        eventually(|| git(&root, &["rev-parse", "HEAD"]) != before);
     });
 }
 
@@ -155,7 +204,7 @@ fn a_cancel_that_overtakes_its_commit_keeps_it_from_starting() {
             ),
             "{refused:?}"
         );
-        assert!(!root.join(".git/hook-ran").exists());
+        assert!(!hook_ran(&root));
         assert_eq!(git(&root, &["rev-parse", "HEAD"]), before);
     });
 }
@@ -187,7 +236,7 @@ fn an_agent_neither_makes_such_a_change_nor_cancels_one() {
                 "{denied:?}"
             );
         }
-        assert!(!root.join(".git/hook-ran").exists());
+        assert!(!hook_ran(&root));
         // Nor did the agent's cancel leave anything behind.
         let running = window.host.services().repository_changes().begin(operation);
         assert!(!running.unwrap().cancellation().is_cancelled());

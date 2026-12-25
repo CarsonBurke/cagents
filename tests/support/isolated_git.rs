@@ -16,9 +16,10 @@ fn test_name(name: &str) -> &str {
 }
 
 pub(crate) fn fixture_git_environment(mut command: CommandSpec) -> CommandSpec {
-    const CONFIG: [(&str, &str); 6] = [
+    // No `core.hooksPath`: with no template and no configuration from outside,
+    // the only hooks are those a test writes, which it wants to run.
+    const CONFIG: [(&str, &str); 5] = [
         ("core.fsmonitor", "false"),
-        ("core.hooksPath", "/dev/null"),
         ("commit.gpgsign", "false"),
         ("init.templateDir", ""),
         ("gc.auto", "0"),

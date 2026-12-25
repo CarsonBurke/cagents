@@ -1,4 +1,5 @@
 use super::*;
+use cagents::device_service::repository_change::Failure;
 use cagents::repository::test_fixture::git::{git, git_output, service};
 use cagents::repository::{HeadState, RepoPath};
 use std::fs;
@@ -136,9 +137,15 @@ fn a_branch_switched_meanwhile_gets_no_commit() {
     assert_eq!(staged(root), "");
 }
 
-/// Commits everything, cancelled as Git is asked to commit, which is answered
-/// with `committed`.
-fn commit_cancelled(root: &Path, committed: Result<CommitOutcome, String>) -> CommitAll {
+/// Commits everything, with Git's commit answered as a device's `answer`, and
+/// cancels that `cancelled` before the answer or right after it. `unstaged`
+/// is what comes of unstaging, if not what Git makes of it.
+fn commit_on_a_device(
+    root: &Path,
+    answer: Result<String, Failure>,
+    cancelled: bool,
+    unstaged: Option<&str>,
+) -> CommitAll {
     let cancellation = CancellationToken::default();
     commit_all(
         root.to_owned(),
@@ -151,28 +158,57 @@ fn commit_cancelled(root: &Path, committed: Result<CommitOutcome, String>) -> Co
         &cancellation,
         |request, asked| {
             if matches!(request, RepositoryRequest::Commit { .. }) {
+                if cancelled {
+                    cancellation.cancel();
+                }
+                let committed = crate::device_changed(&request, answer.clone());
                 cancellation.cancel();
-                return committed.clone().map(RepositoryReply::Commit);
+                return committed;
+            }
+            if let (RepositoryRequest::Unstage(_), Some(error)) = (&request, unstaged) {
+                return Err(error.into());
             }
             crate::run(request, &service(), None, asked).map_err(|error| error.to_string())
         },
     )
 }
 
-/// Wherever the worktree is: a device refuses a commit cancelled before it
-/// began, but one that stopped answering may still be committing.
+/// A device's refusal means that nothing was committed. Without its answer
+/// the commit may still be running, whether or not it was cancelled, and even
+/// if that comes as the answer is lost.
 #[test]
-fn a_cancelled_commit_is_unstaged_unless_it_may_still_run() {
+fn a_devices_commit_is_unstaged_unless_it_may_still_run() {
     let directory = changed();
     let root = directory.path();
-    commit_cancelled(root, Err("It was cancelled before it began.".into()));
-    assert_eq!(staged(root), "");
+    let lost = "The device stopped answering.";
+    for cancelled in [true, false] {
+        let refused = Err(Failure::Failed("It was cancelled before it began.".into()));
+        assert!(matches!(
+            commit_on_a_device(root, refused, cancelled, None),
+            CommitAll::Ran(Err(_))
+        ));
+        assert_eq!(staged(root), "");
 
-    let lost = CommitOutcome::OutcomeUnknown {
-        failure: cagents::repository::MutationFailure::Rejected {
-            reason: "The device stopped answering.".into(),
-        },
-    };
-    commit_cancelled(root, Ok(lost));
+        for unanswered in [Err(Failure::Unknown(lost.into())), Ok("{".into())] {
+            assert!(matches!(
+                commit_on_a_device(root, unanswered, cancelled, None),
+                CommitAll::Ran(Ok(CommitOutcome::OutcomeUnknown { .. }))
+            ));
+            assert_eq!(staged(root), "new.txt\n");
+            git(root, &["reset", "-q"]);
+        }
+    }
+}
+
+/// As when the link is gone by the time the commit is cancelled.
+#[test]
+fn a_commit_whose_files_stay_staged_says_so() {
+    let directory = changed();
+    let root = directory.path();
+    let cancelled = Err(Failure::Failed("It was cancelled before it began.".into()));
+    assert!(matches!(
+        commit_on_a_device(root, cancelled, true, Some("The device is offline.")),
+        CommitAll::LeftStaged(Err(_))
+    ));
     assert_eq!(staged(root), "new.txt\n");
 }

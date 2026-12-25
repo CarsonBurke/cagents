@@ -3,6 +3,7 @@
 
 use super::{Reply, Request};
 use crate::{
+    agent_execution::Authority,
     control::{ControlClient, ControlError, DEVICE_OPERATION_DEADLINE},
     device_service::{self, Operation},
     process::CancellationToken,
@@ -11,8 +12,9 @@ use crate::{
 use std::{
     net::Shutdown,
     os::unix::net::UnixStream,
+    path::PathBuf,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -34,20 +36,23 @@ const RETRY: Duration = Duration::from_secs(2);
 
 /// Whether the selected device can stop a change, as it said when it was last
 /// asked for one. A window works with one device for as long as it is open.
-static STOPS_CHANGES: Mutex<Option<bool>> = Mutex::new(None);
+static STOPS_CHANGES: AtomicBool = AtomicBool::new(false);
 
-/// Whether cancelling reaches the selected device: `None` until it has
-/// answered this window's first change.
-pub fn device_stops_changes() -> Option<bool> {
-    *STOPS_CHANGES.lock().unwrap_or_else(PoisonError::into_inner)
+/// Whether cancelling reaches the selected device. A change learns it as it
+/// connects, so one that has just begun may yet find that it does: the device
+/// hadn't been asked before, or was updated since.
+pub fn device_stops_changes() -> bool {
+    STOPS_CHANGES.load(Ordering::Relaxed)
 }
 
 /// Why [`change`] has no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
-    /// The device wasn't asked, refused, or was asked and not cancelled.
+    /// Nothing came of it: it was never sent, or the device or its Git
+    /// refused it.
     Failed(String),
-    /// It was cancelled and the device never said what became of it.
+    /// It was sent, and the device never said what became of it. It may be
+    /// done, or still running.
     Unknown(String),
 }
 
@@ -62,11 +67,20 @@ pub fn change(request: String, cancel: &CancellationToken) -> Result<String, Fai
     change_through(
         request,
         cancel,
-        Arc::new(|| {
+        || {
             device_service::connect_described(
-                crate::agent_execution::Authority::from_environment(),
+                Authority::from_environment(),
                 crate::control::daemon_autostart_disabled(),
-                || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+                selected_socket,
+                device_service::ready_client,
+                device_service::reader_message,
+            )
+        },
+        Arc::new(|| {
+            device_service::connect_to_cancel(
+                Authority::from_environment(),
+                crate::control::daemon_autostart_disabled(),
+                selected_socket,
                 device_service::ready_client,
                 device_service::reader_message,
             )
@@ -74,10 +88,17 @@ pub fn change(request: String, cancel: &CancellationToken) -> Result<String, Fai
     )
 }
 
+fn selected_socket() -> Result<PathBuf, String> {
+    crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())
+}
+
+/// Asks over the connection `connect` makes, and cancels over those of
+/// `connect_to_cancel`.
 fn change_through(
     request: String,
     cancel: &CancellationToken,
-    connect: Connect,
+    connect: impl FnOnce() -> Result<ControlClient, String>,
+    connect_to_cancel: Connect,
 ) -> Result<String, Failure> {
     let unless_cancelled = || {
         if cancel.is_cancelled() {
@@ -89,13 +110,13 @@ fn change_through(
     unless_cancelled()?;
     let mut client = connect().map_err(Failure::Failed)?;
     let stops = client.supports(Capability::RepositoryChange);
-    *STOPS_CHANGES.lock().unwrap_or_else(PoisonError::into_inner) = Some(stops);
+    STOPS_CHANGES.store(stops, Ordering::Relaxed);
     unless_cancelled()?;
     if !stops {
         return match client.device_operation(Operation::Repository(request)) {
             Ok(device_service::Reply::Repository(reply)) => Ok(reply),
-            Ok(_) => Err(Failure::Failed("Unexpected device response".into())),
-            Err(error) => Err(failure(error, cancel)),
+            Ok(_) => Err(unreadable()),
+            Err(error) => Err(failure(error)),
         };
     }
     let operation = Uuid::new_v4();
@@ -105,50 +126,55 @@ fn change_through(
     let connection = client
         .connection()
         .map_err(|error| Failure::Failed(error.to_string()))?;
-    let _stopper = Stopper::watch(operation, cancel, connection, connect)
+    let stopper = Stopper::watch(operation, cancel, connection, connect_to_cancel)
         .map_err(|error| Failure::Failed(format!("Couldn't start a thread: {error}")))?;
-    let reply = client
+    let answer = client
         .request_named_until(
             RepositoryChange(run),
             Instant::now() + DEVICE_OPERATION_DEADLINE,
         )
-        .map_err(|error| failure(error, cancel))?;
-    match reply.as_deref().map(Reply::decode) {
-        Some(Ok(Reply::Answered(reply))) => Ok(reply),
-        _ => Err(unreadable(cancel)),
+        .map_err(failure)
+        .and_then(|reply| match reply.as_deref().map(Reply::decode) {
+            Some(Ok(Reply::Answered(reply))) => Ok(reply),
+            _ => Err(unreadable()),
+        });
+    if !matches!(answer, Err(Failure::Unknown(_))) {
+        stopper.nothing_left_to_stop();
     }
+    answer
 }
 
-fn unreadable(cancel: &CancellationToken) -> Failure {
-    let message = "The device's answer could not be read.".to_owned();
-    if cancel.is_cancelled() {
-        Failure::Unknown(message)
-    } else {
-        Failure::Failed(message)
-    }
+fn unreadable() -> Failure {
+    Failure::Unknown("The device's answer could not be read.".into())
 }
 
 /// Only a daemon that refuses a request says that nothing came of it. One that
-/// reports an internal error, or nothing, may have done all of it.
-fn failure(error: ControlError, cancel: &CancellationToken) -> Failure {
-    let refused = match &error {
-        ControlError::Remote { code, .. } => *code != ProtocolErrorCode::Internal,
-        ControlError::NotSent(_) | ControlError::DeviceAccess(_) => true,
-        _ => false,
-    };
-    if refused || !cancel.is_cancelled() {
-        return Failure::Failed(device_service::reader_message(error));
+/// reports an internal error, or nothing, may have done all of it or be at it
+/// still.
+fn failure(error: ControlError) -> Failure {
+    match &error {
+        ControlError::Remote {
+            code: ProtocolErrorCode::Internal,
+            ..
+        } => return Failure::Unknown(device_service::reader_message(error)),
+        ControlError::Remote { .. } | ControlError::NotSent(_) | ControlError::DeviceAccess(_) => {
+            return Failure::Failed(device_service::reader_message(error));
+        }
+        _ => {}
     }
-    tracing::warn!(%error, "a cancelled change on the device was never answered");
+    tracing::warn!(%error, "a change on the device was never answered");
     let device = crate::device::selected().map_or("The device", |device| device.name.as_str());
     Failure::Unknown(format!(
         "{device} stopped answering before it said what became of it."
     ))
 }
 
-/// Has the device stop `operation` once it is cancelled, until dropped.
+/// Has the device stop a change that is cancelled before this is dropped.
 struct Stopper {
+    /// Nobody waits for the change's answer any more.
     settled: Arc<AtomicBool>,
+    /// The device has said that the change is over.
+    over: Arc<AtomicBool>,
     wake: SyncSender<()>,
 }
 
@@ -163,8 +189,10 @@ impl Stopper {
     ) -> std::io::Result<Self> {
         let (wake, woken) = mpsc::sync_channel(1);
         let settled = Arc::new(AtomicBool::new(false));
+        let over = Arc::new(AtomicBool::new(false));
         let stopper = Self {
             settled: Arc::clone(&settled),
+            over: Arc::clone(&over),
             wake: wake.clone(),
         };
         let cancel = cancel.clone();
@@ -179,13 +207,9 @@ impl Stopper {
                     let _ = woken.recv();
                 }
                 let deadline = Instant::now() + ANSWER_WITHIN;
-                let asking = {
-                    let settled = Arc::clone(&settled);
-                    move || stop(operation, &connect, &settled, deadline)
-                };
                 if let Err(error) = thread::Builder::new()
                     .name("device-git-stop".into())
-                    .spawn(asking)
+                    .spawn(move || stop(operation, &connect, &over, deadline))
                 {
                     tracing::warn!(%error, "could not ask the device to stop a change");
                 }
@@ -201,6 +225,10 @@ impl Stopper {
             })?;
         Ok(stopper)
     }
+
+    fn nothing_left_to_stop(&self) {
+        self.over.store(true, Ordering::Release);
+    }
 }
 
 impl Drop for Stopper {
@@ -212,9 +240,10 @@ impl Drop for Stopper {
 }
 
 /// Asks the device to stop `operation` until it hears of it. Once is enough:
-/// the device also remembers a cancel that overtook its change.
-fn stop(operation: Uuid, connect: &Connect, settled: &AtomicBool, deadline: Instant) {
-    while !settled.load(Ordering::Acquire) && Instant::now() < deadline {
+/// the device also remembers a cancel that overtook its change. Losing the
+/// change's own connection doesn't end this, as the device goes on with it.
+fn stop(operation: Uuid, connect: &Connect, over: &AtomicBool, deadline: Instant) {
+    while !over.load(Ordering::Acquire) && Instant::now() < deadline {
         match ask_to_stop(operation, connect) {
             Ok(()) => return,
             Err(error) => tracing::debug!(%error, "could not ask the device to stop a change"),

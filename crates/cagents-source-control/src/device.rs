@@ -17,6 +17,7 @@ use std::{
     os::fd::BorrowedFd,
     path::PathBuf,
     sync::{Mutex, MutexGuard, PoisonError, TryLockError},
+    time::Instant,
 };
 
 pub fn execute(request: String) -> Result<Reply, String> {
@@ -41,8 +42,13 @@ pub fn execute_request_for_peer(
 
 /// Makes a change that `cancellation` stops, also while it waits for another
 /// change to the same worktree, and returns the reply as JSON. Refuses one
-/// that stopping could leave half done.
-pub fn change(request: &str, cancellation: &CancellationToken) -> Result<String, String> {
+/// that stopping could leave half done. Its window has waited for it since it
+/// `arrived`, so its time limits count from then.
+pub fn change(
+    request: &str,
+    arrived: Instant,
+    cancellation: &CancellationToken,
+) -> Result<String, String> {
     let request: RepositoryRequest =
         serde_json::from_str(request).map_err(|error| format!("{UNREADABLE_REQUEST}: {error}"))?;
     if !request.stoppable() {
@@ -50,7 +56,18 @@ pub fn change(request: &str, cancellation: &CancellationToken) -> Result<String,
             "{UNREADABLE_REQUEST}: this change can't be cancelled"
         ));
     }
-    repository(request, MAX_DEVICE_IMAGE_BYTES, None, Some(cancellation))
+    let awaited = Awaited {
+        arrived,
+        cancellation,
+    };
+    repository(request, MAX_DEVICE_IMAGE_BYTES, None, Some(awaited))
+}
+
+/// A change that its window waits for and can cancel.
+#[derive(Clone, Copy)]
+struct Awaited<'a> {
+    arrived: Instant,
+    cancellation: &'a CancellationToken,
 }
 
 /// The largest diff side a device sends. Two of them, escaped as JSON, stay
@@ -82,7 +99,7 @@ fn repository(
     mut request: RepositoryRequest,
     reply_limit: usize,
     output_peer: Option<BorrowedFd<'_>>,
-    cancellation: Option<&CancellationToken>,
+    awaited: Option<Awaited<'_>>,
 ) -> Result<String, String> {
     if matches!(&request, RepositoryRequest::WriteFile(write)
         if !matches!(write.expected, SaveExpectation::Observed { .. }))
@@ -154,7 +171,9 @@ fn repository(
         _ => selected.as_ref().map(|_| mutation_lock(worktree)),
     };
     // The window's wait began before this one's, so its limits do too.
-    let limits = DeadlineExecutor::for_request(&request);
+    let since = awaited.map_or_else(Instant::now, |awaited| awaited.arrived);
+    let limits = DeadlineExecutor::for_request(&request, since);
+    let cancellation = awaited.map(|awaited| awaited.cancellation);
     let _guard = match (&lock, cancellation) {
         (Some(lock), Some(cancellation)) => match lock_unless(lock, cancellation) {
             Some(guard) => Some(guard),
@@ -246,9 +265,9 @@ impl cagents::process::ProcessExecutor for MentionExecutor<'_> {
 /// reads and pull request creation, which would otherwise outlive the
 /// window's wait and pile up behind each other on the device.
 struct DeadlineExecutor {
-    deadline: std::time::Instant,
+    deadline: Instant,
     /// A change that starts later than this would likely be cut off half way.
-    latest_start: std::time::Instant,
+    latest_start: Instant,
     /// The longest any one command may run.
     per_command: std::time::Duration,
     /// A review's: its output is capped to fit in the answer, and its Git
@@ -334,9 +353,10 @@ fn is_join(command: &CommandSpec) -> bool {
 }
 
 impl DeadlineExecutor {
-    /// The limits for `request`, when it may take long. Each fits
-    /// within the window's two-minute wait for the device's answer.
-    fn for_request(request: &RepositoryRequest) -> Option<Self> {
+    /// The limits for `request`, when it may take long. Each fits within the
+    /// two minutes that the window waits for the device's answer, which it has
+    /// done `since` then.
+    fn for_request(request: &RepositoryRequest, since: Instant) -> Option<Self> {
         use std::time::Duration;
         // A command is capped below the whole budget to leave room for a
         // follow-up check after one times out.
@@ -369,7 +389,7 @@ impl DeadlineExecutor {
             RepositoryRequest::Review { .. } => (Duration::from_secs(100), Duration::from_secs(60)),
             _ => return None,
         };
-        let deadline = std::time::Instant::now() + budget;
+        let deadline = since + budget;
         Some(Self {
             deadline,
             latest_start: deadline - per_command / 2,
@@ -379,7 +399,7 @@ impl DeadlineExecutor {
     }
 
     fn waited_too_long(&self) -> bool {
-        std::time::Instant::now() > self.latest_start
+        Instant::now() > self.latest_start
     }
 }
 
@@ -390,9 +410,7 @@ impl cagents::process::ProcessExecutor for DeadlineExecutor {
         cancellation: &cagents::process::CancellationToken,
     ) -> Result<cagents::process::ProcessOutput, cagents::process::ProcessFailure> {
         use cagents::process::{ProcessFailureKind, SystemProcessExecutor, process_failure};
-        let remaining = self
-            .deadline
-            .saturating_duration_since(std::time::Instant::now());
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
         // A join that is cut off has to be undone, so it doesn't start without
         // time for that.
         let join = is_join(command);

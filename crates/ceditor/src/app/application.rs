@@ -1671,6 +1671,13 @@ impl Application for Editor {
                                                 }))
                                             }
                                             CommitAll::Ran(outcome) => outcome,
+                                            CommitAll::LeftStaged(outcome) => {
+                                                Err(sidebar::commit_report(outcome)
+                                                    .0
+                                                    .map_or_else(String::new, |report| {
+                                                        report.left_staged().cause
+                                                    }))
+                                            }
                                         }
                                     })
                                     .await

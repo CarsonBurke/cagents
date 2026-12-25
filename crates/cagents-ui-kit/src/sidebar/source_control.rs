@@ -1118,7 +1118,13 @@ pub struct MutationReport {
     behind: bool,
     /// True specifically when staging was refused because conflict markers remain.
     pub conflict_markers: bool,
+    /// See [`Self::left_staged`].
+    left_staged: bool,
 }
+
+/// What [`MutationReport::left_staged`] adds: the next commit would take only
+/// those files.
+const LEFT_STAGED: &str = "The files staged for it may still be staged.";
 
 /// Why a mutation failed, as [`MutationReport`] gives it.
 struct Cause {
@@ -1292,7 +1298,20 @@ impl MutationReport {
             refused: false,
             behind: cause.behind,
             conflict_markers: false,
+            left_staged: false,
         }
+    }
+
+    /// The report of a commit that wasn't made, whose files couldn't be
+    /// unstaged again either.
+    #[must_use]
+    pub fn left_staged(mut self) -> Self {
+        self.left_staged = true;
+        if !self.cause.is_empty() {
+            self.cause.push('\n');
+        }
+        self.cause.push_str(LEFT_STAGED);
+        self
     }
 
     /// The report of a mutation the user asked to cancel. One that failed
@@ -1309,6 +1328,9 @@ impl MutationReport {
         };
         self.outcome = outcome;
         self.cause.clear();
+        if self.left_staged {
+            self.cause.push_str(LEFT_STAGED);
+        }
         self.output = None;
         self
     }
@@ -1679,8 +1701,10 @@ pub fn mutation_report(
             })
         }
         Ok(MutationOutcome::OutcomeUnknown { failure }) => Some(MutationReport {
-            // As `git add` does for a sparse checkout.
-            refused: refused_by_git(&failure),
+            // As `git add` does for a sparse checkout. A reason in words is
+            // why nobody knows, and not Git's.
+            refused: refused_by_git(&failure)
+                && !matches!(failure, MutationFailure::Rejected { .. }),
             ..MutationReport::new(
                 operation,
                 MutationReportOutcome::Uncertain,
@@ -1975,6 +1999,28 @@ mod report_tests {
         assert!(!hook.problem().behind);
     }
 
+    /// The panel takes back the clicks that Git refused, which a stage whose
+    /// answer was lost isn't.
+    #[test]
+    fn a_stage_that_was_never_answered_was_not_refused() {
+        let unknown = |failure| {
+            mutation_report(
+                MutationOperation::Stage,
+                Ok(MutationOutcome::OutcomeUnknown { failure }),
+            )
+            .unwrap()
+        };
+        let lost = unknown(MutationFailure::Rejected {
+            reason: "workshop stopped answering".into(),
+        });
+        assert!(!lost.refused);
+        assert_eq!(
+            lost.headline_for(None),
+            "Staging may or may not have finished. Checking what Git holds now."
+        );
+        assert!(unknown(exited("", "fatal: sparse checkout\n")).refused);
+    }
+
     #[test]
     fn a_cancelled_mutation_is_not_reported_as_a_failure() {
         let stopped = || {
@@ -2015,6 +2061,16 @@ mod report_tests {
             "Commit may or may not have been created. Checking what Git holds now."
         );
         assert_eq!(lost.cause, "workshop stopped answering");
+
+        // It was stopped, but its files couldn't be unstaged again.
+        let staged = commit_report(Ok(CommitOutcome::NotCreated { failure: stopped() }))
+            .0
+            .unwrap()
+            .left_staged();
+        assert!(staged.cause.ends_with(LEFT_STAGED), "{}", staged.cause);
+        let staged = staged.cancelled();
+        assert_eq!(staged.headline_for(None), "Commit cancelled.");
+        assert_eq!(staged.cause, LEFT_STAGED);
 
         // Cancelled while the remote was asked what became of a push that
         // had already failed: why it failed is still what they need.

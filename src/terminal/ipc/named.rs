@@ -5862,7 +5862,10 @@ mod tests {
     #[test]
     fn device_work_frames_match_the_recordings() {
         use crate::{
-            device_service::repository_change, file_search, file_watch, worktree_creation,
+            device_service::repository_change,
+            file_search, file_watch,
+            repository::{RepositoryReply, RepositoryRequest},
+            worktree_creation,
         };
 
         json_exchanges_match_their_recording(
@@ -5914,13 +5917,27 @@ mod tests {
                 r#"{"Run":{"operation":"00000000-0000-0000-0000-000000000007","request":"{\"Fetch\":{\"worktree\":\"/project\",\"remote\":\"origin\"}}"}}"#,
                 r#"{"Cancel":{"operation":"00000000-0000-0000-0000-000000000007"}}"#,
             ],
-            |text| repository_change::Request::decode(text)?.encode(),
+            |text| {
+                let request = repository_change::Request::decode(text)?;
+                if let repository_change::Request::Run { request, .. } = &request {
+                    serde_json::from_str::<RepositoryRequest>(request)
+                        .map_err(|error| error.to_string())?;
+                }
+                request.encode()
+            },
             &[
-                r#"{"Answered":"{\"Mutation\":{\"outcome\":\"applied\",\"warnings\":[]}}"}"#,
+                r#"{"Answered":"{\"Mutation\":{\"outcome\":\"applied\",\"paths\":[]}}"}"#,
                 r#"{"Cancel":"Stopping"}"#,
                 r#"{"Cancel":"NotRunning"}"#,
             ],
-            |text| repository_change::Reply::decode(text)?.encode(),
+            |text| {
+                let reply = repository_change::Reply::decode(text)?;
+                if let repository_change::Reply::Answered(answer) = &reply {
+                    serde_json::from_str::<RepositoryReply>(answer)
+                        .map_err(|error| error.to_string())?;
+                }
+                reply.encode()
+            },
         );
     }
 
