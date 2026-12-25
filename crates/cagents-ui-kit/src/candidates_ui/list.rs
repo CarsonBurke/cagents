@@ -54,6 +54,8 @@ const TITLE_CENTER: f32 = ROW_TOP + design::LINE_BODY / 2.0;
 const HEADING_HEIGHT: f32 = 32.0;
 /// The line that folds the old rows away.
 const OLD_HEIGHT: f32 = 26.0;
+/// Between one line and the next.
+const LINE_GAP: f32 = design::BORDER_WIDTH;
 /// A row's leading edge, which holds its mark and is where it is selected.
 /// The mark keeps to the list grid's icon column, and what follows starts on
 /// its label column, under the text of the filter field.
@@ -65,6 +67,19 @@ const LEAST_HALT_WIDTH: f32 = 48.0;
 const AGENT_WIDTH: f32 = 22.0;
 /// The most a figure or a sign takes at the caption size.
 const FIGURE_WIDTH: f32 = 7.0;
+
+/// How much room `lines` take, one after another.
+pub(super) fn height_of(lines: &[Line]) -> f32 {
+    let tall: f32 = lines
+        .iter()
+        .map(|line| match line {
+            Line::Project(_) => HEADING_HEIGHT,
+            Line::Row(_) => ROW_HEIGHT,
+            Line::Old => OLD_HEIGHT,
+        })
+        .sum();
+    tall + lines.len().saturating_sub(1) as f32 * LINE_GAP
+}
 
 pub(super) struct View<'a> {
     pub(super) state: &'a State,
@@ -398,7 +413,7 @@ impl<'a> View<'a> {
                     Line::Old => view.old(option),
                 }
             })
-            .spacing(design::BORDER_WIDTH)
+            .spacing(LINE_GAP)
             .estimate(ROW_HEIGHT)
             .keep_built(stop.map(|line| state.keys[line])),
             option_id(LIST_ID),
@@ -419,7 +434,7 @@ impl<'a> View<'a> {
                     .width(Length::Fill)
                     .height(Length::Fill),
                 ),
-                &state.scroll_y,
+                &state.scroll,
                 &state.scrolled,
             ),
             design::base,
@@ -430,75 +445,80 @@ impl<'a> View<'a> {
     /// is one press away.
     fn empty(&self) -> Element<'a, Action> {
         let state = self.state;
-        if state.reads_pull_requests() {
+        let lists_pull_requests = state.filter.pull_requests != PullRequestFilter::Without;
+        if lists_pull_requests && state.reads_pull_requests() {
             return work_ui::reading();
         }
+        let unread = lists_pull_requests && state.misses_pull_requests();
         let query = state.filter.query.trim();
-        let hidden = state.filter.typed().finds_any(&state.rows);
-        if hidden || !query.is_empty() {
-            let mut nothing = if query.is_empty() {
-                placeholder(self.hiding()).icon(Icon::Inbox.handle())
-            } else {
-                placeholder(format!("Nothing matches “{query}”")).icon(Icon::Search.handle())
-            };
-            if !query.is_empty() && state.misses_pull_requests() {
-                nothing = nothing.detail(if hidden {
-                    "The pull requests couldn’t be read, and your filters hide work that matches."
-                } else {
-                    "The pull requests couldn’t be read."
-                });
-            } else if !query.is_empty() && hidden {
-                nothing = nothing.detail(match state.filter.pull_requests {
-                    PullRequestFilter::With if !state.filter.narrows_otherwise() => {
-                        "Branches without a pull request are left out."
-                    }
-                    _ => "Your filters hide work that matches.",
-                });
+        if state.rows.is_empty() && query.is_empty() && !unread {
+            if state
+                .board
+                .as_ref()
+                .is_none_or(|board| board.projects.is_empty())
+            {
+                return placeholder("No Git projects are open")
+                    .icon(Icon::Branch.handle())
+                    .detail(
+                        "Open a Git project and its worktrees, branches and pull requests appear here.",
+                    )
+                    .action(ui_controls::open_folder(
+                        self.gated(Action::Work(Box::new(work_ui::Action::OpenFolder))),
+                    ))
+                    .into();
             }
-            if hidden {
-                nothing = nothing.action(
-                    ui_controls::button::secondary("Show all")
-                        .on_press_maybe(self.gated(Action::ShowAll)),
-                );
-            }
-            return crate::interaction::space_presses(nothing);
-        }
-        if state
-            .board
-            .as_ref()
-            .is_none_or(|board| board.projects.is_empty())
-        {
-            return placeholder("No Git projects are open")
-                .icon(Icon::Branch.handle())
+            return placeholder("No candidates")
+                .icon(Icon::DraftPullRequest.handle())
                 .detail(
-                    "Open a Git project and its worktrees, branches and pull requests appear here.",
+                    "Branches with changes of their own and your open pull requests appear here.",
                 )
-                .action(ui_controls::open_folder(
-                    self.gated(Action::Work(Box::new(work_ui::Action::OpenFolder))),
-                ))
                 .into();
         }
-        if state.misses_pull_requests() {
-            return placeholder(self.hiding()).icon(Icon::Inbox.handle()).into();
+        let mut nothing = if query.is_empty() {
+            placeholder(self.nothing(unread)).icon(Icon::Inbox.handle())
+        } else {
+            placeholder(format!("Nothing matches “{query}”")).icon(Icon::Search.handle())
+        };
+        if unread && !query.is_empty() {
+            nothing = nothing.detail("The pull requests couldn’t be read.");
         }
-        placeholder("No candidates")
-            .icon(Icon::DraftPullRequest.handle())
-            .detail("Branches with changes of their own and your open pull requests appear here.")
-            .into()
+        if let Some((place, found)) = state.elsewhere() {
+            let show = if place.project != state.filter.project {
+                "Look in all projects".to_owned()
+            } else {
+                let what = match (place.pull_requests, found) {
+                    (PullRequestFilter::With, 1) => "pull request",
+                    (PullRequestFilter::With, _) => "pull requests",
+                    (PullRequestFilter::Without, 1) => "branch",
+                    (PullRequestFilter::Without, _) => "branches",
+                    (PullRequestFilter::Any, 1) => "candidate",
+                    (PullRequestFilter::Any, _) => "candidates",
+                };
+                if place.worked_on == state.filter.worked_on {
+                    format!("Show {found} {what}")
+                } else {
+                    format!("Show {found} {what} without an agent")
+                }
+            };
+            nothing = nothing.action(
+                ui_controls::button::secondary(show)
+                    .on_press_maybe(self.gated(Action::ShowElsewhere)),
+            );
+        }
+        crate::interaction::space_presses(nothing)
     }
 
-    /// The choices in the header that leave nothing to list, in words.
-    fn hiding(&self) -> Cow<'static, str> {
+    /// What the list has none of, in words, or that it couldn't be read.
+    fn nothing(&self, unread: bool) -> Cow<'static, str> {
         let state = self.state;
-        let nothing = match (state.filter.worked_on, state.filter.pull_requests) {
-            (false, PullRequestFilter::Any) => "Nothing",
-            (_, PullRequestFilter::With) if state.misses_pull_requests() => {
-                "Couldn’t read the pull requests"
-            }
-            (false, PullRequestFilter::With) => "Nothing with a pull request",
-            (false, PullRequestFilter::Without) => "Nothing without a pull request",
-            (true, PullRequestFilter::Any) => "Nothing being worked on",
-            (true, _) => return "Nothing matches these filters".into(),
+        let nothing = match (state.filter.pull_requests, state.filter.worked_on) {
+            _ if unread => "Couldn’t read the pull requests",
+            (PullRequestFilter::With, false) => "No open pull requests",
+            (PullRequestFilter::With, true) => "No agent is on a pull request",
+            (PullRequestFilter::Without, false) => "No branches without a pull request",
+            (PullRequestFilter::Without, true) => "No agent is on a branch without a pull request",
+            (PullRequestFilter::Any, false) => "No candidates",
+            (PullRequestFilter::Any, true) => "No agent is at work",
         };
         match &state.filter.project {
             Some(project) => format!("{nothing} in {}", state.facts.project_name(project)).into(),
@@ -663,11 +683,11 @@ impl<'a> View<'a> {
         let steward = state.steward.as_deref();
         let stewarded = steward.zip(state.stewarded(&row.card));
         about.extend(stewarded.map(|(queue, stewarded)| {
-            let merged = state.item(row).and_then(steward_ui::merged);
+            let landing = state.landing(row, stewarded);
             steward_ui::state_text(
-                steward_ui::words(queue, stewarded, merged),
+                steward_ui::words(queue, stewarded, landing),
                 stewarded,
-                merged,
+                landing,
             )
         }));
         about.push(entry.status());
@@ -758,8 +778,9 @@ impl<'a> View<'a> {
 
     /// The latest thing that matters about a row's work: an agent there that
     /// waits for the person or can't go on, what stands in the way of landing
-    /// it, what they left unsent, and otherwise what it is about. Work that
-    /// shares its title with other work says which it is first.
+    /// it, what they left unsent, commits left behind, and otherwise what it is
+    /// about. Work that shares its title with other work says which it is
+    /// first.
     fn words(
         &self,
         entry: &Entry<'a>,
@@ -810,6 +831,9 @@ impl<'a> View<'a> {
                 "You have feedback you haven’t sent"
             };
             (words.into(), design::accent_text)
+        } else if entry.unpushed() {
+            // Its status mark says so beside any of the others.
+            (UNPUSHED.into(), design::warning_text)
         } else {
             let filed = row
                 .filed
@@ -975,11 +999,7 @@ impl<'a> View<'a> {
         if let Some((queue, stewarded)) = state.steward.as_deref().zip(state.stewarded(&row.card)) {
             name.push(format!(
                 "{} in the steward queue",
-                steward_ui::words(
-                    queue,
-                    stewarded,
-                    state.item(row).and_then(steward_ui::merged)
-                )
+                steward_ui::words(queue, stewarded, state.landing(row, stewarded))
             ));
         }
         name.extend(size_words(&row.size));
@@ -1156,6 +1176,18 @@ impl<'a> Entry<'a> {
         }
     }
 
+    /// Whether its worktree has commits its open pull request lacks, so that
+    /// what is reviewed isn't all there is.
+    fn unpushed(&self) -> bool {
+        self.pull_request.is_some()
+            && self.item.is_some_and(|item| {
+                item.worktree.is_some()
+                    && item
+                        .head_comparison
+                        .is_some_and(|comparison| comparison.unpushed())
+            })
+    }
+
     /// Its checks, while GitHub's word on them holds.
     fn checks(&self) -> Option<crate::work::Checks> {
         self.pull_request
@@ -1231,9 +1263,10 @@ impl<'a> Entry<'a> {
     }
 
     /// All its status mark stands for: what keeps the work from landing, or
-    /// may yet, how its checks went, and changes nobody committed.
+    /// may yet, how its checks went, and changes not pushed or committed.
     fn said(&self) -> Vec<String> {
         let mut said = self.blocked();
+        said.extend(self.unpushed().then(|| UNPUSHED.to_owned()));
         let awaited = self
             .awaits_merge_answer()
             .then(|| "Checking for merge conflicts".to_owned());
@@ -1256,15 +1289,16 @@ impl<'a> Entry<'a> {
     }
 
     /// The one mark that most needs a look, saying all there is on hover:
-    /// what keeps the work from landing, checks still running, changes nobody
-    /// committed, that GitHub is still checking for conflicts, or that its
-    /// checks passed.
+    /// what keeps the work from landing, checks still running, commits not
+    /// pushed, changes nobody committed, that GitHub is still checking for
+    /// conflicts, or that its checks passed.
     fn status(&self) -> Element<'a, Action> {
         let look = if !self.blocked().is_empty() {
             Some((Icon::Warning, design::destructive_color as Toned))
         } else {
             match self.checks_summary().map(|checks| checks.worst) {
                 Some(worst) if unsettled(worst) => Some(ui_controls::check_state_look(worst)),
+                _ if self.unpushed() => Some((Icon::Push, design::warning_color as Toned)),
                 _ if self.uncommitted().is_some() => {
                     Some((Icon::Changes, design::muted_icon_color as Toned))
                 }
@@ -1303,6 +1337,9 @@ impl<'a> Entry<'a> {
         })
     }
 }
+
+/// What a row says of commits its pull request lacks.
+const UNPUSHED: &str = "Has commits that aren’t pushed";
 
 /// Whether checks that come to `worst` fail or still run.
 const fn unsettled(worst: CheckState) -> bool {

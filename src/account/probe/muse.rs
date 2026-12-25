@@ -113,7 +113,7 @@ fn usage(
     let (status, detail) = match (&report["allowance"], report["reason"].as_str()) {
         (Value::Null, Some("no_allowance")) => (
             UsageStatus::Limited,
-            "This Muse login has no subscription allowance",
+            "This Muse login has no subscription usage",
         ),
         // A login that works is shown, though its limits are not known: an
         // unavailable system account is taken for one not set up, and hidden.
@@ -249,6 +249,10 @@ mod tests {
         let none = br#"{"allowance":null,"hint":null,"reason":"no_allowance","schemaVersion":1}"#;
         let probed = usage(none, b"", 7, None).unwrap();
         assert_eq!(probed.snapshot.status, UsageStatus::Limited);
+        assert_eq!(
+            probed.snapshot.detail.as_deref(),
+            Some("This Muse login has no subscription usage")
+        );
         let signed_out = usage(
             b"",
             b"muse usage: not logged in: run `muse login` first\n",

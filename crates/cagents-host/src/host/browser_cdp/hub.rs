@@ -25,13 +25,14 @@
 //! which Chromium would apply to the person's profile, is sent as its
 //! pages' setting instead.
 //!
-//! Nothing here does I/O: the relays' and agents' links are queues their
-//! threads drain, and opening or closing a pane is [`Work`] the caller runs
-//! outside the hub's lock.
+//! Nothing does I/O under the hub's lock: the relays' and agents' links are
+//! queues their threads drain, opening or closing a pane is [`Work`] the caller
+//! runs once the lock is released, and [`path_fault`] looks at the paths a
+//! command names before it is taken.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -47,7 +48,7 @@ use crate::{
     agent_execution::Lineage,
     browser_agent::{
         BrowserAgent, BrowserControl,
-        devtools::{Notice, Report},
+        devtools::{self, Notice, Report},
     },
     model::{BrowserId, TerminalId},
 };
@@ -69,6 +70,9 @@ pub(super) const SESSION_ENDED: &str = "The agent session this endpoint was mint
 pub(super) const NOW_SANDBOXED: &str =
     "This agent may run in a sandbox now, so it can no longer drive browser panes";
 const NO_TARGET: &str = "No target with given id found";
+/// Why a command was not sent to the browser.
+const BUSY: &str = "The browser is not keeping up";
+const TOO_LARGE: &str = "This command is too large to send to the browser";
 
 /// The target id of each agent's virtual browser.
 const BROWSER_TARGET: &str = "cagents-browser";
@@ -108,6 +112,11 @@ const CLIENT_BYTES: usize = 256 << 20;
 /// Bytes that may wait for a window to read them; a command beyond them is
 /// refused until the window catches up.
 const RELAY_BYTES: usize = 128 << 20;
+/// What the hub's own messages may take beyond [`RELAY_BYTES`], as the rest
+/// of [`RELAY_QUEUE`] is theirs: each is a few hundred bytes at most, and a
+/// detach that isn't sent would leave an agent's session on a page the
+/// person took over.
+const RELAY_RESERVE: usize = 1 << 20;
 
 /// The bytes a queue holds, taken as a message is queued and given back as
 /// its reader writes it out.
@@ -379,6 +388,17 @@ struct Command<'a> {
     params: Option<&'a RawValue>,
     #[serde(default, rename = "sessionId")]
     session: Option<String>,
+    /// What [`path_fault`] said of it.
+    #[serde(skip)]
+    path_fault: Option<String>,
+}
+
+/// What is wrong with a file or directory that an agent's message names, for
+/// [`Hub::client_message`]. It asks the disk, and a mount whose server is
+/// gone never answers, so it is asked before the hub is taken.
+pub(super) fn path_fault(text: &str, directory: Option<&Path>) -> Option<String> {
+    let command = serde_json::from_str::<Command<'_>>(text).ok()?;
+    policy::named_paths(&command.method)?.fault(&strict(command.params).ok()?, directory)
 }
 
 /// A message from the browser.
@@ -495,7 +515,7 @@ impl Relay {
         }
     }
 
-    /// Sends `method` on `session`, numbered for `call`. `false` when the
+    /// Sends `method` on `session`, numbered for `call`, or says why the
     /// relay can't take it.
     fn call(
         &mut self,
@@ -503,23 +523,23 @@ impl Relay {
         method: &str,
         params: Option<&RawValue>,
         session: Option<&str>,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         if self.gone {
-            return false;
+            return Err(BUSY);
         }
         let asker = call.asker();
-        let limit = if asker.is_some() {
-            RELAY_AGENT_MESSAGES
+        let (messages, room) = if asker.is_some() {
+            (RELAY_AGENT_MESSAGES, RELAY_BYTES)
         } else {
-            RELAY_QUEUE
+            (RELAY_QUEUE, RELAY_BYTES + RELAY_RESERVE)
         };
-        if !self.link.waiting.take(1, limit) {
+        if !self.link.waiting.take(1, messages) {
             // The window stopped reading even the hub's own calls: the
             // relay ends, and its reader removes it.
             if asker.is_none() {
                 (self.link.end)();
             }
-            return false;
+            return Err(BUSY);
         }
         let id = self.next_call;
         self.next_call = if id >= LAST_CALL { FIRST_CALL } else { id + 1 };
@@ -531,12 +551,21 @@ impl Relay {
         };
         let Ok(message) = serde_json::to_vec(&message) else {
             self.link.waiting.give(1);
-            return false;
+            return Err(BUSY);
         };
         let bytes = message.len();
-        if !self.link.queued.take(bytes, RELAY_BYTES) {
+        // The hub's own session and number may take a command past what a
+        // frame carries, and one the relay can't write ends it for everyone.
+        if devtools::header(devtools::Kind::Cdp, bytes).is_err() {
             self.link.waiting.give(1);
-            return false;
+            return Err(TOO_LARGE);
+        }
+        if !self.link.queued.take(bytes, room) {
+            self.link.waiting.give(1);
+            if asker.is_none() {
+                (self.link.end)();
+            }
+            return Err(BUSY);
         }
         match self.link.sender.try_send(ToWindow::Cdp(message)) {
             Ok(()) => {
@@ -544,18 +573,18 @@ impl Relay {
                     *self.in_flight.entry(asker).or_default() += 1;
                 }
                 self.calls.insert(id, call);
-                true
+                Ok(())
             }
             Err(TrySendError::Full(_)) => {
                 self.link.queued.give(bytes);
                 self.link.waiting.give(1);
                 (self.link.end)();
-                false
+                Err(BUSY)
             }
             Err(TrySendError::Disconnected(_)) => {
                 self.link.queued.give(bytes);
                 self.link.waiting.give(1);
-                false
+                Err(BUSY)
             }
         }
     }
@@ -568,7 +597,7 @@ impl Relay {
         session: Option<&str>,
     ) -> bool {
         let params = serde_json::value::to_raw_value(&params).ok();
-        self.call(call, method, params.as_deref(), session)
+        self.call(call, method, params.as_deref(), session).is_ok()
     }
 
     /// Removes `session` and the sessions attached through it, answering
@@ -1621,9 +1650,15 @@ impl Hub {
 
     // ----- Messages from an agent -----
 
-    /// A message agent connection `key` sent. Answers the work it asks for.
-    pub(super) fn client_message(&mut self, key: ClientKey, text: &str) -> Option<Work> {
-        let command = match serde_json::from_str::<Command<'_>>(text) {
+    /// A message agent connection `key` sent, with what [`path_fault`] says
+    /// of it. Answers the work it asks for.
+    pub(super) fn client_message(
+        &mut self,
+        key: ClientKey,
+        text: &str,
+        path_fault: Option<String>,
+    ) -> Option<Work> {
+        let mut command = match serde_json::from_str::<Command<'_>>(text) {
             Ok(command) => command,
             Err(parse) => {
                 let id = serde_json::from_str::<Value>(text)
@@ -1640,6 +1675,7 @@ impl Hub {
                 return None;
             }
         };
+        command.path_fault = path_fault;
         self.clients.get(&key)?;
         if self.lineage_calls(key) >= CALLS_PER_LINEAGE {
             let session = command.session.as_deref();
@@ -1664,7 +1700,11 @@ impl Hub {
 
     fn session_command(&mut self, key: ClientKey, session: &str, command: Command<'_>) {
         let Command {
-            id, method, params, ..
+            id,
+            method,
+            params,
+            path_fault,
+            ..
         } = command;
         let refuse = |hub: &Self, message: &str| hub.answer(key, error(id, Some(session), message));
         let Some(client) = self.clients.get(&key) else {
@@ -1737,7 +1777,9 @@ impl Hub {
                         &format!("Failed to find browser context for id {named}"),
                     );
                 }
-                let page = match policy::download_behavior(&checked, client.directory.as_deref()) {
+                let page = match policy::download_behavior(&checked, client.directory.as_deref())
+                    .and_then(|page| path_fault.map_or(Ok(page), Err))
+                {
                     Ok(page) => page,
                     Err(message) => return refuse(self, &message),
                 };
@@ -1767,7 +1809,7 @@ impl Hub {
                 };
                 let found = self.relays.get_mut(&relay).expect("the session's relay");
                 if !found.call_value(call, "Page.setDownloadBehavior", page, Some(session)) {
-                    refuse(self, "The browser is not keeping up");
+                    refuse(self, BUSY);
                 }
                 return;
             }
@@ -1786,6 +1828,10 @@ impl Hub {
             _ => {}
         }
         let decision = policy::page_command(&method, &checked, client.directory.as_deref());
+        let decision = match (decision, path_fault) {
+            (policy::Verdict::Rewrite(_), Some(fault)) => policy::Verdict::Refuse(fault),
+            (decision, _) => decision,
+        };
         // What the hub read is what the browser gets: a command the policy
         // or the hub inspects is sent as parsed, so neither duplicate keys
         // nor anything the parse dropped reach the browser unchecked.
@@ -1801,23 +1847,30 @@ impl Hub {
             policy::Verdict::Refuse(message) => return refuse(self, &message),
         }
         let found = self.relays.get_mut(&relay).expect("the session's relay");
-        if method.starts_with("Emulation.") {
-            found.emulation.insert(target, session.to_owned());
-        }
         let params = rewritten.as_deref().or(params);
         let call = Call::Client {
             client: key,
             id,
             session: Some(session.to_owned()),
         };
-        if !found.call(call, &method, params, Some(session)) {
-            refuse(self, "The browser is not keeping up");
+        match found.call(call, &method, params, Some(session)) {
+            // Only what the browser is sent makes the page's emulation this
+            // session's.
+            Ok(()) if method.starts_with("Emulation.") => {
+                found.emulation.insert(target, session.to_owned());
+            }
+            Ok(()) => {}
+            Err(reason) => refuse(self, reason),
         }
     }
 
     fn root_command(&mut self, key: ClientKey, command: Command<'_>) -> Option<Work> {
         let Command {
-            id, method, params, ..
+            id,
+            method,
+            params,
+            path_fault,
+            ..
         } = command;
         let answer = |hub: &Self, result: Value| hub.answer(key, reply(id, None, &result));
         let refuse = |hub: &Self, message: &str| hub.answer(key, error(id, None, message));
@@ -1953,7 +2006,7 @@ impl Hub {
                     None,
                 );
                 if !sent {
-                    refuse(self, "The browser is not keeping up");
+                    refuse(self, BUSY);
                 }
             }
             "Target.detachFromTarget" => {
@@ -1994,7 +2047,7 @@ impl Hub {
                     json!({ "sessionId": session }),
                     None,
                 ) {
-                    refuse(self, "The browser is not keeping up");
+                    refuse(self, BUSY);
                 }
             }
             "Target.activateTarget" => match string(&params, "targetId")
@@ -2020,7 +2073,9 @@ impl Hub {
                     return None;
                 }
                 let directory = self.clients.get(&key)?.directory.clone();
-                let page = match policy::download_behavior(&params, directory.as_deref()) {
+                let page = match policy::download_behavior(&params, directory.as_deref())
+                    .and_then(|page| path_fault.map_or(Ok(page), Err))
+                {
                     Ok(page) => page,
                     Err(message) => {
                         refuse(self, &message);

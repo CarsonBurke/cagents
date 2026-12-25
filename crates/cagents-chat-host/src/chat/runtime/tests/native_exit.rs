@@ -5,9 +5,10 @@ use crate::{
     agent::Provider,
     agent_execution::{ProviderEvent, ProviderExit, State, Update as RunUpdate},
     chat::{
+        Event,
         failure::{self, Failure, FailureKind},
         native_holder::fixture_recovery,
-        protocol::{Adapter, Event, ExecutionContext, ProcessSpec, TransportSpec},
+        protocol::{Adapter, ExecutionContext, ProcessSpec, TransportSpec},
         runtime::{NativeOwnership, Update, native_exit_report, with_printed_errors},
     },
     model::RunId,
@@ -33,7 +34,9 @@ connection.sendall(
 )
 said = b'{"text":"hello"}'
 connection.sendall(bytes([0x81, len(said)]) + said)
-connection.recv(4096)
+# One that ends at once leaves what it said to be read after it is gone.
+if sys.argv[2] != "unheard":
+    connection.recv(4096)
 print("\x1b[31mError:\x1b[0m the store is damaged", file=sys.stderr)
 print("refused x-api-key: abc123", file=sys.stderr, flush=True)
 if sys.argv[2] == "killed":
@@ -171,6 +174,10 @@ fn a_chat_says_how_its_server_ended_and_what_it_printed_last() {
     failed(&runs, ProviderExit::Signal(libc::SIGKILL));
     let (summary, _) = said(&snapshot);
     assert_eq!(summary, "Codex was force-stopped");
+
+    let (snapshot, _) = ended(directory.path(), "/usr/bin/python3", serve("unheard"));
+    said(&snapshot);
+    assert_eq!(snapshot.items.len(), 1, "what it said last is lost");
 
     // One that never got as far as listening.
     let (snapshot, _) = ended(directory.path(), "/bin/sh", |_| {

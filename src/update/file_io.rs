@@ -58,8 +58,11 @@ pub(super) fn write_state_file(
     name: &str,
     value: &impl Serialize,
 ) -> Result<(), UpdateError> {
-    let temporary = state.join(format!("status-{}.tmp", uuid::Uuid::new_v4()));
-    write_state_file_through(state, name, &temporary, value)
+    write_state_file_through(state, name, &temporary_state_file(state), value)
+}
+
+fn temporary_state_file(state: &Path) -> PathBuf {
+    state.join(format!("status-{}.tmp", uuid::Uuid::new_v4()))
 }
 
 pub(super) fn write_state_file_through(
@@ -68,10 +71,25 @@ pub(super) fn write_state_file_through(
     temporary: &Path,
     value: &impl Serialize,
 ) -> Result<(), UpdateError> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    replace_state_file(state, name, temporary, &bytes)
+}
+
+/// Replaces `name` with exactly `bytes`, for a file whose digest is recorded.
+pub(super) fn write_state_bytes(state: &Path, name: &str, bytes: &[u8]) -> Result<(), UpdateError> {
+    replace_state_file(state, name, &temporary_state_file(state), bytes)
+}
+
+fn replace_state_file(
+    state: &Path,
+    name: &str,
+    temporary: &Path,
+    bytes: &[u8],
+) -> Result<(), UpdateError> {
     let mut file = private_create(temporary)?;
     let result = (|| {
-        serde_json::to_writer(&mut file, value)?;
-        file.write_all(b"\n")?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(temporary, state.join(name))?;
         File::open(state)?.sync_all()?;

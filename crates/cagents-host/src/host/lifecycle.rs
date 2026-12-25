@@ -134,6 +134,7 @@ impl Lifecycle {
             let idle = no_holders && !connected && state.development_idle();
             if idle && self.idle.expired(now) {
                 tracing::info!("Stopping an unused development daemon");
+                state.stay_away();
                 state.request_shutdown();
                 crate::daemon::wake();
             }
@@ -160,7 +161,9 @@ impl Lifecycle {
         // Process inspection and completion callbacks must run outside HostState.
         for handle in pending {
             match handle.settle_lost_native_owner() {
-                NativeExit::Waiting(process) => self.waiting.push(Arc::new(process)),
+                NativeExit::Waiting(process) | NativeExit::HolderLeft(process) => {
+                    self.waiting.push(Arc::new(process))
+                }
                 NativeExit::Pending => {
                     self.settlement_retry
                         .get_or_insert_with(|| Instant::now() + RETENTION_RETRY);
@@ -463,7 +466,9 @@ fn apply_ready_retirements_exclusive(
         let error = match result {
             Some(Err(error)) => Some(error),
             Some(Ok(())) => {
-                if was_failed && state.terminal_retirement_pinned_in_state(id, &handle) {
+                if state.terminal_retention_protected(id, &handle)
+                    || (was_failed && state.terminal_retirement_pinned_in_state(id, &handle))
+                {
                     Some(
                         "A live terminal or conversation still references this terminal; result retained"
                             .into(),
@@ -2046,5 +2051,163 @@ mod tests {
                 .terminals
                 .contains_key(&explicit_source.id)
         );
+    }
+
+    #[test]
+    fn ready_retirement_settlement_preserves_held_and_cross_id_protected_terminals() {
+        let directory = tempfile::tempdir().unwrap();
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("lifecycle-protected-test"),
+            boot_id: crate::model::BootId::new("lifecycle-protected-boot"),
+            host_incarnation: HostIncarnation::new("lifecycle-protected-incarnation"),
+        };
+        let mut state = HostState::new(proof);
+        let db = directory.path().join("model.sqlite3");
+        assert!(state.install_model(Registry::at(&db).unwrap()));
+        let registry = state.services.execution_registry();
+        let host = Arc::new(HostLock::new(state));
+
+        let launch = LaunchRecipe {
+            program: "/bin/sh".into(),
+            arguments: vec!["-c".into(), "exit 0".into()],
+            working_directory: directory.path().to_owned(),
+            environment: BTreeMap::new(),
+            unset_environment: Default::default(),
+        };
+        let make_session = || TerminalSession {
+            id: TerminalId::new(),
+            launch: launch.clone(),
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe: launch.clone(),
+                last_exit: None,
+            },
+        };
+        let install_completed = |session: &TerminalSession| {
+            let worker = crate::terminal::RenderStreamFixture::new(|_| {});
+            worker.complete();
+            let mut state = host.lock().unwrap();
+            state.register_client(1);
+            state.reserve_spawn(session.id).unwrap();
+            state
+                .finish_spawn(1, session.clone(), worker.handle.clone(), false)
+                .unwrap();
+            drop(state.unregister_client(1));
+            worker
+        };
+        let attempt_settle = |id: TerminalId, handle: &TerminalHandle, was_failed: bool| {
+            let ticket = {
+                let mut state = host.lock().unwrap();
+                let mut entry = Retirement::submitting(handle.clone());
+                if was_failed {
+                    entry.failure = Some("earlier failure".into());
+                }
+                let ticket = entry.ticket;
+                state.terminal_retirements.insert(id, entry);
+                ticket
+            };
+            apply_ready_retirements_exclusive(
+                &host,
+                registry.as_ref(),
+                vec![(id, ticket, handle.clone(), Some(Ok(())), was_failed)],
+                None,
+                None,
+            );
+        };
+
+        // 1. Individually held original (`hold_original`, not `ids`) stays
+        // retained on both fresh and retry settlement passes.
+        let held = make_session();
+        let held_worker = install_completed(&held);
+        host.lock()
+            .unwrap()
+            .hold_original(held.id, "restore failed".into());
+        for was_failed in [false, true] {
+            attempt_settle(held.id, &held_worker.handle, was_failed);
+            let state = host.lock().unwrap();
+            assert!(state.terminals.contains_key(&held.id));
+            assert!(state.terminal_retirements[&held.id].failure.is_some());
+        }
+
+        // 2. Held agent console, `handoff_terminals` target, and cross-ID chat
+        // stay retained until their protection ends, then retire cleanly.
+        let source = make_session();
+        let source_id = source.id;
+        let worker = install_completed(&source);
+        let cross_chat_id = TerminalId::new();
+        assert_ne!(cross_chat_id, source_id);
+        let cross_chat = crate::chat::Session {
+            id: cross_chat_id,
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: launch,
+                session_id: Some("lifecycle-cross-id".into()),
+                draft_model: None,
+            },
+            proof: None,
+            terminal: Some(Box::new(source)),
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        };
+
+        for was_failed in [false, true] {
+            host.lock().unwrap().hold_agent(
+                source_id,
+                crate::host::state::HeldAgent {
+                    agent: None,
+                    title: None,
+                    reason: "console reconnect failed".into(),
+                    helper: Process {
+                        pid: i32::MAX - 1,
+                        start: 1,
+                    },
+                    sources: Vec::new(),
+                    runs: None,
+                },
+            );
+            attempt_settle(source_id, &worker.handle, was_failed);
+            assert!(host.lock().unwrap().terminals.contains_key(&source_id));
+            host.lock().unwrap().settle_native_adoption(source_id);
+
+            host.lock()
+                .unwrap()
+                .handoff_terminals
+                .insert(source_id, cross_chat_id);
+            attempt_settle(source_id, &worker.handle, was_failed);
+            assert!(host.lock().unwrap().terminals.contains_key(&source_id));
+            host.lock().unwrap().handoff_terminals.remove(&source_id);
+
+            let (chat_handle, _) = crate::chat::runtime::Handle::fixture_remote_attachment_pair();
+            let stream = crate::host::chat::presentation::ChatStream::shared(
+                chat_handle,
+                uuid::Uuid::nil(),
+                &cross_chat,
+                Default::default(),
+                Default::default(),
+            );
+            host.lock().unwrap().chats.insert(
+                cross_chat_id,
+                crate::host::chat::Record {
+                    console_recipe: None,
+                    paired_terminal: None,
+                    source_process: None,
+                    completion_observed: false,
+                    stream,
+                },
+            );
+            attempt_settle(source_id, &worker.handle, was_failed);
+            assert!(host.lock().unwrap().terminals.contains_key(&source_id));
+            host.lock().unwrap().chats.remove(&cross_chat_id);
+        }
+
+        // Once no protection holds `source`, settlement retires it cleanly.
+        attempt_settle(source_id, &worker.handle, false);
+        let state = host.lock().unwrap();
+        assert!(!state.terminals.contains_key(&source_id));
+        assert!(!state.terminal_retirements.contains_key(&source_id));
     }
 }

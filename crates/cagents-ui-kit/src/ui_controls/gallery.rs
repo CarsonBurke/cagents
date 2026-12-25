@@ -42,7 +42,7 @@ const PERMISSION_MODES: [(&str, &str); 6] = [
     ("Plan", "Explore and plan before making changes"),
     (
         "Allowed actions only",
-        "Block actions that are not already allowed",
+        "Block actions that are not already allowed. Claude Code calls it Don't ask",
     ),
     ("YOLO", "Skip approval checks"),
 ];

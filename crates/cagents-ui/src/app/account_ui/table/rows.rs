@@ -165,6 +165,13 @@ pub(super) struct Problem {
     pub(super) busy: bool,
 }
 
+impl Problem {
+    /// Whether its remedy is to check the account again.
+    fn offers_retry(&self) -> bool {
+        matches!(self.remedy, Some(("Try again", _)))
+    }
+}
+
 /// What stands in `account`'s figures' place, if anything.
 pub(super) fn problem(state: &State, account: &AccountState, now: Millis) -> Option<Problem> {
     let id = &account.id;
@@ -189,13 +196,31 @@ pub(super) fn problem(state: &State, account: &AccountState, now: Millis) -> Opt
         return Some(Problem {
             icon: Icon::Warning,
             text: "Signed out".to_owned(),
-            tip: snapshot.and_then(|snapshot| snapshot.detail.clone()),
+            // A variable cagents was started with may look like the way to go
+            // on without signing in.
+            tip: snapshot
+                .and_then(|snapshot| snapshot.detail.clone())
+                .into_iter()
+                .chain(withheld_key_tip(state, account))
+                .reduce(|said, more| format!("{said}\n{more}")),
             remedy: (!account.account.is_brokered()).then(|| {
                 (
                     "Sign in again",
                     Some(Message::AccountUi(Action::SignIn(id.clone()))),
                 )
             }),
+            busy: false,
+        });
+    }
+    if let Some(snapshot) = snapshot.filter(|snapshot| snapshot.plan_unused()) {
+        return Some(Problem {
+            icon: Icon::Unavailable,
+            text: snapshot.off_plan_label().to_owned(),
+            tip: match snapshot.key_setting.as_deref() {
+                Some(setting) => Some(key_setting_tip(state, account, setting)),
+                None => snapshot.detail.clone(),
+            },
+            remedy: None,
             busy: false,
         });
     }
@@ -258,13 +283,13 @@ pub(super) fn problem(state: &State, account: &AccountState, now: Millis) -> Opt
         });
     }
     if snapshot.summary_status(now) == UsageStatus::Limited {
-        let limit = snapshot.binding_window().or_else(|| account.headline(now));
+        let limit = account.headline(now);
         return Some(Problem {
             icon: Icon::UsageLimit,
             text: if account::reports_usage_limits(account.account.provider) {
                 out_of_usage(snapshot, limit, now)
             } else {
-                "No allowance".to_owned()
+                "No usage available".to_owned()
             },
             tip: snapshot.detail.clone(),
             remedy: None,
@@ -273,6 +298,159 @@ pub(super) fn problem(state: &State, account: &AccountState, now: Millis) -> Opt
     }
     None
 }
+
+/// Which setting `account`'s work goes to, or goes elsewhere by, and where it
+/// is set. Only an account that is also signed in to a plan has anything to go
+/// back to: a key may be the only sign-in, chosen as such.
+pub(super) fn key_setting_tip(state: &State, account: &AccountState, setting: &str) -> String {
+    if account::codex_settings::sends_elsewhere(setting) {
+        // The file may be a link to the reader's own, which other accounts
+        // and Codex itself go by too.
+        let file = settings_file(state, account, account::codex_settings::FILE);
+        return format!(
+            "This account's config.toml sets {setting}, so Codex sends its work there. {UNTOLD_PAYER} To use only the account's own sign-in, remove it from {file}. Other accounts may share that file."
+        );
+    }
+    let shell = account
+        .usage()
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.shell_key.as_ref());
+    let file = settings_file(state, account, account::claude_settings::FILE);
+    let own_key = shell.is_some_and(|shell| shell.own_key);
+    if let Some(route) = shell.and_then(|shell| shell.route.as_deref()) {
+        if own_key {
+            return format!(
+                "{route} is set where cagents was started, so Claude sends this account's work to that address with {setting} from {file}. Whoever runs the address bills for it."
+            );
+        }
+        return route_tip(route, setting);
+    }
+    let in_shell = shell.is_some() && !own_key;
+    if !in_shell && account::redirects(setting) {
+        return format!(
+            "This account's settings.json sets {setting}, which changes where Claude sends its requests, or the sign-in it sends with them. {UNTOLD_PAYER} To use only the account's own sign-in, remove it from {file}."
+        );
+    }
+    if in_shell && account.plan().is_some() {
+        format!(
+            "{setting} is set where cagents was started and you approved it in Claude, so Claude uses that instead of the plan you signed in to. To use the plan, start cagents without it."
+        )
+    } else if in_shell {
+        format!("Claude uses {setting} from where cagents was started.")
+    } else if account.plan().is_some() {
+        format!(
+            "This account's settings.json sets {setting}, so Claude uses that instead of the plan you signed in to. To use the plan, remove it from {file}."
+        )
+    } else {
+        format!("Claude uses {setting} from {file}.")
+    }
+}
+
+/// Where the variable `route` has an account's requests go, and who pays for
+/// them there. `setting` is what they are sent with, or `route` itself.
+fn route_tip(route: &str, setting: &str) -> String {
+    if !account::redirects(route) {
+        format!(
+            "{route} is set where cagents was started, so Claude sends this account's work to that cloud provider, which bills it. To use the account's own sign-in, start cagents without it."
+        )
+    } else if setting == route {
+        format!(
+            "{route} is set where cagents was started, so Claude sends this account's work to that address. {UNTOLD_PAYER} Limits shown here are those of the account's own sign-in, which may not be what pays."
+        )
+    } else {
+        format!(
+            "{route} and {setting} are set where cagents was started, so Claude sends this account's work to that address with that credential. Whoever runs the address bills for it."
+        )
+    }
+}
+
+/// The gateway or cloud provider cagents was started with that the chats of
+/// `account`, which the person added, go without, and how to have them use it.
+pub(super) fn left_route_tip(state: &State, account: &AccountState) -> Option<String> {
+    let route = left_route(account)?;
+    let file = settings_file(state, account, account::claude_settings::FILE);
+    Some(format!(
+        "{route} is set where cagents was started, but this account's work goes without it. To have it use {route}, add it to {file} with the key or token that goes with it."
+    ))
+}
+
+fn left_route(account: &AccountState) -> Option<&str> {
+    let shell = account.usage().snapshot.as_ref()?.shell_key.as_ref()?;
+    shell.route.as_deref().filter(|_| shell.added)
+}
+
+/// What of the environment cagents was started with `account`'s chats go
+/// without, or which sign-in they take from it, and more on it.
+pub(super) fn from_shell(state: &State, account: &AccountState) -> Option<(String, String)> {
+    if let Some(tip) = left_route_tip(state, account) {
+        let route = left_route(account)?;
+        return Some((format!("{route} from your shell isn't used here"), tip));
+    }
+    let shell = account.usage().snapshot.as_ref()?.shell_key.as_ref()?;
+    let withheld = withheld_key_tip(state, account);
+    if let Some(name) = &shell.sign_in {
+        let used = format!(
+            "{name} is set where cagents was started, so Claude uses that sign-in instead of one stored for this account. To use the stored one, start cagents without it."
+        );
+        let tip = [Some(used), withheld].into_iter().flatten();
+        return Some((
+            format!("{name} from your shell is used here"),
+            tip.collect::<Vec<_>>().join("\n"),
+        ));
+    }
+    let tip = withheld?;
+    let caption = match shell.withheld.as_slice() {
+        [only] => format!("{only} from your shell isn't used here"),
+        _ => "Keys from your shell aren't used here".to_owned(),
+    };
+    Some((caption, tip))
+}
+
+/// The file `name` in `account`'s home, as the reader would look for it.
+fn settings_file(state: &State, account: &AccountState, name: &str) -> String {
+    match account.account.resolved_home() {
+        Some(home) => state
+            .display_home_path(&home.join(name).to_string_lossy())
+            .into_owned(),
+        None => format!("its {name}"),
+    }
+}
+
+/// Which credentials cagents was started with that `account`'s chats go
+/// without, and how to have them use one after all.
+pub(super) fn withheld_key_tip(state: &State, account: &AccountState) -> Option<String> {
+    let shell = account.usage().snapshot.as_ref()?.shell_key.as_ref()?;
+    let (names, them) = match shell.withheld.as_slice() {
+        [] => return None,
+        [only] => (format!("{only} is"), "it"),
+        [first @ .., last] => (format!("{} and {last} are", first.join(", ")), "them"),
+    };
+    let file = settings_file(state, account, account::claude_settings::FILE);
+    if shell.own_key {
+        // Claude's record of approved keys changes nothing there.
+        return Some(format!(
+            "{names} set where cagents was started, but new chats go without {them} and use the sign-in that {file} sets."
+        ));
+    }
+    let approve = if shell.approval_unread {
+        " cagents couldn't read whether you approved the key in Claude."
+    } else {
+        ""
+    };
+    // Approving the key brings back none of the others.
+    let or_approve = if !shell.approval_unread && shell.withheld == ["ANTHROPIC_API_KEY"] {
+        ", or run claude in a terminal and approve the key there"
+    } else {
+        ""
+    };
+    Some(format!(
+        "{names} set where cagents was started, but new chats go without {them} and use this account's own sign-in.{approve} To use {them}, add {them} to {file}{or_approve}."
+    ))
+}
+
+/// What follows for an account whose requests go elsewhere.
+const UNTOLD_PAYER: &str = "cagents can't tell who pays for that, so it starts work here only when you choose this account or no plan has room.";
 
 /// A [`Problem`] in the room of an account's figures.
 pub(super) fn problem_cell<'a>(problem: Problem) -> Element<'a, Message> {
@@ -541,12 +719,7 @@ pub(super) fn row<'a>(
     let mode = app.settings.account_usage_display;
     let snapshot = figures(account);
     let problem = problem(state, account, now);
-    // A failed check whose figures' place offers Try again needs no second
-    // one beside its reason.
-    let retry_offered = problem
-        .as_ref()
-        .is_some_and(|problem| matches!(problem.remedy, Some(("Try again", _))));
-    let check_said = retry_offered || problem.as_ref().is_some_and(|problem| problem.busy);
+    let failed_check = failed_check(state, account, problem.as_ref());
     let dim = stale(account, now);
     let forecast = state.forecasts.accounts.get(&account.id);
     let pools = model_pools_of(account);
@@ -751,39 +924,73 @@ pub(super) fn row<'a>(
             .into(),
         ));
     }
-    // A missing CLI is explained once, for the whole group.
-    if state.installed.get(&account.account.provider) != Some(&false)
-        && let Some(caption) = failure_caption(account, now, check_said)
+    // Its login may still pay, so its figures stay.
+    if let Some((snapshot, setting)) = snapshot
+        .filter(|snapshot| snapshot.payer_unknown())
+        .and_then(|snapshot| Some((snapshot, snapshot.key_setting.as_deref()?)))
     {
-        let failure = account.usage().failure.clone().unwrap_or_default();
-        let caption = crate::interaction::tooltip(
+        lines.push(beneath(crate::interaction::tooltip(
+            design::caption(snapshot.off_plan_label())
+                .wrapping(cosmic::iced::widget::text::Wrapping::None),
+            key_setting_tip(state, account, setting),
+        )));
+    }
+    if let Some((caption, tip)) = from_shell(state, account) {
+        lines.push(beneath(crate::interaction::tooltip(
             design::caption(caption)
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .width(Length::Fill),
-            format!("Last check failed: {failure}"),
-        );
-        // Where the figures' place doesn't already offer it, a failed check
-        // that isn't being retried offers Try again beside its reason. It is
-        // retried by itself meanwhile, backing off.
-        let refreshing = account.schedule().in_flight(now) || account.queued.is_some();
-        lines.push(beneath(if retry_offered || refreshing {
-            caption
-        } else {
-            widget::row::with_children(vec![
-                caption,
-                super::retry_failed_check(account, now).into(),
-            ])
-            .spacing(space::S)
-            .align_y(Alignment::Center)
-            .into()
-        }));
+            tip,
+        )));
     }
+    lines.extend(failed_check);
     if let Some(resets) = app.usage_reset_controls(account) {
         lines.push(beneath(resets.on_surface("accounts").view()));
     }
     widget::column::with_children(lines)
         .width(Length::Fill)
         .into()
+}
+
+/// The line beneath `account`'s row that says what failed when it was last
+/// checked, where `problem` stands in its figures' place.
+fn failed_check<'a>(
+    state: &State,
+    account: &AccountState,
+    problem: Option<&Problem>,
+) -> Option<Element<'a, Message>> {
+    // A missing CLI is explained once, for the whole group.
+    if state.installed.get(&account.account.provider) == Some(&false) {
+        return None;
+    }
+    let now = state.now_ms;
+    // A failed check whose figures' place offers Try again needs no second
+    // one beside its reason.
+    let retry_offered = problem.is_some_and(Problem::offers_retry);
+    let said = retry_offered || problem.is_some_and(|problem| problem.busy);
+    let caption = failure_caption(account, now, said)?;
+    let failure = account.usage().failure.as_deref().unwrap_or_default();
+    let caption = crate::interaction::tooltip(
+        design::caption(caption)
+            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+            .width(Length::Fill),
+        format!("Last check failed: {failure}"),
+    );
+    // Where the figures' place doesn't already offer it, a failed check
+    // that isn't being retried offers Try again beside its reason. It is
+    // retried by itself meanwhile, backing off.
+    let refreshing = account.schedule().in_flight(now) || account.queued.is_some();
+    Some(beneath(if retry_offered || refreshing {
+        caption
+    } else {
+        widget::row::with_children(vec![
+            caption,
+            super::retry_failed_check(account, now).into(),
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .into()
+    }))
 }
 
 /// What a failed check of `account` says beneath its row, in one short
@@ -826,7 +1033,9 @@ pub(super) fn failure_caption(account: &AccountState, now: Millis, said: bool) -
             .map(|c| c.to_uppercase().chain(first).collect())
             .unwrap_or_default()
     }];
-    if let Some(snapshot) = figures(account) {
+    if reports_figures(account.account.provider)
+        && let Some(snapshot) = figures(account)
+    {
         parts.push(
             match crate::ui_controls::recorded_ms(snapshot.observed_at) {
                 Some(observed) => {
@@ -857,6 +1066,19 @@ pub(super) fn beneath<'a>(content: Element<'a, Message>) -> Element<'a, Message>
         })
         .width(Length::Fill)
         .into()
+}
+
+/// [`project_chip`] where `project` starts its new chats on `account`.
+fn used_by_project<'a>(
+    state: &State,
+    account: &AccountState,
+    project: Option<(crate::model::ProjectId, &'a str, &'a Path)>,
+) -> Option<Element<'a, Message>> {
+    let (_, name, repository) = project?;
+    state
+        .registry
+        .is_project_default(repository, &account.account)
+        .then(|| project_chip(name))
 }
 
 /// A chip beside an account's name saying the selected project starts its
@@ -897,6 +1119,9 @@ pub(super) fn project_chip<'a>(project: &'a str) -> Element<'a, Message> {
     )
 }
 
+pub(super) const NAME_TAKEN: &str =
+    "Another account already has this name. Choose a different one.";
+
 pub(super) fn account_cell<'a>(
     app: &'a Cagents,
     account: &'a AccountState,
@@ -913,25 +1138,31 @@ pub(super) fn account_cell<'a>(
         .as_ref()
         .filter(|(id, _)| id == &account.id);
     let name: Element<'a, Message> = match renaming {
-        Some((_, draft)) => {
-            crate::ui_controls::field::text(state.display_name(account), draft.as_str())
+        Some((id, draft)) => {
+            let shown = state.display_name(account);
+            let label = format!("Name for {shown}");
+            let field = crate::ui_controls::field::text(shown, draft.as_str())
+                .name(label)
                 .secure(state.address_display.text(draft) != draft.as_str())
                 .id(rename_id())
                 .on_input(|text| Message::AccountUi(Action::RenameInput(text)))
                 .on_submit(|_| Message::AccountUi(Action::RenameCommit))
-                .width(Length::Fill)
-                .into()
+                .width(Length::Fill);
+            // The caption beneath changes as the name is typed, where a
+            // screen reader hears only the typing.
+            let taken = state.name_taken(id, draft).then(|| NAME_TAKEN.to_owned());
+            widget::row::with_children(vec![
+                field.into(),
+                crate::interaction::said(widget::Id::new("accounts.rename.taken"), taken),
+            ])
+            .width(Length::Fill)
+            .into()
         }
         None => crate::ui_controls::fade_text(row_name.clone()).into(),
     };
     let mut marks: Vec<Element<'a, Message>> = Vec::new();
-    if renaming.is_none()
-        && let Some((_, name, repository)) = project
-        && state
-            .registry
-            .is_project_default(repository, &account.account)
-    {
-        marks.push(project_chip(name));
+    if renaming.is_none() {
+        marks.extend(used_by_project(state, account, project));
     }
     let email = account.email(&state.registry);
     let mut subtitle: Vec<String> = Vec::new();
@@ -997,7 +1228,7 @@ pub(super) fn account_cell<'a>(
     };
     if let Some((id, draft)) = renaming {
         subtitle = vec![if state.name_taken(id, draft) {
-            "Another account already has this name. Choose a different one.".into()
+            NAME_TAKEN.into()
         } else {
             "Enter to save, Escape to cancel. Leave empty for the default name.".into()
         }];
@@ -1046,54 +1277,87 @@ pub(super) fn unreported_list<'a>(
             let several = accounts.len() > 1;
             accounts.into_iter().map(move |account| {
                 let provider = account.account.provider;
-                let name = if several {
-                    format!("{} · {}", provider.label(), state.display_name(account))
+                let renaming = state
+                    .table
+                    .rename
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == account.id);
+                let problem = problem(state, account, now);
+                let failed_check = failed_check(state, account, problem.as_ref());
+                let (words, cells, height) = if renaming {
+                    (account_cell(app, account, project), Vec::new(), ROW_HEIGHT)
                 } else {
-                    provider.label().to_owned()
+                    let (words, state_words) =
+                        unreported_words(state, account, problem, several, layout, project);
+                    let cells = state_words
+                        .map(|words| (layout.meters_width(), words))
+                        .into_iter()
+                        .collect();
+                    (words, cells, AUTOMATIC_ROW_HEIGHT)
                 };
-                let state_words: Element<'a, Message> = match problem(state, account, now) {
-                    Some(problem) => problem_cell(problem),
-                    None => crate::interaction::tooltip(
-                        design::caption("Usage not reported")
-                            .wrapping(cosmic::iced::widget::text::Wrapping::None),
-                        format!(
-                            "{} has usage limits but doesn't report them, so cagents can't show how much is left.",
-                            provider.label()
-                        ),
-                    ),
-                };
-                let words: Element<'a, Message> = if layout.stacked {
-                    widget::column::with_children(vec![
-                        crate::ui_controls::fade_text(name).into(),
-                        state_words,
-                    ])
-                    .spacing(1)
-                    .into()
-                } else {
-                    widget::row::with_children(vec![
-                        design::body(name)
-                            .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                            .into(),
-                        state_words,
-                    ])
-                    .spacing(space::S)
-                    .align_y(Alignment::Center)
-                    .into()
-                };
-                line(
+                let line = line(
                     widget::icon(crate::ui_controls::provider_icon(provider))
                         .size(design::ROW_ICON_SIZE)
                         .into(),
                     words,
-                    Vec::new(),
+                    cells,
                     actions(app, account, project, Some(provider)),
                     ACTIONS_WIDTH,
-                    AUTOMATIC_ROW_HEIGHT,
-                )
+                    height,
+                );
+                widget::column::with_children(std::iter::once(line).chain(failed_check))
+                    .width(Length::Fill)
+                    .into()
             })
         })
         .collect();
     (!lines.is_empty()).then(|| card(lines))
+}
+
+/// What a line of [`unreported_list`] says of its account: the provider,
+/// which has no heading here, with the account's name where it was given one
+/// or there are several, and what stands in its figures' place. The latter is
+/// apart in a wide list, where it goes in the meters' room.
+fn unreported_words<'a>(
+    state: &State,
+    account: &AccountState,
+    problem: Option<Problem>,
+    several: bool,
+    layout: &Layout,
+    project: Option<(crate::model::ProjectId, &'a str, &'a Path)>,
+) -> (Element<'a, Message>, Option<Element<'a, Message>>) {
+    let provider = account.account.provider;
+    let name = if several || state.registry.label(&account.account).is_some() {
+        format!("{} · {}", provider.label(), state.display_name(account))
+    } else {
+        provider.label().to_owned()
+    };
+    let used = used_by_project(state, account, project);
+    let state_words: Element<'a, Message> = match problem {
+        Some(problem) => problem_cell(problem),
+        None => crate::interaction::tooltip(
+            design::caption("Usage not reported")
+                .wrapping(cosmic::iced::widget::text::Wrapping::None),
+            format!(
+                "{} has usage limits but doesn't report them, so cagents can't show how much is left.",
+                provider.label()
+            ),
+        ),
+    };
+    // A long name gives way to what follows it, the remedy above all.
+    let name = crate::ui_controls::fade_text(name);
+    let name = match used {
+        Some(used) => crate::ui_controls::trailing(name, used, space::S),
+        None => name.into(),
+    };
+    if layout.stacked {
+        let words = widget::column::with_children(vec![name, state_words])
+            .spacing(1)
+            .into();
+        (words, None)
+    } else {
+        (name, Some(state_words))
+    }
 }
 
 /// Room for Restore at an archived account's end.
@@ -1346,10 +1610,13 @@ pub(super) fn actions<'a>(
     }
     let open = state.table.menu.as_ref() == Some(&account.id);
     crate::ui_controls::popover(
-        crate::ui_controls::icon_button(Icon::More, "Account actions")
-            .compact()
-            .id(menu_id(&account.id))
-            .on_press(Message::AccountUi(Action::Menu(Some(account.id.clone())))),
+        crate::ui_controls::icon_button(
+            Icon::More,
+            format!("Actions for {}", state.display_name(account)),
+        )
+        .compact()
+        .id(menu_id(&account.id))
+        .on_press(Message::AccountUi(Action::Menu(Some(account.id.clone())))),
         open.then(|| menu(app, account, project, turn_off)),
         widget::popover::Position::Bottom,
         crate::ui_controls::Close::new(
@@ -1738,6 +2005,9 @@ pub(super) fn login_caption(login: &Login) -> &'static str {
         LoginPhase::Waiting => "Finish signing in in the terminal. Closing it cancels.",
         LoginPhase::Verifying => "Checking which account signed in…",
         LoginPhase::Settling | LoginPhase::SaveWaiting => "Saving…",
+        LoginPhase::Unfinished => "The sign-in didn't finish. Try again from its tab.",
+        LoginPhase::Unconfirmed => "Couldn't check which account signed in.",
+        LoginPhase::SaveFailed => "The account couldn't be saved.",
         LoginPhase::Discarding | LoginPhase::DiscardWaiting => "Discarding…",
         LoginPhase::CallbackBlocked => account::login::PORT_BUSY,
         LoginPhase::PreparingCode(_) => "Preparing a code sign-in…",
@@ -1753,7 +2023,12 @@ pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
     let phase = login_caption(login);
     let glyph: Element<'a, Message> = if matches!(
         login.phase,
-        LoginPhase::CallbackBlocked | LoginPhase::CodeStarted | LoginPhase::DiscardFailed
+        LoginPhase::Unfinished
+            | LoginPhase::Unconfirmed
+            | LoginPhase::SaveFailed
+            | LoginPhase::CallbackBlocked
+            | LoginPhase::CodeStarted
+            | LoginPhase::DiscardFailed
     ) {
         widget::icon(Icon::Warning.handle())
             .size(design::ROW_ICON_SIZE)
@@ -1761,9 +2036,22 @@ pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
     } else {
         crate::ui_controls::activity_spinner(f32::from(design::ROW_ICON_SIZE), design::accent_color)
     };
+    // The sign-in goes on, or stops, with the keyboard in its terminal or a
+    // menu. One that couldn't be discarded has a notice, which says so.
+    let region = widget::Id::new(format!("accounts.sign-in.{}", login.key));
+    let words = (login.phase != LoginPhase::DiscardFailed).then(|| phase.to_owned());
+    let said = if login.phase == LoginPhase::CallbackBlocked {
+        crate::interaction::said(region, words)
+    } else {
+        crate::interaction::said_on_change(region, words)
+    };
     let account = widget::column::with_children(vec![
         design::body(format!("New {} account", login.provider.label())).into(),
-        crate::interaction::tooltip(crate::ui_controls::FadeText::caption(phase), phase),
+        widget::row::with_children(vec![
+            crate::interaction::tooltip(crate::ui_controls::FadeText::caption(phase), phase),
+            said,
+        ])
+        .into(),
     ])
     .spacing(1)
     .width(Length::Fill)
@@ -1796,7 +2084,21 @@ pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
             .compact()
             .on_press(cancel())
             .into()
-    } else if login.phase == LoginPhase::Waiting {
+    } else if matches!(
+        login.phase,
+        LoginPhase::Unconfirmed | LoginPhase::SaveFailed
+    ) {
+        widget::row::with_children(vec![
+            crate::ui_controls::button::quiet("Try again")
+                .on_press(Message::AccountUi(Action::CheckLogin(login.key)))
+                .into(),
+            crate::ui_controls::icon_button(Icon::Close, "Leave it for later")
+                .compact()
+                .on_press(cancel())
+                .into(),
+        ])
+        .into()
+    } else if matches!(login.phase, LoginPhase::Waiting | LoginPhase::Unfinished) {
         crate::ui_controls::icon_button(Icon::Close, "Cancel sign-in")
             .compact()
             .on_press(cancel())

@@ -2891,6 +2891,7 @@ fn repository_loads_project_only_their_affected_views() {
             github: GitHubAvailability::NotAssociated,
             review_binding: None,
             head_repositories: HashMap::new(),
+            default_remote: None,
         });
     }
     app.shared_views.view_projection_count.set(0);
@@ -3505,7 +3506,7 @@ fn title_update(model: &WorkspaceModel, edit: ModelEdit) -> ModelUpdate {
     };
     let sequence = model.sequence + 1;
     let mut after = model.clone();
-    after.fold(sequence, &edit);
+    test_server::retitle(&mut after, &edit);
     let channel = after.channel(*id).expect("fixture has a canonical channel");
     assert_ne!(
         model.channel(*id),
@@ -6564,6 +6565,39 @@ fn shared_layout_echo_preserves_observed_terminal_exit() {
             recipe: expected_launch,
             last_exit: observed_exit,
         }
+    );
+}
+
+#[test]
+fn an_end_the_registry_reports_first_is_seen_then() {
+    let (mut app, channel, _, mut pane) = fixture();
+    pane.kind = CardKind::Terminal(fresh_terminal_session(
+        LaunchRecipe::shell(PathBuf::from("/repo")).unwrap(),
+    ));
+    let mut view = View::empty(channel);
+    view.panes.push(pane.clone());
+    app.workspace_model.views = vec![view.clone()];
+    let owned = HashSet::from([pane.id]);
+    drop(app.project_shared_view(&view, &owned));
+    app.cards.insert(pane.id, CardRuntime::Completed);
+    app.set_residency(pane.id, Residency::Hibernated);
+    assert!(app.terminal_recovery.ends_seen.is_empty());
+
+    let CardKind::Terminal(incoming) = &mut view.panes[0].kind else {
+        panic!()
+    };
+    incoming.continuity = TerminalContinuity::Exited {
+        last_exit: terminal_exit(0, None),
+    };
+    let terminal = incoming.id;
+    drop(app.project_shared_view(&view, &owned));
+    let seen = app.terminal_recovery.ends_seen.get(&terminal).copied();
+    assert!(seen.is_some());
+    // Projected again, it is the same end.
+    drop(app.project_shared_view(&view, &owned));
+    assert_eq!(
+        app.terminal_recovery.ends_seen.get(&terminal).copied(),
+        seen
     );
 }
 
@@ -10425,21 +10459,34 @@ async fn a_pane_name_the_registry_changed_is_saved_so_the_next_start_admits_its_
     // Unsaved, the next start reads the old name back and migrates the
     // view again (#3032).
     let mut stream = iced::runtime::task::into_stream(task).expect("projection saves");
-    let saved = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while let Some(action) = stream.next().await {
-            if let iced::runtime::Action::Output(cosmic::Action::App(Message::SettingsSaved {
-                result,
-                ..
-            })) = action
+    // The two are written side by side, so either can be told of first.
+    let (mut settings_saved, mut view_saved) = (false, false);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !(settings_saved && view_saved) {
+            match stream
+                .next()
+                .await
+                .expect("the projection saves the settings and the view")
             {
-                return result;
+                iced::runtime::Action::Output(cosmic::Action::App(Message::SettingsSaved {
+                    result,
+                    ..
+                })) => {
+                    result.unwrap();
+                    settings_saved = true;
+                }
+                iced::runtime::Action::Output(cosmic::Action::App(Message::WindowViewSaved(
+                    result,
+                ))) => {
+                    result.unwrap();
+                    view_saved = true;
+                }
+                _ => {}
             }
         }
-        Err("projection did not save the window's settings".into())
     })
     .await
-    .expect("the settings save finishes");
-    saved.unwrap();
+    .expect("both saves finish");
     let view: WindowView =
         serde_json::from_str(&store.load_window_view().unwrap().unwrap()).unwrap();
     assert_eq!(
@@ -11093,16 +11140,17 @@ fn a_kept_closed_pane_whose_stop_settles_off_strip_goes_with_its_strip() {
         let strip = Cagents::rebuild_workspace(&app.durable);
         app.workspace = Cagents::rebuild_workspace(&Default::default());
         app.status = None;
+        app.notices.clear();
         drop(
             app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
                 stopping,
                 Ok(()),
             ))),
         );
-        assert!(
-            app.status.is_none(),
-            "visited={visited}: nothing went wrong: {:?}",
-            app.status
+        assert_eq!(
+            super::super::tests::last_notice(&app),
+            None,
+            "visited={visited}: nothing went wrong"
         );
         assert!(
             app.closes_out_of_sight(pane.id),
@@ -13961,7 +14009,7 @@ fn a_restored_chat_held_behind_a_stop_is_released_once_it_stops() {
             session: source.clone(),
             card: closed,
             title: "Closed".into(),
-            close_receipt: None,
+            close_receipt: Some(uuid::Uuid::new_v4()),
             refused: None,
             dismissed: false,
             stopped: false,
@@ -13976,7 +14024,7 @@ fn a_restored_chat_held_behind_a_stop_is_released_once_it_stops() {
     drop(app.resume_stopping_chats());
     let target = app
         .background_close_for_test(closed)
-        .expect("the stop is asked again");
+        .expect("the stop's answer is read");
     drop(
         app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
             target,
@@ -14002,7 +14050,7 @@ fn a_restored_chat_held_behind_a_refused_stop_goes_back_to_what_runs() {
             session: source.clone(),
             card: closed,
             title: "Closed".into(),
-            close_receipt: None,
+            close_receipt: Some(uuid::Uuid::new_v4()),
             refused: None,
             dismissed: false,
             stopped: false,
@@ -14012,7 +14060,7 @@ fn a_restored_chat_held_behind_a_refused_stop_goes_back_to_what_runs() {
     drop(app.resume_stopping_chats());
     let target = app
         .background_close_for_test(closed)
-        .expect("the stop is asked again");
+        .expect("the stop's answer is read");
     drop(
         app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
             target,
