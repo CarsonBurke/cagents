@@ -3307,7 +3307,10 @@ impl<Message> Tip<'_, Message> {
             return;
         };
         let node = control.node();
-        if node.description().is_some()
+        // libcosmic's own buttons have an empty description unless given one.
+        if node
+            .description()
+            .is_some_and(|said| !said.trim().is_empty())
             || !node.described_by().is_empty()
             || (node.is_disabled() && !self.explains_disabled)
         {

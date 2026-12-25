@@ -4933,6 +4933,31 @@ fn a_tooltip_describes_its_control_once() {
         );
     }
 
+    // libcosmic's own buttons describe themselves with nothing, which is no
+    // description. A tip that only repeats the label leaves it so.
+    let link = |label: &'static str| widget::button::link(label).on_press(());
+    let address = "https://example.test/plan.md";
+    assert_eq!(
+        described(tooltip(link("Open artifact: Plan"), address)),
+        says(address)
+    );
+    assert_eq!(
+        described(tooltip(link("Turn on").description(" "), "Offer it again")),
+        says("Offer it again")
+    );
+    assert_eq!(described(tooltip(link(address), address)), says(""));
+    assert_eq!(
+        described(tooltip(
+            link("Open artifact: https://example.test/plan.md"),
+            address
+        )),
+        says("")
+    );
+    assert_eq!(
+        described(tooltip(link("Open").description("Its own words"), "Others")),
+        says("Its own words")
+    );
+
     // A row can show what the name says in other words.
     let picker = RichTip::new("Choose a model")
         .row(TipRow::new("Model", "Synthetic").named())
