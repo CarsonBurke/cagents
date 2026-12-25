@@ -11,8 +11,8 @@
 - [File safety](#file-safety)
 - [Default shell](#default-shell)
 
-Most preferences are edited from **Settings** (the gear in the lower-left
-corner). Valid changes save automatically; an invalid draft shows an error
+Most preferences are edited from **Settings** (the gear at the top of the
+sidebar). Valid changes save automatically; an invalid draft shows an error
 without replacing the last valid value.
 
 ## Files and directories
@@ -20,7 +20,7 @@ without replacing the last valid value.
 cagents follows the XDG base-directory convention. Production paths are:
 
 - Settings: `${XDG_CONFIG_HOME:-$HOME/.config}/cagents/settings.toml`
-- Agent concurrency limits: `${XDG_CONFIG_HOME:-$HOME/.config}/cagents/agent-concurrency.toml`, set with `cagents agent limits` (see [Concurrent runs](agent-execution.md#concurrent-runs))
+- Agent concurrency limit: `${XDG_CONFIG_HOME:-$HOME/.config}/cagents/agent-concurrency.toml`, which you create to change it (see [Concurrent runs](agent-execution.md#concurrent-runs))
 - Session database: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/sessions.sqlite3`
 - Named-window databases: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/windows/<name>/sessions.sqlite3`
 - Full-upgrade checkpoint: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/daemon-upgrade/`
@@ -168,8 +168,8 @@ previous_column = ["Alt+Q", "Ctrl+PageUp"]
 next_column = ["Alt+R", "Ctrl+PageDown"]
 cycle_pane_width = ["Alt+W"]
 fit_panes = ["Alt+Shift+W"]
-previous_workspace = ["Alt+Shift+Tab"]
-next_workspace = ["Alt+Tab"]
+previous_workspace = ["Alt+Shift+Tab", "Ctrl+Alt+PageUp"]
+next_workspace = ["Alt+Tab", "Ctrl+Alt+PageDown"]
 review_toggle_viewed = ["Alt+V"]
 review_next_file = ["Alt+Down"]
 review_previous_file = ["Alt+Up"]

@@ -415,6 +415,9 @@ impl Cagents {
             self.owe_projection(OwedProjection::full());
             return Err(self.update_chrome(chrome_ui::Action::Launch(chrome_ui::NewTab::Thread)));
         };
+        if self.refuse_without_main_checkout(&directory) {
+            return Err(Task::none());
+        }
         let provider = self.preferred_chat_provider();
         let session = match self.new_draft_session(provider, directory) {
             Ok(session) => session,

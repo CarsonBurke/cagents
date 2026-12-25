@@ -5,9 +5,9 @@ runs on your desktop. Terminals, native chats, account probes, and the
 **Device files** tools execute on the selected device. Each device has its own
 saved windows; opening another device does not move or stop the existing jobs.
 
-Both computers run the same cagents version. Install cagents on your desktop;
-connecting to a device that lacks that version offers to install or update it
-there (see [Updating a device](#updating-a-device)). The remote machine does not need a
+Install cagents on your desktop. Connecting to a device without cagents, or
+with a version this one can't work with, offers to install or update it there
+(see [Updating a device](#updating-a-device)). The remote machine does not need a
 display. Set up ordinary SSH access first:
 
 ```console
@@ -103,13 +103,22 @@ local preferences. Provider availability, default accounts, and sign-ins
 belong to the device named in the window. **Open Accounts** shows that device's
 accounts.
 
-**Browse device files…** in the same menu browses remote directories, edits UTF-8 text files up to 512 KiB,
-and runs Git status, unstaged/staged diff, stage, unstage, and commit on the device.
+Files and Git work in a device window as they do on this computer: a file opens
+in an editor tab, which edits text up to 8 MiB, and **Source control** commits,
+pulls and pushes on the device. **Browse device files…** in the device menu
+browses any folder there, edits UTF-8 text files up to 512 KiB, and runs Git
+status, unstaged/staged diff, stage, unstage, and commit. It can also list
+worktrees and remove a clean one without forcing deletion.
+
+**Open in this computer's app** in Device files copies a file of any size here,
+while this computer's disk has room, and opens it in its usual app.
 A file opened in this computer's app, whether text, an image, a document or
 anything larger, saves back to the device over the version it was opened from; a
 file changed there meanwhile asks which version to keep. A device on an older
 cagents takes back only UTF-8 text up to 512 KiB.
-It can also list worktrees and remove a clean one without forcing deletion.
+Edits not yet sent when a window closes are picked up by another window on that
+device, open now or later. A SQLite database can't be saved back this way; your
+edits stay in this computer's copy.
 
 **New worktree** and **New worktree from this branch** open the same dialog as on
 this computer. The device checks the branch, base and destination, puts the
@@ -124,11 +133,12 @@ worktree setup, once. **Check out pull request** in a device window's review mak
 opens the pull request's worktree on the device the same way. A device too old for
 this opens its own simpler worktree tools instead, and says to run
 `cagents device update NAME`.
-**Open repository** (the sidebar's Projects **+**, the empty window or the
-command palette) chooses a folder on the device: pick it, or type its path, and
-choose **Open**. The project is published to the remote daemon and the window
-enters its checkout, as a local open does. In the file browser, the folder
-button beside the path does the same for the folder being browsed.
+**Open project folder** (the sidebar's Projects **+** or the command palette;
+**Open folder on NAME…** in an empty window) chooses a folder on the device:
+pick it, or type its path, and choose the **Open** button, which names the
+folder. The project is published to the remote daemon and the window enters its
+checkout, as a local open does. In the file browser, the folder button beside
+the path does the same for the folder being browsed.
 
 VS Code, VSCodium, Cursor and Zed on this computer open the device's files and
 folders over SSH, from the same menus and buttons as in a local window. The
@@ -136,12 +146,25 @@ editor makes its own SSH connection to the destination cagents uses, and sets
 up its own server on the device the first time. VS Code and Cursor need
 their Remote - SSH extension, and VSCodium needs Open Remote - SSH.
 
-Saves compare the loaded content and serialize with other cagents saves; a changed file requires a
-reload. If the replacement is published but syncing its directory fails, the
-editor reports that the file was saved with unconfirmed durability. The new
-content becomes the saved baseline; the warning means crash durability could
-not be confirmed. File operations refuse symlink traversal outside their chosen
-directory.
+An open file, **Changes** and **Files** follow the device: when an agent there
+edits a file, the window shows it as a window on that computer would, and an
+edit you have not saved stays yours to keep or give up. The window holds one
+request open for everything it shows and the device's daemon answers it when
+something happens, so nothing is asked over the link while nothing does. After
+a lost connection it asks what changed meanwhile. The filter of a folder
+project's **Files** is searched by the device's daemon, which honors the same
+ignore files as on this computer, stops when you change the filter, and says
+when it left something out. A device whose cagents predates this says so under
+an open file, has **Changes** and **Files** read again every few seconds
+instead, and has a filter search at most its first 500 folders.
+
+If a file changes on the device while you have unsaved edits, its editor tab
+offers **Reload**, **Compare** and **Keep mine**. **Browse device files…**
+refuses the save instead, and you reload the file first. If the replacement is
+published but syncing its directory fails, the editor reports that the file was
+saved with unconfirmed durability. The new content becomes the saved baseline;
+the warning means crash durability could not be confirmed. File operations
+refuse symlink traversal outside their chosen directory.
 Git subprocesses have output bounds and time limits: 90 seconds for a push,
 because its hooks or its size can take a while, and 30 seconds for most others.
 A save waits only for another save of the same file, not for a commit or push.
@@ -216,9 +239,11 @@ stream. Each transport carries eight streams, below sshd's default
 connecting separately. Where SSH cannot share a connection, each stream
 connects separately under your own configuration, as before.
 
-Closing the window detaches its SSH streams; daemon-hosted jobs continue. SSH
-keepalives detect lost connections, and the normal terminal/chat reconnect paths
-establish new streams. Startup failures identify the selected device and include
+Closing the window leaves the device's jobs running. When the connection is
+lost, as when this computer sleeps or changes network, a banner says so, and
+open terminals and chats reconnect by themselves once the device answers. Chats
+and terminals rejoin only what still runs there; otherwise a chat keeps
+**Reconnect** and a terminal **Retry**. Startup failures identify the selected device and include
 SSH diagnostics. When SSH itself cannot reach the device (no answer within its
 15-second connect timeout, a name that does not resolve, a refused login), the
 window or command says so after that one attempt, with SSH's reason. A device
@@ -246,9 +271,9 @@ banner says why instead of offering to.
 
 ## Links to a device's localhost
 
-In a device's window, a link to `http://localhost:5173` or another loopback
-address means the device, where the server that printed it runs. Opening one
-makes that port listen on this computer too, on its loopback addresses only,
+In a device's window, a link to `http://localhost:5173`, `http://0.0.0.0:5173`
+or another loopback address means the device, where the server that printed it
+runs. Opening one makes that port listen on this computer too, on its loopback addresses only,
 and each connection goes to the device through SSH. The same port is used where
 it is free here; otherwise the link opens on another, and a notice says which.
 
@@ -325,34 +350,41 @@ without changing the device.
 A device this computer can already use is updated too when it runs an older
 release; a different build of the same release stays as it is. Its window
 offers that update above the workspace, and works without it. If the device runs a newer protocol,
-update the desktop before reconnecting. Use an installed desktop build and
-the release installer on the device. A profile using the default `cagents`
+update the desktop before reconnecting. Updating needs an installed cagents on
+this computer: x86-64 Linux to update a Linux device, or either that or an
+Apple Silicon Mac to update an Apple Silicon Mac. A cagents already on a Linux
+device must have been installed with `install.sh`. Linux on other processors
+and Intel Macs can't be updated from here. A profile using the default `cagents`
 command looks on the device's SSH PATH first, then tries
 `~/.local/bin/cagents`. Set an explicit path to use a particular installation.
 
-The first device-window implementation uses Device files for remote filesystem
-and essential Git operations. The device's `gh` reads each project's GitHub
+The device's `gh` reads each project's GitHub
 repository and pull requests, so the sidebar shows a checkout's pull request
 and checks as a local window does, and **Open or create pull request…**
 creates one with the device's `gh`. Reviewing one reads it with the device's
 `gh` and Git. A device whose cagents predates this says to update it. Every
 checkout's row shows its changes and its commits ahead and behind. They are
-read again with the project, less often when the device takes long to read them. Language
-servers and the local history resume picker are not remote services yet;
-unsupported local operations are refused in device windows and tracked in
-[#688](https://github.com/CarsonBurke/cagents/issues/688). Accounts, native provider sign-in, and managed account
-creation, linking, registration, and removal belong to the selected device.
+read again with the project, less often when the device takes long to read them.
+Language servers are not remote services yet. Saved chats on the device are
+listed and resumed as in a local window. The inspector has no **Search** there
+yet, and a commit, push, pull or fetch can't be cancelled once it has started;
+see [#688](https://github.com/CarsonBurke/cagents/issues/688). Accounts, native
+provider sign-in, and managed account creation, linking, registration, and
+removal belong to the selected device.
 Codex uses device authentication so its callback need not be forwarded.
 Per-pane device switching is tracked separately in [#687](https://github.com/CarsonBurke/cagents/issues/687).
 
-Images you paste or attach in a device window come from this computer. The
-window sends each one to the device in parts over the device's connection,
-showing **Sending to DEVICE… N%** beside the composer, and the device keeps it
-in its own image store, under the same size and count limits as a local chat,
-so the transcript and the image viewer show it like any other. Other files stay
-on this computer: copy one to the device and mention its path in your message.
-A device running an older cagents can't receive images; the window says so and
-names the update that fixes it.
+Images you paste, and images and files you drop or attach, in a device window
+come from this computer. The window sends each one to the device, showing
+**Sending to DEVICE… N%** with **Cancel** beside the composer. If you cancel, or
+the connection fails, your message and the file are kept: **Retry** sends the
+file again, or **Send again** when your message was waiting for it, and
+**Discard** lets the file go. A file can be any size the device's disk has room
+for; images have the same limits as in a local chat. The device keeps a sent
+file for 30 days; images in a chat stay until you remove them. Folders and empty
+files can't be sent. Files you paste or drop into a terminal are sent the same
+way, and their paths on the device are pasted. A device running an older cagents can't receive
+files; the window says so and names the update that fixes it.
 
 Choose a device from the bottom-right device menu to switch the current window.
 The replacement connects successfully before the current client closes; daemon
