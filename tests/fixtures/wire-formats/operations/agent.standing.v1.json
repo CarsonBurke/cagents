@@ -1,0 +1,23 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::AgentStandings"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::AgentStandingsReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::AgentStandings": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::AgentStandingsReply": {
+      "Newtype": "Str"
+    }
+  }
+}

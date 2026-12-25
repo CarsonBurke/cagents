@@ -318,6 +318,59 @@ impl Cagents {
         self.chat_ui.restored_draft_queues.remove(&card);
     }
 
+    /// Returns any unsent draft, attachments, unconfirmed messages, waiting
+    /// queue, and `returned_chat_queues` pointer held on the unattached pane
+    /// `from` back to its saved origin `origin` in `durable.kept_chat_drafts`.
+    ///
+    /// Used when a live-agent attach falls back to an unsaved `Reopening`
+    /// preparation or read-only history reader, so `persistent_workspace()`
+    /// continues to save the draft on disk and `start_reopened` reclaims it
+    /// once preparation succeeds.
+    pub(in crate::app) fn return_unsent_to_origin(&mut self, from: CardId, origin: CardId) {
+        let existing = self.durable.kept_chat_drafts.get(&origin).cloned();
+        let mut draft = self.collect_unsent_work(from, None, existing.as_ref());
+        if !draft.sending
+            && draft.attachments.is_empty()
+            && let Some(delivery) = self.chat_ui.draft_deliveries.get(&from)
+            && delivery.matches_draft(&draft.text)
+            && self.card_state(origin).is_some_and(|state| {
+                matches!(&state.kind, CardKind::Chat(session) if delivery.matches_session(session))
+            })
+        {
+            draft.sending = true;
+            draft.sent_after = SentAfter::Same(delivery.anchor.clone());
+        }
+        if let Some(existing) = existing.as_ref() {
+            if draft.text.is_empty() {
+                draft.text.clone_from(&existing.text);
+            }
+            if draft.attachments.is_empty() {
+                draft.attachments.clone_from(&existing.attachments);
+            }
+            if draft.unconfirmed.is_empty() {
+                draft.unconfirmed.clone_from(&existing.unconfirmed);
+            }
+            if draft.returned_terminal.is_none() {
+                draft.returned_terminal = existing.returned_terminal;
+            }
+        }
+        let unsent = self
+            .attachments_left_unsent(from)
+            .or_else(|| self.chat_ui.kept_attachments.get(&origin).cloned());
+        draft.unsent_attachments = unsent.is_some();
+        self.forget_archived_work(from);
+        if self.durable.returned_chat_queues.contains_key(&origin)
+            && let Some(queues) = Arc::make_mut(&mut self.durable)
+                .returned_chat_queues
+                .get_mut(&origin)
+        {
+            for recipient in queues.values_mut().filter(|target| **target == Some(from)) {
+                *recipient = Some(origin);
+            }
+        }
+        let _ = self.record_kept_draft(origin, draft, unsent);
+    }
+
     /// Keeps `draft` under `card`, with the attachments `unsent` it says a
     /// device never received.
     fn record_kept_draft(

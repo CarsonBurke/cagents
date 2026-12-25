@@ -7,9 +7,9 @@
 //! value names it and this process has let go of it.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, Ordering},
@@ -18,7 +18,13 @@ use std::{
     time::Duration,
 };
 
-use super::{CarriedBarrier, Result, carried::carried_names, prepare_private_directory};
+use rusqlite::OpenFlags;
+
+use super::{
+    Carried, CarriedBarrier, Result,
+    carried::{check_schema, connect},
+    prepare_private_directory,
+};
 use crate::{digest::sha256_hex, secure_file};
 
 /// Where they are, beside the window's store.
@@ -244,6 +250,23 @@ impl Shared {
     }
 }
 
+/// Which of `names` stand in what `database`'s window carries, in a value of
+/// any version.
+fn carried_names(database: &Path, names: &[String]) -> Result<HashSet<String>> {
+    let path = Carried::path_beside(database);
+    let connection = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    check_schema(&connection)?;
+    let mut stands =
+        connection.prepare("SELECT EXISTS(SELECT 1 FROM carried WHERE instr(value, ?1))")?;
+    let mut found = HashSet::new();
+    for name in names {
+        if stands.query_row([name], |row| row.get(0))? {
+            found.insert(name.clone());
+        }
+    }
+    Ok(found)
+}
+
 /// Whether `name` is one that [`CarriedFiles::keep`] gives, and so no path to
 /// somewhere else.
 fn is_name(name: &str) -> bool {
@@ -260,11 +283,11 @@ fn is_ours(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::{Carried, CarriedKey, StateStore},
+        super::{CarriedKey, StateStore},
         *,
     };
     use crate::model::{BootId, CardId, WorkspaceId};
-    use std::{os::unix::fs::PermissionsExt, path::Path};
+    use std::os::unix::fs::PermissionsExt;
 
     const FACETS: &[&str] = &["known"];
 

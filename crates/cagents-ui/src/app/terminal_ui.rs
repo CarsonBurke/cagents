@@ -888,14 +888,13 @@ mod tests {
                 let directory = tempfile::tempdir().unwrap();
                 let surface = super::super::tests::unconnected_surface(directory.path(), terminal);
                 if full {
-                    // Existing hosted::COMMAND_CAPACITY is 256. A missing
-                    // socket can carry exactly one extra command while it
-                    // retries, so observe all 257 admissions before asserting
-                    // Full. Stopping at the first Full would race that take.
+                    // While its daemon is away a terminal keeps 4096 commands,
+                    // and 256 more fit in the channel to it. Stopping at the
+                    // first Full would race the taking of one into the other.
                     let deadline = Instant::now() + Duration::from_secs(3);
                     let mut accepted = 0;
-                    while accepted < 257 {
-                        assert!(Instant::now() < deadline, "one carried command must settle");
+                    while accepted < 4096 + 256 {
+                        assert!(Instant::now() < deadline, "the terminal must take them");
                         match surface.input(b"queued".to_vec()) {
                             Ok(()) => accepted += 1,
                             Err(crate::terminal::TerminalSendError::Full) => {

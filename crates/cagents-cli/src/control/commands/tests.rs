@@ -733,11 +733,11 @@ fn a_full_page_of_runs_names_the_command_for_the_next() {
     );
     let (table, _) = human.rsplit_once("\nhint: ").unwrap();
     assert_eq!(table.lines().count(), 3, "{human}");
+    let max_width = super::super::budget::line_width().max(super::super::budget::LINE_WIDTH);
     assert!(
         table
             .lines()
-            .all(|line| unicode_width::UnicodeWidthStr::width(line)
-                <= super::super::budget::LINE_WIDTH),
+            .all(|line| unicode_width::UnicodeWidthStr::width(line) <= max_width),
         "{human}"
     );
     assert!(table.contains("/nested/checkout  "), "{human}");
@@ -1201,7 +1201,7 @@ fn wait_for_run_surfaces_connection_loss_from_mail_poll_at_deadline() {
             assert_eq!(request, Request::ShowRun { id: run_id });
             Ok(Response::RunStatus(Box::new(running.clone())))
         },
-        mail: |limit| {
+        mail: |limit: Instant| {
             let remaining = limit.saturating_duration_since(Instant::now());
             thread::sleep(remaining + Duration::from_millis(5));
             Err(AppError::new(

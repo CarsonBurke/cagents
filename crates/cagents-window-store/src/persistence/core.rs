@@ -38,10 +38,9 @@ use crate::{
 
 pub use crate::project_sessions::SavedSessionOwner;
 pub use crate::repository::{PendingOperation, PendingOperationStatus};
-#[cfg(feature = "ui")]
 pub use carried::{Carried, CarriedBarrier, CarriedKey, CarriedState};
 #[cfg(feature = "ui")]
-pub(crate) use damaged::{is_damaged, replace_damaged};
+pub(crate) use damaged::replace_damaged;
 pub use project_owners::{add_saved_owners, read_project_session_owners};
 #[cfg(feature = "ui")]
 pub use pull_request_memory::{PullRequestMemoryStore, RememberedList};
@@ -1118,7 +1117,6 @@ impl StateStore {
 
     /// The generation `workspace` is stored at, and what the save that made it
     /// says of [`Carried`].
-    #[cfg(feature = "ui")]
     fn carried_mark(&self, workspace: WorkspaceId) -> Result<(u64, Option<CarriedMark>)> {
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;
@@ -1138,7 +1136,6 @@ impl StateStore {
         Ok((generation, CarriedMark::read(&transaction, &workspace)?))
     }
 
-    #[cfg(feature = "ui")]
     fn set_carried_mark(&self, workspace: WorkspaceId, mark: CarriedMark) -> Result<()> {
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;
@@ -3119,16 +3116,7 @@ impl StateStore {
     pub fn shutdown(&self) -> Result<()> {
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;
-        let transaction = inner
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        set_metadata(&transaction, "clean_shutdown", "1")?;
-        set_metadata(
-            &transaction,
-            "last_shutdown_unix_ms",
-            &now_unix_ms().to_string(),
-        )?;
-        transaction.commit()?;
+        mark_clean_shutdown(&mut inner.connection)?;
         // Fold the WAL back into the database and reset it to zero length.
         // Without this the sidecar keeps its high-water mark forever — a 400 KB
         // database was shipping a 4 MB WAL — and a checkpoint failure is not
@@ -3372,6 +3360,16 @@ const COMPACT_TERMINAL_ARCHIVE: &str = "kind_tag = 'terminal'
         AND json_type(content_json, '$.continuity') IS NULL
     ELSE 0 END";
 
+/// Whether SQLite found the file itself damaged, rather than something wrong
+/// with what is stored in it.
+pub(crate) fn is_damaged(error: &StoreError) -> bool {
+    match error {
+        StoreError::Card { error, .. } => is_damaged(error),
+        StoreError::Sqlite(error) => crate::damaged_database::is_damage(error),
+        _ => false,
+    }
+}
+
 fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     let mut sidecar = path.as_os_str().to_os_string();
     sidecar.push(suffix);
@@ -3422,6 +3420,18 @@ fn prepare_private_database(path: &Path) -> io::Result<()> {
             .open(path)?;
         validate_and_privatize_open_file(path, &file)?;
     }
+    Ok(())
+}
+
+fn mark_clean_shutdown(connection: &mut Connection) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    set_metadata(&transaction, "clean_shutdown", "1")?;
+    set_metadata(
+        &transaction,
+        "last_shutdown_unix_ms",
+        &now_unix_ms().to_string(),
+    )?;
+    transaction.commit()?;
     Ok(())
 }
 
