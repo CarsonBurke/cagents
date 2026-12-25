@@ -918,6 +918,17 @@ impl Cagents {
             || self.terminal_close_state.completed_release == Some(card)
     }
 
+    /// The daemon has been asked to close some terminal and hasn't said how
+    /// that went, whether or not a dialog shows it. An update that took the
+    /// window now would find the terminal gone and its pane still saved.
+    pub(super) fn terminal_closing_in_background(&self) -> bool {
+        self.terminal_close_state
+            .intent
+            .as_ref()
+            .is_some_and(|intent| intent.pending)
+            || self.terminal_close_state.completed_release.is_some()
+    }
+
     /// Closes a fenced pane, whatever its kind, or a kept copy of a draft,
     /// like any other pane - it leaves the shared view and can be reopened
     /// from recently closed - but asks nothing of its agent. Its saved
