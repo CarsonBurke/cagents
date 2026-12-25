@@ -217,7 +217,7 @@ pub fn force_push_command(
     let there = target.remote_side_ref()?;
     let there = there.as_str();
     let to = there.strip_prefix("refs/heads/").unwrap_or(there);
-    let seen = &seen.as_str()[..12];
+    let seen = abbreviated(seen);
     // Git reads a leading + as an unconditional force, not as part of a name.
     let from = if branch.as_str().starts_with('+') {
         branch.full_ref()
@@ -232,9 +232,57 @@ pub fn force_push_command(
     ))
 }
 
+/// The command, to paste into a terminal, that brings copies of `commits` to
+/// the branch checked out there.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn cherry_pick_command(commits: &[Oid]) -> String {
+    let mut command = "git cherry-pick".to_owned();
+    for commit in commits {
+        command.push(' ');
+        command.push_str(abbreviated(commit));
+    }
+    command
+}
+
+/// The command, to paste into a terminal, that lists what `seen`, the commit
+/// shown for the upstream, has and `branch` has no copy of. It ends at that
+/// commit rather than at the upstream, which a fetch moves.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn upstream_log_command(branch: &ValidatedBranchName, seen: &Oid) -> String {
+    let range = format!("{}...{}", branch.as_str(), abbreviated(seen));
+    format!("git log --cherry-pick --right-only {}", shell_quote(&range))
+}
+
+/// Long enough to name one commit in any repository.
+#[cfg(any(feature = "ui", feature = "host"))]
+fn abbreviated(commit: &Oid) -> &str {
+    &commit.as_str()[..12]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn commits_to_bring_over_are_named_by_id() {
+        let oid = |digit: &str| Oid::parse(digit.repeat(40)).unwrap();
+        assert_eq!(
+            cherry_pick_command(&[oid("1"), oid("2")]),
+            "git cherry-pick 111111111111 222222222222"
+        );
+        let log = |branch: &str| {
+            upstream_log_command(&ValidatedBranchName::parse(branch).unwrap(), &oid("a"))
+        };
+        assert_eq!(
+            log("topic"),
+            "git log --cherry-pick --right-only topic...aaaaaaaaaaaa"
+        );
+        assert_eq!(
+            log("a;id"),
+            "git log --cherry-pick --right-only 'a;id...aaaaaaaaaaaa'"
+        );
+    }
 
     #[cfg(any(feature = "ui", feature = "host"))]
     #[test]

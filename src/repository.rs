@@ -40,9 +40,9 @@ use parse::{
     untracked_line_count,
 };
 mod remedy;
-#[cfg(any(feature = "ui", feature = "host"))]
-pub use remedy::force_push_command;
 pub use remedy::git_remedy;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub use remedy::{cherry_pick_command, force_push_command, upstream_log_command};
 mod service;
 pub use service::GitQuery;
 mod worktree_journal;
@@ -1366,6 +1366,11 @@ pub struct RepositorySnapshot {
     /// brings them back.
     #[serde(default)]
     pub upstream_replaced: u64,
+    /// Beside those, the commits the upstream has that the branch has no copy
+    /// of either, oldest first. `None` where that wasn't read, or where they
+    /// are not a few plain commits to bring over one by one.
+    #[serde(default)]
+    pub upstream_others: Option<Vec<Oid>>,
     /// What the checked-out branch was started from, where that says more
     /// about its changes than the default branch does.
     #[serde(default)]

@@ -1637,6 +1637,101 @@ mod git_contracts {
         );
     }
 
+    /// Only what still has to be brought over is named, so that one arriving
+    /// after another was isn't lost behind a count.
+    #[test]
+    fn a_replaced_upstreams_other_commits_are_named_until_the_branch_has_copies() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let commit = |file: &str, text: &str| {
+            fs::write(root.join(file), text).unwrap();
+            git(root, &["add", file]);
+            git(root, &["commit", "-m", file]);
+        };
+        let tip = || {
+            let oid = git_output(root, &["rev-parse", "HEAD"]);
+            Oid::parse(String::from_utf8(oid).unwrap().trim()).unwrap()
+        };
+        let read = || {
+            let snapshot = service().snapshot(root, &CancellationToken::new()).unwrap();
+            assert_eq!(snapshot.upstream_replaced, 1);
+            snapshot.upstream_others
+        };
+        let pushed = || git(root, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+        git(root, &["init", "-b", "main"]);
+        commit("base", "base\n");
+        git(root, &["checkout", "-b", "topic"]);
+        commit("ours", "one\n");
+        git(root, &["remote", "add", "origin", "elsewhere"]);
+        pushed();
+        git(root, &["branch", "--set-upstream-to", "origin/topic"]);
+        fs::write(root.join("ours"), "two\n").unwrap();
+        git(root, &["commit", "--amend", "-am", "amended"]);
+        assert_eq!(read(), None, "there is nothing else there");
+
+        git(root, &["checkout", "--detach", "origin/topic"]);
+        commit("first", "first\n");
+        let first = tip();
+        pushed();
+        git(root, &["checkout", "topic"]);
+        assert_eq!(read(), Some(vec![first.clone()]));
+        git(root, &["cherry-pick", first.as_str()]);
+        assert_eq!(read(), Some(Vec::new()));
+
+        git(root, &["checkout", "--detach", "origin/topic"]);
+        commit("second", "second\n");
+        let second = tip();
+        pushed();
+        git(root, &["checkout", "topic"]);
+        assert_eq!(read(), Some(vec![second]));
+
+        git(root, &["checkout", "-b", "side", "main"]);
+        commit("side", "side\n");
+        git(root, &["checkout", "--detach", "origin/topic"]);
+        git(root, &["merge", "--no-ff", "-m", "merge", "side"]);
+        pushed();
+        git(root, &["checkout", "topic"]);
+        assert_eq!(read(), None, "a merge isn't picked like the others");
+    }
+
+    #[test]
+    fn a_checkout_during_a_read_pairs_no_branch_with_anothers_upstream() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-b", "topic"]);
+        git(root, &["commit", "--allow-empty", "-m", "base"]);
+        git(root, &["branch", "other"]);
+        git(root, &["commit", "--allow-empty", "-m", "pushed"]);
+        git(root, &["remote", "add", "origin", "elsewhere"]);
+        for branch in ["topic", "other"] {
+            let remote = format!("refs/remotes/origin/{branch}");
+            git(root, &["update-ref", &remote, "HEAD"]);
+            let upstream = format!("origin/{branch}");
+            git(root, &["branch", "--set-upstream-to", &upstream, branch]);
+        }
+        git(
+            root,
+            &["commit", "--amend", "--allow-empty", "-m", "amended"],
+        );
+        let cancel = CancellationToken::new();
+        let listing = || {
+            service()
+                .snapshot_listing(root, SnapshotOptions::default(), &cancel)
+                .unwrap()
+        };
+        let before = listing();
+        let tracking = before.status.tracking.clone();
+        let read = |listing| service().complete_snapshot(root, listing, &cancel).unwrap();
+        assert_eq!(read(listing()).upstream_replaced, 1);
+        git(root, &["checkout", "other"]);
+        let snapshot = read(SnapshotListing {
+            status: before.status,
+            ..listing()
+        });
+        assert_eq!(snapshot.upstream_replaced, 0);
+        assert_eq!(snapshot.status.tracking, tracking);
+    }
+
     #[test]
     fn bare_repository_preserves_identity_without_a_worktree() {
         let directory = tempfile::tempdir().unwrap();
@@ -2319,6 +2414,7 @@ fn both_halves_of_a_ref_listing_name_a_remote_the_same_way() {
         remote_heads: refs.remote_heads.clone(),
         operation: None,
         upstream_replaced: 0,
+        upstream_others: None,
         created_base: None,
     };
     assert_eq!(

@@ -35,7 +35,8 @@ use crate::{
         HeadState, InProgressOperation, Oid, OperationKind, PathSelection, PullHow, PushTarget,
         RemoteRecord, RepoPath, RepositoryId, RepositorySnapshot, SavedDiscard, SnapshotDigest,
         Stash, StatusSnapshot, TrackingState, ValidatedBranchName, ValidatedRefName,
-        WorktreeRecord, build_change_tree, build_file_tree_with_directories, force_push_command,
+        WorktreeRecord, build_change_tree, build_file_tree_with_directories, cherry_pick_command,
+        force_push_command, upstream_log_command,
     },
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
@@ -4837,6 +4838,11 @@ pub enum SidebarAction {
     },
     CopyGitOutput {
         key: ActiveWorktreeKey,
+    },
+    /// Copies a command the panel gives to run in a terminal.
+    CopyCommand {
+        key: ActiveWorktreeKey,
+        command: String,
     },
     /// Opens the remote picker for a branch with no upstream.
     ///

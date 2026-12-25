@@ -6993,6 +6993,21 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
         let names = accessible_names(&renderer, git_panel(&model, &state, 380.0, false));
         (pulls, names.join("\n"))
     };
+    // Each pressed by keyboard, in a narrow panel.
+    let copies = |source: SourceControlModel| {
+        let mut model = panel_model();
+        model.source_control = Some(source);
+        let mut commands =
+            frame_enter_presses_at_width(&renderer, git_panel(&model, &state, 240.0, false), 240.0)
+                .into_iter()
+                .filter_map(|action| match action {
+                    SidebarAction::CopyCommand { command, .. } => Some(command),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+        commands.dedup();
+        commands
+    };
     assert_eq!(shows(refused(clean("main", 0), true)).0, 2);
     assert_eq!(
         shows(refused(clean("main", 0), false)).0,
@@ -7003,27 +7018,31 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     let (pulls, names) = shows(refused(clean("main", 1), true));
     assert_eq!(pulls, 0);
     assert!(names.contains("would bring them back"), "{names}");
-    assert!(
-        names.contains(
-            "“git push --force-with-lease=main:aaaaaaaaaaaa origin main:main” deletes 1 commit there too"
-        ),
-        "{names}"
-    );
+    assert!(names.contains("deletes 1 commit there"), "{names}");
+    let push = "git push --force-with-lease=main:aaaaaaaaaaaa origin main:main";
+    assert_eq!(copies(refused(clean("main", 1), true)), [push]);
     // The name is another's to choose, and the command is pasted.
-    let (_, names) = shows(refused(clean("a;id", 1), true));
-    assert!(
-        names.contains("“git push --force-with-lease=main:aaaaaaaaaaaa origin 'a;id:main'”"),
-        "{names}"
+    assert_eq!(
+        copies(refused(clean("a;id", 1), true)),
+        ["git push --force-with-lease=main:aaaaaaaaaaaa origin 'a;id:main'"]
     );
     // Nor is a command given that couldn't name what it deletes.
     let mut unknown = clean("main", 1);
     unknown.upstream_oid = None;
-    let (_, names) = shows(refused(unknown, true));
+    let unknown = refused(unknown, true);
+    assert_eq!(copies(unknown.clone()), Vec::<String>::new());
+    let (_, names) = shows(unknown);
     assert!(
         names.contains("Replacing origin/main in a terminal deletes 1 commit there too"),
         "{names}"
     );
-    assert!(!names.contains("git push"), "{names}");
+    // As where the branch was switched while it was read.
+    let mut switched = snapshot();
+    if let HeadState::Branch { name, .. } = &mut switched.status.head {
+        *name = "other".into();
+    }
+    let switched = SourceControlModel::ready(main_key(), &switched);
+    assert_eq!(switched.upstream_oid, None);
     // Without an upstream there is nothing to pull from, only words.
     let mut unpublished = clean("main", 0);
     unpublished.upstream = None;
@@ -7036,16 +7055,35 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     shared.tracking = TrackingState::Compared {
         upstream: "refs/remotes/origin/main".into(),
         ahead: 1,
-        behind: 2,
+        behind: 3,
     };
-    let (pulls, names) = shows(refused(shared, true));
+    let shared = |others: Option<&[u8]>| {
+        let mut shared = shared.clone();
+        shared.upstream_others = others.map(|seeds| seeds.iter().copied().map(oid_of).collect());
+        refused(shared, true)
+    };
+    let (pulls, names) = shows(shared(Some(&[0xbb, 0xcc])));
     assert_eq!(pulls, 0);
-    assert!(names.contains("1 commit from elsewhere"), "{names}");
-    assert!(names.contains("cherry-pick it onto main"), "{names}");
-    assert!(
-        names
-            .contains("then run “git push --force-with-lease=main:aaaaaaaaaaaa origin main:main”."),
-        "{names}"
+    assert!(names.contains("2 commits from elsewhere"), "{names}");
+    assert!(names.contains("deletes 3 commits there"), "{names}");
+    assert_eq!(
+        copies(shared(Some(&[0xbb, 0xcc]))),
+        ["git cherry-pick bbbbbbbbbbbb cccccccccccc", push]
+    );
+    // With one brought over, only the other is left to name.
+    assert_eq!(
+        copies(shared(Some(&[0xcc]))),
+        ["git cherry-pick cccccccccccc", push]
+    );
+    let (_, names) = shows(shared(Some(&[])));
+    assert!(names.contains("already has copies"), "{names}");
+    assert_eq!(copies(shared(Some(&[]))), [push]);
+    assert_eq!(
+        copies(shared(None)),
+        [
+            "git log --cherry-pick --right-only main...aaaaaaaaaaaa",
+            push
+        ]
     );
     // Read again, the offer stays with the refusal, and only on its branch.
     let reread = |branch: &str| {
@@ -17853,6 +17891,7 @@ fn branch_only_changes_keep_historical_paths_and_accent() {
             remote_heads: Vec::new(),
             operation: None,
             upstream_replaced: 0,
+            upstream_others: None,
             created_base: None,
         },
     );

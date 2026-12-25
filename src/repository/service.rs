@@ -1155,27 +1155,30 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             status.tracking,
             TrackingState::Compared { ahead, behind, .. } if ahead > 0 && behind > 0
         );
+        // The refs are read after the status, and a checkout between the two
+        // leaves them on different branches, with different upstreams.
+        let same_branch = refs
+            .local
+            .iter()
+            .find(|local| local.head)
+            .and_then(|local| local.name.as_str().strip_prefix("refs/heads/"))
+            == status.branch();
         let branch = status
             .branch()
-            .filter(|_| diverged)
+            .filter(|_| diverged && same_branch)
             .and_then(|name| ValidatedBranchName::parse(name).ok());
-        let upstream_replaced = match branch {
-            Some(branch) => match self
-                .upstream_replaced(worktree, &branch, cancellation)
-                .and_then(|replaced| {
-                    if replaced > 0 {
-                        self.recount_tracking(worktree, &mut status, &refs, cancellation)?;
+        let (upstream_replaced, upstream_others) = match branch {
+            Some(branch) => {
+                match self.compare_replaced(worktree, &branch, &mut status, &refs, cancellation) {
+                    Ok(compared) => compared,
+                    Err(error) if cancellation.is_cancelled() => return Err(error),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not tell whether the branch replaced its upstream");
+                        (0, None)
                     }
-                    Ok(replaced)
-                }) {
-                Ok(replaced) => replaced,
-                Err(error) if cancellation.is_cancelled() => return Err(error),
-                Err(error) => {
-                    tracing::warn!(%error, "could not tell whether the branch replaced its upstream");
-                    0
                 }
-            },
-            None => 0,
+            }
+            None => (0, None),
         };
 
         let mut snapshot = RepositorySnapshot {
@@ -1187,6 +1190,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             remote_heads: refs.remote_heads,
             operation,
             upstream_replaced,
+            upstream_others,
             created_base: None,
         };
         if let Some(recorded) = recorded_base {
@@ -1207,16 +1211,25 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         Ok(snapshot)
     }
 
-    /// Counts what `status` says of the upstream again, from the commit `refs`
-    /// has for it. A fetch between the two reads leaves the older count beside
-    /// the newer commit, which a person may be told to replace.
-    fn recount_tracking(
+    /// [`RepositorySnapshot::upstream_replaced`] and
+    /// [`RepositorySnapshot::upstream_others`] of `branch`.
+    ///
+    /// Where it replaced any, what `status` says of the upstream is counted
+    /// again from the commit `refs` has for it. A fetch between the two reads
+    /// leaves the older count beside the newer commit, which a person may be
+    /// told to replace.
+    fn compare_replaced(
         &self,
         worktree: &Path,
+        branch: &ValidatedBranchName,
         status: &mut StatusSnapshot,
         refs: &RefListing,
         cancellation: &CancellationToken,
-    ) -> Result<(), RepositoryError> {
+    ) -> Result<(u64, Option<Vec<Oid>>), RepositoryError> {
+        let (replaced, had) = self.replaced_upstream(worktree, branch, cancellation)?;
+        if replaced == 0 {
+            return Ok((0, None));
+        }
         let upstream = refs
             .local
             .iter()
@@ -1229,7 +1242,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             TrackingState::Compared { ahead, behind, .. },
         ) = (upstream, &status.head, &mut status.tracking)
         else {
-            return Ok(());
+            return Ok((replaced, None));
         };
         let head =
             Oid::parse_object(oid.clone()).map_err(|error| RepositoryError::InvalidOutput {
@@ -1237,7 +1250,71 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 reason: error.to_string(),
             })?;
         (*ahead, *behind) = self.ahead_behind(worktree, &head, &upstream.oid, cancellation)?;
-        Ok(())
+        if *behind <= replaced {
+            return Ok((replaced, None));
+        }
+        let others = match self.upstream_others(worktree, &head, &upstream.oid, &had, cancellation)
+        {
+            Ok(others) => others,
+            Err(error) if cancellation.is_cancelled() => return Err(error),
+            Err(error) => {
+                tracing::warn!(%error, "could not tell which commits only the upstream has");
+                None
+            }
+        };
+        Ok((replaced, others))
+    }
+
+    /// See [`RepositorySnapshot::upstream_others`]; `had` are commits of
+    /// `upstream` that the branch replaced.
+    fn upstream_others(
+        &self,
+        worktree: &Path,
+        head: &Oid,
+        upstream: &Oid,
+        had: &[String],
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Vec<Oid>>, RepositoryError> {
+        /// More than this is another line of work, to look through first.
+        const FEW: usize = 20;
+        let mut arguments: Vec<String> = [
+            "rev-list",
+            "--cherry-pick",
+            "--right-only",
+            "--topo-order",
+            "--reverse",
+            "--parents",
+        ]
+        .map(str::to_owned)
+        .into();
+        arguments.push(format!("{head}...{upstream}"));
+        arguments.extend(had.iter().map(|oid| format!("^{oid}")));
+        // Copies are told by their changes, which takes reading every commit
+        // the two don't share, and in a partial clone could fetch them.
+        let command = self
+            .git_read(worktree, arguments)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .timeout(Duration::from_secs(10));
+        let output = self.run_checked(&command, cancellation)?;
+        let listed = String::from_utf8_lossy(&output.stdout);
+        let mut others = Vec::new();
+        for line in listed.lines() {
+            let mut commits = line.split_whitespace();
+            let Some(commit) = commits.next() else {
+                continue;
+            };
+            // Git can't pick a merge without being told which side of it.
+            if commits.count() > 1 || others.len() == FEW {
+                return Ok(None);
+            }
+            others.push(Oid::parse_object(commit).map_err(|error| {
+                RepositoryError::InvalidOutput {
+                    field: "rev-list",
+                    reason: error.to_string(),
+                }
+            })?);
+        }
+        Ok(Some(others))
     }
 
     /// How many commits `branch`'s upstream has that `branch`, the one checked
@@ -1249,6 +1326,18 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         branch: &ValidatedBranchName,
         cancellation: &CancellationToken,
     ) -> Result<u64, RepositoryError> {
+        self.replaced_upstream(worktree, branch, cancellation)
+            .map(|(replaced, _)| replaced)
+    }
+
+    /// [`Self::upstream_replaced`], with the commits among them that `branch`
+    /// was at. The rest are beneath those.
+    fn replaced_upstream(
+        &self,
+        worktree: &Path,
+        branch: &ValidatedBranchName,
+        cancellation: &CancellationToken,
+    ) -> Result<(u64, Vec<String>), RepositoryError> {
         /// How far back in the reflog to look.
         const MOVES: &str = "--max-count=1000";
         let lines = |arguments: &[&str]| {
@@ -1266,17 +1355,18 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             .filter_map(|oid| std::str::from_utf8(oid).ok())
             .collect::<HashSet<_>>();
         if replaced.is_empty() {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         }
         // The branch was only ever at the last of the commits a pull or a
         // rebase brought, so those beneath it count too.
         let mut arguments = vec!["rev-list", "--count", "^HEAD"];
-        arguments.extend(replaced);
+        arguments.extend(&replaced);
         let count = lines(&arguments)?.stdout;
-        Ok(std::str::from_utf8(&count)
+        let count = std::str::from_utf8(&count)
             .ok()
             .and_then(|count| count.trim().parse().ok())
-            .unwrap_or(1))
+            .unwrap_or(1);
+        Ok((count, replaced.into_iter().map(str::to_owned).collect()))
     }
 
     /// The remotes configured for one worktree.

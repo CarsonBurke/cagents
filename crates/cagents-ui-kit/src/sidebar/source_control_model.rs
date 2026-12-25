@@ -771,6 +771,8 @@ pub struct SourceControlModel {
     pub(super) untracked_overflow: bool,
     /// See [`crate::repository::RepositorySnapshot::upstream_replaced`].
     pub upstream_replaced: u64,
+    /// See [`crate::repository::RepositorySnapshot::upstream_others`].
+    pub(super) upstream_others: Option<Vec<Oid>>,
     pub files: Vec<FileRow>,
     pub(super) ignored_directory_errors: BTreeMap<RepoPath, String>,
     pub(super) groups: Vec<ChangeGroup>,
@@ -1135,9 +1137,13 @@ pub(super) fn upstream_push_target(snapshot: &RepositorySnapshot) -> Option<Push
     })
 }
 
-/// The commit the checked-out branch's upstream was last seen at.
+/// The commit the checked-out branch's upstream was last seen at. `None` where
+/// a checkout during the read left the counts on another branch than the refs.
 pub(super) fn upstream_oid(snapshot: &RepositorySnapshot) -> Option<Oid> {
     let head = snapshot.local_refs.iter().find(|record| record.head)?;
+    if head.name.as_str().strip_prefix("refs/heads/") != snapshot.status.branch() {
+        return None;
+    }
     let upstream = head.upstream.as_ref()?;
     snapshot
         .remote_refs
