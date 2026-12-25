@@ -287,6 +287,16 @@ impl Codex {
                 if matches!(pending, Pending::SideSource { .. }) {
                     return Ok(step);
                 }
+                if let Pending::Interrupt(turn) = &pending
+                    && self.closing
+                    && self.turn() != Some(turn.as_str())
+                {
+                    // The turn ended by itself first, and closing interrupts
+                    // one that follows it. After a Stop, one that follows can
+                    // run on, so the reader is told.
+                    tracing::debug!(%error, "Codex had ended the turn to interrupt");
+                    return Ok(step);
+                }
                 if matches!(pending, Pending::TurnModel { .. }) {
                     // The choice still waits for the next turn, as shown.
                     tracing::debug!(%error, "Codex keeps the running turn's model");
@@ -947,12 +957,7 @@ impl Codex {
                         {
                             self.held_stop = HeldStop::Dropped;
                         } else {
-                            self.call(
-                                &mut step,
-                                "turn/interrupt",
-                                json!({"threadId":self.thread,"turnId":id}),
-                                Pending::Other,
-                            )?;
+                            self.send_interrupt(id.to_owned(), &mut step)?;
                             self.held_stop = HeldStop::Sent;
                         }
                     }
@@ -1371,6 +1376,7 @@ impl Codex {
                 Pending::CourierSteer { .. } | Pending::Steer => {
                     self.message_taken(string(&frame, "id")?, None, &mut step)?;
                 }
+                Pending::Interrupt(_) => {}
                 Pending::TurnModel {
                     turn,
                     model,
