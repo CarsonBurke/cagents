@@ -544,7 +544,10 @@ fn a_choice_cut_short_leaves_the_conflict_and_can_be_undone() {
     let going = index.discarded_files(&worktree).unwrap();
     assert_eq!(going.len(), 1);
     assert_eq!(going[0].path, path("file"));
-    assert_eq!(fs::read(&going[0].copy).ok(), before.1.clone().map(|it| it.0));
+    assert_eq!(
+        fs::read(&going[0].copy).ok(),
+        before.1.clone().map(|it| it.0)
+    );
     let undone = index
         .restore_discarded(&worktree, None, &saved.recovery, &cancel())
         .unwrap();
