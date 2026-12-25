@@ -17923,7 +17923,7 @@ fn the_empty_file_hint_names_where_this_window_lists_files() {
     let (mut runtime, _) = RepositoryRuntime::selection_fixture(CardId::new(), "old.txt");
     assert_eq!(
         super::view::empty_file_hint(&runtime),
-        "Choose a file from Files in the inspector."
+        "Choose a file in the inspector."
     );
     runtime.set_standalone(true);
     assert_eq!(
