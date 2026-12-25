@@ -316,6 +316,46 @@ fn a_lock_nobody_holds_is_left_to_the_person() {
     fixture.restore(&snapshot).unwrap();
 }
 
+/// What is in a worktree that no restore left is in no snapshot.
+#[test]
+fn a_later_worktree_is_moved_away_with_its_work() {
+    for locked in [false, true] {
+        let fixture = Fixture::new();
+        let snapshot = fixture.remove();
+        let git = |arguments: &[&str]| git(&fixture.repository, arguments);
+        git(&["worktree", "add", "-q", "../feature tree", "feature"]);
+        std::fs::write(fixture.worktree.join("later"), "only staged\n").unwrap();
+        git(&["-C", "../feature tree", "add", "later"]);
+        if locked {
+            git(&["worktree", "lock", "../feature tree"]);
+        }
+        let error = fixture.restore(&snapshot).unwrap_err();
+        assert!(!error.contains("worktree remove"), "{error}");
+        let commands = error
+            .split('`')
+            .filter(|part| part.starts_with("git ") && part.contains(" worktree "))
+            .collect::<Vec<_>>();
+        assert_eq!(commands.len(), 1 + usize::from(locked), "{error}");
+        for command in commands {
+            let command = command.replace("NEW-PATH", "../moved");
+            let done = std::process::Command::new("sh")
+                .args(["-c", &command])
+                .current_dir(&fixture.repository)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap();
+            assert!(done.success(), "{command}");
+        }
+        let moved = fixture.repository.with_file_name("moved");
+        assert_eq!(
+            std::fs::read_to_string(moved.join("later")).unwrap(),
+            "only staged\n"
+        );
+        fixture.restore(&snapshot).unwrap();
+    }
+}
+
 /// The person must not be told to unlock or remove what only the record can
 /// put back, with files in it that no snapshot keeps.
 #[test]
