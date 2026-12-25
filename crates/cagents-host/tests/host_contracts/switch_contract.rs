@@ -638,19 +638,24 @@ fn an_installer_that_waits_gets_no_place_between_two_versions() {
     let installer = fs::File::open(service.launch_fence()).unwrap();
     let socket = service.socket();
     let waiting = thread::spawn(move || {
-        // The one that lets go has the fence first. That can be for a few
-        // milliseconds only.
         let deadline = Instant::now() + SOON;
-        while installer.try_lock().is_ok() {
+        loop {
+            // The one that lets go has the fence first. That can be for a few
+            // milliseconds only.
+            while installer.try_lock().is_ok() {
+                installer.unlock().unwrap();
+                assert!(Instant::now() < deadline, "nobody took the fence");
+                thread::sleep(Duration::from_millis(1));
+            }
+            installer.lock().unwrap();
+            // Shorter than a version waits for the fence.
+            let served = any_version::hello(&socket, Instant::now() + Duration::from_secs(5));
             installer.unlock().unwrap();
-            assert!(Instant::now() < deadline, "nobody took the fence");
-            thread::sleep(Duration::from_millis(1));
+            // That one only looked who has the fence.
+            if !matches!(&served, Ok(hello) if hello.pid == first) {
+                return served;
+            }
         }
-        installer.lock().unwrap();
-        // Shorter than a version waits for the fence.
-        let served = any_version::hello(&socket, Instant::now() + Duration::from_secs(5));
-        installer.unlock().unwrap();
-        served
     });
     service.update(version.tree());
     let second = service.served_by_another_than(first);

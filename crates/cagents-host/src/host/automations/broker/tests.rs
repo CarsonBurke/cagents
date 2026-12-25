@@ -1416,7 +1416,7 @@ fn an_automation_answering_prompts_stays_on_when_it_cannot_start() {
         }
         std::fs::rename(&project, &away).unwrap();
         let launched = if left {
-            // Its first try comes a while after it is found.
+            // Crash-interrupted unsent runs without a prior failure retry right away.
             let found = handle.retry_unsent(&host, 210);
             for unsent in handle.0.unsent.lock().unwrap().values_mut() {
                 unsent.retry = Instant::now();
@@ -2965,4 +2965,165 @@ fn a_tick_shows_a_background_run_already_waiting() {
             .show_waiting_automation_run(run)
             .unwrap()
     );
+}
+
+#[test]
+fn crash_recovered_accepted_firing_retries_immediately_while_failed_firing_backs_off() {
+    use crate::{
+        agent_execution::Destination,
+        automations::{AWAITING_RETRY, Definition, Schedule, SchedulePattern, When},
+        host::agent_execution::{
+            self,
+            tests::{fixture, isolated, settled},
+        },
+    };
+    if isolated(
+        "host::automations::broker::tests::crash_recovered_accepted_firing_retries_immediately_while_failed_firing_backs_off",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let Destination::New(spec) = request.destination else {
+        unreachable!()
+    };
+    let registry = agent_execution::registry(&host).unwrap();
+    let handle = idle_handle(&host, &registry, &path);
+
+    let make_accepted = |name: &str| {
+        let automation = service::create(
+            &host,
+            Definition {
+                name: name.into(),
+                prompt: "Read the owned fixture".into(),
+                agent: spec.clone(),
+                when: When::Schedule(Schedule {
+                    pattern: SchedulePattern::Hourly { minute: 0 },
+                    timezone: "UTC".into(),
+                }),
+                builtin: None,
+                visibility: None,
+                session_mode: SessionMode::Fresh,
+                reuse_minutes: None,
+                account_chosen: false,
+                precheck: None,
+            },
+        )
+        .unwrap();
+        let mut store = registry.lock().unwrap();
+        let enabled = store
+            .set_automation_enabled(
+                automation.id,
+                automation.revision,
+                Some(crate::automations::Occurrence {
+                    due_ms: 300,
+                    local: "fixture".into(),
+                }),
+                true,
+                100,
+            )
+            .unwrap();
+        store
+            .claim_automation(
+                enabled.id,
+                enabled.execution_revision,
+                None,
+                Trigger::Manual {
+                    request: Uuid::new_v4(),
+                },
+                None,
+                true,
+                None,
+                200,
+            )
+            .unwrap()
+    };
+
+    // 1. Crash-recovered firing (waits_for() == None) dispatches immediately on
+    //    the first retry_unsent tick without sleeping 15s.
+    let recovered = make_accepted("Crash-recovered firing");
+    let recovered_run = recovered.accepted.as_ref().unwrap().run.id;
+    assert_eq!(recovered.firing.waits_for(), None);
+    let delay = handle.retry_unsent(&host, 210).unwrap();
+    assert_eq!(delay, None);
+    {
+        let unsent = handle.0.unsent.lock().unwrap();
+        let state = unsent
+            .get(&recovered_run)
+            .expect("recovered run tracked as starting");
+        assert!(state.starting);
+        assert_eq!(state.failures, 0);
+    }
+    let finished = settled(&host, recovered_run);
+    assert_eq!(
+        finished.state,
+        crate::agent_execution::State::Succeeded,
+        "{finished:?}"
+    );
+    registry
+        .lock()
+        .unwrap()
+        .reconcile_automation_run(recovered_run, 215)
+        .unwrap();
+
+    // 2. Firing with prior dispatch failure (AWAITING_RETRY) still backs off.
+    let failed = make_accepted("Previously failed firing");
+    let failed_accepted = failed.accepted.as_ref().unwrap();
+    {
+        let mut store = registry.lock().unwrap();
+        assert!(store.claim_agent_dispatch(failed_accepted, 220).unwrap());
+        assert!(
+            store
+                .take_back_unsent_automation_run(&failed_accepted.run, "fixture failure", None)
+                .unwrap()
+        );
+        let saved_firing = store.automation_firing(failed.firing.id).unwrap();
+        assert_eq!(saved_firing.waits_for(), Some(AWAITING_RETRY));
+    }
+    let backoff = handle.retry_unsent(&host, 225).unwrap();
+    assert!(
+        backoff.is_some_and(|delay| delay > Duration::from_secs(5)),
+        "failed firing must back off, got {backoff:?}"
+    );
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .agent_run_is_queued(failed_accepted.run.id)
+            .unwrap()
+    );
+    {
+        let unsent = handle.0.unsent.lock().unwrap();
+        let state = unsent
+            .get(&failed_accepted.run.id)
+            .expect("failed run queued for backoff");
+        assert!(!state.starting);
+        assert_eq!(state.failures, 1);
+    }
+
+    // 3. In-flight off-schedule firing in `launching` is skipped by retry_unsent.
+    let in_flight = make_accepted("In-flight off-schedule firing");
+    let in_flight_run = in_flight.accepted.as_ref().unwrap().run.id;
+    handle
+        .0
+        .launching
+        .lock()
+        .unwrap()
+        .insert(in_flight.firing.id);
+    let _ = handle.retry_unsent(&host, 230).unwrap();
+    handle
+        .0
+        .launching
+        .lock()
+        .unwrap()
+        .remove(&in_flight.firing.id);
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .agent_run_is_queued(in_flight_run)
+            .unwrap()
+    );
+    assert!(!handle.0.unsent.lock().unwrap().contains_key(&in_flight_run));
 }

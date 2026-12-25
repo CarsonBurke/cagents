@@ -875,19 +875,23 @@ impl Adapter for Acp {
     }
 
     /// A steer starts a `session/prompt` the agent answers in the running
-    /// turn, once the agent has taken that turn up. A turn answering a
-    /// correlated run, being stopped, or running a slash command such as
-    /// `/compact` takes none.
+    /// turn, once the agent has taken that turn up. A turn being stopped, or
+    /// running a slash command such as `/compact`, takes none.
     /// It waits for the agent to read it, or to let it go, before the
     /// courier counts it delivered, and the turn takes one at a time.
     fn courier_steers(&self) -> bool {
         self.profile.steers
             && self.activity.turn_started()
-            && self.turn.as_ref().is_some_and(|turn| {
-                turn.run.is_none() && turn.phase != TurnPhase::Cancelling && !turn.command
-            })
+            && self
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.phase != TurnPhase::Cancelling && !turn.command)
             && self.courier_steer.is_none()
             && !self.courier_steer_pending()
+    }
+
+    fn takes_courier_steers(&self) -> bool {
+        self.profile.steers
     }
 
     fn courier_steer(&mut self, command: Command) -> Result<Step, String> {

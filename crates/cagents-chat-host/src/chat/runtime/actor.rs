@@ -1461,9 +1461,6 @@ impl Actor {
                         CourierEntry::Prompt => (!accepts_courier(&state)
                             || self.adapter.stop_unconfirmed())
                         .then_some(COURIER_BUSY),
-                        // Steered into a turn that answers a correlated run,
-                        // a message would change the reply its caller waits
-                        // for.
                         CourierEntry::Steer => {
                             (!self.courier_may_steer(&state)).then_some(COURIER_NOT_STEERABLE)
                         }
@@ -3322,18 +3319,20 @@ impl Actor {
         Some((reply, outcome))
     }
     /// Whether the courier may steer messages into the running turn: the
-    /// snapshot allows it, the provider takes them into this turn, the turn
-    /// answers no correlated run, whose reply they would change, it is
+    /// snapshot allows it, the provider takes them into this turn, it is
     /// neither compacting nor being stopped, and no earlier steer awaits the
     /// provider's answer. What the courier is told and what the actor admits
     /// are this one judgement.
+    ///
+    /// A turn that answers a correlated run takes them too. The run stays
+    /// that turn's, which its provider names, and its reply is all the agent
+    /// says in it.
     pub(super) fn courier_may_steer(&self, state: &Snapshot) -> bool {
         accepts_courier_steer(state)
             && !self.adapter.compaction_pending()
             && !self.adapter.stop_unconfirmed()
             && !self.stop.load(Ordering::Acquire)
             && self.adapter.courier_steers()
-            && self.execution.active().is_none()
             && self.courier_reply.is_none()
     }
 
@@ -3401,10 +3400,14 @@ impl Actor {
         self.courier_available = courier_available;
         // A running turn can come to take messages with no change of
         // activity: what the person queued is taken, a question is
-        // answered, or a correlated run's reply is sent.
+        // answered, or the provider takes an earlier message.
         let courier_steers = self.courier_may_steer(&state);
-        self.courier_steerable
+        self.courier_steering
+            .now
             .store(courier_steers, Ordering::Release);
+        self.courier_steering
+            .turns
+            .store(self.adapter.takes_courier_steers(), Ordering::Release);
         let steer_released = courier_steers && !self.courier_steers;
         self.courier_steers = courier_steers;
         let schedule = (state.schedule != self.published_schedule).then(|| {
