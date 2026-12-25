@@ -131,9 +131,9 @@ pub(super) struct ProjectMenus<'a> {
     /// The row is a checkout of a project that could not be read, so nothing
     /// that works in the checkout or on its repository can run.
     pub(super) unreadable: bool,
-    /// How many of the selected rows are such checkouts, which a deletion of
-    /// the selection leaves out.
-    pub(super) selected_unreadable: usize,
+    /// How many of the selected rows are such checkouts or main ones, which a
+    /// deletion of the selection leaves out.
+    pub(super) selected_undeletable: usize,
     /// The row's worktree has a pull request, which opens though GitHub refuses
     /// new ones.
     pub(super) known_pull_request: bool,
@@ -151,7 +151,7 @@ fn deletion_count(
     match selection_count {
         1 => (!menus.primary && !menus.unreadable).then_some(1),
         count if worktree_id.is_some() => {
-            Some(count.saturating_sub(menus.selected_unreadable)).filter(|count| *count > 0)
+            Some(count.saturating_sub(menus.selected_undeletable)).filter(|count| *count > 0)
         }
         count => Some(count),
     }
@@ -321,7 +321,7 @@ pub(super) fn context_controls_with_display<'a>(
     let device = menus.device.map(str::to_owned);
     let (primary, unreadable, steward) = (menus.primary, menus.unreadable, menus.steward);
     let known_pull_request = menus.known_pull_request;
-    let selected_unreadable = menus.selected_unreadable;
+    let selected_undeletable = menus.selected_undeletable;
     // A selection's menu only deletes, so one with nothing to delete has none.
     let offers_nothing = selection_count
         .is_none_or(|count| count > 1 && deletion_count(worktree_id, &menus, count).is_none());
@@ -339,7 +339,7 @@ pub(super) fn context_controls_with_display<'a>(
                 device: device.as_deref(),
                 primary,
                 unreadable,
-                selected_unreadable,
+                selected_undeletable,
                 known_pull_request,
                 steward,
             },

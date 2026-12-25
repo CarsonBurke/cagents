@@ -9043,7 +9043,7 @@ fn a_device_file_menu_offers_its_own_browser_rather_than_this_computers_file_man
     );
 }
 
-/// The main checkout can't be deleted, alone; a selection says why instead.
+/// The main checkout can't be deleted; a selection deletes its other rows.
 #[test]
 fn the_main_checkout_offers_no_deletion() {
     let deletes = |primary, selected| {
@@ -9075,7 +9075,7 @@ fn an_unreadable_projects_checkout_offers_only_what_can_work() {
         name: "Code".into(),
         icon: "code".into(),
     }];
-    let offered = |selected, selected_unreadable| {
+    let offered = |selected, selected_undeletable| {
         project_menu_commands(
             project_id(1),
             Some(WorktreeId::from_uuid(Uuid::from_u128(2))),
@@ -9086,7 +9086,7 @@ fn an_unreadable_projects_checkout_offers_only_what_can_work() {
                 device: None,
                 primary: false,
                 unreadable: true,
-                selected_unreadable,
+                selected_undeletable,
                 known_pull_request: false,
                 steward: true,
             },
@@ -9096,9 +9096,9 @@ fn an_unreadable_projects_checkout_offers_only_what_can_work() {
         .map(|(label, _, command)| (label, command))
         .collect::<Vec<_>>()
     };
-    for selected_unreadable in [0, 1] {
+    for selected_undeletable in [0, 1] {
         assert_eq!(
-            offered(1, selected_unreadable),
+            offered(1, selected_undeletable),
             [
                 ("Copy path".to_owned(), ProjectCommand::CopyPath),
                 ("Copy branch".to_owned(), ProjectCommand::CopyBranch),
@@ -9116,10 +9116,12 @@ fn an_unreadable_projects_checkout_offers_only_what_can_work() {
 }
 
 /// A selection's checkouts count as staying only while their own project
-/// can't be read, and one with nothing to delete opens no menu.
+/// can't be read or as its main one, and a selection with nothing to delete
+/// opens no menu.
 #[test]
-fn a_selection_counts_the_checkouts_of_unreadable_projects() {
-    let healthy = project();
+fn a_selection_counts_the_checkouts_that_stay() {
+    let mut healthy = project();
+    healthy.worktrees[0].path = healthy.primary_worktree().to_path_buf();
     let mut gone = SidebarProject::new(
         project_id(2),
         RepositoryId(Uuid::from_u128(11)),
@@ -9140,19 +9142,22 @@ fn a_selection_counts_the_checkouts_of_unreadable_projects() {
     let row = |project: &SidebarProject, index: usize| {
         SelectionRow::Worktree(project.id, project.worktrees[index].id)
     };
-    let (mixed, all_gone) = (
+    let (mixed, all_gone, with_main) = (
         [row(&healthy, 1), row(&gone, 0)],
         [row(&gone, 0), row(&gone, 1)],
+        [row(&healthy, 0), row(&healthy, 1)],
     );
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![healthy, gone.clone()]);
-    for (rows, unreadable, deletes) in [(mixed, 1, true), (all_gone, 2, false)] {
+    for (rows, undeletable, deletes) in
+        [(mixed, 1, true), (all_gone, 2, false), (with_main, 1, true)]
+    {
         let mut state = expanded_worktree_state();
         for row in rows {
             state.select_rows(row, SelectionIntent::Toggle, &rows);
         }
         let listed = filtered_projects(&model, &state, false);
         for project in &listed {
-            assert_eq!(project.menus.selected_unreadable, unreadable);
+            assert_eq!(project.menus.selected_undeletable, undeletable);
         }
         let menu = || {
             context_controls(
@@ -9346,7 +9351,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 device,
                 primary: false,
                 unreadable: false,
-                selected_unreadable: 0,
+                selected_undeletable: 0,
                 known_pull_request: false,
                 steward: false,
             },

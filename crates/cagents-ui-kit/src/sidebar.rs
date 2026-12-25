@@ -546,7 +546,7 @@ impl SidebarModel {
             device: self.device.as_deref(),
             primary: false,
             unreadable: false,
-            selected_unreadable: 0,
+            selected_undeletable: 0,
             known_pull_request: false,
             steward: self.steward_queue,
         }
@@ -3862,14 +3862,17 @@ impl NavigationListState {
         }
     }
 
-    /// How many selected checkouts belong to projects that could not be
-    /// read. They can't be deleted, so a deletion of the selection leaves
-    /// them out.
-    fn selected_unreadable(&self, projects: &[SidebarProject]) -> usize {
-        self.rows.worktrees_of(|id| {
+    /// How many selected checkouts a deletion of the selection leaves out: a
+    /// project's main one, and every one of a project that could not be read.
+    fn selected_undeletable(&self, projects: &[SidebarProject]) -> usize {
+        self.rows.worktrees_where(|id, worktree| {
             projects
                 .iter()
-                .any(|project| project.id == id && project.read_failure().is_some())
+                .find(|project| project.id == id)
+                .is_some_and(|project| {
+                    project.read_failure().is_some()
+                        || primary_worktree_id(project) == Some(worktree)
+                })
         })
     }
 

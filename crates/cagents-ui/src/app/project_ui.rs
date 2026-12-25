@@ -292,6 +292,14 @@ impl State {
             .any(|target| target.repository == repository)
     }
 
+    /// Says in the open question about one worktree that the others selected
+    /// with it stay.
+    pub(super) fn leave_out(&mut self, left_out: sidebar_selection_ui::LeftOut) {
+        if let Some(dialog) = &mut self.dialog {
+            dialog.left_out = left_out;
+        }
+    }
+
     pub fn modal_open(&self) -> bool {
         self.dialog.is_some() || self.remove_dialog.is_some()
     }
@@ -466,6 +474,8 @@ struct Dialog {
     /// give one, or when the worktree is on another branch now, the review's
     /// default stands.
     delete_branch: Option<(String, bool)>,
+    /// What else was selected with this worktree and stays.
+    left_out: sidebar_selection_ui::LeftOut,
 }
 
 impl Dialog {
@@ -2448,6 +2458,7 @@ impl Cagents {
             failure,
             changed,
             delete_branch,
+            left_out: Default::default(),
         });
         let focus =
             iced::widget::operation::focus(self.project_dialog_focus()).map(cosmic::Action::App);
@@ -3316,6 +3327,7 @@ impl Cagents {
             super::notice_body(&target.label),
             super::notice_detail(target.path.display().to_string()),
         ];
+        rows.extend(dialog.left_out.notes().map(super::notice_detail));
         let answer = target
             .worktree
             .and_then(|worktree| self.project_ui.deletion_checks.answer(worktree));

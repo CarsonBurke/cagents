@@ -215,7 +215,7 @@ impl SidebarProjectsProps {
             device: self.device.as_deref(),
             primary: false,
             unreadable: false,
-            selected_unreadable: 0,
+            selected_undeletable: 0,
             known_pull_request: false,
             steward: self.steward_queue,
         }

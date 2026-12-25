@@ -4489,6 +4489,39 @@ fn an_unreadable_projects_worktree_is_never_deleted() {
     }
 }
 
+/// A selection that comes down to one worktree asks about it as if it were
+/// alone, and says that the others stay.
+#[test]
+fn the_question_about_one_worktree_says_what_else_was_selected() {
+    use crate::sidebar::{SelectionIntent, SelectionRow};
+    use sidebar_selection_ui::tests::{select_a_gone_worktree, select_worktrees};
+    let (mut app, _directory) = select_worktrees();
+    let project = &app.sidebar_model.projects[0];
+    let [main, first] =
+        [0, 1].map(|index| SelectionRow::Worktree(project.id, project.worktrees[index].id));
+    select_a_gone_worktree(&mut app);
+    for row in [first, main] {
+        app.select_sidebar_rows(row, SelectionIntent::Toggle);
+    }
+    drop(app.begin_sidebar_group_delete());
+    let notes = |app: &Cagents| -> Vec<String> {
+        let dialog = app.project_ui.dialog.as_ref().unwrap();
+        dialog.left_out.notes().collect()
+    };
+    assert_eq!(
+        notes(&app),
+        [
+            "Another selected worktree stays, because its project couldn't be read.",
+            "The selected main checkout stays, because it can't be deleted.",
+        ]
+    );
+    drop(app.handle_project_action(Action::Dismiss));
+
+    // Asked about by itself, it says nothing of a selection.
+    drop(app.delete_sidebar_row(first));
+    assert!(notes(&app).is_empty());
+}
+
 /// The daemon can fail after it saved work and dropped Git's record, when the
 /// row's own reason would otherwise be all the person reads.
 #[test]
