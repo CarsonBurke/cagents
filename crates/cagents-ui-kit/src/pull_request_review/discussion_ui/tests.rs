@@ -1473,6 +1473,40 @@ fn offers_undo(state: &State) -> bool {
         .any(|text| text == "Undo")
 }
 
+/// Only words the reader can still send or cancel hold them at a file. Those
+/// GitHub has, or may have, stay with the file while the reader goes on.
+#[test]
+fn a_comment_being_sent_does_not_hold_the_reader() {
+    let mut state = ready();
+    let path = Path::new("file.rs");
+    drop(state.update_discussion(Action::Begin(anchor())));
+    assert_eq!(state.written_on(Some(path)), None, "nothing is written");
+    write_draft(&mut state, "Rename this");
+    assert_eq!(state.written_on(Some(path)), Some("file.rs"));
+    assert_eq!(state.written_on(Some(Path::new("other.rs"))), None);
+
+    state.discussion.busy = true;
+    assert_eq!(
+        state.written_on(Some(path)),
+        Some("file.rs"),
+        "something else is being sent"
+    );
+    state.discussion.sent = Some(cache::Sent::Composer);
+    assert_eq!(state.written_on(Some(path)), None);
+    state.discussion.busy = false;
+    state.discussion.unknown = Some("The connection was lost.".into());
+    assert_eq!(state.written_on(Some(path)), None);
+    state.close_unwritten_comment();
+    assert_eq!(state.draft_path(), Some("file.rs"));
+
+    state.discussion.unknown = None;
+    assert_eq!(
+        state.written_on(Some(path)),
+        Some("file.rs"),
+        "GitHub refused it"
+    );
+}
+
 #[test]
 fn a_cancelled_comment_can_be_taken_up_again() {
     let mut state = ready();

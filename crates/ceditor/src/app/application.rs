@@ -952,6 +952,23 @@ impl Application for Editor {
                     {
                         return Task::none();
                     }
+                    // Past a file's last change in a review is the next file.
+                    let step = match &action {
+                        RepositoryAction::NextChange { .. } => {
+                            Some((true, pull_request_review::Action::NextChange))
+                        }
+                        RepositoryAction::PreviousChange { .. } => {
+                            Some((false, pull_request_review::Action::PreviousChange))
+                        }
+                        _ => None,
+                    };
+                    if let Some((forward, step)) = step
+                        && self
+                            .tab(id)
+                            .is_some_and(|tab| tab.review.goes_past_changes(&tab.runtime, forward))
+                    {
+                        return self.handle_review(id, step);
+                    }
                     if matches!(
                         &action,
                         RepositoryAction::Clipboard {
@@ -2703,6 +2720,7 @@ impl Application for Editor {
                 Some(trailing),
                 &self.shortcuts.chords(),
                 self.shortcuts.tab_focus(self.tab_moves_focus),
+                [false, true].map(|forward| tab.review.goes_past_changes(&tab.runtime, forward)),
                 Message::Repository,
             ) {
                 editor.push(toolbar);

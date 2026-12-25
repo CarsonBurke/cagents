@@ -558,6 +558,32 @@ fn a_surface_popover_frame_is_whole_surface_pixels() {
     assert_eq!((size.width, size.height), (100.0, 20.0));
 }
 
+/// A field in a popover drawn as its own surface takes dropped text as one in
+/// the window does.
+#[test]
+fn a_field_in_a_popover_surface_takes_drops() {
+    use cosmic::iced::advanced::{
+        Layout, clipboard::DndDestinationRectangles, layout::Limits, widget::Tree,
+    };
+
+    let field = crate::ui_controls::editable::TextInput::new("Name", "")
+        .width(200)
+        .on_input(|_| ());
+    let close = Close::new((), widget::Id::new("opener"), |_| ());
+    let mut surface: Element<'_, ()> = framed_surface(field, close, 1.25, 8.0.into());
+    let mut tree = Tree::new(surface.as_widget());
+    let renderer = headless_renderer();
+    let limits = Limits::new(iced::Size::ZERO, iced::Size::new(300.0, 200.0));
+    let node = surface
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    let mut destinations = DndDestinationRectangles::new();
+    surface
+        .as_widget()
+        .drag_destinations(&tree, Layout::new(&node), &renderer, &mut destinations);
+    assert_eq!(destinations.into_rectangles().len(), 1);
+}
+
 /// A popover drawn as its own surface is told where its anchor is when
 /// it opens and again only once the anchor moves, and closes on a press
 /// in the window beyond the anchor, which goes on to do what it would,
