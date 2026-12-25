@@ -30,6 +30,9 @@ struct Receipt {
     history: Option<crate::upgrade::handoff::TerminalHistory>,
 }
 
+/// What names `source` in a receipt that a service of another version reads.
+/// A field added to [`TerminalSession`] or its launch is left out of its text
+/// while it's empty, or no two versions agree on this.
 pub(super) fn digest(source: &TerminalSession) -> Result<[u8; 32], String> {
     use sha2::{Digest, Sha256};
     let mut source = source.clone();

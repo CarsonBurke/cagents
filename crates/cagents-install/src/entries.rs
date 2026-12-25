@@ -19,7 +19,9 @@ const FOLDER: &str = "entries";
 const LIMIT: u64 = 64 << 10;
 const EDITOR_LAUNCHER: &str = ".ceditor-launcher";
 /// Starts the first line of every entry. The hash of the others follows, by
-/// which a change somebody made through the link is noticed.
+/// which a change somebody made through the link is noticed. A version that
+/// words it differently would take every entry for changed and leave it alone,
+/// and `install.sh` knows it too.
 const MARK: &str = "# Kept up to date by cagents until somebody changes it: ";
 
 /// Where the desktop looks for entries.

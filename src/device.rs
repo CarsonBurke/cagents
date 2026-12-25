@@ -33,6 +33,10 @@ pub(crate) use identity::read_saved as read_saved_id;
 pub use identity::{DeviceId, IdentityError, offer_local_identity, resolve_local_device_id};
 pub use key::{DeviceKey, DeviceUnavailable};
 mod multiplex;
+mod network;
+pub use network::serve_network;
+#[cfg(feature = "host")]
+pub use network::{Call, Ended, Heard};
 #[cfg(test)]
 mod no_start_tests;
 pub mod placement;
@@ -1546,6 +1550,52 @@ fn known_from_path(path: &Path) -> io::Result<Vec<(DeviceId, Device)>> {
         }
     }
     Ok(known)
+}
+
+/// A saved device as this computer's updates see it.
+#[cfg(feature = "host")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Linked {
+    pub device: Device,
+    /// Whether it is updated together with this computer. It is unless
+    /// `devices.json` says `"update_together": false` for it.
+    pub together: bool,
+}
+
+/// Every saved device that this version can connect to, each once however many
+/// names it is saved under.
+#[cfg(feature = "host")]
+pub fn linked() -> io::Result<Vec<Linked>> {
+    linked_from_path(&configuration_path()?)
+}
+
+#[cfg(feature = "host")]
+fn linked_from_path(path: &Path) -> io::Result<Vec<Linked>> {
+    let mut known = std::collections::BTreeMap::new();
+    let mut linked: Vec<Linked> = Vec::new();
+    for saved in read_devices(path)? {
+        let apart = saved.extra.get("update_together");
+        let together = apart.is_none_or(|it| it.get() != "false");
+        let id = saved.device_id;
+        let Ok(device) = saved.into_connectable() else {
+            continue;
+        };
+        let next = linked.len();
+        let place = id.map_or(next, |id| *known.entry(id).or_insert(next));
+        match linked.get_mut(place) {
+            // Under any of its names it can be kept apart.
+            Some(same) => same.together &= together,
+            None => linked.push(Linked { device, together }),
+        }
+    }
+    Ok(linked)
+}
+
+/// When a window or command of this user last reached `device`, as far as is
+/// known since this computer started. It asks nobody.
+#[cfg(feature = "host")]
+pub fn last_reached(device: &Device) -> Option<std::time::SystemTime> {
+    shared_ssh::reached(&device.host)
 }
 
 /// The names saved devices had when this process last read or wrote
@@ -3110,6 +3160,12 @@ fn bridge_preflight() -> io::Result<()> {
             "a daemon bridge cannot target another device",
         ));
     }
+    find_runtime_directory()
+}
+
+/// Makes sure that this computer's runtime directory is known, which SSH may
+/// not say, by running the same command again with it.
+fn find_runtime_directory() -> io::Result<()> {
     // Darwin always resolves its own runtime directory; see
     // `instance::runtime_base`.
     #[cfg(target_os = "linux")]

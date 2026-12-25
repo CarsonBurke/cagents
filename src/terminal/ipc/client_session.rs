@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{ProtocolError, ServerEnvelope, ServerMessage, ServerResponse};
+use super::{OLDEST_PROTOCOL, ProtocolError, ServerEnvelope, ServerMessage, ServerResponse};
 use crate::model::HostSessionProof;
 
 /// Linux AF_UNIX backlog pressure returns EAGAIN without connecting. Retry
@@ -192,6 +192,33 @@ fn remaining(deadline: Instant, message: &'static str) -> io::Result<Duration> {
     Ok(duration)
 }
 
+/// What to do with a service's answer to a greeting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Greeting {
+    /// Take it for an answer in this protocol.
+    Answered(u16),
+    /// The service is an older one that this build still speaks with. Greet it
+    /// once more on the same connection, in its own protocol.
+    Again(u16),
+}
+
+impl Greeting {
+    /// Reads the `answer` to the greeting `request_id` in `greeted`. The newer
+    /// side speaks the older one's protocol, so nothing is left to try with a
+    /// newer service, nor with one from before [`OLDEST_PROTOCOL`].
+    pub fn of(answer: &ServerEnvelope, greeted: u16, request_id: u64) -> Self {
+        if !(OLDEST_PROTOCOL..greeted).contains(&answer.version) {
+            Self::Answered(greeted)
+        } else if answer.request_id == Some(request_id) {
+            Self::Again(answer.version)
+        } else {
+            // It came before the greeting was read, such as from a service
+            // that has as many clients as it can take, and closes.
+            Self::Answered(answer.version)
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum ReplyError {
     UnsupportedVersion { actual: u16 },
@@ -342,6 +369,41 @@ mod tests {
                 },
             },
         }
+    }
+
+    /// Only an older service that this build still speaks with is greeted
+    /// again, and only when it answered the greeting itself.
+    #[test]
+    fn an_older_service_in_the_range_is_greeted_again_in_its_own_protocol() {
+        use super::super::OLDEST_PROTOCOL;
+
+        let next = PROTOCOL_VERSION + 1;
+        let answer = |version, request_id| ServerEnvelope {
+            version,
+            request_id,
+            ..connected()
+        };
+        for version in OLDEST_PROTOCOL..next {
+            assert_eq!(
+                Greeting::of(&answer(version, Some(7)), next, 7),
+                Greeting::Again(version)
+            );
+            // The service refused the client before it read the greeting.
+            assert_eq!(
+                Greeting::of(&answer(version, None), next, 7),
+                Greeting::Answered(version)
+            );
+        }
+        for version in [OLDEST_PROTOCOL - 1, next, next + 1] {
+            assert_eq!(
+                Greeting::of(&answer(version, Some(7)), next, 7),
+                Greeting::Answered(next)
+            );
+        }
+        assert_eq!(
+            Greeting::of(&answer(OLDEST_PROTOCOL, Some(7)), OLDEST_PROTOCOL, 7),
+            Greeting::Answered(OLDEST_PROTOCOL)
+        );
     }
 
     #[test]

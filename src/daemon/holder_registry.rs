@@ -354,6 +354,17 @@ pub fn exit_note(directory: &Path, terminal: TerminalId) -> PathBuf {
 #[cfg(feature = "host")]
 const EXIT_NOTE: &str = "exit";
 
+/// Where the daemon that owns a terminal records what was typed into it, for
+/// the daemon that takes it up next. Private like the record beside it, and
+/// removed with it.
+#[cfg(feature = "host")]
+pub fn typed(directory: &Path, terminal: TerminalId) -> PathBuf {
+    directory.join(format!("{terminal}.{TYPED}"))
+}
+
+#[cfg(feature = "host")]
+const TYPED: &str = "typed";
+
 /// Suffix for terminal close-freeze recovery journals written beside holder
 /// records while processes are held in `SIGSTOP`.
 pub const FROZEN_NOTE: &str = "frozen";
@@ -503,6 +514,30 @@ impl Record {
         Ok(zombies)
     }
 
+    /// Names this holder and what it runs, alike for every daemon that reads
+    /// the record.
+    #[cfg(feature = "host")]
+    pub fn execution(&self) -> uuid::Uuid {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new()
+            .chain_update(self.boot.to_string())
+            .chain_update([0])
+            .chain_update(self.terminal.to_string());
+        for process in [&self.holder, &self.root] {
+            digest.update(process.pid.to_le_bytes());
+            digest.update(process.start.to_le_bytes());
+        }
+        let digest = digest.finalize();
+        let (name, _) = digest.split_first_chunk().expect("a digest holds a name");
+        uuid::Builder::from_random_bytes(*name).into_uuid()
+    }
+
+    #[cfg(feature = "host")]
+    fn remove_notes(&self, directory: &Path) {
+        let _ = fs::remove_file(exit_note(directory, self.terminal));
+        let _ = fs::remove_file(typed(directory, self.terminal));
+    }
+
     fn supported_version(&self) -> bool {
         match self.kind {
             Kind::Terminal => matches!(self.version, 3..=5),
@@ -564,7 +599,7 @@ impl Record {
     pub fn remove(&self, directory: &Path) {
         // A stale cleanup can never erase the evidence of a replacement.
         if read(&self.path(directory)).is_ok_and(|record| record == *self) {
-            let _ = fs::remove_file(exit_note(directory, self.terminal));
+            self.remove_notes(directory);
             let _ = fs::remove_file(self.path(directory));
             let _ = fs::remove_file(socket(directory, self.terminal));
         }
@@ -577,8 +612,8 @@ impl Record {
         let path = self.path(directory);
         match read(&path) {
             Ok(record) if record == *self => {
-                // First, while the record still says the note is this holder's.
-                let _ = fs::remove_file(exit_note(directory, self.terminal));
+                // First, while the record still says they are this holder's.
+                self.remove_notes(directory);
                 match fs::remove_file(path) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                     result => result,
@@ -778,6 +813,17 @@ fn retire_previous_boot_entries(directory: &crate::fs_safety::Root) -> io::Resul
     Ok(())
 }
 
+/// Whether the daemon can have made a file of this name for a terminal.
+#[cfg(feature = "host")]
+fn is_named_for_terminal(name: &Path) -> bool {
+    name.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            stem.parse::<TerminalId>()
+                .is_ok_and(|id| id.to_string() == stem)
+        })
+}
+
 #[cfg(all(feature = "host", any(test, target_os = "macos")))]
 fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Option<fs::Metadata> {
     let staging = name
@@ -790,18 +836,15 @@ fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Optio
                     .iter()
                     .all(|&byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         });
-    let named_for_terminal = name
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| {
-            stem.parse::<TerminalId>()
-                .is_ok_and(|id| id.to_string() == stem)
-        });
+    let named_for_terminal = is_named_for_terminal(name);
     let discovery = is_discovery_record(name.as_os_str()) && named_for_terminal;
     // Its holder ended with that boot, and only a daemon of that boot read it.
-    let exit_note = name.extension() == Some(std::ffi::OsStr::new(EXIT_NOTE)) && named_for_terminal;
+    let note = named_for_terminal
+        && name
+            .extension()
+            .is_some_and(|extension| extension == EXIT_NOTE || extension == TYPED);
     let frozen_journal = is_frozen_journal_name(name.as_os_str());
-    if !staging && !discovery && !exit_note && !frozen_journal {
+    if !staging && !discovery && !note && !frozen_journal {
         return None;
     }
 
@@ -810,7 +853,7 @@ fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Optio
     if !private_regular_file(&metadata) || metadata.nlink() != 1 {
         return None;
     }
-    if staging || exit_note || frozen_journal {
+    if staging || note || frozen_journal {
         return Some(metadata);
     }
     // Decodable records can still describe historical execution. I/O errors
@@ -1181,7 +1224,31 @@ fn discover_inner(
             return Err("holder inventory exceeds session limit".into());
         }
     }
+    if kind == Kind::Terminal && !recovery {
+        remove_orphaned_ledgers(directory);
+    }
     Ok(records)
+}
+
+/// A holder of an older version removes its record and doesn't know of the
+/// ledger beside it. One is only ever begun beside a record.
+#[cfg(feature = "host")]
+fn remove_orphaned_ledgers(directory: &Path) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|extension| extension == TYPED)
+            && is_named_for_terminal(&path)
+            && path
+                .with_extension("json")
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1288,6 +1355,8 @@ mod tests {
             let staging = staged_record(&directory);
             let note = exit_note(&directory, TerminalId::new());
             write_private(&note, b"note");
+            let ledger = typed(&directory, TerminalId::new());
+            write_private(&ledger, b"typed");
             let frozen = directory.join(format!(
                 "{}.0123456789abcdef.{FROZEN_NOTE}",
                 TerminalId::new()
@@ -1322,6 +1391,7 @@ mod tests {
             assert!(!torn.exists());
             assert!(!staging.exists());
             assert!(!note.exists());
+            assert!(!ledger.exists());
             assert!(!frozen.exists());
             assert!(!anon_frozen.exists());
             assert_eq!(read(&old).unwrap().boot, previous.boot_id);

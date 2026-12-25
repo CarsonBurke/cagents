@@ -2156,6 +2156,7 @@ mod tests {
             unchecked: Vec::new(),
             settled: Vec::new(),
             waiting: Vec::new(),
+            waiting_for_newer: Vec::new(),
         });
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), ChatUnfinished::CAPABILITY.name().into());
@@ -3176,7 +3177,7 @@ mod tests {
                 };
                 if !negotiated {
                     write_frame(&mut daemon, &welcome).unwrap();
-                    assert_eq!(daemon.read(&mut [0]).unwrap(), 0);
+                    assert_eq!(daemon.read_to_end(&mut Vec::new()).unwrap(), 0);
                     return;
                 }
                 write_frame(
