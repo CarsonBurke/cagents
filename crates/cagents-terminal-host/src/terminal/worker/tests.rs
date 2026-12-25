@@ -1048,8 +1048,14 @@ fn late_stop_after_actual_join_does_not_wait_for_cached_archive_metadata() {
 }
 
 #[test]
-fn live_copy_failure_names_its_request() {
+fn live_copy_failure_names_its_request_and_leaves_the_agent_working() {
     let (mut worker, events) = capture_worker();
+    let working = Some(crate::agent::Activity::new(
+        crate::agent::Provider::Claude,
+        crate::agent::ActivityState::Working,
+    ));
+    worker.set_agent_activity(working);
+    events.try_iter().for_each(drop);
     let request = uuid::Uuid::new_v4();
     worker.handle_command(Command::CopySelection {
         request,
@@ -1063,6 +1069,7 @@ fn live_copy_failure_names_its_request() {
         }
     );
     assert!(events.is_empty());
+    assert_eq!(*worker.published.agent_activity.lock().unwrap(), working);
     worker.run();
 }
 

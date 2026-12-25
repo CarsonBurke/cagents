@@ -1998,9 +1998,6 @@ impl Worker {
                     .among_kept(pruned)
                     .ok_or_else(search::unavailable)
                     .and_then(|selection| search::selected_text(&self.terminal, selection));
-                if result.is_err() {
-                    self.set_agent_activity(None);
-                }
                 self.emit(TerminalEvent::ClipboardText { request, result });
             }
             Command::Reveal => self.reveal(),
