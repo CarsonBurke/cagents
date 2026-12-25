@@ -5646,7 +5646,6 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
         )),
         Message::FocusCard(CardId::new()),
         Message::FocusAdjacent(crate::workspace::FocusDirection::Right),
-        Message::ToggleContextInspector,
         Message::Repository(RepositoryAction::NewTerminal { card: focused }),
         // Opening in a new slot, from a sidebar row or the palette.
         Message::Sidebar(SidebarAction::OpenInNewSlot(sidebar::SelectionRow::Card(
@@ -5661,6 +5660,23 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
             .iter()
             .all(workspace_navigation_blocked_during_save)
     );
+
+    // The application's own pages and the inspectors leave the editor as it
+    // is.
+    for message in [
+        Message::Sidebar(SidebarAction::OpenSettings),
+        Message::Sidebar(SidebarAction::OpenAutomations),
+        Message::Sidebar(SidebarAction::OpenWork),
+        Message::ToggleContextInspector,
+        Message::ToggleAllInspectors,
+        Message::TogglePaneInspector(focused),
+        Message::ClosePaneInspector(focused),
+    ] {
+        assert!(
+            !workspace_navigation_blocked_during_save(&message),
+            "{message:?}"
+        );
+    }
 
     assert!(completion_navigates(&Message::OpenCreatedPullRequest(
         Url::parse("https://github.com/owner/repo/pull/45").unwrap(),

@@ -321,12 +321,13 @@ fn a_shortcut_is_held_to_the_gates_of_the_message_it_stands_for() {
         alt_digit("2", Code::Digit2),
         ctrl_named(Named::PageDown, Code::PageDown),
         Message::RunCommand(Command::FocusPane2),
-        Message::RunCommand(Command::ToggleInspector),
+        Message::RunCommand(Command::NewTerminal),
     ] {
         let label = format!("{message:?}");
+        let panes = app.durable.cards.len();
         drop(app.update(message));
         assert_eq!(app.workspace.focused(), Some(first), "{label}");
-        assert!(!app.pane_inspectors.is_open(first), "{label}");
+        assert_eq!(app.durable.cards.len(), panes, "{label}");
     }
     // A save is over before the refusal could be read. A change to many files
     // may not be, so going to another pane is answered.
@@ -390,7 +391,7 @@ fn a_refusal_to_wait_for_a_save_goes_when_the_save_ends() {
     let saved = open_saving_editor(&mut app, first);
     drop(app.project_workspace(true));
     assert!(app.focused_repository_is_saving());
-    drop(app.update(Message::RunCommand(Command::ToggleInspector)));
+    drop(app.update(Message::RunCommand(Command::NewTerminal)));
     assert!(said(&app));
     drop(app.update(Message::LifecycleSweep));
     assert!(said(&app), "the save is still running");
@@ -400,11 +401,44 @@ fn a_refusal_to_wait_for_a_save_goes_when_the_save_ends() {
 
     // A pane that is gone saves no more.
     drop(open_saving_editor(&mut app, first));
-    drop(app.update(Message::RunCommand(Command::ToggleInspector)));
+    drop(app.update(Message::RunCommand(Command::NewTerminal)));
     assert!(said(&app));
     app.cards.remove(&first);
     app.resolve_card_notices();
     assert!(!said(&app));
+}
+
+/// Settings and the inspector have nothing to do with the file being saved, so
+/// they open at once, without a word about it, and the save goes on.
+#[test]
+fn settings_and_the_inspector_open_while_a_file_is_saved() {
+    for message in [
+        Message::Sidebar(SidebarAction::OpenSettings),
+        Message::RunCommand(Command::OpenSettings),
+        Message::RunCommand(Command::ToggleInspector),
+    ] {
+        let label = format!("{message:?}");
+        let (mut app, first, _) = two_pane_app();
+        drop(open_saving_editor(&mut app, first));
+        drop(app.project_workspace(true));
+        assert!(app.focused_repository_is_saving(), "{label}");
+        let inspector = matches!(message, Message::RunCommand(Command::ToggleInspector));
+        assert!(!app.pane_inspectors.is_open(first), "{label}");
+        drop(app.update(message));
+        let settings = app.utility_card(&CardKind::Settings);
+        assert_eq!(settings.is_some(), !inspector, "{label}");
+        assert_eq!(app.workspace.focused(), settings.or(Some(first)), "{label}");
+        assert_eq!(app.pane_inspectors.is_open(first), inspector, "{label}");
+        let refused = app
+            .notices
+            .recent()
+            .any(|entry| entry.notice.message.starts_with("Wait for"));
+        assert!(!refused, "{label}");
+        assert!(
+            app.cards.get(&first).is_some_and(CardRuntime::is_saving),
+            "{label}"
+        );
+    }
 }
 
 /// Switching between panes that are all running only moves which of them
