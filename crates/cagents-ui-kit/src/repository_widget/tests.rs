@@ -16665,7 +16665,26 @@ fn toolbar_labels(card: CardId, runtime: &RepositoryRuntime) -> Vec<String> {
 }
 
 /// The accessible names in `element`, laid out at a desktop pane's size.
-fn element_labels(mut element: Element<'_, RepositoryAction>) -> Vec<String> {
+fn element_labels(element: Element<'_, RepositoryAction>) -> Vec<String> {
+    element_nodes(element)
+        .iter()
+        .filter_map(|node| node.label().map(str::to_owned))
+        .collect()
+}
+
+/// Whether the toggle called `name` says it is on, if it says either.
+fn toggled(element: Element<'_, RepositoryAction>, name: &str) -> Option<bool> {
+    use iced_accessibility::accesskit::Toggled;
+    element_nodes(element)
+        .iter()
+        .filter(|node| node.label() == Some(name))
+        .find_map(|node| node.toggled())
+        .map(|toggled| toggled == Toggled::True)
+}
+
+fn element_nodes(
+    mut element: Element<'_, RepositoryAction>,
+) -> Vec<iced_accessibility::accesskit::Node> {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let renderer = headless_renderer();
@@ -16683,7 +16702,7 @@ fn element_labels(mut element: Element<'_, RepositoryAction>) -> Vec<String> {
         .root()
         .iter()
         .chain(nodes.children())
-        .filter_map(|node| node.node().label().map(str::to_owned))
+        .map(|node| node.node().clone())
         .collect()
 }
 
@@ -16792,6 +16811,98 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
     }
 }
 
+/// A file's counts and place decide whether the header is one line, so the
+/// next file can change it under the button that stepped there, which keeps
+/// the keyboard.
+#[test]
+fn stepping_through_files_keeps_the_keyboard_as_the_diff_header_wraps() {
+    use cosmic::iced::{
+        Size,
+        advanced::{
+            Layout, layout,
+            widget::{Operation, Tree, operation},
+        },
+    };
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    runtime.source_surface = SourceSurface::Diff;
+    let renderer = headless_renderer();
+    let review = || DiffReview {
+        stepper: Some(FileStepper {
+            position: "2 of 5".into(),
+            description: "File 2 of 5 unstaged".into(),
+            previous: Some(RepositoryAction::RetryDiff { card }),
+            next: Some(RepositoryAction::RetryDiff { card }),
+            previous_chord: None,
+            next_chord: None,
+        }),
+        action: Some(ReviewAction {
+            label: "Stage file",
+            labels: &["Stage file"],
+            message: Some(RepositoryAction::RetryDiff { card }),
+            disabled_reason: None,
+            chord: None,
+        }),
+    };
+    let one_line = super::view::diff_header_one_line(&runtime, &review());
+    // The first control but one, and the last: Next changed file and Stage
+    // file.
+    for backwards in [false, true] {
+        let mut header = diff_header(
+            card,
+            &runtime,
+            review(),
+            &crate::shortcut_hints::EditorChords::default(),
+            std::convert::identity,
+        );
+        let mut tree = Tree::new(header.as_widget());
+        let mut focused = Vec::new();
+        for (index, width) in [one_line, one_line - 1.0, one_line].into_iter().enumerate() {
+            let node = header.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, 400.0)),
+            );
+            let steps = match (index, backwards) {
+                (0, false) => 2,
+                (0, true) => 1,
+                _ => 0,
+            };
+            for _ in 0..steps {
+                let mut step: Option<Box<dyn Operation>> = Some(if backwards {
+                    Box::new(operation::focusable::focus_previous())
+                } else {
+                    Box::new(operation::focusable::focus_next())
+                });
+                while let Some(mut operation) = step.take() {
+                    header.as_widget_mut().operate(
+                        &mut tree,
+                        Layout::new(&node),
+                        &renderer,
+                        operation.as_mut(),
+                    );
+                    if let operation::Outcome::Chain(next) = operation.finish() {
+                        step = Some(next);
+                    }
+                }
+            }
+            let mut find = operation::focusable::find_focused();
+            header.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut operation::black_box(&mut find),
+            );
+            let operation::Outcome::Some(id) = find.finish() else {
+                panic!("the keyboard was dropped {width} wide");
+            };
+            focused.push(id);
+        }
+        assert_eq!(focused[0], focused[1], "from one line to two");
+        assert_eq!(focused[1], focused[2], "and back");
+    }
+}
+
 /// How a diff's lines are drawn is chosen by name in the toolbar's More, which
 /// closes on the choice and takes the keyboard back.
 #[test]
@@ -16803,6 +16914,18 @@ fn more_names_how_a_diffs_lines_are_drawn() {
     for expected in ["Wrap long lines", "Ignore whitespace"] {
         assert!(names.iter().any(|name| name == expected), "{names:?}");
     }
+    // Each says whether it is on, as well as showing it with a check.
+    for on in [false, true] {
+        runtime.set_diff_ignore_whitespace(on);
+        assert_eq!(
+            toggled(
+                super::view::diff_reading_choices(card, &runtime),
+                "Ignore whitespace"
+            ),
+            Some(on)
+        );
+    }
+    runtime.set_diff_ignore_whitespace(false);
     let wrapped = runtime.wraps_diff();
     drop(runtime.update(RepositoryAction::ToggleToolbarOverflow { card }));
     let task = runtime.update(RepositoryAction::ToggleDiffWrap { card });

@@ -1032,7 +1032,6 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
         let comparison = widget::row::with_children(comparison)
             .spacing(crate::design::TOOLBAR_GROUP_SPACING)
             .align_y(Alignment::Center);
-        let spacer = || -> Element<'a, M> { iced::widget::Space::new().width(Length::Fill).into() };
         let line = |children: Vec<Element<'a, M>>| -> Element<'a, M> {
             widget::container(
                 widget::row::with_children(children)
@@ -1046,27 +1045,36 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
             .width(Length::Fill)
             .into()
         };
-        if size.width >= diff_header_one_line(runtime, &review) {
-            let mut children: Vec<Element<'a, M>> = stepper.into_iter().collect();
+        let one_line = size.width >= diff_header_one_line(runtime, &review);
+        let (between, below) = if one_line {
             let comparison: Element<'a, RepositoryAction> = comparison.into();
-            children.push(comparison.map(map.clone()));
-            children.push(spacer());
-            children.extend(action);
-            line(children)
+            (Some(comparison.map(map.clone())), None)
         } else {
-            let first = (stepper.is_some() || action.is_some()).then(|| {
-                let mut first: Vec<Element<'a, M>> = stepper.into_iter().collect();
-                first.push(spacer());
-                first.extend(action);
-                line(first)
-            });
             // The narrowest pane is narrower than these controls together, so
             // a group that does not fit goes to the next line whole.
             let comparison: Element<'a, RepositoryAction> = comparison
                 .wrap()
                 .vertical_spacing(crate::design::space::S)
                 .into();
-            let comparison = widget::container(comparison.map(map.clone()))
+            (None, Some(comparison.map(map.clone())))
+        };
+        // The first line is the same row of the same column either way, so the
+        // way through the files, whose next file may be the one that changes
+        // the number of lines, keeps the keyboard and a held press.
+        let first = (one_line || stepper.is_some() || action.is_some()).then(|| {
+            let between =
+                widget::container(between.unwrap_or_else(|| iced::widget::Space::new().into()))
+                    .width(Length::Fill);
+            line(
+                stepper
+                    .into_iter()
+                    .chain([between.into()])
+                    .chain(action)
+                    .collect(),
+            )
+        });
+        let below = below.map(|comparison| {
+            widget::container(comparison)
                 .padding(iced::Padding {
                     top: if first.is_some() {
                         0.0
@@ -1077,11 +1085,12 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
                     bottom: crate::design::space::S,
                     left: crate::design::TOOLBAR_INSET,
                 })
-                .width(Length::Fill);
-            widget::column::with_children(first.into_iter().chain([comparison.into()]))
                 .width(Length::Fill)
                 .into()
-        }
+        });
+        widget::column::with_children(first.into_iter().chain(below))
+            .width(Length::Fill)
+            .into()
     })
     .height(Length::Shrink)
     .into()
@@ -3046,28 +3055,33 @@ pub(super) fn diff_reading_choices<'a>(
                   chosen: bool,
                   action: RepositoryAction|
      -> Element<'a, RepositoryAction> {
-        crate::ui_controls::popover_choice(icon, title, "", chosen, action.clone())
-            .on_press_maybe(enabled.then_some(action))
-            .width(Length::Fixed(OVERFLOW_CHOICE_WIDTH))
-            .into()
+        crate::interaction::keyboard_list_row(crate::interaction::pressed(
+            crate::ui_controls::popover_choice(icon, title, "", chosen, action.clone())
+                .on_press_maybe(enabled.then_some(action))
+                .width(Length::Fixed(OVERFLOW_CHOICE_WIDTH)),
+            chosen,
+        ))
     };
-    crate::ui_controls::pointer_moves_focus(widget::column::with_children([
-        choice(
-            Icon::Wrap,
-            "Wrap long lines",
-            runtime.wraps_diff(),
-            RepositoryAction::ToggleDiffWrap { card },
-        ),
-        choice(
-            Icon::Whitespace,
-            "Ignore whitespace",
-            runtime.diff_ignore_whitespace,
-            RepositoryAction::SetDiffIgnoreWhitespace {
-                card,
-                ignore: !runtime.diff_ignore_whitespace,
-            },
-        ),
-    ]))
+    crate::ui_controls::pointer_moves_focus(crate::interaction::keyboard_list(
+        widget::column::with_children([
+            choice(
+                Icon::Wrap,
+                "Wrap long lines",
+                runtime.wraps_diff(),
+                RepositoryAction::ToggleDiffWrap { card },
+            ),
+            choice(
+                Icon::Whitespace,
+                "Ignore whitespace",
+                runtime.diff_ignore_whitespace,
+                RepositoryAction::SetDiffIgnoreWhitespace {
+                    card,
+                    ignore: !runtime.diff_ignore_whitespace,
+                },
+            ),
+        ]),
+        true,
+    ))
 }
 
 /// The comparisons of a pane whose diff has no header, in its overflow.
