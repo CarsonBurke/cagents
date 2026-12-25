@@ -136,7 +136,7 @@ pub(super) fn ensure_unoccupied(
                 if conflict {
                     let place = place_name(&owner.source().launch.recipe.working_directory);
                     let label = match registry
-                        .saved_names(owner.actor())
+                        .saved_names(owner.source().id)
                         .map_err(refusal)?
                         .name(None)
                         .map(|name| name.trim().to_owned())
