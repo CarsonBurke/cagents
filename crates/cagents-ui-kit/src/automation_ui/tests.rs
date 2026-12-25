@@ -105,6 +105,116 @@ fn automation_draft_dirty_baseline_tracks_values_and_restored_edits() {
         assert!(draft.dirty(), "invalid input is still unsaved work");
     }
 }
+/// What the window saved comes back in the form it was written in, and goes
+/// when it is discarded.
+#[test]
+fn what_was_written_in_an_automation_comes_back_with_its_form() {
+    let reopened = |written: &State| {
+        let saved = serde_json::to_string(&written.unsent()).unwrap();
+        let mut state = State {
+            targets: written.targets.clone(),
+            accounts: written.accounts.clone(),
+            ..State::default()
+        };
+        state.restore_unsent(serde_json::from_str(&saved).unwrap());
+        assert_eq!(
+            state.unsent(),
+            written.unsent(),
+            "kept until its form opens"
+        );
+        state
+    };
+    let write = |state: &mut State| {
+        state.update(Action::Field(Field::Name, "Morning review".into()));
+        state.update(Action::Schedule(3));
+        state.update(Action::Weekday(4));
+        state.update(Action::Reuse(true));
+    };
+    let mut state = State::default();
+    state.update(Action::New);
+    assert!(state.unsent().is_empty(), "nothing is written yet");
+    write(&mut state);
+    let written = state.draft.as_ref().unwrap().values();
+    let mut state = reopened(&state);
+    state.update(Action::New);
+    assert!(state.draft.as_ref().unwrap().values() == written);
+    assert_eq!(state.unsent().len(), 1);
+    state.update(Action::CancelEdit);
+    let asked = state.discard_generation;
+    state.update(Action::DiscardDraft(asked));
+    assert!(state.unsent().is_empty());
+
+    // An edit comes back to its own automation, against the revision it was
+    // written on: a later one is not replaced unasked.
+    let (mut state, _) = editing(None, None);
+    write(&mut state);
+    let written = state.draft.as_ref().unwrap().values();
+    let base = state.draft.as_ref().unwrap().base;
+    let mut selected = state.selected.clone().unwrap();
+    let mut state = reopened(&state);
+    state.update(Action::New);
+    assert!(!state.draft_dirty(), "a new one is another form");
+    state.update(Action::CancelEdit);
+    selected.revision += 1;
+    state.selected = Some(selected);
+    state.update(Action::Edit);
+    let draft = state.draft.as_ref().unwrap();
+    assert!(draft.values() == written);
+    assert_eq!(draft.base, base);
+    assert_eq!(draft.saved, None);
+}
+/// A new automation's name is under "Show more settings", which opens so that
+/// it is seen to be back.
+#[test]
+fn the_name_written_for_a_new_automation_is_seen_when_it_comes_back() {
+    for name in ["Morning review", ""] {
+        let mut state = State::default();
+        state.update(Action::New);
+        state.update(Action::Field(Field::Name, name.into()));
+        state.update(Action::Schedule(3));
+        let left = state.unsent();
+        let mut state = State::default();
+        state.restore_unsent(left);
+        state.update(Action::New);
+        let draft = state.draft.as_ref().unwrap();
+        assert_eq!(draft.name, name);
+        assert_eq!(draft.advanced, !name.is_empty());
+    }
+}
+/// A project and an account that aren't offered any more are chosen again
+/// before the form can be saved: no other takes their place, however often the
+/// window goes.
+#[test]
+fn what_was_written_for_a_project_that_is_gone_goes_to_no_other() {
+    let (mut state, existing) = editing(None, None);
+    state.update(Action::CancelEdit);
+    state.update(Action::New);
+    state.update(Action::Field(Field::Name, "Morning review".into()));
+    let draft = state.draft.as_mut().unwrap();
+    draft.provider = provider_index(Provider::Codex).unwrap();
+    draft.account = DraftAccount::Listed(0);
+    let account = existing.definition.agent.account.clone();
+    let mut left = state.unsent();
+    assert_eq!(left[0].account, account);
+    assert_eq!(left[0].target, Some(existing.definition.agent.target));
+    let mut elsewhere = state.targets.clone();
+    elsewhere[0].target.directory = "/elsewhere".into();
+    for _ in 0..2 {
+        let mut state = State {
+            targets: elsewhere.clone(),
+            ..State::default()
+        };
+        state.restore_unsent(left);
+        state.update(Action::New);
+        let draft = state.draft.as_ref().unwrap();
+        assert_eq!(draft.name, "Morning review");
+        assert_eq!(draft.target, None);
+        assert!(draft.account == DraftAccount::Gone);
+        assert!(draft.definition(&state.models, &[]).is_err());
+        left = state.unsent();
+        assert_eq!(left[0].account, account);
+    }
+}
 #[test]
 fn automation_draft_navigation_requires_generation_fenced_discard() {
     let mut state = State::default();
@@ -8166,6 +8276,18 @@ fn an_automation_can_follow_a_saved_command() {
     assert!(state.error.as_deref().unwrap().contains("Focus"));
 
     state.update(Action::CommandInput("flaky tests".into()));
+    // It comes back with the form when the window goes before it is saved.
+    let mut reopened = State {
+        targets: state.targets.clone(),
+        accounts: state.accounts.clone(),
+        selected: state.selected.clone(),
+        ..State::default()
+    };
+    reopened.restore_unsent(state.unsent());
+    reopened.update(Action::Edit);
+    let written = state.draft.as_ref().unwrap().values();
+    assert!(reopened.draft.as_ref().unwrap().values() == written);
+
     let Some(Effect::Request {
         request: Request::Edit { definition, .. },
         ..

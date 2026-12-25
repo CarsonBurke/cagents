@@ -3029,7 +3029,7 @@ impl Cagents {
                 if automation {
                     self.workspace.discard_widget_focus_request(card_id);
                 }
-                self.apply_viewport(update, true, DurableChange::None)
+                self.unasked(|app| app.apply_viewport(update, true, DurableChange::None))
             })
             .unwrap_or_else(|error| {
                 self.report_strip_error(StripAttempt::Restore, Some(card_id), &error);

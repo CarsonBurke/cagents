@@ -31,6 +31,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod unsent;
+
 /// From this width the list sits beside the open command.
 const SIDE_BY_SIDE_WIDTH: f32 = 700.0;
 const LIST_WIDTH: f32 = 260.0;
@@ -492,6 +494,8 @@ impl Draft {
 
 #[derive(Default)]
 pub struct State {
+    /// What was written when the window last went, until its form opens.
+    unsent: Vec<crate::commands::UnsentCommand>,
     rows: Vec<Summary>,
     catalog: Catalog,
     proposals: Vec<ProposalSummary>,
@@ -539,6 +543,11 @@ impl State {
         if self.catalog != Catalog::Read {
             return None;
         }
+        self.unsent.retain(|unsent| {
+            unsent
+                .base
+                .is_none_or(|(id, _)| rows.iter().any(|row| row.id == id))
+        });
         let Open::Command(command) = &self.open else {
             return None;
         };
@@ -778,7 +787,7 @@ impl State {
                 if let Some(ask) = self.ask_before_leaving(&action) {
                     return ask;
                 }
-                self.draft = Some(Draft::new(None, &self.turned_off));
+                self.open_draft(Draft::new(None, &self.turned_off));
                 self.removing = false;
                 Some(Effect::Focus(name_id()))
             }
@@ -794,7 +803,7 @@ impl State {
                 let Open::Command(command) = &self.open else {
                     return None;
                 };
-                self.draft = Some(Draft::new(Some(command), &self.turned_off));
+                self.open_draft(Draft::new(Some(command), &self.turned_off));
                 self.removing = false;
                 Some(Effect::Focus(name_id()))
             }
@@ -1021,7 +1030,8 @@ impl State {
                 let reread = matches!(&self.open, Open::Command(open) if open.id == id);
                 self.open = Open::Command(command.clone());
                 if edit && self.draft.is_none() {
-                    self.draft = Some(Draft::new(Some(command), &self.turned_off));
+                    let draft = Draft::new(Some(command), &self.turned_off);
+                    self.open_draft(draft);
                     return Some(Effect::Focus(name_id()));
                 }
                 if !reread {

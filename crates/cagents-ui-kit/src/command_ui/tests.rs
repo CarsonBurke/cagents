@@ -954,3 +954,81 @@ fn the_instructions_hint_says_what_the_agent_is_given() {
         "The pull request's link, title, description and branch are added for the agent, and so is what you type at run time. You can also write {{pr.url}}, {{pr.number}}, {{repo}}, {{project}} and {{input}} where you want them."
     );
 }
+
+/// What the window saved comes back in the form it was written in, once, and
+/// goes when it is saved or discarded.
+#[test]
+fn what_was_written_in_a_form_comes_back_with_it() {
+    let reopened = |written: &State| {
+        let saved = serde_json::to_string(&written.unsent()).unwrap();
+        let mut state = State::default();
+        state.restore_unsent(serde_json::from_str(&saved).unwrap());
+        assert_eq!(
+            state.unsent(),
+            written.unsent(),
+            "kept until its form opens"
+        );
+        state
+    };
+    let mut state = State::default();
+    state.start_new();
+    assert!(state.unsent().is_empty(), "nothing is written yet");
+    type_name(&mut state, "Triage");
+    state.update(Action::Prompt(text_editor::Action::Edit(
+        text_editor::Edit::Paste(Arc::new("Sort the new issues".into())),
+    )));
+    state.update(Action::AddVariant);
+    state.update(Action::VariantModelId(1, "some-model".into()));
+    let written = state.draft.as_ref().unwrap().values();
+    // A save whose reply is lost is sent again as the same request.
+    let first = sent(state.update(Action::Save));
+
+    let mut state = reopened(&state);
+    open(&mut state, command("Review PR", 3));
+    state.update(Action::Edit);
+    assert_eq!(state.draft.as_ref().unwrap().name, "Review PR");
+    state.update(Action::CancelEdit);
+    state.start_new();
+    assert_eq!(state.draft.as_ref().unwrap().values(), written);
+    assert_eq!(state.unsent().len(), 1);
+    assert_eq!(sent(state.update(Action::Save)), first);
+
+    // An edit comes back against the revision it was written on.
+    let mut state = State::default();
+    open(&mut state, command("Review PR", 3));
+    state.update(Action::Edit);
+    type_name(&mut state, "Review");
+    let mut state = reopened(&state);
+    open(&mut state, command("Review PR", 4));
+    state.update(Action::Edit);
+    assert!(matches!(
+        sent(state.update(Action::Save)),
+        Request::Edit { revision: 3, definition, .. } if definition.name == "Review"
+    ));
+
+    // The palette's Edit opens the same form.
+    let mut state = State::default();
+    let saved = command("Review PR", 3);
+    let id = saved.id;
+    open(&mut state, saved.clone());
+    state.update(Action::Edit);
+    type_name(&mut state, "Review");
+    let mut state = reopened(&state);
+    let effect = state.edit_saved(id);
+    reply(&mut state, effect, Response::Command(Box::new(saved)));
+    assert_eq!(state.draft.as_ref().unwrap().name, "Review");
+
+    // Discarded, or its command gone, it is kept no longer.
+    let mut state = State::default();
+    state.start_new();
+    type_name(&mut state, "Discarded");
+    state.update(Action::CancelEdit);
+    state.update(Action::DiscardDraft);
+    assert!(state.unsent().is_empty());
+    open(&mut state, command("Review PR", 3));
+    state.update(Action::Edit);
+    type_name(&mut state, "Review");
+    let mut state = reopened(&state);
+    state.set_catalog(&[], Catalog::Read);
+    assert!(state.unsent().is_empty());
+}
