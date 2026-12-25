@@ -169,14 +169,48 @@ class HistorySearchTest {
         assertTrue(search.results.value.more)
         search.more()
         runCurrent()
-        assertEquals(3, asked[3].request.from)
-        asked[3].answer.complete(found("d"))
+        assertEquals(2, asked[3].request.from)
+        asked[3].answer.complete(found("c", "d"))
         pass(5.seconds)
         assertEquals(listOf("a", "b", "c", "d"), search.shown())
         // It waits twice as long as before, though more was read in between.
         assertEquals(4, asked.size)
         pass(2.seconds)
         assertEquals(5, asked.size)
+    }
+
+    @Test
+    fun listsWhatCameToRankAmongThePagesReadBefore() = runTest {
+        val search = search()
+        fun answer(from: Int, page: SavedConversations) {
+            runCurrent()
+            assertEquals(from, asked.last().request.from)
+            asked.last().answer.complete(page)
+            runCurrent()
+        }
+        search.ask(HistoryQuery("invoice"))
+        answer(0, found("a", "b", more = true))
+        search.more()
+        answer(2, found("c", "d", more = true))
+        search.more()
+        answer(4, found("e", "f"))
+        assertFalse(search.results.value.more)
+
+        // "new" ranks after "d" now.
+        search.ask(HistoryQuery("invoice"), again = true)
+        answer(0, found("a", "b", more = true))
+        search.more()
+        // A page of what shows already goes on to the next by itself.
+        answer(2, found("c", "d", more = true))
+        assertTrue(search.results.value.searching)
+        answer(4, found("new", "e", more = true))
+        assertEquals(listOf("a", "b", "c", "d", "e", "f", "new"), search.shown())
+        assertFalse(search.results.value.searching)
+        search.more()
+        answer(6, found("f"))
+        assertEquals(listOf("a", "b", "c", "d", "e", "f", "new"), search.shown())
+        assertFalse(search.results.value.more)
+        assertEquals(7, asked.size)
     }
 
     @Test

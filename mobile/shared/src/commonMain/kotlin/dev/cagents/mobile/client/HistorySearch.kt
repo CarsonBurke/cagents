@@ -30,6 +30,12 @@ data class HistoryResults(
     val conversations: List<SavedConversation> = emptyList(),
     /** Whether more matched than these. */
     val more: Boolean = false,
+    /**
+     * How many of the computer's matches, best first, were read since its
+     * first page last was. What [conversations] has beyond them was read
+     * before, and others may have come to rank among it.
+     */
+    val read: Int = 0,
     /** Whether the computer still reads its histories, so that these may yet change. */
     val reading: Boolean = false,
     /** Why what was said wasn't all looked through, so that some may be missing; null when it was, or the computer doesn't say. */
@@ -149,6 +155,7 @@ class HistorySearch(
             conversations = answer.conversations + rest,
             // Even past the end of what was read before: more may match by now.
             more = answer.more,
+            read = answer.conversations.size,
             reading = answer.reading,
             unsearched = answer.unsearched,
         )
@@ -176,13 +183,18 @@ class HistorySearch(
         val query = asked ?: return
         if (!shown.more || shown.reading || shown.searching || shown.failure != null || shown.answers != query) return
         launch(more = true) {
-            val answer = search(Call.SearchHistory(query.query.trim(), query.project, from = shown.conversations.size))
-            _results.value = shown.copy(
-                // One that moved since, as when it was gone on with, isn't listed twice.
-                conversations = (shown.conversations + answer.conversations).distinctBy { it.id },
-                more = answer.more && answer.conversations.isNotEmpty(),
-                failure = null,
-            )
+            var next = shown
+            // A page of only what shows already adds no row, and so nothing that would ask for the one after it.
+            do {
+                val answer = search(Call.SearchHistory(query.query.trim(), query.project, from = next.read))
+                next = next.copy(
+                    // One that moved since, as when it was gone on with, isn't listed twice.
+                    conversations = (next.conversations + answer.conversations).distinctBy { it.id },
+                    more = answer.more && answer.conversations.isNotEmpty(),
+                    read = next.read + answer.conversations.size,
+                )
+            } while (next.more && next.conversations.size == shown.conversations.size)
+            _results.value = next
         }
     }
 
