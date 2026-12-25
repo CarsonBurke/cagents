@@ -32,6 +32,8 @@ impl State {
 }
 
 impl Cagents {
+    /// Made anew each time: hardly more than one is open at once, and none is
+    /// long.
     pub(super) fn carry_open(&self) {
         self.carry_opened(FILES, self.kept_files());
         self.carry_opened(WORKTREE, self.kept_worktree_dialog());

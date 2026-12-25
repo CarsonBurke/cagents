@@ -52,7 +52,14 @@ impl Cagents {
     /// The open picker, for the window's next process.
     pub(in crate::app) fn kept_resume(&self) -> Option<KeptResume> {
         let state = &self.resume_ui;
-        state.open.then(|| KeptResume {
+        // JSON names no other path.
+        let named = (state.scope.as_ref()).is_none_or(|scope| {
+            let worktree = scope.worktree.iter();
+            (scope.roots.iter())
+                .chain(worktree.flat_map(|worktree| worktree.roots.iter().chain(&worktree.nested)))
+                .all(|path| path.to_str().is_some())
+        });
+        (state.open && named).then(|| KeptResume {
             query: state.query.clone(),
             scope: state.scope.clone(),
             chosen: state.chosen(),
