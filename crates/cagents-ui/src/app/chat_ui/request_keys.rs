@@ -16,9 +16,9 @@ use super::*;
 /// for the same one. As long as a card stands before its answers take a
 /// press, which is the same mistake the other way round.
 #[cfg(not(test))]
-pub(super) const SECOND_PRESS: Duration = Duration::from_millis(500);
+pub(in crate::app) const SECOND_PRESS: Duration = Duration::from_millis(500);
 #[cfg(test)]
-pub(super) const SECOND_PRESS: Duration = Duration::from_secs(60);
+pub(in crate::app) const SECOND_PRESS: Duration = Duration::from_secs(60);
 
 /// What on a card's answers has the keyboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,7 +98,7 @@ impl Runtime {
     /// the mouse the next key is one of its own. What is typed there still
     /// arrives.
     pub(in crate::app) fn rest_composer_keys(&self) {
-        if !crate::interaction::pointer_pressed_last() {
+        if key_moved_keyboard() {
             self.composer_rests.set(Some(Instant::now() + SECOND_PRESS));
         }
     }
@@ -127,12 +127,27 @@ impl Runtime {
             .map(|until| request_card::settles(self.target, until))
     }
 
+    /// Has the cards as well as the composer ignore a second press of the key
+    /// that brought the keyboard back to the pane: it may be on an answer. See
+    /// [`Self::rest_composer_keys`].
+    pub(in crate::app) fn rest_returned_keys(&mut self) {
+        if key_moved_keyboard() {
+            self.rest_all_keys();
+        }
+    }
+
     /// Has a second press of the key that just closed something do nothing,
     /// on the cards or in the composer.
     pub(super) fn rest_all_keys(&mut self) {
         self.request_cards.settle(SECOND_PRESS);
         self.rest_composer_keys();
     }
+}
+
+/// Whether a key, rather than the pointer, brought the keyboard to where it is.
+/// The window may not have seen the one that answered a dialog.
+fn key_moved_keyboard() -> bool {
+    !crate::interaction::pointer_pressed_last() || crate::interaction::answer_key_pressed_last()
 }
 
 impl Cagents {
@@ -163,11 +178,11 @@ impl Cagents {
     /// control in the conversation that goes with the press: its rows keep
     /// the keyboard to themselves, so nothing would have it. The key pressed
     /// twice sends nothing there. The pointer leaves the keyboard alone.
-    pub(super) fn key_goes_to_composer(&self, card: CardId) -> Task<Message> {
+    pub(super) fn key_goes_to_composer(&mut self, card: CardId) -> Task<Message> {
         if crate::interaction::pointer_pressed_last() || !self.card_holds_keyboard(card) {
             return Task::none();
         }
-        self.rest_composer_of(card);
+        self.rest_pane_keys(card);
         iced::widget::operation::focus(self.card_keyboard_focus(card)).map(cosmic::Action::App)
     }
 

@@ -4606,6 +4606,10 @@ impl Cagents {
             }
             Action::RequestFile(target, serial, file, event) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
+                    // Only a key says so. Pressed twice, it refuses nothing.
+                    if event == request_card::FileEvent::Patch(patch_view::Event::Unselect) {
+                        runtime.rest_all_keys();
+                    }
                     let place = runtime.patch_place();
                     return runtime
                         .request_cards

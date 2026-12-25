@@ -1257,6 +1257,89 @@ thread_local! {
     /// Whether the Space held down pressed a control, whose repeats then
     /// type nothing where the press took the keyboard.
     static SPACE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The last press, if it was of such a key: see [`answer_key_pressed_last`].
+    static ANSWER_KEY_LAST: std::cell::Cell<Option<AnswerKey>> =
+        const { std::cell::Cell::new(None) };
+    /// The key whose second press does nothing, and until when: see
+    /// [`rest_answer_key`].
+    static ANSWER_KEY_RESTS: std::cell::Cell<Option<(AnswerKey, Instant)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// A key that answers or closes what has the keyboard. Pressed twice, it
+/// reaches whatever has the keyboard next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnswerKey {
+    Enter,
+    Escape,
+    Space,
+}
+
+impl AnswerKey {
+    fn pressed(event: &cosmic::iced::keyboard::Event) -> Option<Self> {
+        use cosmic::iced::keyboard::{Event, Key, key::Named};
+        let Event::KeyPressed { key, .. } = event else {
+            return None;
+        };
+        match key {
+            Key::Named(Named::Enter) => Some(Self::Enter),
+            Key::Named(Named::Escape) => Some(Self::Escape),
+            Key::Character(character) if character.as_str() == " " => Some(Self::Space),
+            _ => None,
+        }
+    }
+}
+
+/// Notes a press for [`answer_key_pressed_last`], and ends a rest that it
+/// isn't part of. A dialog notes the keys pressed in it, which the window
+/// beneath may never see.
+fn note_answer_key(event: &Event) {
+    use cosmic::iced::keyboard;
+    match event {
+        Event::Mouse(mouse::Event::ButtonPressed(_))
+        | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. })
+        | Event::A11y(..) => {
+            ANSWER_KEY_LAST.set(None);
+            ANSWER_KEY_RESTS.set(None);
+        }
+        Event::Keyboard(key @ keyboard::Event::KeyPressed { .. }) if !is_modifier_press(event) => {
+            ANSWER_KEY_LAST.set(AnswerKey::pressed(key));
+            if !answer_key_rests(key) {
+                ANSWER_KEY_RESTS.set(None);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the last press was of Enter, Escape or Space, which answer or close
+/// what has the keyboard, rather than of the pointer or of another key, such
+/// as one that steps between panes.
+pub fn answer_key_pressed_last() -> bool {
+    ANSWER_KEY_LAST.get().is_some()
+}
+
+/// Has the Enter or Escape just pressed do nothing if it comes again within
+/// `second_press`, or for as long as it is held, where
+/// [`answer_key_rests`] is asked. Any other press ends that, so what is typed
+/// there loses nothing. A Space is typing.
+pub fn rest_answer_key(second_press: Duration) {
+    ANSWER_KEY_RESTS.set(
+        ANSWER_KEY_LAST
+            .get()
+            .filter(|key| *key != AnswerKey::Space)
+            .map(|key| (key, Instant::now() + second_press)),
+    );
+}
+
+/// Whether `event` is the same press as the one [`rest_answer_key`] was told
+/// of, come again.
+pub fn answer_key_rests(event: &cosmic::iced::keyboard::Event) -> bool {
+    use cosmic::iced::keyboard::Event;
+    ANSWER_KEY_RESTS.get().is_some_and(|(resting, until)| {
+        AnswerKey::pressed(event) == Some(resting)
+            && (matches!(event, Event::KeyPressed { repeat: true, .. }) || Instant::now() < until)
+    })
 }
 
 /// Whether a Space pressed a control since [`take_space_press`] last asked.
@@ -3966,6 +4049,12 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        if matches!(
+            self.kind,
+            Kind::NotesInput { .. } | Kind::WindowInput { .. } | Kind::Dialog
+        ) {
+            note_answer_key(event);
+        }
         if matches!(
             self.kind,
             Kind::NotesInput { .. } | Kind::WindowInput { .. }

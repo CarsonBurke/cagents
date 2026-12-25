@@ -627,7 +627,7 @@ impl Cagents {
         let (card, opened) =
             self.insert_chat_card_as(session, None, ephemeral, Some(source), title, None, false);
         // The key that chose the project, pressed twice, doesn't start it.
-        self.rest_composer_of(card);
+        self.rest_pane_keys(card);
         let closed = self.let_moved_chat_go(source);
         self.persist();
         Task::batch([closed, opened])

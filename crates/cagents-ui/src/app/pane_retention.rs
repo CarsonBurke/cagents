@@ -253,6 +253,11 @@ pub(super) fn build_terminal_content(
                 props.card_focused && !props.find.as_ref().is_some_and(|find| find.focused),
             )
             .on_shortcut(move |event| {
+                // A key that closed what covered the terminal, pressed twice,
+                // isn't for the program in it.
+                if crate::interaction::answer_key_rests(&event) {
+                    return Some(Message::ChatUi(chat_ui::Action::RequestKeyIgnored));
+                }
                 let keyboard::Event::KeyPressed {
                     key,
                     physical_key,

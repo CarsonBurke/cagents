@@ -19,6 +19,7 @@ use crate::repository_widget::diff_menu::{copy_entries, text_menu, text_without_
 use crate::repository_widget::diff_quote::{self, Edit};
 use crate::text_selection::document::{self, Column, Document, Selection, Side};
 use cosmic::Element;
+use cosmic::iced::keyboard::{Key, key::Named};
 use cosmic::iced::{self, Alignment, Length};
 use cosmic::widget;
 use std::cell::Cell;
@@ -583,6 +584,8 @@ pub enum Event {
     ShowMore,
     /// Do this with the selected lines, as chosen in the menu.
     Text(DiffTextCommand),
+    /// Clear the selection, as Escape does.
+    Unselect,
 }
 
 impl ViewState {
@@ -596,6 +599,10 @@ impl ViewState {
             Event::ShowMore => self.more += 1,
             // The lines are the patch's: see [`PatchModel::update`].
             Event::Text(_) => {}
+            Event::Unselect => {
+                let caret = |held: Selection| Selection::caret(held.side, held.head);
+                self.selection.set(self.selection.get().map(caret));
+            }
         }
     }
 
@@ -1484,7 +1491,9 @@ impl PatchModel {
                 .width(Length::Fill)
                 .into()
         };
-        let body = document::document(
+        let unselect = on_event(Event::Unselect);
+        let selected = Rc::clone(&patch);
+        let body = document::document_with_keys(
             body,
             Rc::clone(&patch),
             name,
@@ -1494,6 +1503,13 @@ impl PatchModel {
                 left: gutter_width,
                 right: f32::INFINITY,
             }],
+            // Told rather than done unseen: the same key pressed again may be
+            // an answer around the patch.
+            move |key| {
+                let escape = matches!(key, Key::Named(Named::Escape));
+                let selected = selected.selection().is_some_and(|held| !held.is_empty());
+                (escape && selected).then(|| unselect.clone())
+            },
         );
         let more = capped.then(|| {
             Element::from(
