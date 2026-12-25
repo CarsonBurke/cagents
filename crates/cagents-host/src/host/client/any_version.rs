@@ -1,4 +1,4 @@
-//! Answers the five questions that any version of cagents can ask; see
+//! Answers the questions that any version of cagents can ask; see
 //! [`crate::terminal_ipc::any_version`].
 
 use std::{
@@ -26,8 +26,8 @@ use crate::{
         ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, SHUTDOWN_VERSION,
         ServerResponse, ShutdownOperation, ShutdownOutcome, ShutdownState, StartupState,
         any_version::{
-            Accepted, Answer, Asked, HELLO, Hello, Refused, STATUS, STOP, Session, Status, WORK,
-            Work, read_ask, write_any_version,
+            Accepted, Answer, Asked, HELLO, Hello, PREPARE, Refused, STATUS, STOP, Session, Status,
+            WORK, Work, read_ask, write_any_version,
         },
     },
 };
@@ -36,7 +36,7 @@ use crate::{
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// What this service can be asked.
-const ASKS: [&str; 4] = [HELLO, STATUS, WORK, STOP];
+const ASKS: [&str; 5] = [HELLO, STATUS, WORK, STOP, PREPARE];
 
 /// More than any person has open, and what one answer surely holds.
 const MOST_SESSIONS: usize = 1000;
@@ -83,7 +83,7 @@ pub(super) fn serve<F: FnOnce() -> Peer>(
                 status: Some(status(host)),
                 ..none
             },
-            WORK | STOP if peer.requires_session_authority => Answer {
+            WORK | STOP | PREPARE if peer.requires_session_authority => Answer {
                 refused: Some(Refused::because(
                     Refused::CALLER,
                     "An agent's own programs can't ask for this; use the cagents command",
@@ -93,6 +93,16 @@ pub(super) fn serve<F: FnOnce() -> Peer>(
             WORK => Answer {
                 work: Some(work(host)),
                 ..none
+            },
+            PREPARE => match prepare(host, ask.version.as_deref()) {
+                Ok(()) => Answer {
+                    prepare: Some(Accepted { accepted: true }),
+                    ..none
+                },
+                Err(refused) => Answer {
+                    refused: Some(refused),
+                    ..none
+                },
             },
             STOP => match stop(host, client, stream, ask.anyway) {
                 Ok(()) => return,
@@ -163,6 +173,21 @@ fn in_json(path: PathBuf) -> Option<PathBuf> {
     path.to_str().is_some().then_some(path)
 }
 
+/// Gets the newest version ready, or the one that is wanted.
+fn prepare(host: &SharedHost, version: Option<&str>) -> Result<(), Refused> {
+    let Some(handle) = host.services().next_version() else {
+        return Err(Refused::because(
+            Refused::INSTALLER,
+            "This cagents wasn't installed by its own installer, so it can't get a new version \
+             itself",
+        ));
+    };
+    handle.ask(version).map_err(|why| Refused {
+        why,
+        ..Refused::default()
+    })
+}
+
 fn status(host: &SharedHost) -> Status {
     let (returning, startup_trouble) = match host.startup_state() {
         StartupState::Ready => (0, None),
@@ -183,6 +208,10 @@ fn status(host: &SharedHost) -> Status {
         trouble,
         ..Status::default()
     };
+    if let Some(handle) = host.services().next_version() {
+        status.next = handle.next();
+        status.preparing = handle.preparing();
+    }
     let live = everything_live(host);
     for live in &live {
         match live.surface {
