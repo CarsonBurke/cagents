@@ -312,7 +312,7 @@ impl Cagents {
                         // Its new cagents may answer what the old one couldn't.
                         let reread = Task::batch([
                             self.device_updated_github(),
-                            self.device_updated_statuses(),
+                            self.device_updated_statuses(&run.device),
                         ]);
                         let summary = if unchanged {
                             format!(

@@ -318,10 +318,8 @@ fn a_failed_update_stays_offered_for_another_try() {
     assert!(app.device_update_ui.offer.is_some());
 }
 
-/// A device too old to count its checkouts' changes is asked for them as
-/// soon as it was updated from this window, not ten minutes on.
-#[test]
-fn a_finished_update_reads_the_change_counts_it_was_too_old_for() {
+/// A window whose only project's change counts were just asked for.
+fn app_reading_change_counts() -> (Cagents, ProjectId) {
     let mut app = app();
     let project_id = ProjectId::new();
     let repository = PathBuf::from("/srv/device-only/demo/.git");
@@ -346,6 +344,17 @@ fn a_finished_update_reads_the_change_counts_it_was_too_old_for() {
             }],
         }),
     ));
+    assert!(app.device_ui.statuses.reading(project_id));
+    (app, project_id)
+}
+
+/// A device too old to count its checkouts' changes is asked for them as
+/// soon as it was updated from this window, not ten minutes on. Updating
+/// another device asks this one nothing.
+#[test]
+fn a_finished_update_reads_the_change_counts_it_was_too_old_for() {
+    let (mut app, project_id) = app_reading_change_counts();
+    app.sidebar_model.device = Some("rr".into());
     app.device_statuses_read(
         project_id,
         Err(crate::device_service::ReadFailure::Failed(format!(
@@ -358,9 +367,33 @@ fn a_finished_update_reads_the_change_counts_it_was_too_old_for() {
     drop(app.read_device_statuses(project_id, false));
     assert!(!app.device_ui.statuses.reading(project_id), "too old");
 
-    running(&mut app, "rr", Need::Update(Some(208)));
-    drop(app.update_device_update(Action::Finished(Ok(success()))));
-    assert!(app.device_ui.statuses.reading(project_id), "updated");
+    for (updated, reads) in [("other", false), ("rr", true)] {
+        running(&mut app, updated, Need::Update(Some(208)));
+        drop(app.update_device_update(Action::Finished(Ok(success()))));
+        assert_eq!(
+            app.device_ui.statuses.reading(project_id),
+            reads,
+            "{updated} was updated"
+        );
+    }
+}
+
+/// Every checkout of every project is a lot to read at once, so an update
+/// reads none in a window that was missing nothing: this computer's, or that
+/// of a device that has answered.
+#[test]
+fn a_finished_update_reads_no_change_counts_where_none_were_missing() {
+    for device in [None, Some("rr")] {
+        let (mut app, project_id) = app_reading_change_counts();
+        app.sidebar_model.device = device.map(str::to_owned);
+        app.device_statuses_read(project_id, Ok(Vec::new()));
+        // Only what was missing decides, not that it was read a moment ago.
+        app.device_ui.statuses.wake(project_id);
+
+        running(&mut app, "rr", Need::Update(Some(208)));
+        drop(app.update_device_update(Action::Finished(Ok(success()))));
+        assert!(!app.device_ui.statuses.reading(project_id), "{device:?}");
+    }
 }
 
 #[test]

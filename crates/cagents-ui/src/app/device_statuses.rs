@@ -19,7 +19,12 @@ pub(super) struct State {
     /// The checkouts a project's last read didn't get to. The next begins
     /// with them, so no checkout of a large project is always left out.
     left_out: HashMap<ProjectId, HashSet<PathBuf>>,
+    /// When the device last said that it predates the request, while it is
+    /// left alone for that.
     outdated: Option<Instant>,
+    /// Whether that was the last thing it answered, which its coming back
+    /// alone doesn't change.
+    too_old: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -33,8 +38,10 @@ enum Read {
 /// How a read of a project's checkouts ended.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ended {
-    /// The device answered, refused, or ran out of time.
+    /// The device answered or refused.
     Settled,
+    /// The device's service ran out of time, or was stopping.
+    Unserved,
     /// The device predates the request.
     Outdated,
     /// The connection was lost before an answer came.
@@ -45,6 +52,7 @@ impl Ended {
     fn of<T>(result: &Result<T, ReadFailure>) -> Self {
         match result {
             Err(ReadFailure::Disconnected { .. }) => Self::CutOff,
+            Err(ReadFailure::Unserved { .. }) => Self::Unserved,
             Err(ReadFailure::Failed(error)) if cagents_source_control::predates_request(error) => {
                 Self::Outdated
             }
@@ -106,7 +114,11 @@ impl State {
         {
             *read = Read::Rests(now + now.saturating_duration_since(at) * REST);
         }
-        self.outdated = (ended == Ended::Outdated).then_some(now);
+        // Without an answer, what is known of its version still holds.
+        if ended != Ended::Unserved {
+            self.too_old = ended == Ended::Outdated;
+            self.outdated = self.too_old.then_some(now);
+        }
     }
 
     /// The device's service may be another one than before, so what it was
@@ -168,9 +180,16 @@ impl Cagents {
         })
     }
 
-    /// Asks a device just updated from this window what every project's
-    /// checkouts hold, since the cagents it had may have been too old to say.
-    pub(super) fn device_updated_statuses(&mut self) -> Task<Message> {
+    /// Asks this window's device what every project's checkouts hold, once
+    /// `updated` from this window, if the cagents it had was too old to say.
+    /// Any other update changes nothing about what the rows show, and reading
+    /// every checkout at once is a lot to ask.
+    pub(super) fn device_updated_statuses(&mut self, updated: &str) -> Task<Message> {
+        if self.sidebar_model.device.as_deref() != Some(updated)
+            || !std::mem::take(&mut self.device_ui.statuses.too_old)
+        {
+            return Task::none();
+        }
         self.device_ui.statuses.answers_anew();
         let projects: Vec<ProjectId> = self
             .sidebar_model
@@ -306,6 +325,30 @@ mod tests {
         assert!(!state.starts(other, false, start + Duration::from_secs(60)));
         assert!(state.starts(other, true, start + Duration::from_secs(60)));
         assert!(state.starts(one, false, start + OUTDATED_FOR));
+    }
+
+    /// Its update ends with its service stopping, and it may be noticed to
+    /// answer again before the update is said to have finished. Neither is an
+    /// answer about its version.
+    #[test]
+    fn only_an_answer_ends_a_device_being_too_old() {
+        let mut state = State::default();
+        let project = ProjectId::new();
+        let now = Instant::now();
+        let read = |state: &mut State, ended| {
+            state.wake(project);
+            assert!(state.starts(project, true, now));
+            state.finished(project, ended, now);
+        };
+        read(&mut state, Ended::Outdated);
+        for unanswered in [Ended::Unserved, Ended::CutOff] {
+            read(&mut state, unanswered);
+            assert!(state.too_old && state.outdated.is_some());
+        }
+        state.answers_anew();
+        assert!(state.too_old && state.outdated.is_none());
+        read(&mut state, Ended::Settled);
+        assert!(!state.too_old);
     }
 
     /// The device's service answering again may be a newer one, however it
