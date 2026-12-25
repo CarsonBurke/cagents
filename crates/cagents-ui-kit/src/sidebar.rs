@@ -264,7 +264,9 @@ impl SidebarMode {
 /// Coarse filters which can be combined with the free-text query. A view
 /// saved by a build that had a pull request filter restores as `All`; its
 /// list now lives in the Worktrees pane (see `known_or_default`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum SidebarFilter {
     #[default]
     All,
@@ -3418,7 +3420,7 @@ pub use source_control_model::{
     ReviewPosition, ReviewScope, SourceControlModel, TreeGitStatus,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum SidebarSelection {
     Project(ProjectId),
     Worktree {
@@ -3438,7 +3440,9 @@ struct PanelSelection {
     basis: Option<DiffBasis>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum FileListMode {
     #[default]
     Tree,
@@ -3446,7 +3450,7 @@ pub enum FileListMode {
 }
 
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub enum ChangeTreeScope {
     Branch,

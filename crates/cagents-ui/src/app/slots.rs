@@ -42,6 +42,9 @@ pub(super) struct State {
     /// Whether a slot's pane gave way to another that shows the same session,
     /// which the strip and the saved view have yet to show; see [`Cagents::replace_slot_pane`].
     replaced: bool,
+    /// How far the strip was scrolled when the window was saved, for the
+    /// first strip shown.
+    pub(super) saved_offset: Option<f32>,
 }
 
 #[cfg(test)]
@@ -91,7 +94,7 @@ impl Slots {
 
 /// A channel, or a worktree or folder outside every channel, that the window
 /// showed.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 pub(super) struct EnteredFrom {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     channel: Option<ChannelId>,
@@ -124,6 +127,24 @@ impl Slots {
     /// Whether there is nothing to save.
     pub(super) fn is_empty(&self) -> bool {
         self.cards.is_empty() && !self.active
+    }
+
+    /// Hashes what a saved view holds of the slots.
+    pub(super) fn hash_saved(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let Self {
+            cards,
+            active,
+            widths,
+            entered_from,
+        } = self;
+        cards.hash(state);
+        active.hash(state);
+        for (card, width) in widths {
+            card.hash(state);
+            width.to_bits().hash(state);
+        }
+        entered_from.hash(state);
     }
 
     pub(super) fn cards(&self) -> &[CardId] {
@@ -1045,7 +1066,8 @@ impl Cagents {
         change: DurableChange,
     ) -> Task<Message> {
         self.slots_ui.installed = true;
-        let installed = self.install_strip(strip, None, change);
+        let offset = self.slots_ui.saved_offset.take();
+        let installed = self.install_strip(strip, offset, change);
         if changed {
             Task::batch([installed, self.save_window_view_soon()])
         } else {
