@@ -268,6 +268,7 @@ fn a_window_starting_the_draft_itself_keeps_its_own_start() {
             upgrade_unsaved: false,
             shared_attachment: None,
             reopening_admission: None,
+            behind: None,
             resume_committed: false,
         })),
     );
@@ -370,6 +371,7 @@ fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
                     resume_committed: false,
                     shared_attachment: None,
                     reopening_admission: None,
+                    behind: None,
                     recovery: Some(AccountRecovery {
                         source: stopped.clone(),
                         committed: false,

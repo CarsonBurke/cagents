@@ -1325,6 +1325,7 @@ impl Cagents {
             Action::Ready(target, ready) => {
                 let task = self.handle_chat_ready(target, ready);
                 self.end_unstarted_idle_resume(target);
+                self.advance_start_line();
                 return task;
             }
             Action::ChatCloseAccepted(target, handoff) => {
@@ -1695,8 +1696,7 @@ impl Cagents {
                 if self.blocked_details_source(card) == Some(&source)
                     && let Some(text) = self.blocked_details_text(card)
                 {
-                    text_copy::invalidate();
-                    return iced::clipboard::write(text.to_owned()).map(cosmic::Action::App);
+                    return copy_saying(text.to_owned(), "Copied details");
                 }
             }
             Action::UnnamedAgentRunning(card, source, running) => {
@@ -3705,8 +3705,8 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && let Some(text) = runtime.failure_details(&key)
                 {
-                    text_copy::invalidate();
-                    return iced::clipboard::write(text).map(cosmic::Action::App);
+                    let key = text_copy::CopyKey::Failure(key);
+                    return text_copy::write_told(text_copy::Intent::begin(), target, key, text);
                 }
             }
             Action::FailureCopied(target, key, request, result) => {
@@ -4177,7 +4177,9 @@ impl Cagents {
                 }
             },
             // The newer copy says what became of it.
-            Action::ImageWritten(intent, _) | Action::TextWritten(intent, ..)
+            Action::ImageWritten(intent, _)
+            | Action::TextWritten(intent, ..)
+            | Action::CopySaid(intent, ..)
                 if !intent.is_current() => {}
             Action::ImageWritten(_, result) => {
                 let notice = match result {
@@ -4192,9 +4194,15 @@ impl Cagents {
                     return runtime.tell_copy(key, None);
                 }
             }
+            Action::CopySaid(_, copied, Ok(())) => {
+                self.status = Some(
+                    TransientNotice::success(Raised::Asked, copied)
+                        .with_key(NoticeKey::ClipboardWrite),
+                );
+            }
             // A notice waits for a reader who is in another window; what a
             // copy control says soon goes.
-            Action::TextWritten(.., Err(error)) => {
+            Action::TextWritten(.., Err(error)) | Action::CopySaid(.., Err(error)) => {
                 self.status = Some(
                     TransientNotice::error(Raised::Asked, not_copied("text", error))
                         .with_key(NoticeKey::ClipboardWrite),

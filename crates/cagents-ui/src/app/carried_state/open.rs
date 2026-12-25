@@ -213,6 +213,7 @@ mod tests {
             retry_confirmation: None,
             candidate: None,
             edited: false,
+            reading: None,
         }
     }
 

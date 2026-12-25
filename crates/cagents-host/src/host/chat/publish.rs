@@ -961,6 +961,14 @@ fn start_publishing_inner(
         chat::protocol::create_for_antigravity_policy_resume(&process_launch, policy)
     } else if process_launch.provider == Provider::Claude
         && !process_launch.needs_read_only_history()
+        && restart_launch.is_none()
+        && lost_with_power(host, requested_source.id)
+        && chat::protocol::claude::history_is_gone(&process_launch)
+    {
+        tracing::warn!(chat = %requested_source.id, "a conversation was lost with the power; it begins anew");
+        chat::protocol::create_claude_anew(&process_launch, claude_settings)
+    } else if process_launch.provider == Provider::Claude
+        && !process_launch.needs_read_only_history()
         && retained_actor::enabled(Provider::Claude, &chat::protocol::TransportSpec::JsonLines)
     {
         // The helper reads the history it will show and page through.
@@ -2350,6 +2358,24 @@ fn recorded_agent_model_settings_for_resume(
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
     let agent = recorded_agent_for_resume(&store, session_id, provider)?;
     Some((agent.spec.model, agent.spec.reasoning_effort))
+}
+
+/// Whether the conversation of the agent of `session_id` may have been lost as
+/// the computer went down. Where nothing is saved of any other, it was moved or
+/// deleted.
+fn lost_with_power(host: &SharedHost, session_id: TerminalId) -> bool {
+    let Ok(registry) = super::super::agent_execution::registry(host) else {
+        return false;
+    };
+    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    recorded_agent_for_resume(&store, session_id, Provider::Claude).is_some_and(|agent| {
+        store
+            .agent_conversation_at_risk(agent.id, super::super::agent_execution::now())
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, chat = %session_id, "cannot tell whether a conversation was lost with the power");
+                false
+            })
+    })
 }
 
 /// The permission mode the person chose for the saved conversation of

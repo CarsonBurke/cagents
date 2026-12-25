@@ -77,7 +77,7 @@ impl RepositoryRuntime {
     }
 
     pub(super) fn auto_save_revision(&self) -> Option<u64> {
-        if self.has_editor_recovery() {
+        if self.has_editor_recovery() || self.refactor_running() {
             return None;
         }
         match &self.document {
@@ -268,7 +268,7 @@ impl RepositoryRuntime {
                 if !document.conflict
                     && document.error.is_none()
                     && document.durability_warning().is_none()
-                    && (document.active_save.is_some() || (self.auto_save && document.dirty)))
+                    && (self.is_saving() || (self.auto_save && document.dirty)))
     }
 
     pub fn request_save(&mut self, card: CardId, overwrite: bool) -> Task<RepositoryAction> {
@@ -334,7 +334,7 @@ impl RepositoryRuntime {
         + 'static,
     ) -> Task<RepositoryAction> {
         self.clear_resolved_operation_recovery();
-        if self.has_editor_recovery() {
+        if self.has_editor_recovery() || self.save_follows_refactor() {
             return Task::none();
         }
         if !overwrite
@@ -740,7 +740,11 @@ impl RepositoryRuntime {
         self.disk_comparison = None;
         self.push_lsp_edits(edits);
         // Completions and hover answered positions in the replaced text.
+        let given_up = self.refactor_heading();
         self.dismiss_editor_results();
+        if let Some(heading) = given_up {
+            self.say_refactor(heading, "This file changed on disk meanwhile. Try again.");
+        }
         self.refresh_find_matches();
         Task::batch([self.markdown_task(card), self.diagram_task(card)])
     }
