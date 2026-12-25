@@ -2736,7 +2736,8 @@ brings back one, first a chat that waits for you. From wherever you are,
 notification or search. A chat that is done and that you have seen closes with
 its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again. If it had a message
 you didn't send, a notice says the message is kept, and **Reopen** on it brings
-the chat back. Later, find it in **Resume chat**.
+the chat back. Later, find it in **Resume chat**: while anything is unsent,
+**Unsent** there lists those chats from every project.
 
 **End chat**, in a tab's menu and the command palette, stops a chat that is
 still working. It asks first. If the background service doesn't answer, cagents

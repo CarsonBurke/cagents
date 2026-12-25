@@ -50,7 +50,7 @@ pub(super) struct State {
     /// Indices of the rows the query and scope admit, best first.
     visible: Vec<usize>,
     /// How many rows the query admits at each reach, for the scope choice.
-    counts: [usize; 3],
+    counts: [usize; Reach::ALL.len()],
     /// The sessions found conversations resume with, and their accounts' names.
     seeds: Arc<[chat::Session]>,
     seed_accounts: Vec<String>,
@@ -154,6 +154,11 @@ impl Selection {
 }
 
 impl State {
+    /// Whether any chat listed, whatever the search, holds something unsent.
+    fn holds_unsent(&self) -> bool {
+        self.rows.iter().any(|row| row.unsent.is_some())
+    }
+
     fn row_at(&self, index: usize) -> Option<&Row> {
         self.visible
             .get(index)
@@ -435,10 +440,18 @@ pub enum Reach {
     Worktree,
     Project,
     Everywhere,
+    /// What was never sent, wherever its chat ran. Offered only while there
+    /// is some.
+    Unsent,
 }
 
 impl Reach {
-    const ALL: [Self; 3] = [Self::Worktree, Self::Project, Self::Everywhere];
+    const ALL: [Self; 4] = [
+        Self::Worktree,
+        Self::Project,
+        Self::Everywhere,
+        Self::Unsent,
+    ];
 
     fn index(self) -> usize {
         self as usize
@@ -465,9 +478,11 @@ pub(super) struct WorktreeScope {
 }
 
 impl Scope {
-    fn admits(&self, reach: Reach, directory: &Path) -> bool {
+    fn admits(&self, reach: Reach, row: &Row) -> bool {
+        let directory = &row.directory;
         match reach {
             Reach::Everywhere => true,
+            Reach::Unsent => row.unsent.is_some(),
             Reach::Project => self.roots.iter().any(|root| directory.starts_with(root)),
             Reach::Worktree => self.worktree.as_ref().is_some_and(|worktree| {
                 worktree
@@ -508,11 +523,14 @@ impl Scope {
         }
     }
 
-    /// The reaches the reader can choose between.
-    fn reaches(&self) -> impl Iterator<Item = Reach> + '_ {
-        Reach::ALL
-            .into_iter()
-            .filter(|reach| *reach != Reach::Worktree || self.worktree.is_some())
+    /// The reaches the reader can choose between. `unsent` is whether any
+    /// chat holds something unsent.
+    fn reaches(&self, unsent: bool) -> impl Iterator<Item = Reach> + '_ {
+        Reach::ALL.into_iter().filter(move |reach| match reach {
+            Reach::Worktree => self.worktree.is_some(),
+            Reach::Project | Reach::Everywhere => true,
+            Reach::Unsent => unsent,
+        })
     }
 
     fn label(&self, reach: Reach) -> String {
@@ -523,6 +541,7 @@ impl Scope {
                 .map_or_else(String::new, |worktree| worktree.label.clone()),
             Reach::Project => self.project.clone(),
             Reach::Everywhere => "Everywhere".into(),
+            Reach::Unsent => "Unsent".into(),
         }
     }
 }
@@ -1187,7 +1206,9 @@ impl Cagents {
         let Some(scope) = &self.resume_ui.scope else {
             return Task::none();
         };
-        let reaches = scope.reaches().collect::<Vec<_>>();
+        let reaches = scope
+            .reaches(self.resume_ui.holds_unsent())
+            .collect::<Vec<_>>();
         let at = reaches
             .iter()
             .position(|reach| *reach == scope.reach)
@@ -1437,7 +1458,7 @@ impl Cagents {
         state.hidden = None;
         state.scope = scope;
         state.missing.clear();
-        state.counts = [0; 3];
+        state.counts = Default::default();
         state.replace = None;
         state.asked_from = None;
         state.error = None;
@@ -4328,7 +4349,7 @@ fn resume_matches(
     heard: &heard::Listening,
     scope: Option<&Scope>,
     chosen: Option<usize>,
-) -> (Vec<usize>, [usize; 3]) {
+) -> (Vec<usize>, [usize; Reach::ALL.len()]) {
     let query = Query::new(query);
     let mut ranked = rows
         .iter()
@@ -4346,23 +4367,23 @@ fn resume_matches(
     // to rather than one here that only has its letters.
     keep_written(&mut ranked, |(fit, _)| *fit);
     let kept = chosen.filter(|chosen| !ranked.contains(chosen));
-    let mut counts = [0; 3];
+    let mut counts = [0; Reach::ALL.len()];
     ranked.retain(|(_, index)| {
-        let directory = &rows[*index].directory;
+        let row = &rows[*index];
         let Some(scope) = scope else {
             counts[Reach::Everywhere.index()] += 1;
             return true;
         };
         for reach in Reach::ALL {
-            if scope.admits(reach, directory) {
+            if scope.admits(reach, row) {
                 counts[reach.index()] += 1;
             }
         }
-        scope.admits(scope.reach, directory)
+        scope.admits(scope.reach, row)
     });
     if let Some(kept) = kept {
         let reach = scope.map_or(Reach::Everywhere, |scope| scope.reach);
-        if scope.is_none_or(|scope| scope.admits(reach, &rows[kept.1].directory)) {
+        if scope.is_none_or(|scope| scope.admits(reach, &rows[kept.1])) {
             // Only here: looking elsewhere lists the rows anew, without it.
             counts[reach.index()] += 1;
             ranked.push(kept);
