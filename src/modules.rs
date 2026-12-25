@@ -47,6 +47,9 @@ pub mod daemon;
 #[cfg(feature = "ui")]
 #[doc(hidden)]
 pub mod daemon_health;
+#[cfg(any(feature = "ui", feature = "host"))]
+#[doc(hidden)]
+pub mod damaged_database;
 #[doc(hidden)]
 pub use cagents_os::descriptor;
 pub use cagents_os::descriptor_frame;
