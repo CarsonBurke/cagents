@@ -2590,10 +2590,14 @@ ahead of the rest. Its context menu copies it, and hovering its text shows
 more of it. Two or more messages sit under a heading that folds them, numbered
 in the order they go; where some go at the next step and others the next turn,
 each says which instead. **Send now** hands what is waiting to the agent before
-the turn ends, where the agent can take it early. While it is offered, the
+the turn ends, where the provider can take it early. While it is offered, the
 send key does the same when nothing is typed or attached and no request waits
-for your answer. If Claude Code doesn't answer within half a minute, the queue
-says **not taken yet, try again**; trying again never sends a message twice.
+for your answer. If that cuts a reply short, the reply ends with **This reply
+was cut short for your next message**. If Claude Code doesn't answer within
+half a minute, the queue says **not taken yet, try again**; trying again never
+sends a message twice. Messages still being sent after 30 seconds say **Not
+gone yet**. Try **Stop**, or `Esc` if you have a draft: it asks the agent to
+end the turn and give them back, which takes the agent's answer.
 
 Revising a waiting message means taking it back. The message leaves the queue
 and returns to the composer with its attachments, ahead of anything typed
