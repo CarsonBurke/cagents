@@ -497,6 +497,7 @@ print(read(struct.unpack('<I',read(4))[0]).decode())
             valid_after.text,
             crate::chat::runtime::CourierEntry::Prompt,
             Some(evidence),
+            Vec::new(),
             TIMEOUT,
         )
         .unwrap();

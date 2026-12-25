@@ -8,6 +8,9 @@
 //! by a lock, so a copy whose process is gone is one nobody can save any
 //! more: opening its file again brings the text back, as edits the reader
 //! decides about.
+//!
+//! A copy also stays after a save the disk didn't confirm, as a power cut can
+//! undo that. It is then named as an edit of the version it holds itself.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -55,9 +58,15 @@ pub fn keep_in(directory: PathBuf) {
     }
 }
 
-/// The newest text a finished process left unsaved for `file`.
-pub(crate) fn find(file: &Path) -> Option<Recovered> {
-    STORE.get()?.find(file)
+/// The version a file holds now, and when it was written.
+pub(crate) type OnDisk = (blake3::Hash, SystemTime);
+
+/// The newest text a finished process left for `file` that the file may lack.
+///
+/// Text that was saved is only looked for in a file older than its copy, which
+/// went back to what it was before that save, or in one that is missing.
+pub(crate) fn find(file: &Path, on_disk: Option<OnDisk>) -> Option<Recovered> {
+    STORE.get()?.find(file, on_disk)
 }
 
 /// Unsaved text found again, and the copy it was read from.
@@ -140,7 +149,7 @@ impl Store {
             })
     }
 
-    fn find(&self, file: &Path) -> Option<Recovered> {
+    fn find(&self, file: &Path, on_disk: Option<OnDisk>) -> Option<Recovered> {
         let prefix = copy_prefix(file);
         let mut found: Vec<_> = self
             .abandoned()
@@ -157,8 +166,9 @@ impl Store {
             })
             .collect();
         found.sort_unstable_by(|left, right| (right.0, &right.1).cmp(&(left.0, &left.1)));
-        // One that can't be read doesn't hide an older one that can.
-        found.into_iter().find_map(|(_, copy, base)| {
+        // One that can't be read, or has nothing to offer, doesn't hide an
+        // older one.
+        found.into_iter().find_map(|(written, copy, mut base)| {
             let mut text = String::new();
             File::open(&copy)
                 .and_then(|file| {
@@ -167,7 +177,18 @@ impl Store {
                 })
                 .inspect_err(|error| tracing::warn!(%error, "could not read an unsaved copy"))
                 .ok()?;
-            (text.len() as u64 <= MAX_EDITABLE_FILE_BYTES).then_some(Recovered { text, base, copy })
+            if text.len() as u64 > MAX_EDITABLE_FILE_BYTES {
+                return None;
+            }
+            if let Some((disk, modified)) = on_disk
+                && base == blake3::hash(text.as_bytes())
+            {
+                if base != disk && modified > written {
+                    return None;
+                }
+                base = disk;
+            }
+            Some(Recovered { text, base, copy })
         })
     }
 
@@ -356,7 +377,7 @@ impl UnsavedCopy {
         })
     }
 
-    /// Removes the copy: the text is saved, or the reader gave it up.
+    /// Removes the copy: the text is safely saved, or the reader gave it up.
     pub(crate) fn clear(&self) {
         let mut copy = lock(&self.0);
         copy.asked = None;
@@ -386,6 +407,23 @@ pub(crate) fn leave_for_test(directory: &Path, file: &Path, base: &str, text: &s
     private_file(&copy)
         .and_then(|mut copy| copy.write_all(text.as_bytes()))
         .unwrap();
+}
+
+/// Ends this process as far as the copies it kept can tell.
+#[cfg(test)]
+pub(crate) fn end_for_test() {
+    end(STORE.get().expect("a place for the copies"));
+}
+
+/// Ends the process `store` stands for, which lets its lock go. A child
+/// another test is starting holds every open file until it runs its
+/// program, so closing the lock file alone could leave it held.
+#[cfg(test)]
+fn end(store: &Store) {
+    let ended = lock(&store.session).take();
+    if let Some(Session { _lock: held, .. }) = ended {
+        held.unlock().unwrap();
+    }
 }
 
 /// What became of one turn at writing.
@@ -482,16 +520,6 @@ mod tests {
         assert_eq!(write_next(store, &copy.0), Turn::Done);
     }
 
-    /// Ends the process `store` stands for, which lets its lock go. A child
-    /// another test is starting holds every open file until it runs its
-    /// program, so closing the lock file alone could leave it held.
-    fn end(store: &Store) {
-        let ended = lock(&store.session).take();
-        if let Some(Session { _lock: held, .. }) = ended {
-            held.unlock().unwrap();
-        }
-    }
-
     #[test]
     fn unsaved_text_comes_back_once_its_process_is_gone() {
         let root = tempfile::tempdir().unwrap();
@@ -500,18 +528,18 @@ mod tests {
         let copy = UnsavedCopy::default();
         keep(&copy, before, file, 1, "first");
         keep(&copy, before, file, 2, "second");
-        assert_eq!(after.find(file), None, "its window can still save it");
+        assert_eq!(after.find(file, None), None, "its window can still save it");
 
         end(before);
-        let found = after.find(file).expect("the unsaved text");
+        let found = after.find(file, None).expect("the unsaved text");
         assert_eq!(found.text, "second");
         assert_eq!(found.base, version("base"));
         // Files opened together look for theirs at the same time.
         let looking = File::open(found.copy.with_file_name(LOCK)).unwrap();
         looking.try_lock_shared().unwrap();
-        assert_eq!(after.find(file).as_ref(), Some(&found));
+        assert_eq!(after.find(file, None).as_ref(), Some(&found));
         drop(looking);
-        assert_eq!(after.find(Path::new("/project/other.txt")), None);
+        assert_eq!(after.find(Path::new("/project/other.txt"), None), None);
         assert_eq!(
             copies(found.copy.parent().unwrap()).len(),
             1,
@@ -529,10 +557,42 @@ mod tests {
         keep(&recovered, after, file, 1, "second, and more");
         assert!(!found.copy.exists());
         end(after);
-        let last = store(root.path()).find(file).unwrap();
+        let last = store(root.path()).find(file, None).unwrap();
         assert_eq!(last.text, "second, and more");
         recovered.clear();
-        assert_eq!(store(root.path()).find(file), None);
+        assert_eq!(store(root.path()).find(file, None), None);
+    }
+
+    /// A copy of text that was saved is passed over once the file has moved
+    /// on, and doesn't hide text that never was.
+    #[test]
+    fn saved_text_hides_no_unsaved_text() {
+        let root = tempfile::tempdir().unwrap();
+        let after = store(root.path());
+        let file = Path::new("/project/notes.txt");
+        let now = SystemTime::now();
+        let minutes = |count: u64| Duration::from_secs(count * 60);
+        leave_for_test(&after.directory, file, "base", "never saved");
+        let older = after.find(file, None).unwrap();
+        File::options()
+            .write(true)
+            .open(&older.copy)
+            .unwrap()
+            .set_modified(now - minutes(1))
+            .unwrap();
+        leave_for_test(&after.directory, file, "saved", "saved");
+
+        let written_since = after.find(file, Some((version("theirs"), now + minutes(1))));
+        assert_eq!(written_since, Some(older));
+        let went_back = after
+            .find(file, Some((version("before"), now - minutes(2))))
+            .unwrap();
+        assert_eq!(went_back.text, "saved");
+        assert_eq!(went_back.base, version("before"));
+        // The file holds it, so its copy can go.
+        let there = after.find(file, Some((version("saved"), now + minutes(1))));
+        assert_eq!(there.unwrap().text, "saved");
+        assert_eq!(after.find(file, None).unwrap().text, "saved");
     }
 
     /// Whatever a crash cut off, the last whole copy is what comes back.
@@ -543,10 +603,10 @@ mod tests {
         let file = Path::new("/project/notes.txt");
         keep(&UnsavedCopy::default(), before, file, 1, "all of it");
         end(before);
-        let whole = after.find(file).unwrap();
+        let whole = after.find(file, None).unwrap();
 
         let unfinished = write_unfinished(whole.copy.parent().unwrap(), "all o").unwrap();
-        assert_eq!(after.find(file).as_ref(), Some(&whole));
+        assert_eq!(after.find(file, None).as_ref(), Some(&whole));
 
         // Newer and under its own name, but cut inside a letter.
         let broken = whole.copy.with_file_name(format!(
@@ -561,11 +621,11 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::now() + Duration::from_secs(60))
             .unwrap();
-        assert_eq!(after.find(file).as_ref(), Some(&whole));
+        assert_eq!(after.find(file, None).as_ref(), Some(&whole));
 
         after.prune();
         assert!(!unfinished.exists(), "nobody finishes it");
-        assert_eq!(after.find(file).as_ref(), Some(&whole));
+        assert_eq!(after.find(file, None).as_ref(), Some(&whole));
     }
 
     #[test]
@@ -584,7 +644,7 @@ mod tests {
         copy.clear();
         assert_eq!(write_next(before, &copy.0), Turn::NothingLeft);
         end(before);
-        assert_eq!(after.find(file), None);
+        assert_eq!(after.find(file, None), None);
     }
 
     #[test]
@@ -600,7 +660,7 @@ mod tests {
         fs::remove_file(&before.directory).unwrap();
         assert_eq!(write_next(before, &copy.0), Turn::Done);
         end(before);
-        assert_eq!(after.find(file).unwrap().text, "typed");
+        assert_eq!(after.find(file, None).unwrap().text, "typed");
     }
 
     #[test]
@@ -613,8 +673,8 @@ mod tests {
         // Nothing was typed since, and a write may be under way.
         keep(&copy, before, new, 1, "typed");
         end(before);
-        assert_eq!(after.find(old), None);
-        assert_eq!(after.find(new).unwrap().text, "typed");
+        assert_eq!(after.find(old, None), None);
+        assert_eq!(after.find(new, None).unwrap().text, "typed");
     }
 
     #[test]
@@ -626,7 +686,7 @@ mod tests {
         keep(&first, before, old, 1, "old");
         keep(&second, before, recent, 1, "recent");
         end(before);
-        let found = after.find(old).unwrap();
+        let found = after.find(old, None).unwrap();
         File::options()
             .write(true)
             .open(&found.copy)
@@ -634,7 +694,7 @@ mod tests {
             .set_modified(SystemTime::now() - KEPT_FOR - Duration::from_secs(60))
             .unwrap();
         after.prune();
-        assert_eq!(after.find(old), None);
-        assert_eq!(after.find(recent).unwrap().text, "recent");
+        assert_eq!(after.find(old, None), None);
+        assert_eq!(after.find(recent, None).unwrap().text, "recent");
     }
 }

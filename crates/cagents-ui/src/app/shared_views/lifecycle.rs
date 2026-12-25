@@ -166,6 +166,18 @@ impl Cagents {
         self.unpublished_pane(id) && !view.retired.contains(&id)
     }
 
+    /// Whether `id` is a restored chat `view` leaves out, as one the registry
+    /// can't take, that still waits for a view to admit it.
+    ///
+    /// It keeps its place here, and the release that follows the projection
+    /// opens it as this window's own (see `restore_released_chat`). Kept as a
+    /// local-only pane instead, it would pass for a copy of an unsent message.
+    fn awaits_release(&self, id: CardId, view: &View) -> bool {
+        self.shared_views.held_chats.contains(&id)
+            && !view.retired.contains(&id)
+            && self.held_chat_source(id).is_some()
+    }
+
     /// Whether `id` is a pane this window will share but has not asked any
     /// view to hold yet: a chat it has neither shared nor kept local, or a
     /// new terminal whose Insert is still unsent.
@@ -551,6 +563,9 @@ impl Cagents {
                 || (self.shared_views.refused_creations.contains_key(&id)
                     && !view.retired.contains(&id))
             {
+                continue;
+            }
+            if self.awaits_release(id, view) {
                 continue;
             }
             // A refused first publication keeps its chat, started or not,
@@ -1153,7 +1168,8 @@ impl Cagents {
                     && (self.keeps_local_projection(*id)
                         || self.keeps_interacting_automation_pane(*id, view)
                         || self.shared_views.retained.contains(id)
-                        || (!owned.contains(id) && self.awaits_new_placement(*id))
+                        || (!owned.contains(id)
+                            && (self.awaits_new_placement(*id) || self.awaits_release(*id, view)))
                         || self.reopen_pending(*id)
                         || self.awaits_first_publication(*id, view)
                         || (view.panes.is_empty() && self.chat_is_unused_default(*id))

@@ -498,6 +498,9 @@ pub enum Action {
     CopySharedCode(Target, Arc<str>),
     CopyQueued(Target, QueueCopy),
     Latest(Target),
+    /// The same from the button that says there is something new, which goes
+    /// with its press.
+    JumpToLatest(Target),
     /// Takes a waiting message back into the composer to be revised: the one
     /// named, or the newest that can be taken back.
     TakeBackQueued(Target, Option<QueueEntry>),
@@ -532,6 +535,8 @@ pub enum Action {
         Arc<()>,
         Result<Option<crate::terminal_ipc::named::LimitWaitsReply>, String>,
     ),
+    /// That answer is late, so a limit is said without it.
+    LimitAnswerLate(Target, Arc<()>),
     /// What the daemon says waits for agents, as others gave it to them.
     WaitingWorkRead(Vec<waiting_work::Answer>),
     /// The provider took a side question, by its identifier, or refused it.
@@ -1211,6 +1216,7 @@ impl Action {
             Self::CopySharedCode(..) => "CopySharedCode",
             Self::CopyQueued(..) => "CopyQueued",
             Self::Latest(..) => "Latest",
+            Self::JumpToLatest(..) => "JumpToLatest",
             Self::TakeBackQueued(..) => "TakeBackQueued",
             Self::TakeBackAllQueued(..) => "TakeBackAllQueued",
             Self::ToggleQueue(..) => "ToggleQueue",
@@ -1223,6 +1229,7 @@ impl Action {
             Self::DismissComposerNote(..) => "DismissComposerNote",
             Self::ChangeLimitWait(..) => "ChangeLimitWait",
             Self::LimitWaitRead(..) => "LimitWaitRead",
+            Self::LimitAnswerLate(..) => "LimitAnswerLate",
             Self::WaitingWorkRead(..) => "WaitingWorkRead",
             Self::SideQuestionSent(..) => "SideQuestionSent",
             Self::SideQuestionExpired(..) => "SideQuestionExpired",
@@ -1482,6 +1489,7 @@ impl Action {
             | Self::CopySharedCode(..)
             | Self::CopyQueued(..)
             | Self::Latest(..)
+            | Self::JumpToLatest(..)
             | Self::TakeBackQueued(..)
             | Self::TakeBackAllQueued(..)
             | Self::ToggleQueue(..)
@@ -1697,6 +1705,7 @@ impl Action {
             | Self::ImageWritten(..)
             | Self::TextWritten(..)
             | Self::LimitWaitRead(..)
+            | Self::LimitAnswerLate(..)
             | Self::WaitingWorkRead(..)
             | Self::WaitingWorkRemoved(..)
             | Self::SideQuestionSent(..)
