@@ -119,7 +119,7 @@ pub(super) struct State {
     connecting: Option<Connecting>,
     /// What the page saved for a computer that hasn't been connected to yet.
     /// Another try corrects it rather than saving a second one.
-    tried: Option<crate::device::Device>,
+    tried: Option<Tried>,
     pub path: String,
     directory: PathBuf,
     entries: Vec<crate::device_service::Entry>,
@@ -2376,34 +2376,27 @@ impl Cagents {
                         }
                         return self.saved_devices_changed();
                     }
-                    Err(error) => self.device_ui.notice = Some(error),
+                    Err(error) => return self.explain_unsaved(error),
                 }
-                return Task::none();
             }
             Action::ConnectionSaved(result) => {
                 self.device_ui.busy = self.device_ui.pending.is_some();
                 match result {
-                    Ok(new) => {
-                        self.device_ui.tried = new.then(|| crate::device::Device {
-                            name: self.device_ui.config_name.clone(),
-                            host: self.device_ui.config_host.clone(),
-                            executable: self.device_ui.config_executable.clone(),
-                        });
+                    Ok(tried) => {
+                        self.device_ui.tried = tried;
                         self.device_mirrors.relist();
                         match crate::device::list() {
                             Ok(devices) => self.device_ui.set_devices(devices),
                             Err(error) => {
-                                self.device_ui.notice = Some(format!(
+                                return self.explain_unsaved(format!(
                                     "Saved, but the device list could not be read: {error}"
                                 ));
-                                return Task::none();
                             }
                         }
                         return self.connect_from_dialog();
                     }
-                    Err(error) => self.device_ui.notice = Some(error),
+                    Err(error) => return self.explain_unsaved(error),
                 }
-                return Task::none();
             }
             Action::DeviceOpened {
                 device,
@@ -2411,6 +2404,10 @@ impl Cagents {
                 replace,
                 source_token,
             } => {
+                // Cancel may have been pressed while the answer was on its way.
+                if replace && self.device_ui.switching.as_ref() != Some(&device) {
+                    return Task::none();
+                }
                 self.device_ui.busy = self.device_ui.pending.is_some();
                 self.device_ui.switching = None;
                 if result.is_ok() {
@@ -4011,6 +4008,13 @@ impl Cagents {
         ControlFlow::Continue(self.focus_after_dialog())
     }
 
+    /// Says in the open dialog why what was typed wasn't saved, and gives the
+    /// keyboard back to the fields, which let go of it while they waited.
+    fn explain_unsaved(&mut self, reason: String) -> Task<Message> {
+        self.device_ui.notice = Some(reason);
+        iced::widget::operation::focus(self.device_dialog_focus()).map(cosmic::Action::App)
+    }
+
     /// Goes back to the Connect dialog's fields after an attempt that ended.
     /// Its chat stays here, and goes along with the next one.
     fn keep_connect_dialog(&mut self, chat: Option<chat_ui::Target>) -> Task<Message> {
@@ -4262,7 +4266,7 @@ impl Cagents {
                                 .then_some(Message::Device(Action::AskRemoveDevice(false))),
                         ),
                     crate::ui_controls::button::destructive("Remove device")
-                        .disabled_reason("Removing…")
+                        .instead("Removing…", state.busy)
                         .on_press_maybe(
                             (!state.busy).then_some(Message::Device(Action::RemoveDevice)),
                         ),
@@ -4276,6 +4280,10 @@ impl Cagents {
             let missing = state.connection_missing();
             let submit = || {
                 (!state.busy && missing.is_none()).then_some(Message::Device(Action::ConfigSave))
+            };
+            // What is typed while it saves or connects would be lost.
+            let typed = |field: fn(String) -> Action| {
+                (!state.busy).then_some(move |value| Message::Device(field(value)))
             };
             let note = |text: &'static str| -> Element<'_, Message> {
                 design::caption(text)
@@ -4309,7 +4317,7 @@ impl Cagents {
                     crate::ui_controls::field::text("you@192.168.1.20", &state.config_host)
                         .id(widget::Id::new(CONNECT_ADDRESS_ID))
                         .name("SSH address")
-                        .on_input(|value| Message::Device(Action::ConfigHost(value)))
+                        .on_input_maybe(typed(Action::ConfigHost))
                         .on_submit_maybe(submit().map(|submit| move |_| submit.clone())),
                     Some(note(
                         "What you'd type after ssh in a terminal: user@host, or a name from ~/.ssh/config.",
@@ -4322,7 +4330,7 @@ impl Cagents {
                     "Name",
                     crate::ui_controls::field::text("build-box", &state.config_name)
                         .name("Name")
-                        .on_input(|value| Message::Device(Action::ConfigName(value)))
+                        .on_input_maybe(typed(Action::ConfigName))
                         .on_submit_maybe(submit().map(|submit| move |_| submit.clone())),
                     Some(match state.connection_name_problem() {
                         Some(problem) => error_note(problem),
@@ -4334,7 +4342,7 @@ impl Cagents {
                 "Location of cagents on that device",
                 crate::ui_controls::field::text(DEFAULT_EXECUTABLE, &state.config_executable)
                     .name("Location of cagents on that device")
-                    .on_input(|value| Message::Device(Action::ConfigExecutable(value)))
+                    .on_input_maybe(typed(Action::ConfigExecutable))
                     .on_submit_maybe(submit().map(|submit| move |_| submit.clone())),
                 Some(note(
                     "Leave this as it is unless you installed it somewhere else.",
@@ -4350,6 +4358,7 @@ impl Cagents {
                 None => ("Connect", "Connecting…"),
             };
             let submit_button = crate::ui_controls::button::primary(action)
+                .instead(working, state.busy)
                 .disabled_reason(missing.unwrap_or(working))
                 .on_press_maybe(submit());
             let remove = editing.map(|_| {
@@ -5089,33 +5098,52 @@ fn relay_state_detail(state: &crate::device_trust::RelayState) -> Option<String>
     }
 }
 
-/// Saves `device` for the Connect dialog, and whether that made it a device
-/// of the dialog's own rather than one saved before. `tried` is what the
-/// dialog saved for an attempt that failed: it is corrected, or replaced under
-/// another name, unless it was changed or connected to from elsewhere since.
+/// Saves `device` for the Connect dialog. The answer is what another try may
+/// correct: nothing, if it was saved before. `tried` is what the dialog saved
+/// for an attempt that failed: it is corrected, or replaced under another
+/// name, unless it was changed or connected to from elsewhere since.
 fn save_connection(
-    tried: Option<crate::device::Device>,
+    tried: Option<Tried>,
     device: crate::device::Device,
-) -> std::io::Result<bool> {
+) -> std::io::Result<Option<Tried>> {
     let saved = crate::device::list()?;
-    let tried = tried.filter(|tried| saved.contains(tried));
+    let tried = match tried {
+        Some(tried)
+            if saved.contains(&tried.device) && computer_of(&tried.device)? == tried.computer =>
+        {
+            Some(tried)
+        }
+        _ => None,
+    };
     if let Some(tried) = &tried
-        && tried.name == device.name
+        && tried.device.name == device.name
     {
-        crate::device::change(tried, device)?;
-        return Ok(true);
+        crate::device::change(&tried.device, device.clone())?;
+        return Ok(Some(Tried {
+            device,
+            computer: tried.computer,
+        }));
     }
     let new = !saved.iter().any(|saved| saved.name == device.name);
-    crate::device::save(device)?;
-    if let Some(tried) = tried {
-        let known = crate::device::known()?;
-        if !known.iter().any(|(_, connected)| *connected == tried)
-            && let Err(error) = crate::device::remove(&tried)
-        {
-            tracing::warn!(%error, "could not take a device that never connected off the list");
-        }
+    crate::device::save(device.clone())?;
+    if let Some(tried) = tried
+        && let Err(error) = crate::device::remove(&tried.device)
+    {
+        tracing::warn!(%error, "could not take a device that never connected off the list");
     }
-    Ok(new)
+    if !new {
+        return Ok(None);
+    }
+    let computer = computer_of(&device)?;
+    Ok(Some(Tried { device, computer }))
+}
+
+/// The computer that the saved `device` is known to be.
+fn computer_of(device: &crate::device::Device) -> std::io::Result<Option<crate::device::DeviceId>> {
+    let known = crate::device::known()?;
+    Ok(known
+        .into_iter()
+        .find_map(|(id, known)| (known == *device).then_some(id)))
 }
 
 /// Ends the link to the saved `device` and takes it off the list. In this

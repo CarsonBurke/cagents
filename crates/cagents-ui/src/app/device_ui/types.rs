@@ -261,8 +261,8 @@ pub enum Action {
     ConfigSave,
     /// The edited device was saved.
     ConfigSaved(Result<(), String>),
-    /// The device to connect to was saved, and whether it wasn't before.
-    ConnectionSaved(Result<bool, String>),
+    /// The device to connect to was saved, and what another try may correct.
+    ConnectionSaved(Result<Option<Tried>, String>),
     Close,
     BackToFile,
     Panel(Panel),
@@ -343,6 +343,15 @@ pub(super) struct Connecting {
     /// The new chat that goes to the device.
     pub(super) chat: Option<chat_ui::Target>,
     pub(super) _attempt: iced::task::Handle,
+}
+
+/// What the Connect dialog saved for a computer it hasn't reached.
+#[derive(Debug, Clone)]
+pub struct Tried {
+    pub(super) device: crate::device::Device,
+    /// The computer the name was for already as it was saved, which a removed
+    /// name keeps. Any other shows that something connected to it since.
+    pub(super) computer: Option<crate::device::DeviceId>,
 }
 
 /// The exact window the opener found ready. `origin` is the slot whose device

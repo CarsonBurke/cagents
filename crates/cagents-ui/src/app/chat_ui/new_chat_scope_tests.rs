@@ -614,7 +614,7 @@ fn a_chat_waits_in_the_connect_dialog_until_its_device_is_reached() {
     .unwrap();
     let dialog =
         |app: &Cagents| super::tests::texts(app.device_dialog(), iced::Size::new(1200.0, 800.0));
-    let saved = || Message::Device(device_ui::Action::ConnectionSaved(Ok(true)));
+    let saved = || Message::Device(device_ui::Action::ConnectionSaved(Ok(None)));
     let placing = |app: &Cagents| chat_runtime(app, card).placing.is_some();
     drop(app.handle_chat_ui(Action::ConnectDevice(target)));
     drop(app.update(Message::Device(device_ui::Action::ConfigHost(

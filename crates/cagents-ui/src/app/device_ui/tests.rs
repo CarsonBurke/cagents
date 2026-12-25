@@ -718,7 +718,7 @@ fn saved_device_reload_failure_keeps_selection_and_allows_retry() {
     app.device_ui.busy = true;
 
     std::fs::write(path, b"incomplete JSON").unwrap();
-    drop(app.update(Message::Device(Action::ConnectionSaved(Ok(true)))));
+    drop(app.update(Message::Device(Action::ConnectionSaved(Ok(None)))));
 
     assert!(!app.device_ui.busy);
     assert!(app.device_ui.open && app.device_ui.configure);
@@ -6744,13 +6744,26 @@ fn a_failed_connection_keeps_what_was_typed_and_the_next_one_corrects_it() {
     let shown = |app: &Cagents| {
         super::super::chat_ui::tests::texts(app.device_dialog(), iced::Size::new(1200.0, 800.0))
     };
-    let answer = |result| {
+    let answer = |device: &str, result| {
         Message::Device(Action::DeviceOpened {
-            device: "studio".into(),
+            device: device.into(),
             result,
             replace: true,
             source_token: None,
         })
+    };
+    // Whether each field takes what is typed.
+    let editable = |app: &Cagents| {
+        super::super::tests::accessible_nodes(
+            &mut app.device_dialog(),
+            &super::super::tests::headless_renderer(),
+            iced::Size::new(1200.0, 800.0),
+        )
+        .iter()
+        .map(|node| node.node())
+        .filter(|node| node.role() == iced_accessibility::accesskit::Role::TextInput)
+        .map(|node| !node.is_disabled())
+        .collect::<Vec<_>>()
     };
     let unreachable = || Err(OpenFailure::Other("SSH found no computer there.".into()));
     let mut app = super::super::tests::context_inspector_test_app(false);
@@ -6759,16 +6772,24 @@ fn a_failed_connection_keeps_what_was_typed_and_the_next_one_corrects_it() {
     drop(app.update(Message::Device(Action::Configure)));
     drop(app.update(Message::Device(Action::ConfigHost("me@studoi".into()))));
     drop(app.update(Message::Device(Action::ConfigName("studio".into()))));
-    let new = save_connection(None, device("studio", "me@studoi")).unwrap();
-    assert!(new);
-    drop(app.update(Message::Device(Action::ConnectionSaved(Ok(new)))));
+    assert_eq!(editable(&app), [true; 3]);
+    let tried = save_connection(None, device("studio", "me@studoi")).unwrap();
+    assert!(tried.is_some());
+    drop(app.update(Message::Device(Action::ConnectionSaved(Ok(tried)))));
     assert!(app.device_ui.open && app.device_ui.busy);
+    // It shows that it is connecting, and takes nothing it would lose.
+    let texts = shown(&app);
+    assert!(texts.iter().any(|text| text == "Connecting…"), "{texts:?}");
+    assert!(!texts.iter().any(|text| text == "Connect"), "{texts:?}");
+    assert_eq!(editable(&app), [false; 3]);
     assert_eq!(app.device_ui.switching.as_deref(), Some("studio"));
 
-    drop(app.update(answer(unreachable())));
+    drop(app.update(answer("studio", unreachable())));
     assert!(app.device_ui.open && !app.device_ui.busy);
     assert_eq!(app.device_ui.config_host, "me@studoi");
+    assert_eq!(editable(&app), [true; 3]);
     let texts = shown(&app);
+    assert!(texts.iter().any(|text| text == "Connect"), "{texts:?}");
     assert!(
         texts
             .iter()
@@ -6780,13 +6801,14 @@ fn a_failed_connection_keeps_what_was_typed_and_the_next_one_corrects_it() {
     drop(app.update(Message::Device(Action::ConfigHost("me@studio".into()))));
     drop(app.update(Message::Device(Action::ConfigSave)));
     assert!(app.device_ui.busy && app.device_ui.notice.is_none());
-    let new = save_connection(app.device_ui.tried.clone(), device("studio", "me@studio")).unwrap();
-    assert!(new);
+    let tried =
+        save_connection(app.device_ui.tried.clone(), device("studio", "me@studio")).unwrap();
+    assert!(tried.is_some());
     assert_eq!(
         crate::device::list().unwrap(),
         [device("studio", "me@studio")]
     );
-    drop(app.update(Message::Device(Action::ConnectionSaved(Ok(new)))));
+    drop(app.update(Message::Device(Action::ConnectionSaved(Ok(tried)))));
 
     // Cancel ends the attempt, and then closes the dialog.
     assert!(app.device_ui.can_close());
@@ -6794,6 +6816,19 @@ fn a_failed_connection_keeps_what_was_typed_and_the_next_one_corrects_it() {
     assert!(app.device_ui.connecting.is_none());
     assert!(app.device_ui.open && !app.device_ui.busy);
     assert!(app.device_ui.switching.is_none());
+    // An answer already on its way then changes nothing.
+    let (_, opened) = OpenedSwitch::target(
+        "studio",
+        WindowOrigin::of_device_window("device-w0123456789abcde", None, || None),
+    );
+    let said = app.notices.recent().count();
+    for late in [Ok(Some(opened)), unreachable()] {
+        drop(app.update(answer("studio", late)));
+        assert!(app.window_exit.exit.is_none());
+        assert!(app.device_ui.ready_switch.is_none());
+        assert!(app.device_ui.open && app.device_ui.notice.is_none());
+        assert_eq!(app.notices.recent().count(), said);
+    }
     drop(app.update(Message::Device(Action::Close)));
     assert!(!app.device_ui.open);
     drop(app.update(Message::Device(Action::Configure)));
@@ -6801,26 +6836,50 @@ fn a_failed_connection_keeps_what_was_typed_and_the_next_one_corrects_it() {
 
     // Under another name, the one that never connected goes.
     let renamed = device("atelier", "me@studio");
-    assert!(save_connection(app.device_ui.tried.clone(), renamed.clone()).unwrap());
+    let tried = save_connection(app.device_ui.tried.clone(), renamed.clone()).unwrap();
+    assert!(tried.is_some());
     assert_eq!(
         crate::device::list().unwrap(),
         std::slice::from_ref(&renamed)
     );
     // One saved before, or changed elsewhere since, isn't the dialog's.
-    assert!(!save_connection(None, renamed.clone()).unwrap());
-    let stale = device("atelier", "me@studoi");
+    assert!(save_connection(None, renamed.clone()).unwrap().is_none());
+    let stale = Tried {
+        device: device("atelier", "me@studoi"),
+        computer: None,
+    };
     assert!(save_connection(Some(stale), device("atelier", "me@other")).is_err());
-    assert_eq!(crate::device::list().unwrap(), [renamed]);
+    assert_eq!(
+        crate::device::list().unwrap(),
+        std::slice::from_ref(&renamed)
+    );
 
     // One that connects closes the dialog, and the next starts empty.
     drop(app.update(Message::Device(Action::ConfigName("atelier".into()))));
-    drop(app.update(Message::Device(Action::ConnectionSaved(Ok(true)))));
+    drop(app.update(Message::Device(Action::ConnectionSaved(Ok(tried.clone())))));
     assert!(app.device_ui.open && app.device_ui.connecting.is_some());
-    drop(app.update(answer(Ok(None))));
+    drop(app.update(answer("atelier", Ok(None))));
     assert!(!app.device_ui.open && !app.device_ui.busy);
     drop(app.update(Message::Device(Action::Configure)));
     assert!(app.device_ui.config_host.is_empty() && app.device_ui.config_name.is_empty());
     assert!(app.device_ui.tried.is_none());
+
+    // One that something else connected to since is never corrected, under
+    // its own name or another.
+    let connected = format!(
+        r#"{{"devices":[{{"name":"atelier","host":"me@studio","executable":"{DEFAULT_EXECUTABLE}","device_id":"5d0c2a9e-2f4b-4b8e-9a43-0f6f1f3e8b17"}}]}}"#
+    );
+    std::fs::write(crate::device::configuration_path().unwrap(), connected).unwrap();
+    assert!(save_connection(tried.clone(), device("atelier", "me@other")).is_err());
+    let other = device("den", "me@other");
+    assert!(save_connection(tried, other.clone()).unwrap().is_some());
+    assert_eq!(crate::device::list().unwrap(), [renamed.clone(), other]);
+
+    // A removed name keeps its computer, and can still be corrected.
+    crate::device::remove(&renamed).unwrap();
+    let tried = save_connection(None, device("atelier", "me@studoi")).unwrap();
+    assert!(tried.as_ref().unwrap().computer.is_some());
+    assert!(save_connection(tried, renamed).unwrap().is_some());
 }
 
 /// Cancelling a connection ends the command that makes it.
@@ -6906,6 +6965,8 @@ fn a_saved_device_can_be_edited_and_removed() {
     drop(app.update(Message::Device(Action::ConfigHost("me@10.0.0.9".into()))));
     drop(app.update(Message::Device(Action::ConfigSave)));
     assert!(app.device_ui.busy);
+    let texts = shown(&app);
+    assert!(texts.iter().any(|text| text == "Saving…"), "{texts:?}");
     crate::device::change(
         &device("studio", "me@10.0.0.4"),
         device("studio", "me@10.0.0.9"),
@@ -6926,6 +6987,8 @@ fn a_saved_device_can_be_edited_and_removed() {
     );
     drop(app.update(Message::Device(Action::RemoveDevice)));
     assert!(app.device_ui.busy);
+    let texts = shown(&app);
+    assert!(texts.iter().any(|text| text == "Removing…"), "{texts:?}");
     // What can't be unlinked stays, and says why.
     drop(app.update(Message::Device(Action::DeviceRemoved(Err(
         "no answer".into(),
