@@ -370,7 +370,10 @@ pub(super) fn start_publishing(
             if fresh.is_some()
                 || restart.provider != session.launch.provider
                 || restart.session_id.as_deref() != Some(id.as_str())
-                || restart.terminal_recipe().as_ref() != Some(&recipe)
+                || (restart.terminal_recipe().as_ref() != Some(&recipe)
+                    // Its terminal leaves the thread its own permissions.
+                    && !(restart.provider == Provider::Codex
+                        && restart.resumes_in_terminal(&recipe)))
             {
                 return Err(error(
                     "Restored source differs from its exact confirmed restart recipe",
@@ -1388,7 +1391,7 @@ pub(super) fn start_publishing(
                 &handle,
                 session.launch.session_id.as_deref().expect("named source"),
                 true,
-                Instant::now() + Duration::from_secs(15),
+                Instant::now() + OPENING_SAVED,
                 || {
                     crate::daemon::termination_requested()
                         || host

@@ -441,6 +441,12 @@ pub enum ModelUpdate {
         channel: ChannelId,
         error: String,
     },
+    /// A definitive refusal to delete a channel, with the registry's reason.
+    /// The window keeps the channel until its deletion is answered.
+    DeletionRefused {
+        channel: ChannelId,
+        error: String,
+    },
     /// Optional naming yielded after temporary admission pressure. The next
     /// real wake may retry this exact current candidate; this is not a timer.
     TitleDeferred(ModelEdit),
@@ -1798,6 +1804,15 @@ fn publish_with_mirror(
                         // The window counts the channel as named until its
                         // rename is answered, and this is the only answer.
                         let _ = updates.send_blocking(ModelUpdate::RetitleRefused {
+                            channel: *id,
+                            error: message.clone(),
+                        });
+                    }
+                    if let (ModelEdit::DeleteChannel { id }, ControlError::Remote { message, .. }) =
+                        (&request, &error)
+                    {
+                        // The window keeps the channel until this answer.
+                        let _ = updates.send_blocking(ModelUpdate::DeletionRefused {
                             channel: *id,
                             error: message.clone(),
                         });

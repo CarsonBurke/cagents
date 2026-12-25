@@ -1,4 +1,5 @@
 use super::fields::Detail;
+use super::patience::patiently;
 use super::*;
 use cagents::control::grammar::agents::*;
 #[cfg(test)]
@@ -662,7 +663,9 @@ fn observe_wait_turn(
         return Ok(());
     }
     if summary_cache.is_none() {
-        let reply = client.agent_before(authority.clone(), Operation::List, Some(deadline))?;
+        let reply = patiently(client, Some(deadline), |client| {
+            client.agent_before(authority.clone(), Operation::List, Some(deadline))
+        })?;
         let Reply::Listed(summaries) = reply else {
             return Err(ControlError::UnexpectedResponse {
                 expected: "the owned-agent list",
@@ -681,6 +684,21 @@ fn observe_wait_turn(
     Ok(())
 }
 
+fn read_wait_run(
+    client: &mut ControlClient,
+    authority: &Authority,
+    target: WaitTarget,
+    deadline: Instant,
+) -> Result<Reply, ControlError> {
+    patiently(client, Some(deadline), |client| {
+        client.agent_before(
+            authority.clone(),
+            Operation::Run(target.run()),
+            Some(deadline),
+        )
+    })
+}
+
 /// Read new messages with the caller's capability and acknowledge their receipt.
 pub(super) fn read_wait_mail(
     client: &mut ControlClient,
@@ -691,7 +709,10 @@ pub(super) fn read_wait_mail(
         all: false,
         replies_to: None,
     });
-    match client.agent_before(authority.clone(), inbox, Some(deadline))? {
+    let read = patiently(client, Some(deadline), |client| {
+        client.agent_before(authority.clone(), inbox.clone(), Some(deadline))
+    })?;
+    match read {
         Reply::Inbox(messages) => Ok(messages),
         _ => Ok(Vec::new()),
     }
@@ -712,7 +733,8 @@ impl WaitAgents for ControlClient {
     /// Polls the targets until all of them, or with `any` the first, settle or ask
     /// for input, or `timeout` passes. With `messages`, a message left for the
     /// caller also ends the wait, and is read: a session waiting here is busy,
-    /// so no message would otherwise reach it until its runs finish.
+    /// so no message would otherwise reach it until its runs finish. The wait
+    /// goes on with the daemon that takes over when this one is replaced.
     fn wait_agents(
         &mut self,
         authority: Authority,
@@ -732,8 +754,7 @@ impl WaitAgents for ControlClient {
         };
         let mut initial_summaries = None;
         for &target in targets {
-            let query = Operation::Run(target.run());
-            let mut status = match self.agent_before(authority.clone(), query, Some(deadline)) {
+            let mut status = match read_wait_run(self, &authority, target, deadline) {
                 Ok(reply) => status_reply(reply)?,
                 Err(error) if is_timeout_error(&error) => {
                     return waited(statuses, true, Vec::new());
@@ -807,8 +828,7 @@ impl WaitAgents for ControlClient {
             for (&target, status) in targets.iter().zip(statuses.iter_mut()) {
                 let mut next = None;
                 if !status.run.state.is_terminal() {
-                    let query = Operation::Run(target.run());
-                    match self.agent_before(authority.clone(), query, Some(deadline)) {
+                    match read_wait_run(self, &authority, target, deadline) {
                         Ok(reply) => next = Some(status_reply(reply)?),
                         Err(error) if is_timeout_error(&error) => {
                             return waited(statuses, true, Vec::new());
@@ -1370,16 +1390,27 @@ impl Session {
         }
     }
 
-    /// Sends a submission once, and once more if the daemon's answer was
-    /// lost: its key makes the retry return the first acceptance rather than
-    /// start the work twice. Says whether it retried.
+    /// Sends a submission, and again if the daemon's answer was lost: its key
+    /// makes that return the first acceptance rather than start the work
+    /// twice. A session's command starts no daemon, so it looks for the one
+    /// that takes over first. Says whether it sent it again.
     fn submit<T>(
         &mut self,
         send: impl Fn(&mut ControlClient, Authority) -> Result<T, ControlError>,
     ) -> Result<(T, bool), AppError> {
         let authority = self.context.authority.clone();
-        match send(self.client()?, authority.clone()) {
-            Ok(reply) => Ok((reply, false)),
+        let mut tries = 0;
+        let sent = if self.context.scoped() {
+            super::patience::repeating(self.client()?, |client| {
+                tries += 1;
+                send(client, authority.clone())
+            })
+        } else {
+            tries += 1;
+            send(self.client()?, authority.clone())
+        };
+        match sent {
+            Ok(reply) => Ok((reply, tries > 1)),
             Err(
                 ControlError::Frame(_) | ControlError::ConnectionClosed | ControlError::Connect(_),
             ) => {
