@@ -509,6 +509,11 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                     && HostedSession::Chat(source.clone())
                         .same_process(&HostedSession::Chat(record.session()))
             });
+            // The chat, or a page of its history, is still opening, and what
+            // it opens as decides how this is settled.
+            if record.is_none() && state.chat_spawning.contains_key(&source.id) {
+                return Ok(Reconciliation::Busy);
+            }
             // A provider from an earlier kernel boot or with a durable stop
             // receipt cannot still own work. Any other needs proof that
             // nothing of it runs, as after a crash that took its helper too.
@@ -553,8 +558,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 if state.historical_chat_retirements.get(&self.1.id) == Some(self.1) {
                     state.historical_chat_retirements.remove(&self.1.id);
                 }
-                if state.chat_spawning.get(&self.1.id) == Some(self.1) {
-                    state.chat_spawning.remove(&self.1.id);
+                if state.clear_chat_reservation(self.1) {
                     state.inventory_changed();
                 }
             }
