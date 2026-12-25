@@ -519,8 +519,11 @@ mod tests {
                 ordinary_usage_allowed: allowed,
                 observed_at: Some(5_000),
             };
-            let summary =
-                RemainingWindow::summary(windows, Some(verdict), super::AllowanceFocus::Main);
+            let summary = RemainingWindow::summary(
+                windows,
+                Some(verdict),
+                crate::account::AllowanceFocus::Main,
+            );
             (!summary.limited_beyond)
                 .then_some(summary.lead)
                 .flatten()
@@ -542,10 +545,14 @@ mod tests {
             lead(&windows, UsageStatus::Warning, None),
             Some((WindowKind::Weekly, Some(20)))
         );
-        let summary = RemainingWindow::summary(&windows, None, super::AllowanceFocus::Main);
+        let summary =
+            RemainingWindow::summary(&windows, None, crate::account::AllowanceFocus::Main);
         assert_eq!(summary.lead.unwrap().kind, WindowKind::Weekly);
         assert_eq!(summary.shorter.unwrap().0.kind, WindowKind::Session);
-        assert_eq!(summary.shorter.unwrap().1, super::ShorterState::Critical);
+        assert_eq!(
+            summary.shorter.unwrap().1,
+            crate::account::ShorterState::Critical
+        );
         assert_eq!(
             tightest(&windows[2..], UsageStatus::Warning, None),
             Some((WindowKind::Scoped, Some(30)))

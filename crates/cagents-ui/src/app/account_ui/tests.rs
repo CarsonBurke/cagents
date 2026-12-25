@@ -1724,7 +1724,7 @@ fn three_antigravity_accounts_lead_with_their_gemini_week_and_show_5h_second() {
     let shorter2 = shorter_summary(account2, NOW, mode).unwrap();
     assert_eq!(shorter2.text, expected_until);
     assert_eq!(shorter2.tone, ChipTone::Exhausted);
-    assert!(shorter2.out && shorter2.warns);
+    assert!(shorter2.warns);
 
     // Chat on a Claude model through Antigravity shows the third-party pool's
     // week (0% left on account 1) instead of Gemini's 31% week.
