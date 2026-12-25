@@ -642,6 +642,8 @@ fn parse_with<'a>(
     let mut code_language = None;
     let mut code_lines = Vec::new();
     let mut strong = false;
+    // A table's header is strong whatever is written strong within it.
+    let mut table_head = false;
     let mut emphasis = false;
     let mut strikethrough = false;
     let mut metadata = false;
@@ -847,7 +849,7 @@ fn parse_with<'a>(
                 None
             }
             pulldown_cmark::Tag::TableHead => {
-                strong = true;
+                table_head = true;
                 None
             }
             pulldown_cmark::Tag::TableRow => {
@@ -990,7 +992,7 @@ fn parse_with<'a>(
                 )
             }
             pulldown_cmark::TagEnd::TableHead => {
-                strong = false;
+                table_head = false;
                 None
             }
             pulldown_cmark::TagEnd::TableCell => {
@@ -1062,7 +1064,7 @@ fn parse_with<'a>(
 
             let span = Span::Standard {
                 text: text.into_string(),
-                strong,
+                strong: strong || table_head,
                 emphasis,
                 strikethrough,
                 link: link.clone(),
@@ -1076,7 +1078,7 @@ fn parse_with<'a>(
         pulldown_cmark::Event::Code(code) if !metadata => {
             let span = Span::Standard {
                 text: code.into_string(),
-                strong,
+                strong: strong || table_head,
                 emphasis,
                 strikethrough,
                 link: link.clone(),
@@ -1090,7 +1092,7 @@ fn parse_with<'a>(
             spans.push(Span::Standard {
                 text: String::from(" "),
                 strikethrough,
-                strong,
+                strong: strong || table_head,
                 emphasis,
                 link: link.clone(),
                 code: false,
@@ -1101,7 +1103,7 @@ fn parse_with<'a>(
             spans.push(Span::Standard {
                 text: String::from("\n"),
                 strikethrough,
-                strong,
+                strong: strong || table_head,
                 emphasis,
                 link: link.clone(),
                 code: false,
@@ -1114,7 +1116,7 @@ fn parse_with<'a>(
             spans.push(Span::Standard {
                 text: String::from("\n"),
                 strikethrough,
-                strong,
+                strong: strong || table_head,
                 emphasis,
                 link: link.clone(),
                 code: false,

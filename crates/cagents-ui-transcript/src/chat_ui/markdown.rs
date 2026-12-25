@@ -2492,6 +2492,8 @@ fn parse_with<'a>(
     let mut code = String::new();
     let mut code_language = None;
     let mut strong = false;
+    // A table's header is strong whatever is written strong within it.
+    let mut table_head = false;
     let mut emphasis = false;
     let mut strikethrough = false;
     let mut metadata = false;
@@ -2811,7 +2813,7 @@ fn parse_with<'a>(
                     None
                 }
                 pulldown_cmark::Tag::TableHead => {
-                    strong = true;
+                    table_head = true;
                     None
                 }
                 pulldown_cmark::Tag::TableRow => {
@@ -2963,7 +2965,7 @@ fn parse_with<'a>(
                     )
                 }
                 pulldown_cmark::TagEnd::TableHead => {
-                    strong = false;
+                    table_head = false;
                     None
                 }
                 pulldown_cmark::TagEnd::TableCell => {
@@ -3030,7 +3032,7 @@ fn parse_with<'a>(
                 spans.push(
                     text,
                     Attributes {
-                        strong,
+                        strong: strong || table_head,
                         emphasis,
                         strikethrough,
                         code: false,
@@ -3044,7 +3046,7 @@ fn parse_with<'a>(
                 spans.push(
                     code,
                     Attributes {
-                        strong,
+                        strong: strong || table_head,
                         emphasis,
                         strikethrough,
                         code: true,
@@ -3063,7 +3065,7 @@ fn parse_with<'a>(
             pulldown_cmark::Event::InlineMath(tex) if !metadata => {
                 after_display = false;
                 let attributes = Attributes {
-                    strong,
+                    strong: strong || table_head,
                     emphasis,
                     strikethrough,
                     code: false,
@@ -3096,7 +3098,7 @@ fn parse_with<'a>(
             pulldown_cmark::Event::DisplayMath(tex) if !metadata => {
                 after_display = false;
                 let attributes = Attributes {
-                    strong,
+                    strong: strong || table_head,
                     emphasis,
                     strikethrough,
                     code: false,
@@ -3146,7 +3148,7 @@ fn parse_with<'a>(
                 spans.push(
                     " ".into(),
                     Attributes {
-                        strong,
+                        strong: strong || table_head,
                         emphasis,
                         strikethrough,
                         code: false,
@@ -3159,7 +3161,7 @@ fn parse_with<'a>(
                 spans.push(
                     "\n".into(),
                     Attributes {
-                        strong,
+                        strong: strong || table_head,
                         emphasis,
                         strikethrough,
                         code: false,
@@ -3175,7 +3177,7 @@ fn parse_with<'a>(
                 spans.push(
                     "\n".into(),
                     Attributes {
-                        strong,
+                        strong: strong || table_head,
                         emphasis,
                         strikethrough,
                         code: false,

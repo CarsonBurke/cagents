@@ -1195,6 +1195,41 @@ fn native_model_matches_pinned_markdown_semantics() {
 }
 
 #[test]
+fn every_header_cell_is_strong_whatever_is_strong_in_it() {
+    let source = "| **A** | B `c` | d **e** f |\n|---|---|---|\n| 1 | **2** 3 | 4 |\n";
+    let content = Content::parse(source);
+    let [Item::Table { columns, rows }] = content.items() else {
+        panic!("a table");
+    };
+    let strong = |cell: &[Item]| match cell {
+        [Item::Paragraph(text)] => text
+            .spans
+            .iter()
+            .map(|span| span.run.attributes.strong)
+            .collect::<Vec<_>>(),
+        other => panic!("expected a cell of text: {other:?}"),
+    };
+    assert_eq!(columns.len(), 3);
+    for column in columns {
+        assert!(strong(&column.header).iter().all(|strong| *strong));
+    }
+    assert_eq!(strong(&rows[0].cells[0]), [false]);
+    assert_eq!(strong(&rows[0].cells[1]), [true, false]);
+
+    // Pull request descriptions and file previews are read by the widget's.
+    let content = original::Content::parse(source);
+    let [original::Item::Table { columns, .. }] = content.items() else {
+        panic!("a table");
+    };
+    for column in columns {
+        let [original::Item::Paragraph(text)] = column.header.as_slice() else {
+            panic!("expected a cell of text");
+        };
+        assert!(text.runs().all(|run| run.strong));
+    }
+}
+
+#[test]
 fn partial_table_rows_keep_their_header_context_at_every_utf8_boundary() {
     for source in [
         "| alpha | beta |\n| :--- | ---: |\n| a | **b** |\n| | empty |\n",

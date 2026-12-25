@@ -266,3 +266,12 @@ A press with Shift held moves the selection's end there, from the caret when
 nothing is selected, and goes on as a drag, as in other text fields. Upstream it
 dropped the selection. Coverage: `ui_controls::editable::tests` in
 `crates/cagents-ui-kit`. Remove this when upstream's `TextEditor` extends it.
+
+## Every cell of a Markdown table's header is strong
+
+`markdown::parse` keeps whether it is in a table's header apart from whether the
+text is written strong. Upstream has one flag for both, so in
+`| **Name** | Value |` the end of the strong text took the weight off the cells
+after it. The app's own Markdown model does the same. Coverage:
+`chat_ui::markdown::tests` in `crates/cagents-ui-transcript`. Remove this when
+upstream's header cells keep their weight.
