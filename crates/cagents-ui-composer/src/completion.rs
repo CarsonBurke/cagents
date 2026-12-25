@@ -51,23 +51,22 @@ impl Token {
         // that is not means the draft changed under it, and there is nothing
         // sensible to complete.
         let before = line.get(..caret.column)?;
-        let mut start = 0;
-        for (index, character) in before.char_indices().rev() {
-            if character.is_whitespace() {
-                start = index + character.len_utf8();
-                break;
-            }
-            if !is_name_character(character) && character != '/' && !sigils.contains(&character) {
-                return None;
-            }
-        }
-        let word = &before[start..];
+        let word = before.rsplit(char::is_whitespace).next()?;
+        let start = before.len() - word.len();
         let sigil = word.chars().next().filter(|sigil| sigils.contains(sigil))?;
         let query = &word[sigil.len_utf8()..];
-        // Anything but a name inside the word makes it a path, an expression
-        // or punctuation, `/usr/bin` or `$HOME/x`, rather than a name.
-        let name_character =
-            |character| is_name_character(character) || (sigil == '@' && character == '/');
+        // A file's path holds whatever its author put in it, as
+        // `app/(auth)/[id]/page.tsx` and `packages/@scope/x` do, so only a
+        // space ends it. For the rest, anything but a name inside the word
+        // makes it a path, an expression or punctuation, `/usr/bin` or
+        // `$HOME/x`, rather than a name.
+        let name_character = |character: char| {
+            if sigil == '@' {
+                !character.is_whitespace()
+            } else {
+                is_name_character(character)
+            }
+        };
         if !query.chars().all(name_character) {
             return None;
         }
@@ -98,22 +97,38 @@ impl Token {
         })
     }
 
-    /// Keeps the part of the word past the caret only when the whole word is
-    /// still part of a name among `rows`, as when the reader goes back into a
-    /// name to change it. Otherwise it is a word of its own the sigil was
-    /// typed against, as `/re|please` is, and choosing leaves it be.
+    /// Keeps as much of the word past the caret as is still part of a name
+    /// among `rows`, as when the reader goes back into a name to change it.
+    /// The rest is punctuation around a path, as the bracket of
+    /// `(see @src/ma|in)` is, or a word of its own the sigil was typed
+    /// against, as `/re|please` is, and choosing leaves it be.
     pub fn fit(&mut self, rows: &[Candidate]) {
         if self.tail.is_empty() {
             return;
         }
-        let word = format!("{}{}", self.query, self.tail).to_lowercase();
-        if !rows
+        let names: Vec<String> = rows
             .iter()
-            .any(|row| row.names().any(|name| name.to_lowercase().contains(&word)))
-        {
-            self.end -= self.tail.len();
-            self.tail.clear();
-        }
+            .flat_map(|row| row.names().map(str::to_lowercase))
+            .collect();
+        // A path can go on past any of its punctuation, so each is a place
+        // for the name to end. A name's start is part of it too, so the
+        // first place that fits none ends the search.
+        let kept = self
+            .tail
+            .char_indices()
+            .filter(|(_, character)| !is_name_character(*character))
+            .map(|(index, _)| index)
+            .chain(std::iter::once(self.tail.len()))
+            .take_while(|&end| {
+                let word = format!("{}{}", self.query, &self.tail[..end]).to_lowercase();
+                names.iter().any(|name| name.contains(&word))
+            })
+            // A full stop with nothing after it ends the sentence.
+            .filter(|&end| !self.tail[..end].ends_with('.'))
+            .last()
+            .unwrap_or(0);
+        self.end -= self.tail.len() - kept;
+        self.tail.truncate(kept);
     }
 
     /// Whether the word, with the caret at its end, already sends what
@@ -124,11 +139,17 @@ impl Token {
     /// `$commits`, and `/review` to OMP as its `/skill:review`. A command in
     /// another case is left to choosing, which spells it as the provider
     /// lists it, and the bare name two skills share is neither of their
-    /// links.
+    /// links. A file is spelled out by its whole path; the `@` is sent with
+    /// it, as the reader wrote it.
     pub fn spells(&self, row: &Candidate, skills: &[Skill]) -> bool {
         self.tail.is_empty()
-            && invocations(&format!("{}{}", self.sigil, self.query), skills)
-                == invocations(&row.insertion, skills)
+            && match row.kind {
+                Kind::File => self.query == row.name,
+                Kind::Command | Kind::Skill => {
+                    invocations(&format!("{}{}", self.sigil, self.query), skills)
+                        == invocations(&row.insertion, skills)
+                }
+            }
     }
 
     /// The selection covering the word, from its sigil to its end, which is
@@ -551,6 +572,80 @@ mod tests {
             (5, 12, "src/ch")
         );
     }
+
+    #[test]
+    fn a_file_mention_runs_to_the_next_space() {
+        for (draft, query, tail) in [
+            ("read @src/main.rs| now", "src/main.rs", ""),
+            ("@.gi|", ".gi", ""),
+            ("@app/(auth)/[id]|", "app/(auth)/[id]", ""),
+            ("@packages/@scope/x|", "packages/@scope/x", ""),
+            ("@src/routes/+page$a,b|", "src/routes/+page$a,b", ""),
+            ("@src/ma|in.rs now", "src/ma", "in.rs"),
+            ("@packages/|@scope/x", "packages/", "@scope/x"),
+        ] {
+            let (text, at) = marked(draft);
+            let found = token_in(&text, at, &['/', '@', '$'])
+                .unwrap_or_else(|| panic!("no file is named in {draft:?}"));
+            assert_eq!(
+                (found.sigil, found.query.as_str(), found.tail.as_str()),
+                ('@', query, tail),
+                "{draft:?}"
+            );
+        }
+        // An address, and a word its bracket opens, name no file.
+        for draft in ["me@example.com|", "(@src/main|)"] {
+            let (text, at) = marked(draft);
+            assert_eq!(token_in(&text, at, &['/', '@', '$']), None, "{draft:?}");
+        }
+    }
+
+    #[test]
+    fn a_chosen_file_leaves_the_punctuation_after_its_name() {
+        let paths = [
+            "src/main.rs".to_owned(),
+            "app/(auth)/[id]/page.tsx".to_owned(),
+        ];
+        for (draft, replaced) in [
+            ("read @src/ma|in.rs, then", "@src/main.rs"),
+            ("(see @src/ma|in)", "@src/main"),
+            ("see @src/ma|in.rs.", "@src/main.rs"),
+            ("see @src/ma|in.", "@src/main"),
+            ("see @src/main|.", "@src/main"),
+            ("@app/(au|th)/[id]/page.tsx", "@app/(auth)/[id]/page.tsx"),
+            ("@src/ma|nner", "@src/ma"),
+        ] {
+            let (text, at) = marked(draft);
+            let mut found = token_in(&text, at, &['/', '@']).expect("a file is named");
+            found.fit(&files(&paths, &found.query));
+            assert_eq!(&text[found.start..found.end], replaced, "{draft:?}");
+            assert!(replaced.ends_with(&found.tail), "{draft:?}");
+        }
+    }
+
+    #[test]
+    fn enter_sends_a_file_name_typed_out_in_full() {
+        let paths = ["src/main.rs".to_owned(), "Makefile".to_owned()];
+        let state = State::default();
+        for (draft, chooses) in [
+            ("@src/main|", true),
+            ("@src/main.|", true),
+            ("@src/main.rs|", false),
+            ("@src/main|.rs", true),
+            ("@Makefile|", false),
+        ] {
+            let (text, at) = marked(draft);
+            let mut found = token_in(&text, at, &['/', '@']).expect("a file is named");
+            let rows = files(&paths, &found.query);
+            found.fit(&rows);
+            assert_eq!(
+                state.enter_chooses(&found, &rows[0], &[]),
+                chooses,
+                "{draft:?}"
+            );
+        }
+    }
+
     fn reference_files<'a>(paths: &'a [String], query: &str) -> Vec<Candidate<'a>> {
         let query = query.to_lowercase();
         let mut matches = paths
