@@ -192,10 +192,11 @@ resumes it: `cagents resume SESSION`, which reopens the conversation as its
 pane's Resume does in the app. A session ID names that session; a lineage
 ID, which is also its first session's ID, names the lineage's latest stopped
 conversation, the one a listing offers. `cagents resume --channel`, `--project` and
-`--all` resume every stopped session in that scope; a session may resume only
-the agents it started. With `--json` it returns `data.sessions`, a row per
-session with its `session`, the `running` session that now carries the
-conversation, `provider`, `title`, `agent`, `state` (`resumed`, `starting`,
+`--all` resume every stopped session in that scope. A session may resume only
+the agents it started, unless it runs on this computer with Full permission: it
+then resumes whatever the person can, and an agent it resumes keeps its owner.
+With `--json` it returns `data.sessions`, a row per session with its
+`session`, the `running` session that now carries the conversation, `provider`, `title`, `agent`, `state` (`resumed`, `starting`,
 `already_running` or `failed`, whose row has only `session`, `state` and
 `error`), and `note`, which says when the session's agent did not take the reopened
 conversation over and is null otherwise; and `data.outcome`, `failed` when any
@@ -463,48 +464,51 @@ counts as its bypass, and settings cagents can't read or rank refuse it. A
 mode a person changes inside the terminal afterwards, such as with Shift+Tab,
 is not seen.
 
-Typing into the agent's own session, or a delegated agent's session or
-console, could answer their permission prompts, so that still needs Full
-permission, as approving a child's request does. A linked computer's session
-needs Full permission for this work on this computer.
+Typing into the agent's own session, a delegated agent's session or console, or
+any terminal its lineage doesn't control could answer a permission prompt there
+or act as the person, so that needs Full permission, as approving a child's
+request does. A linked computer's session needs Full permission for this work
+on this computer.
 
 A session with Full permission (`bypassPermissions`, Codex
 `danger-full-access`, Oh My Pi `yolo`) runs unsandboxed as the person's own
 user with nothing asking it first, so the lineage rule would bound nothing it
 couldn't do another way; it only stopped legitimate work, such as a lead agent
-arranging its workers' panes and channels. Such a session may also change
-other sessions and the shared workspace: move, rename, resize and close their
-panes, terminals and channels, and use the daemon's other workspace, file and
-lifecycle requests. Its permission is read again on every request, so a
-session whose mode is lowered loses this at once. Each such change is written
-to the daemon log with the agent's lineage, and a request that names an
-authority must carry the session's own, so commands, candidates, messages and
-account resets record the agent rather than the person. A linked computer's
-session keeps the lineage rule whatever its permission, since it does not run
-as this computer's user.
+arranging its workers' panes and channels. Such a session may also do to any
+session on this computer, and to the shared workspace, what the person may, as
+the agent it is: move, rename, resize and close panes, terminals and channels,
+type into a terminal, set a conversation's permission mode and settings, stop
+or operate an agent from its conversation, manage provider accounts, attach
+files to the first message of an agent it starts, and use the daemon's other
+workspace, file and lifecycle requests. An agent it acts on this way isn't
+taken over: it keeps its owner and its owner's controls. Its permission is read
+again on every request, so a session whose mode is lowered loses this at once.
+Each such change is written to the daemon log with the agent's lineage, and a
+request that names an authority must carry the session's own, so commands,
+candidates, messages and account resets record the agent rather than the
+person. A linked computer's session keeps the lineage rule whatever its
+permission, since it does not run as this computer's user.
 
-Some requests stay the person's even for a session with Full permission. They
+Some requests stay the person's even for a session with Full permission,
+because cagents would then say that the person did something they didn't. They
 are consent guardrails, not security boundaries: an unsandboxed agent could
 reach the same effect another way, and the refusal keeps a well-behaved one
 from taking the person's decision or voice. They are:
 
-- answering a session's permission requests and questions, and changing its
-  permission mode, permission settings or whether automations answer its
-  prompts;
-- signing in to, choosing or changing provider accounts;
-- linking another computer;
+- answering a session's permission requests, questions and plans in its
+  conversation, which gives the provider the answer as the person's
+  (`cagents agent answer` records the agent);
+- linking another computer, and saying which phones act for the person;
 - prompts, slash commands and side questions in another session's
-  conversation, sending or starting the person's queued messages there, and
-  typing into a terminal the agent doesn't control, any of which would read
-  as the person's own;
-- operating a cagents agent from its conversation, such as interrupting it,
-  which takes it over from the session that started it as the person; its
-  owner uses `cagents agent interrupt` and `cagents agent close`;
+  conversation, and sending or starting the person's queued messages there,
+  which would read as the person's own (`cagents send` says who wrote);
+- the person's own name for a pane or channel, which shows over any an agent
+  gives it;
 - the window's own starting, resuming and handing over of conversations and
   terminals, and writing the session a pane starts or resumes, which the
-  window would launch as the person's (`cagents agent spawn`, `cagents agent
-  resume` and `cagents terminal spawn` replace these; renaming, moving and
-  closing panes stays open);
+  window would launch as the person's (`cagents agent spawn`, `cagents resume`
+  and `cagents terminal spawn` replace these; naming, moving and closing panes
+  stays open);
 - reporting where the person is watching or what they have seen, such as
   notification presence and acknowledgement, which decides whether a request
   for their decision reaches them, and sending them test notifications;
@@ -778,7 +782,7 @@ cagents inbox
 - `inbox` prints a batch of the caller's oldest undelivered messages and marks received messages read. A batch contains up to 64 messages and fits within one reply; repeat `inbox` to drain larger queues. `--all` lists the 50 most recent, delivered or not, and marks them read. It prints those this read newly received whole, last; of the others, the 20 newest, each as its first two lines, after a line counting the earlier ones. `--limit N` shows N of them (0 for all), `--full` shows them whole, and `--json` lists all 50 unless given `--limit`. `--wait` blocks until a message arrives. Messages to the user are read this way from a shell outside cagents. If a receipt cannot be confirmed, a received message may appear again with the same ID.
 - An agent blocked in `cagents agent wait`, or in `spawn`/`send --wait`, is mid-turn, so the courier cannot reach it. Its wait therefore also returns when a message arrives for it, prints the message, and marks it read; the agent answers and waits again. A child can thus `ask parent` while its parent waits on it. The user's own shell has no such turn, so its waits are unchanged. With `--json`, a wait reports `ended_by` as `runs`, `messages` or `timeout`; only `runs` means the runs are ready.
 
-The daemon's courier gives a live native conversation every message waiting for it, oldest first, as one prompt once the conversation is idle: ready, not working, and not waiting on a question or approval. In Claude, Codex and Antigravity chats, messages from other agents and the user go into the running turn instead, unless that turn waits on a question or approval, or answers a run. Messages from cagents itself always wait for the turn to end. Each message keeps its own framing, with its sender, subject and ID, and settles on its own; a prompt carries at most 256 KiB of messages, and the rest wait for the turn it starts to finish. The app shows the prompt as one delivery listing each message. An agent cagents hosts takes messages as runs, one per run, until a person takes it over by sending it a prompt; while its window holds a follow-up the person wrote, a new message waits behind it as a message, and a message already queued as a run waits too. The courier never stops a turn, and what the person wrote during one goes first: it neither starts a turn nor adds to one while the provider holds a message the person queued, and while a window holds follow-ups the person wrote for a provider without a queue, it waits up to 20 seconds for the window to send them, or as long as [a turn a usage limit stopped](account-configuration.md#choosing-defaults-from-the-cli) gives way to them. If the conversation refuses the prompt, usually because a person's own prompt reached it first, the messages return to the queue. Delivery is at most once: a prompt the conversation took but did not acknowledge in time, a provider that rejects a turn after accepting the prompt, or a daemon that stops between claiming a message and prompting leaves the message marked delivered rather than risk a second prompt. A session running in a terminal, such as a provider CLI, is never prompted, as typing into its terminal could clobber what a person is writing there; it reads its messages with `cagents inbox`, or takes them through its provider's hook as [Messages in a terminal](#messages-in-a-terminal) describes. A message to a lineage with no live session waits for the next one to start.
+The daemon's courier gives a live native conversation every message waiting for it, oldest first, as one prompt once the conversation is idle: ready, not working, and not waiting on a question or approval. In Claude, Codex and Antigravity chats, messages from other agents and the user go into the running turn instead, unless that turn waits on a question or approval, or answers a run. Messages from cagents itself always wait for the turn to end. Each message keeps its own framing, with its sender, subject and ID, and settles on its own; a prompt carries at most 256 KiB of messages, and the rest wait for the turn it starts to finish. The app shows the prompt as one delivery listing each message. An agent cagents hosts takes messages as runs, one per run, until a person takes it over by sending it a prompt; one whose conversation the person closed takes no session's message until that is open again, and the sender is told the `cagents resume` that opens it; while its window holds a follow-up the person wrote, a new message waits behind it as a message, and a message already queued as a run waits too. The courier never stops a turn, and what the person wrote during one goes first: it neither starts a turn nor adds to one while the provider holds a message the person queued, and while a window holds follow-ups the person wrote for a provider without a queue, it waits up to 20 seconds for the window to send them, or as long as [a turn a usage limit stopped](account-configuration.md#choosing-defaults-from-the-cli) gives way to them. If the conversation refuses the prompt, usually because a person's own prompt reached it first, the messages return to the queue. Delivery is at most once: a prompt the conversation took but did not acknowledge in time, a provider that rejects a turn after accepting the prompt, or a daemon that stops between claiming a message and prompting leaves the message marked delivered rather than risk a second prompt. A session running in a terminal, such as a provider CLI, is never prompted, as typing into its terminal could clobber what a person is writing there; it reads its messages with `cagents inbox`, or takes them through its provider's hook as [Messages in a terminal](#messages-in-a-terminal) describes. A message to a lineage with no live session waits for the next one to start.
 
 The courier does not prompt a conversation stopped by a usage limit. Its messages stay pending until the limit lifts, and the courier looks again when a dated limit resets. `send` and `ask` say so beneath their `Sent` line, and give the recipient's session and the `notice` in JSON. That session's `state` is `Approval`, `Question` or `Plan` where its provider says what it waits for (permission, an answer, or a review of its plan), and `Waiting` where it does not. `ask` does not wait for a limited recipient; a later reply arrives as a message. `agent send` refuses an agent stopped until a known reset with the error `agent_limited`, and sends nothing; a retry of a submission the daemon already accepted still returns that acceptance. When the reset is unknown, `agent send` sends the prompt, since a new turn shows whether the limit still holds, and adds a `notice`. While the daemon holds the agent's stopped run to finish it later, `agent send` accepts the prompt whatever the reset, and it runs after that one. If a message sent to the agent earlier still waits for the limit, the prompt is refused as `agent send` refuses any that would overtake one.
 
