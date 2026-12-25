@@ -781,6 +781,8 @@ see [Trust generations](#trust-generations).
 3. Build the website again, which links to the latest release it finds and
    notices neither step:
    `gh workflow run pages.yml -R CarsonBurke/cagents --ref main`
+4. From 0.2.20 on, publish an [update status](#the-update-status) that names it,
+   so that computers that try versions early let go of it too.
 
 Change nothing else about it, and never delete it: the computers that took it
 update from it, as after failed canaries. Its description says that it was
@@ -1160,8 +1162,8 @@ version of cagents. It is signed with a release key, for the namespace
 installed builds ignore any other.
 
 Only GitHub's latest release decides what everybody is offered, and installers
-and builds before 0.2.20 know nothing else. So a version is taken back as
-"Taking a release back" above says, and only then does a status name it:
+and builds before 0.2.20 know nothing else. So a version is [taken
+back](#taking-a-release-back) there first, and only then does a status name it:
 `scripts/release-status` refuses to while GitHub's latest release still offers
 it to anybody. The status then takes it also from computers that try versions
 early, and says why. On a computer that has a release key:
