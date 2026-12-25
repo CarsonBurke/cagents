@@ -240,26 +240,93 @@ class ClassificationAndVersionTreeTests(unittest.TestCase):
         self.assertFalse(canary.should_verify_claude_after("aarch64-apple-darwin", "0.2.20", "0.2.21"))
         self.assertFalse(canary.should_verify_claude_after("x86_64-unknown-linux-gnu", "0.2.19", "0.2.20"))
 
-    def test_collect_diagnostics_copies_daemon_and_fixture_logs(self):
+    def test_collect_diagnostics_copies_confined_files_and_skips_symlinks(self):
         with tempfile.TemporaryDirectory(prefix="canary-diag-") as tmp:
+            outside = Path(tmp) / "outside-secret.txt"
+            outside.write_text("do-not-leak\n", encoding="utf-8")
             root = Path(tmp) / "root"
             out = Path(tmp) / "out"
             (root / "logs").mkdir(parents=True)
             (root / "logs/install.log").write_text("installed\n", encoding="utf-8")
+            (root / "logs/escape.log").symlink_to(outside)
+            (root / "logs/dangling.log").symlink_to(root / "logs/missing.log")
             (root / "home/.claude").mkdir(parents=True)
             (root / "home/.claude/fixture-launches").write_text("new\n", encoding="utf-8")
-            (root / "ledger.jsonl").write_text('{"event":"prompt_start"}\n', encoding="utf-8")
+            (root / "ledger.jsonl").symlink_to(outside)
+            mac_update = root / "home/Library/Application Support/cagents-install/.update"
+            mac_update.mkdir(parents=True)
+            (mac_update / "worker.log").write_text("staged\n", encoding="utf-8")
             mac_logs = root / "home/Library/Application Support/dev.cagents.cagents/logs"
             mac_logs.mkdir(parents=True)
             (mac_logs / "daemon.log").write_text("started\n", encoding="utf-8")
+
             canary.collect_diagnostics(root, out)
+
             self.assertEqual((out / "rehearsal-logs/install.log").read_text(encoding="utf-8"), "installed\n")
-            self.assertEqual((out / "diagnostics/ledger.jsonl").read_text(encoding="utf-8"), '{"event":"prompt_start"}\n')
+            self.assertFalse((out / "rehearsal-logs/escape.log").exists())
+            self.assertFalse((out / "rehearsal-logs/dangling.log").exists())
+            self.assertFalse((out / "diagnostics/ledger.jsonl").exists())
             self.assertEqual((out / "diagnostics/claude-fixture-launches").read_text(encoding="utf-8"), "new\n")
+            self.assertEqual(
+                (out / "diagnostics/update-logs/macos/worker.log").read_text(encoding="utf-8"),
+                "staged\n",
+            )
             self.assertEqual(
                 (out / "diagnostics/daemon-logs/dev.cagents.cagents/daemon.log").read_text(encoding="utf-8"),
                 "started\n",
             )
+
+    def test_capture_chat_diagnostics_and_wait_tolerate_timeouts_and_bad_json(self):
+        with tempfile.TemporaryDirectory(prefix="canary-cap-") as tmp:
+            args = canary.build_parser().parse_args(
+                ["run", "--version", "0.2.20", "--output-dir", str(Path(tmp) / "out")]
+            )
+            session = canary.CanarySession(args)
+
+            def raise_timeout(*_a, **_kw):
+                raise subprocess.TimeoutExpired(cmd=["cagents"], timeout=15.0)
+
+            session.cli = raise_timeout
+            session.capture_chat_diagnostics("agent-1", "timeout-case")
+            saved = json.loads((session.output_dir / "diagnostics/chat-timeout-case.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["status"]["rc"], -1)
+            self.assertIn("TimeoutExpired", saved["status"]["stderr"])
+            self.assertEqual(session.wait_for_transcript_token("agent-1", "tok", timeout=0.05), 0)
+
+            session.cli = lambda *_a, **_kw: (0, ["not-a-dict"], "[]", "")
+            session.capture_chat_diagnostics("agent-1", "non-dict")
+            self.assertTrue((session.output_dir / "diagnostics/chat-non-dict.json").is_file())
+
+    def test_install_fixture_providers_sets_up_counting_codex_in_marked_root(self):
+        with tempfile.TemporaryDirectory(prefix="cag", dir="/tmp") as tmp:
+            root = Path(tmp) / "r"
+            root.mkdir(mode=0o700)
+            (root / ".cagents-fixture-root").touch(mode=0o600)
+            (root / "home/.codex").mkdir(mode=0o700, parents=True)
+            (root / "home/.claude").mkdir(mode=0o700, parents=True)
+            (root / "bin").mkdir(mode=0o700, parents=True)
+            (root / "logs").mkdir(mode=0o700, parents=True)
+            args = canary.build_parser().parse_args(
+                ["run", "--version", "0.2.20", "--output-dir", str(Path(tmp) / "out")]
+            )
+            session = canary.CanarySession(args)
+            session.root = root
+            session.install_fixture_providers()
+            self.assertTrue((root / "libexec/codex/peer/rehearsal-codex.py").is_file())
+            self.assertTrue((root / "home/.claude/fixture-work").is_file())
+            ver = subprocess.run(
+                [str(root / "bin/codex"), "--version"],
+                cwd=str(root),
+                env={
+                    "HOME": str(root / "home"),
+                    "CODEX_HOME": str(root / "home/.codex"),
+                    "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+                },
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("codex-cli", ver.stdout)
 
 
 AUTHORITY = ("CAGENTS_AGENT_AUTHORITY", "CAGENTS_AGENT_TOKEN", "CAGENTS_SESSION_TOKEN")
