@@ -140,6 +140,8 @@ impl RepositoryRuntime {
                 | RepositoryAction::DiscardEdits { .. }
                 | RepositoryAction::StageSelected { .. }
                 | RepositoryAction::StageHunk { .. }
+                | RepositoryAction::StageLines { .. }
+                | RepositoryAction::RevertLines { .. }
                 | RepositoryAction::RevertHunk { .. }
                 | RepositoryAction::ApplySourceSurface { .. }
                 | RepositoryAction::ApplyMarkdownMode { .. }
@@ -219,9 +221,10 @@ impl RepositoryRuntime {
                     action: text_editor::Action::Edit(text_editor::Edit::Paste(text)),
                 })
             }
-            RepositoryAction::StageSelected { .. } | RepositoryAction::StageHunk { .. } => {
-                Task::none()
-            }
+            RepositoryAction::StageSelected { .. }
+            | RepositoryAction::StageHunk { .. }
+            | RepositoryAction::StageLines { .. } => Task::none(),
+            RepositoryAction::RevertLines { card, lines } => self.revert_lines(card, &lines),
             RepositoryAction::RevertHunk { card, hunk } => self.revert_hunk(card, &hunk),
             RepositoryAction::FileListUnchanged { identity } => {
                 if !self.accepts_file_list(&identity) || identity.path != Path::new(".") {

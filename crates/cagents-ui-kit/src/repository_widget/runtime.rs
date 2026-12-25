@@ -1,5 +1,15 @@
 use super::*;
 
+/// The side of a comparison that staging (`stage`) or unstaging part of it
+/// changes: the one that shows the index.
+fn patch_target(stage: bool) -> PatchTarget {
+    if stage {
+        PatchTarget::Before
+    } else {
+        PatchTarget::After
+    }
+}
+
 impl RepositoryRuntime {
     pub(super) fn protect_editor_worktree(&mut self, directory: &Path) -> std::io::Result<()> {
         // A device's worktree is not this computer's to lease.
@@ -4051,7 +4061,6 @@ impl RepositoryRuntime {
     /// it, which the whole-file action already records with the right mode
     /// and filters; every other hunk is a patch applied to the index alone.
     pub fn hunk_staging(&self, hunk: &HunkRef, stage: bool) -> Option<HunkStaging> {
-        use crate::repository::{IndexPatchRequest, RepoPath};
         if !self.can_stage_hunks() || self.hunk_offers().stage != Some(stage) {
             return None;
         }
@@ -4062,18 +4071,71 @@ impl RepositoryRuntime {
                 .selected_staging_selection(stage)
                 .map(HunkStaging::File);
         }
-        // Staging patches the index shown as the old side, unstaging the
-        // one shown as the new side; staged lines come from the working file.
-        let (target, index_text) = if stage {
-            (PatchTarget::Before, &model.before)
-        } else {
-            (PatchTarget::After, &model.after)
-        };
+        let hunks = model.hunk_patch(index, patch_target(stage))?;
+        self.index_patch(model, hunks, stage)
+    }
+
+    /// What staging (`stage`) or unstaging only the changes among `lines` asks
+    /// Git to do, or `None` when it cannot be done now.
+    pub fn line_staging(&self, lines: &LinesRef, stage: bool) -> Option<HunkStaging> {
+        if self.hunk_offers().stage != Some(stage) {
+            return None;
+        }
+        self.staged_lines(&lines.of(self.current_diff_model()?)?, stage)
+            .ok()
+    }
+
+    /// [`Self::line_staging`] of lines of the comparison on screen, or why
+    /// they can't be staged.
+    pub(super) fn staged_lines(
+        &self,
+        lines: &super::diff_quote::Lines<'_>,
+        stage: bool,
+    ) -> Result<HunkStaging, &'static str> {
+        const NOT_NOW: &str = "The changes are being updated";
+        if let Some(reason) = self.hunks_withheld() {
+            return Err(reason);
+        }
+        if self.blocks_navigation() {
+            return Err("Save the file first");
+        }
+        if self.reviewed_basis() != &self.diff_basis {
+            return Err("Choose which changes to show first");
+        }
+        if !self.can_stage_hunks() {
+            return Err(NOT_NOW);
+        }
+        let model = self.current_diff_model().ok_or(NOT_NOW)?;
+        if model.changes_existence() {
+            if lines.takes_every_change() {
+                return self
+                    .selected_staging_selection(stage)
+                    .map(HunkStaging::File)
+                    .ok_or(NOT_NOW);
+            }
+            // Only a new file that is in the index has lines to give back.
+            if stage || model.absent[1] {
+                return Err(if model.absent[1] {
+                    "A deleted file can only be staged or unstaged whole"
+                } else {
+                    "A new file can only be staged whole"
+                });
+            }
+        }
+        let hunks = lines.hunks(patch_target(stage))?;
+        self.index_patch(model, hunks, stage).ok_or(NOT_NOW)
+    }
+
+    /// `hunks` for the index `model` shows: as its old side when staging, and
+    /// as its new side when unstaging. Staged lines come from the working file.
+    fn index_patch(&self, model: &DiffModel, hunks: String, stage: bool) -> Option<HunkStaging> {
+        use crate::repository::{IndexPatchRequest, RepoPath};
+        let index = if stage { &model.before } else { &model.after };
         Some(HunkStaging::Patch(IndexPatchRequest {
             worktree: self.descriptor.worktree.clone(),
             path: RepoPath::parse(self.diff_pathspec()?.as_os_str()).ok()?,
-            index: index_text.to_string(),
-            hunks: model.hunk_patch(index, target)?,
+            index: index.to_string(),
+            hunks,
             worktree_text: stage.then(|| model.after.to_string()),
         }))
     }
@@ -4082,21 +4144,56 @@ impl RepositoryRuntime {
         if !self.can_revert_hunks() {
             return Task::none();
         }
-        let Some(model) = self.current_diff_model() else {
-            return Task::none();
-        };
-        let Some((span, restored)) = model
-            .hunk_index(hunk)
-            .and_then(|index| model.hunk_reversal(index))
-        else {
-            return Task::none();
-        };
-        let restored = restored.to_owned();
+        let reversal = self.current_diff_model().and_then(|model| {
+            let (span, restored) = model.hunk_reversal(model.hunk_index(hunk)?)?;
+            Some((span, restored.to_owned()))
+        });
+        reversal.map_or_else(Task::none, |(span, restored)| {
+            self.revert(card, span, restored)
+        })
+    }
+
+    /// Takes only the changes among `lines` out of the buffer, as one edit.
+    pub(super) fn revert_lines(
+        &mut self,
+        card: CardId,
+        lines: &LinesRef,
+    ) -> Task<RepositoryAction> {
+        let reversal = self
+            .current_diff_model()
+            .and_then(|model| lines.of(model))
+            .and_then(|lines| self.reverted_lines(&lines).ok());
+        reversal.map_or_else(Task::none, |(span, restored)| {
+            self.revert(card, span, restored)
+        })
+    }
+
+    /// The edit that takes the changes among `lines` out of the buffer, or why
+    /// there is none.
+    pub(super) fn reverted_lines(
+        &self,
+        lines: &super::diff_quote::Lines<'_>,
+    ) -> Result<(Range<usize>, String), &'static str> {
+        if let Some(reason) = self.hunks_withheld() {
+            return Err(reason);
+        }
+        if !self.can_revert_hunks() {
+            return Err("The changes are being updated");
+        }
+        lines.reversal()
+    }
+
+    /// Replaces `span` of the comparison's new side, which is the buffer's
+    /// text while the comparison is current.
+    fn revert(
+        &mut self,
+        card: CardId,
+        span: Range<usize>,
+        restored: String,
+    ) -> Task<RepositoryAction> {
         let DocumentState::Editable(document) = &mut self.document else {
             return Task::none();
         };
-        // The comparison is current, so its new side is this buffer's text
-        // and the span addresses it.
         let start = caret_for_offset(&document.content, span.start);
         let end = caret_for_offset(&document.content, span.end);
         self.language

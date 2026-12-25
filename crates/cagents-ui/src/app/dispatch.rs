@@ -909,7 +909,10 @@ impl Cagents {
                     }
                 }))
             }
-            Message::Repository(RepositoryAction::StageHunk { card, hunk, stage }) => {
+            Message::Repository(
+                ref action @ (RepositoryAction::StageHunk { card, stage, .. }
+                | RepositoryAction::StageLines { card, stage, .. }),
+            ) => {
                 if self.modal_is_open() {
                     return Task::none();
                 }
@@ -919,7 +922,14 @@ impl Cagents {
                 let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
                     return Task::none();
                 };
-                match runtime.hunk_staging(&hunk, stage) {
+                let staging = match action {
+                    RepositoryAction::StageHunk { hunk, .. } => runtime.hunk_staging(hunk, stage),
+                    RepositoryAction::StageLines { lines, .. } => {
+                        runtime.line_staging(lines, stage)
+                    }
+                    _ => None,
+                };
+                match staging {
                     Some(HunkStaging::File(selection)) => {
                         self.dispatch(Message::Sidebar(if stage {
                             SidebarAction::Stage {
