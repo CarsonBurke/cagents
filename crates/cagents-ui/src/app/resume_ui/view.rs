@@ -1039,10 +1039,16 @@ impl<'a> Search<'a> {
 
     /// What to look for in `row` to come to what was said in it that it was
     /// found by: the query where one message has all of it, else the words of
-    /// it that the message with the most of them has.
+    /// it that the message with the most of them has. Nothing where it was
+    /// found by what it had not sent, which its composer has.
     pub(super) fn words_said(&self, row: &Row) -> Option<String> {
-        let said = self.said(row);
+        let (mut said, unsent) = self.messages(row);
         let (index, _) = self.query.passage_of(&row.keys, &said, &[], ROW_LEAD)?;
+        if unsent.contains(&index) {
+            return None;
+        }
+        let found = said[index];
+        said.drain(unsent);
         let words: Vec<_> = self.text.split_whitespace().collect();
         let has = |message: &str| {
             let message = message.to_lowercase();
@@ -1058,25 +1064,27 @@ impl<'a> Search<'a> {
         {
             words.clone()
         } else {
-            has(said[index])
+            has(found)
         };
         (!looked_for.is_empty()).then(|| looked_for.join(" "))
     }
 
-    /// The messages known of `row`.
-    fn said<'r>(&self, row: &'r Row) -> Vec<&'r str>
+    /// The messages known of `row`, and which of them it had not sent.
+    fn messages<'r>(&self, row: &'r Row) -> (Vec<&'r str>, std::ops::Range<usize>)
     where
         'a: 'r,
     {
+        let summary = row.summary.as_deref();
+        let mut messages: Vec<_> = summary.into_iter().flat_map(said).collect();
+        let sent = messages.len();
+        let unsent = row.unsent.iter().flat_map(|unsent| &unsent.words);
+        messages.extend(unsent.map(String::as_str));
+        let unsent = sent..messages.len();
         // Last, so of lines that say as much a row keeps the one it had once
         // the daemon answers.
         let heard = self.heard.passages(row).iter();
-        let summary = row.summary.as_deref();
-        summary
-            .into_iter()
-            .flat_map(said)
-            .chain(heard.map(|passage| passage.text.as_str()))
-            .collect()
+        messages.extend(heard.map(|passage| passage.text.as_str()));
+        (messages, unsent)
     }
 
     /// What was said in `row`, or else which of its facts, the search found
@@ -1084,13 +1092,8 @@ impl<'a> Search<'a> {
     pub(super) fn passage(&self, row: &Row) -> Option<String> {
         let passage = |texts: &[&str]| self.query.passage(&row.keys, texts, &[], ROW_LEAD);
         let summary = row.summary.as_deref();
-        // Its unsent words, which nothing said holds, count here as well, and
-        // before those the daemon found, which come last.
-        let mut said = self.said(row);
-        let unsent = row.unsent.iter().flat_map(|unsent| &unsent.words);
-        let heard = said.len() - self.heard.passages(row).len();
-        said.splice(heard..heard, unsent.map(String::as_str));
-        passage(&said).or_else(|| {
+        let (messages, _) = self.messages(row);
+        passage(&messages).or_else(|| {
             passage(&[
                 &resume_identity(row).join(" · "),
                 summary

@@ -5151,6 +5151,31 @@ fn a_closed_chat_says_it_has_an_unsent_message_and_is_found_by_its_words() {
     assert!(app.kept_chat_entry(entry.card).is_none());
 }
 
+/// A chat found by what it had not sent stays where it was left: its words
+/// are in the composer, and those a sent message shares aren't what was
+/// looked for.
+#[test]
+fn a_chat_found_by_its_unsent_words_opens_at_no_message() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = saved(directory.path());
+    closed_with(&mut app, &entry, "Ask about the zeppelin invoice");
+    list_kept(&mut app);
+    for (query, opens_at) in [
+        ("about the zeppelin", None),
+        ("the parser path invoice", Some("the parser path")),
+    ] {
+        let _ = app.update_resume(Action::Query(query.into()));
+        let mut told = said_in(&app, &entry.title, 0, "The parser takes another path");
+        told.whole = false;
+        told.together = false;
+        hears(&mut app, vec![told], false);
+        let search = Search::of(&app.resume_ui).unwrap();
+        let words = search.words_said(&app.resume_ui.rows[0]);
+        assert_eq!(words.as_deref(), opens_at, "{query}");
+    }
+}
+
 #[test]
 fn chats_never_started_are_rows_that_open_with_their_text_unsent() {
     let directory = tempfile::tempdir().unwrap();
