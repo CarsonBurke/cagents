@@ -3010,6 +3010,20 @@ impl Cagents {
                 }
                 return self.chat_send(target, command, false);
             }
+            Action::StopTask(target, item) => {
+                if self.pressed_again(target) {
+                    return Task::none();
+                }
+                return self.stop_left_running(target, item);
+            }
+            Action::TaskStopFinished(target, item, at, outcome) => {
+                self.note_task_stop(target, &item, at, Some(outcome));
+            }
+            Action::TaskStopOverdue(target, item, at) => {
+                self.note_task_stop(target, &item, at, None);
+            }
+            // The transcript is drawn again with what was learnt.
+            Action::TaskStopsKnown(_) => {}
             Action::StopScheduled(target, stop) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();

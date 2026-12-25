@@ -528,6 +528,7 @@ impl Server {
             turn_outcome,
             parent_turn: Some(parent_turn),
             stops_one_turn: true,
+            stops_one_task: true,
             takes_once: true,
             ended_turn,
             // Read after the mode, which a restart changes only once the new
@@ -1155,6 +1156,11 @@ impl Server {
                     ),
                     InputPayload::InterruptTurn { generation } => (
                         super::super::super::ActorCommand::InterruptTurn { generation },
+                        None,
+                        None,
+                    ),
+                    InputPayload::StopTask(item) => (
+                        super::super::super::ActorCommand::StopTask(item),
                         None,
                         None,
                     ),
