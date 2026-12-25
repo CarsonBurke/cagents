@@ -406,7 +406,7 @@ pub(super) fn attached_worktree_pull_requests(
     let read = reading.finish();
     for ((index, (answer, shared_at)), pushes) in ask.into_iter().zip(answers).zip(pushes) {
         let (branch, oid, path, head_repository, ids) = &missing[index];
-        let read = shared_at.map_or(read, |at| read.map(|read| shared_read(read, at)));
+        let read = shared_at.map_or(read, |at| read.map(|read| read.shared_at(at)));
         let found = match answer {
             crate::github::BranchPullRequest::Found(pr) => (pr.head_ref_oid == *oid
                 || pr_head_is_ancestor(path, &pr.head_ref_oid, oid))
@@ -455,17 +455,6 @@ pub(super) fn attached_worktree_pull_requests(
     refresh.sorted()
 }
 
-/// `read` as another process made it at `at`, in Unix seconds, with the same
-/// credentials.
-fn shared_read(read: crate::work::Read, at: u64) -> crate::work::Read {
-    let at_unix_ms = at.saturating_mul(1000);
-    crate::work::Read {
-        at_unix_ms,
-        checks_at_unix_ms: at_unix_ms,
-        ..read
-    }
-}
-
 /// When it was `at`, in Unix seconds, on the clock that says `now` at
 /// `now_unix_ms`.
 fn shared_instant(now: Instant, now_unix_ms: u64, at: u64) -> Instant {
@@ -498,6 +487,35 @@ impl ArchivedPrRefresh {
         self.associations
             .sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
         self
+    }
+}
+
+/// Shows each of the `associations` as a listing read at `read` does. An
+/// association proves whose pull request it is, but what it says of the checks
+/// can be far older than the listing. A listing from before its last change is
+/// the older one, though, and a finished pull request comes there without its
+/// checks and review. One whose checks the listing left unread keeps its own.
+pub(super) fn show_as_listed<'a>(
+    associations: &mut [ArchivedWorktreePr],
+    listed: impl Iterator<Item = &'a crate::github::PullRequest> + Clone,
+    read: Option<crate::work::Read>,
+) {
+    let updated = |pr: &crate::github::PullRequest| pr.updated_at.parse::<jiff::Timestamp>().ok();
+    for association in associations {
+        let own = &association.pull_request;
+        let Some(listed) = listed.clone().find(|pr| {
+            pr.number == own.number
+                && pr.url == own.url
+                && pr.head_ref_oid == own.head_ref_oid
+                && pr.work_state() == crate::work::PullRequestState::Open
+                && updated(pr) >= updated(own)
+        }) else {
+            continue;
+        };
+        let mut shown = listed.clone();
+        shown.keep_listed_checks(own, association.read.map(|read| read.at_unix_ms));
+        association.pull_request = shown;
+        association.read = read;
     }
 }
 
@@ -598,21 +616,14 @@ pub(super) fn apply_attached_worktree_prs(
         } else if let Some(pr) = first_recent {
             row.set_pull_request(pr.clone());
         } else if let Some(association) = first_archived.or_else(|| valid_archived().next()) {
-            let found = SidebarPullRequest::from_github(project.id, &association.pull_request)
+            let mut found = SidebarPullRequest::from_github(project.id, &association.pull_request)
                 .read_by(association.read);
-            // The association proves whose pull request it is; what it says of
-            // the checks can be far older than the listing. A listing from
-            // before its last change is the older one, and a finished pull
-            // request comes there without its checks and review.
-            let listed = recent.iter().find(|pr| {
-                pr.url == found.url
-                    && !pr.is_terminal()
-                    && pr.updated_at_unix_ms >= found.updated_at_unix_ms
-            });
-            match listed {
-                Some(pr) => row.set_pull_request(pr.clone()),
-                None => row.set_archived_pull_request(found),
+            // A review request is marked on the rows, not on what was read.
+            if let Some(shown) = row.pull_request().filter(|pr| pr.url == found.url) {
+                (found.needs_review, found.review_requested_again) =
+                    (shown.needs_review, shown.review_requested_again);
             }
+            row.set_archived_pull_request(found);
         } else if row.archived_pull_request().is_some_and(|shown| {
             candidates().any(|association| association.pull_request.url == shown.url)
         }) {
@@ -715,16 +726,18 @@ mod tests {
                     .collect(),
             );
             project.github_ready = true;
-            apply_attached_worktree_prs(
-                &mut project,
-                &[(record.clone(), None)],
-                &[ArchivedWorktreePr {
-                    pull_request: found,
-                    worktree: record.id,
-                    validated_head: record.head_oid.clone().unwrap(),
-                    read: Some(crate::work::Read::new("me", 1_000)),
-                }],
+            let mut associations = [ArchivedWorktreePr {
+                pull_request: found,
+                worktree: record.id,
+                validated_head: record.head_oid.clone().unwrap(),
+                read: Some(crate::work::Read::new("me", 1_000)),
+            }];
+            show_as_listed(
+                &mut associations,
+                listed.iter(),
+                Some(crate::work::Read::new("me", 2_000)),
             );
+            apply_attached_worktree_prs(&mut project, &[(record.clone(), None)], &associations);
             let pr = project.worktrees[0].pull_request().unwrap();
             (pr.state.unwrap(), pr.checks, pr.read_at)
         };
@@ -751,11 +764,45 @@ mod tests {
         assert_eq!(shown(merged.clone(), &[pending()]), kept);
         let sparse = pull_request("MERGED", after, None);
         assert_eq!(shown(merged, &[sparse]), kept);
+        // Nor does one at another commit say anything of the checks here.
+        let mut pushed = pull_request("OPEN", after, Some("FAILURE"));
+        pushed.head_ref_oid = "c".repeat(40);
+        assert_eq!(shown(pending(), &[pushed]), own);
+
+        // Checks the listing took from an earlier read are as old as that.
+        let mut remembered = pull_request("OPEN", before, Some("SUCCESS"));
+        remembered.checks_read_at = Some(500);
+        assert_eq!(
+            shown(pending(), &[remembered]),
+            (State::Open, CheckStatus::Passing, Some(500))
+        );
+        // One the listing only calls failing, having read others' checks, keeps
+        // those that show the failure was replaced.
+        let mut replaced = pull_request("OPEN", before, None);
+        let run = |conclusion: &str, minute: u8| {
+            let at = format!("2026-12-01T09:{minute:02}:00Z");
+            serde_json::json!({
+                "__typename": "CheckRun", "name": "test", "status": "COMPLETED",
+                "conclusion": conclusion, "startedAt": at, "completedAt": at,
+                "workflowName": "CI", "event": "push",
+            })
+        };
+        replaced.status_check_rollup = Some(
+            serde_json::from_value(serde_json::json!([run("CANCELLED", 1), run("SUCCESS", 5)]))
+                .unwrap(),
+        );
+        replaced.status_check_state = Some(crate::github::RemoteValue("FAILURE".into()));
+        replaced.merge_state_status = Some(crate::github::RemoteValue("UNSTABLE".into()));
+        let unread = pull_request("OPEN", before, Some("FAILURE"));
+        assert_eq!(
+            shown(replaced, &[unread]),
+            (State::Open, CheckStatus::Passing, Some(1_000))
+        );
     }
 
     #[test]
     fn a_shared_answer_is_as_old_as_its_read() {
-        let read = shared_read(crate::work::Read::new("me", 900_000), 700);
+        let read = crate::work::Read::new("me", 900_000).shared_at(700);
         assert_eq!(read, crate::work::Read::new("me", 700_000));
         // The lookup expires as if this process had asked then.
         let now = Instant::now();

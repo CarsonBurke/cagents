@@ -1983,6 +1983,25 @@ fn browser_append_renews_only_rows_the_page_returned() {
 }
 
 #[test]
+fn browser_checks_lapse_by_their_own_read() {
+    let mut dated = pull_request(1);
+    dated.status_check_rollup = Some(
+        serde_json::from_value(serde_json::json!([
+            {"__typename": "StatusContext", "context": "ci", "state": "SUCCESS"},
+        ]))
+        .unwrap(),
+    );
+    let open = WorktreePullRequestState::Open;
+    let lapses = |checks_read_at| {
+        let mut row = dated.clone();
+        row.checks_read_at = checks_read_at;
+        ListedPullRequest::new(row, 60_000, None).lapses_at(60_000)
+    };
+    assert_eq!(lapses(None), Some(open.holds_until(Some(60_000))));
+    assert_eq!(lapses(Some(1_000)), Some(open.holds_until(Some(1_000))));
+}
+
+#[test]
 fn browser_search_prefers_its_newer_duplicate_with_its_own_evidence() {
     let (mut state, _) = state();
     drop(state.set_source(Some(ReviewSource {

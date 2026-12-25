@@ -575,6 +575,13 @@ impl ListedPullRequest {
         self.read_at
     }
 
+    /// When its checks were read, which can be before the listing was.
+    fn checks_read_at(&self) -> u64 {
+        self.pull_request
+            .checks_read_at
+            .map_or(self.read_at, |at| at.min(self.read_at))
+    }
+
     pub(crate) fn extend_confirmed_at(&mut self, confirmed_at: u64) -> bool {
         if confirmed_at <= self.confirmed_at {
             return false;
@@ -619,7 +626,7 @@ impl ListedPullRequest {
             state,
             WorktreePullRequestState::Open | WorktreePullRequestState::Draft
         ) && CheckStatus::of(&self.pull_request) != CheckStatus::Unknown)
-            .then(|| state.holds_until(Some(self.read_at)));
+            .then(|| state.holds_until(Some(self.checks_read_at())));
         [Some(state_until), checks_until]
             .into_iter()
             .flatten()
@@ -4303,7 +4310,7 @@ impl State {
                 Some(WorktreePullRequestState::Open | WorktreePullRequestState::Draft)
             );
             let checks_confirmed = open
-                && Holds::at(self.browser_held_at, Some(row.read_at))
+                && Holds::at(self.browser_held_at, Some(row.checks_read_at()))
                     .shows(WorktreePullRequestState::Open);
             let request = (open && requests_confirmed)
                 .then(|| self.requests.requested().get(&pr.number))
@@ -4585,7 +4592,7 @@ impl State {
                     let row: Element<'a, Action> = widget::container(browser_row(
                         pull_request,
                         Holds::at(self.browser_held_at, Some(row.confirmed_at)),
-                        Holds::at(self.browser_held_at, Some(row.read_at)),
+                        Holds::at(self.browser_held_at, Some(row.checks_read_at())),
                         request_holds,
                         self.requests.label(pull_request.number),
                         self.last_opened == Some(pull_request.number),
