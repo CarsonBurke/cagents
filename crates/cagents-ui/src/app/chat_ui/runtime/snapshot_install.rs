@@ -213,12 +213,10 @@ impl Runtime {
     /// seen to arrive counts, and no longer than the turn it arrived for.
     fn observe_turn_start(&mut self, snapshot: &Snapshot) {
         let before = &self.snapshot;
-        let ended =
-            before.busy && (!snapshot.busy || snapshot.turn_generation != before.turn_generation);
-        if ended {
+        if !snapshot.busy || snapshot.turn_generation != before.turn_generation {
             self.turn_began = None;
         }
-        if snapshot.has_later || before.has_later {
+        if !snapshot.busy || snapshot.has_later || before.has_later {
             return;
         }
         // Work done in the background is reported as the person's too, but
@@ -229,13 +227,15 @@ impl Runtime {
             .rposition(|item| item.reader_message() && !item.steered());
         let Some(at) = newest else { return };
         let asked = &items[at];
-        let arrived = if before.items.is_empty() {
+        let arrived = match before.items.last() {
+            // An older page brings messages too, but above what was shown.
+            Some(last) => {
+                snapshot.turn_generation <= before.turn_generation.saturating_add(1)
+                    && before.items.iter().rev().all(|item| item.id != asked.id)
+                    && items[..at].iter().rev().any(|item| item.id == last.id)
+            }
             // Nothing was here to compare with, unless the chat only begins.
-            at == 0 && snapshot.turn_generation <= 1
-        } else {
-            let unanswered = at + 1 == items.len();
-            let next = snapshot.turn_generation <= before.turn_generation.saturating_add(1);
-            (unanswered || next) && before.items.iter().all(|item| item.id != asked.id)
+            None => items.len() == 1 && !snapshot.has_earlier && snapshot.turn_generation <= 1,
         };
         if arrived {
             self.turn_began = asked.started_at.or(asked.at);

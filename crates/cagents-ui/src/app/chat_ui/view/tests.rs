@@ -3194,6 +3194,38 @@ fn a_turn_counts_neither_from_a_stopped_message_nor_from_a_notice() {
     });
     assert_eq!(runtime.turn_began, Some(900_000));
 
+    // A whole turn missed, and then one the agent begins by itself.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = false;
+        snapshot.turn_generation = 3;
+        snapshot.items.push(asks("missed", 910_000));
+    });
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 4;
+    });
+    assert_eq!(runtime.turn_began, None);
+    // An older page brings a message from before all that is shown.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.items.retain(|item| !item.reader_message());
+    });
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.items.insert(0, asks("older", 5_000));
+    });
+    assert_eq!(runtime.turn_began, None);
+
+    // Opened at rest with its one message, long answered or not.
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.items.push(asks("old", 10_000));
+    });
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 1;
+    });
+    assert_eq!(runtime.turn_began, None);
+
     let (mut runtime, handle) = frame_cost::live_runtime(&[]);
     publish_runtime(&mut runtime, &handle, |snapshot| {
         snapshot.ready = true;
