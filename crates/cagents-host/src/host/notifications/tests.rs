@@ -3978,12 +3978,12 @@ async fn broker_clears_stale_sandbox_waiting_on_first_delayed_reopen_without_dro
     .await
     .expect("delayed first journal reopen must settle stale sandbox waits and record live work");
 
-    let find = |notices: &[Notice], id: Uuid| {
+    fn find(notices: &[Notice], id: Uuid) -> &Notice {
         notices
             .iter()
             .find(|notice| notice.id == id)
             .expect("pre-existing notice must remain listed")
-    };
+    }
     assert!(find(&snapshot.notices, stale_sandbox.id).acknowledged);
     assert!(find(&snapshot.notices, stale_sandbox.id).delivered);
     assert!(!find(&snapshot.notices, provider_waiting.id).acknowledged);
