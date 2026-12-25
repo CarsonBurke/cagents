@@ -833,18 +833,19 @@ impl Editor {
             return Task::none();
         };
         self.set_notice(NoticeSource::SaveAs, None);
+        self.close_save_error = None;
         // Closing the chooser is what the person did last.
         self.typed_since_asking = false;
         let path = match result {
             Ok(Some(path)) => path,
             Ok(None) => return Task::none(),
-            Err(error) => return self.push_answer(error),
+            Err(error) => return self.refuse_save_as(id, error),
         };
         if self.untitled_root().is_some_and(|directory| {
             path.parent()
                 .is_some_and(|parent| paths_equal(parent, &directory))
         }) {
-            return self.push_answer("Choose a location outside Untitled notes.".into());
+            return self.refuse_save_as(id, "Choose a location outside Untitled notes.".into());
         }
         // Edits made while the chooser was open belong to the saved note: its
         // tab is about to close, so anything left out of the file would be lost.
@@ -897,12 +898,14 @@ impl Editor {
                 } else {
                     "changed after you chose it"
                 };
-                self.set_notice(
-                    NoticeSource::SaveAs,
-                    Some(format!(
-                        "\u{201c}{name}\u{201d} {why}, so nothing was saved. Choose again where to save."
-                    )),
+                let again = format!(
+                    "\u{201c}{name}\u{201d} {why}, so nothing was saved. Choose again where to save."
                 );
+                if self.closing == Some(id) {
+                    self.close_save_error = Some((id, again));
+                } else {
+                    self.set_notice(NoticeSource::SaveAs, Some(again));
+                }
                 let named =
                     pending.original.is_some() || self.tab(id).is_some_and(|tab| tab.deleted);
                 let folder = path.parent().map(Path::to_path_buf);
@@ -919,7 +922,8 @@ impl Editor {
             }
             Err(ReplaceRefusal::Failed(error)) => {
                 let file = path.canonicalize().unwrap_or(path);
-                return self.push_answer(format!("Couldn’t save {}: {error}.", file.display()));
+                let reason = format!("Couldn’t save {}: {error}.", file.display());
+                return self.refuse_save_as(id, reason);
             }
         };
         let mut stayed = Task::none();
@@ -1026,10 +1030,11 @@ impl Editor {
         let opened = match result {
             Ok(opened) => opened,
             Err(error) => {
-                return self.push_answer(format!(
+                let reason = format!(
                     "Saved {}, but couldn\u{2019}t open it: {error}. Your edits are still in {first} too.",
                     note.path.display()
-                ));
+                );
+                return self.refuse_save_as(note.card, reason);
             }
         };
         let shown = self.still_shows(note.card, original);
@@ -1088,7 +1093,7 @@ impl Editor {
         }
         // Last, since the open list would keep the copy in the background.
         if let Some(refused) = refused {
-            tasks.push(self.push_answer(refused));
+            tasks.push(self.refuse_save_as(note.card, refused));
         }
         Task::batch(tasks)
     }
@@ -1171,10 +1176,11 @@ impl Editor {
                         }
                         ReplaceRefusal::Failed(error) => format!("Couldn’t save it: {error}."),
                     };
-                    return self.push_answer(format!(
+                    let reason = format!(
                         "{}: {reason} What you typed since is still in the note.",
                         note.path.display()
-                    ));
+                    );
+                    return self.refuse_save_as(note.card, reason);
                 }
             }
         }
@@ -1190,7 +1196,7 @@ impl Editor {
         }
         let opened = match result {
             Ok(opened) => opened,
-            Err(error) => return self.push_answer(error),
+            Err(error) => return self.refuse_save_as(note.card, error),
         };
         self.remove_tab(note.card);
         let fallback = self.active;
@@ -1833,6 +1839,35 @@ impl Editor {
         })
     }
 
+    /// What the prompt to close `tab` says went wrong, in place of what it
+    /// asks: that the file on disk is newer, and why the last save failed.
+    pub(super) fn close_notice<'a>(&'a self, tab: &'a Tab) -> Option<std::borrow::Cow<'a, str>> {
+        let newer = tab
+            .runtime
+            .newer_on_disk()
+            .filter(|_| self.closing_overwrites(tab));
+        let elsewhere = self
+            .close_save_error
+            .as_ref()
+            .filter(|(card, _)| *card == tab.id)
+            .map(|(_, reason)| reason.as_str());
+        match (newer, elsewhere.or(tab.runtime.save_error())) {
+            (Some(newer), Some(error)) => Some(format!("{newer} {error}").into()),
+            (newer, error) => newer.or(error).map(Into::into),
+        }
+    }
+
+    /// Says why tab `id` wasn't saved somewhere else: in the prompt that is
+    /// asking about it, whose question would otherwise just stand there, and
+    /// as an answer when there is none.
+    fn refuse_save_as(&mut self, id: CardId, reason: String) -> Task<Message> {
+        if self.closing == Some(id) {
+            self.close_save_error = Some((id, reason));
+            return Task::none();
+        }
+        self.push_answer(reason)
+    }
+
     /// Whether saving `tab` before closing replaces something newer on disk.
     /// Text saved as a new file asks where, and replaces nothing here.
     pub(super) fn closing_overwrites(&self, tab: &Tab) -> bool {
@@ -1878,6 +1913,7 @@ impl Editor {
             self.activate(id);
             self.closing = Some(id);
             self.close_confirmed = false;
+            self.close_save_error = None;
             return iced::widget::operation::focus(widget::Id::new(focus)).map(cosmic::Action::App);
         }
         if self.exiting {

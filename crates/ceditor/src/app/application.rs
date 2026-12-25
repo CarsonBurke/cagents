@@ -175,6 +175,7 @@ impl Application for Editor {
             checkout_error: None,
             closing: None,
             close_confirmed: false,
+            close_save_error: None,
             exiting: false,
             window_focused: false,
             lsp,
@@ -805,6 +806,7 @@ impl Application for Editor {
                     }) else {
                         return Task::none();
                     };
+                    self.close_save_error = None;
                     if let Some(close) = self.opening_saved_notes.get_mut(&card) {
                         // Already saved, and about to open there: close it
                         // instead.
@@ -883,6 +885,7 @@ impl Application for Editor {
                 }
                 Message::CancelClose => {
                     self.closing = None;
+                    self.close_save_error = None;
                     self.close_confirmed = false;
                     let deferred = self.cancel_exit();
                     Task::batch([self.resume_pending_files(), deferred])
@@ -3067,12 +3070,7 @@ impl Application for Editor {
             let untitled_note = self.tab_is_untitled(tab) && self.untitled_has_content(id);
             let deleted = tab.deleted && tab.runtime.blocks_navigation();
             let overwrites = self.closing_overwrites(tab);
-            let newer = tab.runtime.newer_on_disk().filter(|_| overwrites);
-            let notice: Option<std::borrow::Cow<'_, str>> = match (newer, tab.runtime.save_error())
-            {
-                (Some(newer), Some(error)) => Some(format!("{newer} {error}").into()),
-                (newer, error) => newer.or(error).map(Into::into),
-            };
+            let notice = self.close_notice(tab);
             let ready =
                 !tab.runtime.blocks_navigation() && tab.mutation.is_none() && !untitled_note;
             let mut controls = vec![

@@ -1498,6 +1498,7 @@ fn editor() -> Editor {
         checkout_error: None,
         closing: None,
         close_confirmed: false,
+        close_save_error: None,
         exiting: false,
         window_focused: false,
         lsp: LspManager::new(Vec::new()),
@@ -9651,6 +9652,72 @@ fn cancelling_save_and_close_keeps_the_note_and_its_prompt() {
     drop(app.update(Message::CancelClose));
     assert!(app.tab(id).is_some());
     assert!(scratch.exists());
+}
+
+/// The prompt that asked for the save says why it failed, and says it once.
+#[test]
+fn a_failed_save_and_close_says_why_in_its_prompt() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = configured(&directory);
+    drop(app.update(Message::NewTab));
+    let id = app.active.unwrap();
+    load_selected(&mut app, id);
+    paste(&mut app, id, "keep me\n");
+    let said = |app: &Editor| {
+        let tab = app.tab(id).unwrap();
+        app.close_notice(tab).map(std::borrow::Cow::into_owned)
+    };
+    let nowhere = directory.path().join("missing").join("note.txt");
+    let among_notes = app.untitled_root().unwrap().join("note.txt");
+    drop(app.update(Message::CloseTab(id)));
+    for (chosen, expected) in [
+        (nowhere.clone(), "note.txt"),
+        (among_notes, "outside Untitled notes"),
+    ] {
+        drop(app.update(Message::SaveClose));
+        assert_eq!(said(&app), None, "the next try clears it");
+        drop(app.finish_save_as(id, Ok(Some(chosen))));
+        assert_eq!(app.closing, Some(id));
+        let reason = said(&app).unwrap();
+        assert!(reason.contains(expected), "{reason}");
+        assert_eq!(app.notices_text(), None, "not said twice");
+        assert_eq!(app.untitled_text(id), "keep me\n");
+    }
+
+    // Cancelling takes it back, also for the next time it asks.
+    drop(app.update(Message::CancelClose));
+    drop(app.update(Message::CloseTab(id)));
+    assert_eq!(said(&app), None);
+    drop(app.update(Message::CancelClose));
+
+    // With no prompt open, it is an answer in the notices.
+    drop(app.save_as(id));
+    drop(app.finish_save_as(id, Ok(Some(nowhere))));
+    assert_eq!(said(&app), None);
+    assert!(app.notices_open);
+    assert!(app.notices_text().unwrap().contains("note.txt"));
+}
+
+/// The chooser asks again beside the prompt, which says why it is back.
+#[test]
+fn a_file_changed_since_it_was_chosen_is_explained_in_the_prompt() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = configured(&directory);
+    drop(app.update(Message::NewTab));
+    let id = app.active.unwrap();
+    load_selected(&mut app, id);
+    paste(&mut app, id, "mine\n");
+    drop(app.update(Message::CloseTab(id)));
+    drop(app.update(Message::SaveClose));
+    let destination = directory.path().join("taken.txt");
+    std::fs::write(&destination, "theirs\n").unwrap();
+    // The chooser named a new file, and one is there by now.
+    drop(app.update(Message::SavedAs(id, Ok(Some(destination.clone())), None)));
+    assert!(app.pending_save_as.get(&id).unwrap().close);
+    let tab = app.tab(id).unwrap();
+    assert!(app.close_notice(tab).unwrap().contains("taken.txt"));
+    assert_eq!(app.notices_text(), None);
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "theirs\n");
 }
 
 #[test]

@@ -1281,6 +1281,9 @@ pub struct Editor {
     checkout_error: Option<String>,
     closing: Option<CardId>,
     close_confirmed: bool,
+    /// Why saving the tab being closed somewhere else failed, for its prompt
+    /// to say until the next try.
+    close_save_error: Option<(CardId, String)>,
     exiting: bool,
     window_focused: bool,
     lsp: LspManager,
