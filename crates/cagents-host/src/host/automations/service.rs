@@ -183,8 +183,7 @@ fn process_user(
         }
         Request::Show { id } => {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let mut automation = registry.automation(id)?;
-            registry.explain_pause(&mut automation);
+            let automation = registry.shown_automation(id)?;
             return Ok(Response::Automation(Box::new(automation)));
         }
         Request::History { id, before, limit } => {
@@ -230,11 +229,12 @@ fn process_user(
             revision,
             enabled: value,
             confirmed,
+            shown_command,
         } => {
             if value {
                 handle()?;
             }
-            let automation = enabled(host, id, revision, value, confirmed)?;
+            let automation = enabled(host, id, revision, value, confirmed, shown_command)?;
             // A run of it that waits to go on may no longer do so.
             agent_execution::mailbox::wake(host);
             Response::Automation(Box::new(automation))
@@ -248,11 +248,13 @@ fn process_user(
             execution_revision,
             request,
             confirmed,
+            shown_command,
         } => Response::Firing(Box::new(handle()?.run_now(
             id,
             execution_revision,
             request,
             confirmed,
+            shown_command,
         )?)),
         Request::Cancel { id, firing } => {
             handle()?.cancel(id, firing)?;
@@ -361,6 +363,9 @@ fn process_hosted(
             if definition.when.is_event() || definition.builtin.is_some() {
                 return Err(Error::PermissionDenied(ANSWERING_IS_PERSONS.into()));
             }
+            if definition.command.is_some() {
+                return Err(Error::PermissionDenied(COMMAND_IS_PERSONS.into()));
+            }
             let requested = definition.clone();
             let project = crate::project_location::resolve(
                 &definition.agent.target.repository, Some(&model),
@@ -383,9 +388,8 @@ fn process_hosted(
             .project_automations(&repository, after, limit).map(Response::Listed).map_err(Into::into),
         Request::Show { id } => {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let mut automation = registry.automation(id)?;
+            let automation = registry.shown_automation(id)?;
             require_scope(&automation.definition.agent.target.repository)?;
-            registry.explain_pause(&mut automation);
             Ok(Response::Automation(Box::new(automation)))
         }
         Request::History { id: Some(id), before, limit } => registry.lock().unwrap_or_else(|p| p.into_inner())
@@ -443,7 +447,7 @@ pub(super) fn edit(
     definition.visibility = definition.visibility.or(previous.definition.visibility);
     definition.settle_account(Some(&previous.definition));
     let material = !definition.same_execution_as(&previous.definition)
-        || (definition == previous.definition && target_changed);
+        || (definition.saved_as(&previous.definition) && target_changed);
     let new_agent =
         !definition.same_launch_as(&previous.definition) || (material && target_changed);
     if new_agent {
@@ -515,10 +519,11 @@ fn retire_reuse_under_control(
     }
 }
 
-/// Keeps the saved reuse time on an edit from a peer whose positional
-/// layout has no place for one, which would otherwise clear it without the
-/// person having changed it.
-pub(in crate::host) fn keep_saved_reuse_time(
+/// Keeps the saved reuse time and saved command on an edit from a peer whose
+/// positional layout has no place for them, which would otherwise clear them
+/// without the person having changed them. Instructions they changed there
+/// take the command's place.
+pub(in crate::host) fn keep_what_older_peers_lack(
     host: &SharedHost,
     operation: &mut crate::automations::Request,
 ) {
@@ -526,17 +531,21 @@ pub(in crate::host) fn keep_saved_reuse_time(
     let Request::Edit { id, definition, .. } = operation else {
         return;
     };
-    if definition.session_mode != SessionMode::Reuse || definition.reuse_minutes.is_some() {
+    let Ok((saved, shown)) = agent_execution::registry(host).and_then(|registry| {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        Ok((
+            registry.automation(*id)?.definition,
+            registry.shown_automation(*id)?.definition,
+        ))
+    }) else {
         return;
+    };
+    if definition.session_mode == SessionMode::Reuse && saved.session_mode == SessionMode::Reuse {
+        definition.reuse_minutes = definition.reuse_minutes.or(saved.reuse_minutes);
     }
-    if let Ok(saved) = agent_execution::registry(host).and_then(|registry| {
-        registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .automation(*id)
-    }) && saved.definition.session_mode == SessionMode::Reuse
+    if definition.command.is_none() && [&saved.prompt, &shown.prompt].contains(&&definition.prompt)
     {
-        definition.reuse_minutes = saved.definition.reuse_minutes;
+        definition.command = saved.command;
     }
 }
 
@@ -609,6 +618,7 @@ pub(super) fn enabled(
     revision: u64,
     enabled: bool,
     confirmed: bool,
+    shown_command: Option<u64>,
 ) -> Result<Automation, String> {
     let registry = agent_execution::registry(host)?;
     let (automation, identity) = registry
@@ -658,12 +668,21 @@ pub(super) fn enabled(
                 .collect()
         };
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if enabled {
+            registry.require_shown_command(id, shown_command)?;
+        }
         registry.set_prompt_automation_enabled(id, revision, enabled, confirmed, &waiting, now)
     } else if automation.definition.when.is_event() {
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if enabled {
+            registry.require_shown_command(id, shown_command)?;
+        }
         registry.set_event_automation_enabled(id, revision, enabled, confirmed, now)
     } else {
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if enabled {
+            registry.require_shown_command(id, shown_command)?;
+        }
         registry.set_automation_enabled(id, revision, next, confirmed, now)
     }
 }
@@ -795,6 +814,9 @@ pub(super) fn next_after(
 /// that answers permission prompts for the person, or for a built-in: the
 /// person sets them up.
 const ANSWERING_IS_PERSONS: &str = "Only you can set up an automation that answers permission prompts or runs when a pull request merges, or a built-in one";
+/// Why an agent can't ask for an automation that runs a saved command: the
+/// request would show what it says now, not what it may say later.
+const COMMAND_IS_PERSONS: &str = "Only the person can have an automation run a saved command. Put the instructions in the request itself";
 
 fn prepare(
     host: &SharedHost,
@@ -954,6 +976,7 @@ mod tests {
             revision: 1,
             enabled: true,
             confirmed,
+            shown_command: None,
         };
         for request in [
             Request::ResolveProposal {
@@ -1054,7 +1077,7 @@ mod tests {
         state.install_model(registry);
         let host = Arc::new(crate::host::state::HostLock::new(state));
         let look = |automation: &Automation| {
-            enabled(&host, automation.id, automation.revision, true, false).unwrap_err()
+            enabled(&host, automation.id, automation.revision, true, false, None).unwrap_err()
         };
         assert_eq!(look(&same), crate::automations::CONFIRM_ENABLING);
         assert_eq!(look(&old), StartProblem::FolderUnconfirmed.why_paused());
@@ -1120,7 +1143,7 @@ mod tests {
         state.install_model(registry);
         let host = Arc::new(crate::host::state::HostLock::new(state));
         assert_eq!(
-            enabled(&host, automation.id, automation.revision, true, true).unwrap_err(),
+            enabled(&host, automation.id, automation.revision, true, true, None).unwrap_err(),
             "Antigravity has no permission mode \"never\"; choose default, acceptEdits, auto, \
              plan or bypassPermissions. Edit the automation's permission mode to run it again."
         );
@@ -1200,6 +1223,7 @@ mod tests {
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
                 account_chosen: false,
+                command: None,
                 precheck: None,
             };
             let own = registry
@@ -1396,6 +1420,7 @@ mod tests {
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
                 account_chosen: false,
+                command: None,
                 precheck: Some(Precheck {
                     command: "exit 1".into(),
                     timeout_seconds: 1,
@@ -1584,6 +1609,7 @@ mod tests {
                     session_mode: SessionMode::Fresh,
                     reuse_minutes: None,
                     account_chosen: false,
+                    command: None,
                     precheck: None,
                 },
             },

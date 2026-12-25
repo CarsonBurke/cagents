@@ -1583,6 +1583,19 @@ typed as `9`, `9:30`, `21:30` or `9:30 pm`. The timezone starts as the system's,
 and typing a city or region searches the known ones. The form shows when the
 schedule as entered runs next, in its timezone and, if that differs, in yours.
 
+Under **Instructions** you can choose a [saved command](#saved-commands) instead
+of writing them. Each run then follows the command as it is when the run starts,
+and the run's page names it. Only the instructions come from the command: the
+agent, its account and its permissions are the automation's own, so editing the
+command never lets the automation do more. **Enable** and **Run now** agree to
+the command as the page shows it: if it was changed since, nothing starts until
+you have read what it says now. That also goes for a run you started that is
+still waiting to begin. An answer to what a command asks counts only for
+that question. A command that runs on a pull request
+or an issue, or whose instructions name `{{repo}}`, can't run this way. If the
+command is removed or starts asking for something the automation doesn't give it,
+the next run doesn't start, and the automation pauses and says why.
+
 **Permissions** lists what the chosen agent can be allowed, and says what
 becomes of a run that has to ask: nobody may be there, so it stops until you
 answer it, and later scheduled runs are skipped until then. Changing the agent
@@ -1768,11 +1781,15 @@ cagents automation create --definition automation.json
 cagents automation show AUTOMATION_ID
 cagents automation enable AUTOMATION_ID --revision REVISION --confirm
 cagents automation run-now AUTOMATION_ID --execution-revision EXECUTION_REVISION --request-id REQUEST_UUID --confirm
+cagents automation enable AUTOMATION_ID --revision REVISION --command-revision COMMAND_REVISION --confirm
 cagents automation history
 cagents automation history AUTOMATION_ID --limit 50
 cagents automation audit AUTOMATION_ID --limit 50
 cagents automation run FIRING_ID
 ```
+
+For an automation that runs a saved command, `enable` and `run-now` also take the
+command's revision that `show` gave, so that what you agree to is what you read.
 
 **Show changes** in an automation's details, or `automation audit`, lists each
 change, pause and recovery, with when and why it happened and whether it was you or
@@ -2023,7 +2040,9 @@ then picks among those. An account whose usage for the command's model is used
 up is passed over, and so is one that would charge you beyond its plan, that
 doesn't offer the model, or that is signed in as someone else than when you
 added it. When that leaves none for an agent, the command tries the next agent.
-A command's page lists its recent runs; press one to open its agent.
+A command's page lists its recent runs; press one to open its agent. It also
+names the [automations](#scheduled-automations) that run it, as does the
+question before it is removed.
 Commands an agent asks to save wait under **Waiting for approval** until you
 approve or decline them.
 

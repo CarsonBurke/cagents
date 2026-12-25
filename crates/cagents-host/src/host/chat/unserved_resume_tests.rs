@@ -1920,6 +1920,7 @@ fn answer_a_finished_codex_run(continuity: chat::NativeContinuity) {
                     reuse_minutes: None,
                     account_chosen: false,
                     precheck: None,
+                    command: None,
                 },
                 1,
                 identity,

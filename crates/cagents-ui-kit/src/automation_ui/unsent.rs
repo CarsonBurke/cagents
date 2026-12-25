@@ -23,6 +23,13 @@ impl Draft {
             builtin: self.builtin.clone(),
             name: self.name.clone(),
             prompt: self.prompt.text(),
+            command: self.command.map(|id| CommandChoice {
+                id,
+                name: self.command_name.clone(),
+                revision: None,
+                input: (!self.command_input.is_empty()).then(|| self.command_input.clone()),
+                question: self.command_question.clone(),
+            }),
             agent: UnsentAgent {
                 provider: provider(self.provider),
                 model: self.launch.model.clone(),
@@ -92,6 +99,17 @@ impl Draft {
         self.builtin = unsent.builtin;
         self.name = unsent.name;
         self.prompt = text_editor::Content::with_text(&unsent.prompt);
+        self.command = unsent.command.as_ref().map(|command| command.id);
+        (self.command_name, self.command_input, self.command_question) = unsent
+            .command
+            .map(|command| {
+                (
+                    command.name,
+                    command.input.unwrap_or_default(),
+                    command.question,
+                )
+            })
+            .unwrap_or_default();
         if let Some(index) = provider_index(unsent.agent.provider) {
             self.provider = index;
             self.launch = ModelSelection {

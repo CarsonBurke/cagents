@@ -108,6 +108,11 @@ pub enum AutomationCommand {
         #[arg(long)]
         #[arg(help = "Confirm unattended execution of the displayed settings.")]
         confirm: bool,
+        #[arg(long, value_name = "REVISION")]
+        #[arg(
+            help = "For an automation that runs a saved command: the command's revision, as show gave it."
+        )]
+        command_revision: Option<u64>,
     },
     /// Disable an automation at its exact revision.
     Disable {
@@ -142,6 +147,11 @@ pub enum AutomationCommand {
         #[arg(long)]
         #[arg(help = "Confirm unattended execution of the displayed settings.")]
         confirm: bool,
+        #[arg(long, value_name = "REVISION")]
+        #[arg(
+            help = "For an automation that runs a saved command: the command's revision, as show gave it."
+        )]
+        command_revision: Option<u64>,
     },
     /// Request cancellation of one firing.
     Cancel {

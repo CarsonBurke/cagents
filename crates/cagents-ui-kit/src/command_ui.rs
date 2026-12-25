@@ -12,8 +12,8 @@ use crate::{
     agent::Provider,
     automation_ui::{AccountChoice, PendingRequests, Section, permission_allows, permission_label},
     commands::{
-        Accepts, Accounts, Change, Command, CreatedBy, Definition, ProposalSummary, Request,
-        Response, RoutingDecision, RunError, RunSummary, Session, Summary, Variant,
+        Accepts, Accounts, Change, Command, CreatedBy, Definition, Followers, ProposalSummary,
+        Request, Response, RoutingDecision, RunError, RunSummary, Session, Summary, Variant,
     },
     design::space,
     launch_form::{ModelChoice, ModelSelection, Models, PROVIDERS, permission_choices},
@@ -25,7 +25,10 @@ use cosmic::{
     iced::{Alignment, Length, widget::text_editor},
     widget,
 };
-use std::collections::BTreeSet;
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashSet},
+};
 use uuid::Uuid;
 
 mod shown;
@@ -172,6 +175,19 @@ enum History {
     Unread,
     Read(Vec<RunSummary>),
     Failed(String),
+}
+
+impl History {
+    /// Whether it lists a run of one of `agents` as under way.
+    fn follows(&self, mut agents: impl Iterator<Item = AgentId>) -> bool {
+        let Self::Read(runs) = self else {
+            return false;
+        };
+        agents.any(|agent: AgentId| {
+            runs.iter()
+                .any(|run| run.agent == agent && !run.state.is_terminal())
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -460,6 +476,11 @@ pub struct State {
     automation_requests: usize,
     open: Open,
     history: History,
+    /// Something happened to the runs since they were last asked for.
+    history_stale: bool,
+    /// The agents something happened to while the runs were being read, which
+    /// may have been before it.
+    changed_meanwhile: HashSet<AgentId>,
     draft: Option<Draft>,
     /// Where the reader asked to go from a changed draft, held while the
     /// pane asks whether to discard it, and taken there on Discard.
@@ -504,14 +525,23 @@ impl State {
         let Open::Command(command) = &self.open else {
             return None;
         };
+        let row = rows.iter().find(|row| row.id == command.id);
+        if let History::Read(runs) = &self.history
+            && let Some(row) = row
+        {
+            // A new run is listed there first. One listed as under way may
+            // have ended while the window wasn't being told.
+            self.history_stale |= row.last_run_at > runs.first().map(|run| run.accepted_ms)
+                || runs.iter().any(|run| !run.state.is_terminal());
+        }
         // A change of the reader's own in flight settles what is open; an
         // edit in progress saves against what it read, and is told if that
         // changed.
         if self.busy() || self.draft.is_some() {
             return None;
         }
-        match rows.iter().find(|row| row.id == command.id) {
-            Some(row) if row.revision == command.revision => None,
+        match row {
+            Some(row) if row.revision == command.revision => self.reread_history(),
             Some(row) => {
                 let id = row.id;
                 self.request(Pending::Show { edit: false }, Request::Show { id })
@@ -556,6 +586,8 @@ impl State {
     }
 
     fn request(&mut self, pending: Pending, request: Request) -> Option<Effect> {
+        // The reply to what this takes the place of will be ignored.
+        self.history_stale |= matches!(self.pending, Some((_, Pending::History)));
         self.sequence += 1;
         self.pending = Some((self.sequence, pending));
         Some(Effect::Request {
@@ -564,15 +596,18 @@ impl State {
         })
     }
 
-    /// A run of `command` started: its page, if open, lists it.
-    pub fn ran(&mut self, command: Uuid) -> Option<Effect> {
-        let Open::Command(open) = &self.open else {
-            return None;
-        };
-        if open.id != command || self.pending.is_some() {
+    /// Something happened to `agents`: a run of one that the open command's
+    /// page lists as under way is read again.
+    pub fn agents_changed(&mut self, agents: impl Iterator<Item = AgentId>) -> Option<Effect> {
+        if matches!(self.pending, Some((_, Pending::History))) {
+            self.changed_meanwhile.extend(agents);
             return None;
         }
-        self.read_history(command)
+        if !self.history.follows(agents) {
+            return None;
+        }
+        self.history_stale = true;
+        self.reread_history()
     }
 
     /// Asks before `action` leaves a changed draft: the question, focused on
@@ -630,11 +665,27 @@ impl State {
         self.removing = false;
         self.show_instructions = false;
         self.history = History::Unread;
+        self.pending = None;
+        self.history_stale = false;
         self.open = Open::Reading(id);
         self.request(Pending::Show { edit }, Request::Show { id })
     }
 
-    fn read_history(&mut self, command: Uuid) -> Option<Effect> {
+    /// Reads the open command's runs where its page doesn't have them as they
+    /// are, once nothing else is being asked. What it has stays until then.
+    fn reread_history(&mut self) -> Option<Effect> {
+        let Open::Command(command) = &self.open else {
+            return None;
+        };
+        if self.pending.is_some()
+            || self.draft.is_some()
+            || !(self.history_stale || matches!(self.history, History::Unread))
+        {
+            return None;
+        }
+        let command = command.id;
+        self.history_stale = false;
+        self.changed_meanwhile.clear();
         self.request(
             Pending::History,
             Request::History {
@@ -728,9 +779,7 @@ impl State {
                     return self.read(id, false);
                 }
                 // Its editor can open before its page is ever shown.
-                (matches!(self.history, History::Unread) && self.pending.is_none())
-                    .then(|| self.read_history(id))
-                    .flatten()
+                self.reread_history()
             }
             Action::KeepDraft => {
                 self.discarding = None;
@@ -906,6 +955,15 @@ impl State {
             return None;
         }
         self.pending = None;
+        let effect = self.settle(pending, result);
+        if pending == Pending::History {
+            let meanwhile = std::mem::take(&mut self.changed_meanwhile);
+            self.history_stale |= self.history.follows(meanwhile.into_iter());
+        }
+        effect.or_else(|| self.reread_history())
+    }
+
+    fn settle(&mut self, pending: Pending, result: &Result<Response, String>) -> Option<Effect> {
         let response = match result {
             Ok(Response::Refused(error)) => {
                 let message = error.to_string();
@@ -914,7 +972,7 @@ impl State {
                         self.open = Open::Nothing;
                         self.error = Some(message);
                     }
-                    Pending::History => self.history = History::Failed(message),
+                    Pending::History => self.history_failed(message),
                     // Read again, to ask whether to replace what is there.
                     Pending::Save if matches!(error, RunError::CommandChanged { .. }) => {
                         let (id, _) = self.draft.as_ref()?.base?;
@@ -927,7 +985,7 @@ impl State {
             Ok(response) => response,
             Err(error) => {
                 match pending {
-                    Pending::History => self.history = History::Failed(error.clone()),
+                    Pending::History => self.history_failed(error.clone()),
                     Pending::Show { .. } => {
                         if matches!(self.open, Open::Reading(_)) {
                             self.open = Open::Nothing;
@@ -955,10 +1013,10 @@ impl State {
                 {
                     draft.changed = (revision != command.revision).then_some(command.revision);
                 }
-                if reread && matches!(self.history, History::Read(_)) {
-                    return None;
+                if !reread {
+                    self.history = History::Unread;
                 }
-                self.read_history(id)
+                None
             }
             (Pending::History, Response::History(runs)) => {
                 self.history = History::Read(runs.clone());
@@ -979,9 +1037,8 @@ impl State {
                 );
                 self.draft = None;
                 self.history = History::Unread;
-                let id = command.id;
                 self.open = Open::Command(command.clone());
-                self.read_history(id)
+                None
             }
             // A window an agent runs in proposes rather than saves.
             (Pending::Save, Response::Proposal(_)) => {
@@ -995,11 +1052,21 @@ impl State {
                 self.notice = Some("Command removed. Its past runs keep their history.".into());
                 None
             }
-            _ => {
-                self.error =
-                    Some("The background service answered with something unexpected.".into());
+            (pending, _) => {
+                let error = "The background service answered with something unexpected.".to_owned();
+                match pending {
+                    Pending::History => self.history_failed(error),
+                    _ => self.error = Some(error),
+                }
                 None
             }
+        }
+    }
+
+    /// The runs couldn't be read. Those already listed stay.
+    fn history_failed(&mut self, error: String) {
+        if !matches!(self.history, History::Read(_)) {
+            self.history = History::Failed(error);
         }
     }
 }
@@ -1090,9 +1157,7 @@ pub fn account_label<'a>(
 fn run_state(state: crate::agent_execution::State) -> &'static str {
     use crate::agent_execution::State;
     match state {
-        // An open page doesn't read its runs again as they go on, so this
-        // stays true of a run that has begun since.
-        State::Accepted => "Launch accepted",
+        State::Accepted => "Starting",
         State::Running => "Running",
         State::Waiting => "Waiting for input",
         State::Succeeded => "Finished",
@@ -1170,8 +1235,11 @@ fn row_button<'a>(
 }
 
 impl State {
-    pub fn view(&self) -> Element<'_, Action> {
-        crate::ui_controls::responsive(move |size| self.view_layout(size)).into()
+    /// The pane. `automations` names those that run the open command, once
+    /// they are known.
+    pub fn view(&self, automations: Option<&[String]>) -> Element<'_, Action> {
+        let users = Followers::of(automations);
+        crate::ui_controls::responsive(move |size| self.view_layout(size, &users)).into()
     }
 
     /// The pane's view switcher, with Commands selected. Leaving for another
@@ -1226,11 +1294,11 @@ impl State {
             .into()
     }
 
-    fn view_layout(&self, size: cosmic::iced::Size) -> Element<'_, Action> {
+    fn view_layout(&self, size: cosmic::iced::Size, users: &Followers) -> Element<'_, Action> {
         let side_by_side = size.width >= SIDE_BY_SIDE_WIDTH;
         let body: Element<'_, Action> = if self.draft.is_some() {
             // The editor takes the whole pane: it has two columns of its own.
-            self.detail(size.width, false)
+            self.detail(size.width, false, users)
         } else if side_by_side {
             widget::row::with_children(vec![
                 widget::container(self.list())
@@ -1238,14 +1306,14 @@ impl State {
                     .height(Length::Fill)
                     .into(),
                 crate::design::vertical_rule(),
-                widget::container(self.detail(size.width - LIST_WIDTH, true))
+                widget::container(self.detail(size.width - LIST_WIDTH, true, users))
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into(),
             ])
             .into()
         } else if self.is_open() {
-            self.detail(size.width, false)
+            self.detail(size.width, false, users)
         } else {
             self.list()
         };
@@ -1397,7 +1465,7 @@ impl State {
     }
 
     /// The page of what is open, `beside` the list or in its place.
-    fn detail(&self, width: f32, beside: bool) -> Element<'_, Action> {
+    fn detail(&self, width: f32, beside: bool, users: &Followers) -> Element<'_, Action> {
         // An editor's is told above it instead.
         let told = if self.draft.is_none() {
             self.told()
@@ -1408,7 +1476,7 @@ impl State {
             .spacing(space::L)
             .push_maybe(told);
         let content: Element<'_, Action> = if let Some(draft) = &self.draft {
-            self.draft_view(draft, width)
+            self.draft_view(draft, width, users)
         } else {
             match &self.open {
                 Open::Nothing => crate::design::caption(if self.rows.is_empty() {
@@ -1418,7 +1486,7 @@ impl State {
                 })
                 .into(),
                 Open::Reading(_) => crate::design::caption("Loading…").into(),
-                Open::Command(command) => self.command_view(command, width),
+                Open::Command(command) => self.command_view(command, width, users),
             }
         };
         let mut page = column.push(content);
@@ -1513,7 +1581,12 @@ impl State {
             .into()
     }
 
-    fn command_view<'a>(&'a self, command: &'a Command, width: f32) -> Element<'a, Action> {
+    fn command_view<'a>(
+        &'a self,
+        command: &'a Command,
+        width: f32,
+        users: &Followers,
+    ) -> Element<'a, Action> {
         let busy = self.busy();
         let definition = &command.definition;
         let mut column = widget::column::with_capacity(8).spacing(space::L);
@@ -1532,8 +1605,9 @@ impl State {
                 widget::container(
                     widget::column::with_children(vec![
                         crate::design::body(format!(
-                            "Remove {}? Runs already started keep going, and their history stays.",
-                            definition.name
+                            "Remove {}? Runs already started keep going, and their history stays.{}",
+                            definition.name,
+                            users.stop().map(|stop| format!(" {stop}")).unwrap_or_default()
                         ))
                         .into(),
                         widget::row::with_children(vec![
@@ -1575,7 +1649,16 @@ impl State {
                 .wrap(),
             );
         }
-        let facts = self.definition_facts(definition);
+        let facts = widget::column::with_capacity(2)
+            .push(self.definition_facts(definition))
+            .push_maybe(match users {
+                Followers::Named { names, .. } => Some(fact(
+                    "Used by automations",
+                    crate::design::body(names.clone()).into(),
+                )),
+                Followers::Unknown | Followers::Nobody => None,
+            })
+            .spacing(space::M);
         let history = self.history_view();
         column = if width >= 820.0 {
             column.push(
@@ -1649,7 +1732,12 @@ impl State {
         fact("Recent runs", rows)
     }
 
-    fn draft_view<'a>(&'a self, draft: &'a Draft, width: f32) -> Element<'a, Action> {
+    fn draft_view<'a>(
+        &'a self,
+        draft: &'a Draft,
+        width: f32,
+        users: &Followers,
+    ) -> Element<'a, Action> {
         use crate::launch_form::section;
         let busy = self.busy();
         let mut command = widget::column::with_children(vec![
@@ -1683,6 +1771,7 @@ impl State {
                 None,
             ));
         }
+        let hidden = crate::hidden_text::reveal(&draft.prompt.text()).is_some();
         command = command
             .push(crate::design::caption("Instructions"))
             .push(
@@ -1690,7 +1779,19 @@ impl State {
                     .on_action(Action::Prompt)
                     .height(200),
             )
-            .push(crate::design::caption(draft.placeholders()));
+            .push(crate::design::caption(draft.placeholders()))
+            .push_maybe(hidden.then(|| {
+                crate::design::caption(
+                    "These instructions contain characters that don't show. The command's page writes them out once it is saved.",
+                )
+                .class(cosmic::theme::Text::Custom(crate::design::warning_text))
+            }))
+            .push_maybe(
+                draft
+                    .base
+                    .and_then(|_| users.follow())
+                    .map(crate::design::caption),
+            );
 
         let offered = |current: usize| {
             (0..PROVIDERS.len())
@@ -1985,14 +2086,25 @@ impl State {
 }
 
 fn instructions(prompt: &str) -> Element<'_, Action> {
-    widget::container(crate::design::body(prompt).font(cosmic::iced::Font::MONOSPACE))
+    // An agent may have written them.
+    let shown = crate::hidden_text::reveal(prompt);
+    let note = shown.is_some().then(|| {
+        crate::design::caption(crate::hidden_text::NOTE)
+            .class(cosmic::theme::Text::Custom(crate::design::warning_text))
+    });
+    let prompt = shown.map_or(Cow::Borrowed(prompt), Cow::Owned);
+    let prompt = widget::container(crate::design::body(prompt).font(cosmic::iced::Font::MONOSPACE))
         .padding(space::M)
         .width(Length::Fill)
         .class(crate::design::surface(
             Some(crate::design::raised),
             [crate::design::RADIUS_M; 4],
             false,
-        ))
+        ));
+    widget::column::with_capacity(2)
+        .push_maybe(note)
+        .push(prompt)
+        .spacing(space::S)
         .into()
 }
 

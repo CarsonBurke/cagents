@@ -80,6 +80,7 @@ impl Fixture {
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
                 account_chosen: false,
+                command: None,
                 precheck: None,
             },
         )
@@ -139,6 +140,7 @@ impl Fixture {
                 Uuid::new_v4(),
                 automation.next.clone(),
                 true,
+                None,
                 &routed.route,
                 service::now().unwrap(),
             )
@@ -211,6 +213,7 @@ impl Fixture {
                 revision,
                 enabled: false,
                 confirmed: true,
+                shown_command: None,
             },
         )
         .unwrap();
@@ -1517,6 +1520,7 @@ fn a_merges_run_that_could_not_start_is_sent_after_a_restart() {
         automation.revision,
         true,
         true,
+        None,
     )
     .unwrap();
     let merge = crate::automations::merges::Merge {

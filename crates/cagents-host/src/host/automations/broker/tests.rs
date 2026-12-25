@@ -198,6 +198,7 @@ fn manual_precheck_claim_defers_only_its_own_recovery_until_worker_publication()
             request,
             None,
             true,
+            None,
             &AccountRoute::Saved,
             200,
         )
@@ -212,6 +213,7 @@ fn manual_precheck_claim_defers_only_its_own_recovery_until_worker_publication()
             request,
             None,
             true,
+            None,
             &AccountRoute::Saved,
             201,
         )
@@ -377,6 +379,7 @@ fn a_definition_that_can_no_longer_start_pauses_before_its_precheck() {
             Uuid::new_v4(),
             None,
             true,
+            None,
             &AccountRoute::Saved,
             200,
         )
@@ -628,7 +631,13 @@ fn a_deleted_folder_starts_nothing_and_is_told_the_same_by_hand_and_on_time() {
     let run_now = || {
         let request = Uuid::new_v4();
         let refusal = handle
-            .run_now(automation.id, automation.execution_revision, request, true)
+            .run_now(
+                automation.id,
+                automation.execution_revision,
+                request,
+                true,
+                None,
+            )
             .unwrap_err()
             .to_string();
         let registry = registry();
@@ -903,6 +912,7 @@ fn failed_or_panicked_manual_launch_does_not_hide_missing_cleanup_forever() {
                     Uuid::new_v4(),
                     None,
                     true,
+                    None,
                     &AccountRoute::Saved,
                     200,
                 )
@@ -992,6 +1002,7 @@ fn a_first_command_that_never_started_fails_without_blocking_its_automation() {
                 Uuid::new_v4(),
                 None,
                 true,
+                None,
                 &AccountRoute::Saved,
                 200,
             )
@@ -1133,6 +1144,7 @@ fn proposal_inspection_does_not_wake_scheduler_but_a_new_decline_does() {
             session_mode: SessionMode::Fresh,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         };
         proposals.push(
@@ -1363,6 +1375,7 @@ fn an_automation_answering_prompts_stays_on_when_it_cannot_start() {
                 session_mode: SessionMode::Reuse,
                 reuse_minutes: None,
                 account_chosen: false,
+                command: None,
                 precheck: None,
             },
         )
@@ -1477,6 +1490,7 @@ fn a_retry_without_its_folder_pauses_only_an_automation_that_answers_no_prompts(
                 reuse_minutes: None,
                 account_chosen: false,
                 precheck: None,
+                command: None,
             },
         )
         .unwrap();
@@ -1579,6 +1593,7 @@ fn an_automation_answering_prompts_outlives_its_provider() {
             session_mode: SessionMode::Reuse,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         };
         let automation = service::create(&host, definition.clone()).unwrap();
@@ -1721,6 +1736,7 @@ impl OneChat {
                 reuse_minutes: None,
                 account_chosen: false,
                 precheck: None,
+                command: None,
             },
         )
         .unwrap();
@@ -2156,6 +2172,7 @@ fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
                     session_mode: mode,
                     reuse_minutes: None,
                     account_chosen: false,
+                    command: None,
                     precheck: None,
                 },
             )
@@ -3008,6 +3025,7 @@ fn crash_recovered_accepted_firing_retries_immediately_while_failed_firing_backs
                 reuse_minutes: None,
                 account_chosen: false,
                 precheck: None,
+                command: None,
             },
         )
         .unwrap();
