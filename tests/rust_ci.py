@@ -61,8 +61,8 @@ class Planning(unittest.TestCase):
     def needed(self, event, lanes="", sha="", **environment):
         return [lane for lane in ci.LANES if ci.needed(lane, event, lanes, sha, environment)]
 
-    def test_a_push_to_main_runs_every_lane(self):
-        self.assertEqual(self.needed("push"), list(ci.LANES))
+    def test_a_commit_of_main_that_compiled_runs_every_lane(self):
+        self.assertEqual(self.needed("workflow_run"), list(ci.LANES))
 
     def test_only_scripts_the_lane_is_known_to_use_stay_in_its_checkout(self):
         self.assertEqual(ci.hide_scripts(self.repo, "editor"), ["scripts/install-ceditor", "scripts/release"])
@@ -100,7 +100,7 @@ class Planning(unittest.TestCase):
             self.assertEqual(shown.getvalue(), "")
 
     def test_any_other_event_is_refused(self):
-        for event in ("pull_request", "pull_request_target"):
+        for event in ("push", "pull_request", "pull_request_target"):
             with self.subTest(event=event), self.assertRaises(ci.Refused):
                 self.needed(event)
 
@@ -718,10 +718,10 @@ class Verdicts(unittest.TestCase):
             {"test": "b::scope", "says": "scope isolation unqualified: no user scope"}])
         self.assertIn("- skipped `a::skipped`, which nothing else runs, so main's run fails: skipped: keyring", ci.summary(found))
 
-    def test_a_push_fails_on_a_skipped_check_and_a_dispatch_only_says_so(self):
+    def test_a_run_of_main_fails_on_a_skipped_check_and_a_dispatch_only_says_so(self):
         skipped = {"result": "passed", "stopped": [], "skipped_tests": [{"test": "a::b", "says": "skipped: no keyring"}]}
-        for event, found, status in (("push", skipped, 1), ("workflow_dispatch", skipped, 0),
-                                     ("push", skipped | {"skipped_tests": []}, 0)):
+        for event, found, status in (("workflow_run", skipped, 1), ("workflow_dispatch", skipped, 0),
+                                     ("workflow_run", skipped | {"skipped_tests": []}, 0)):
             with self.subTest(event=event, found=found), mock.patch.object(ci, "verdict", return_value=found), \
                     mock.patch.dict(os.environ, RUST_CI_OUT=str(self.out), GITHUB_EVENT_NAME=event), \
                     contextlib.redirect_stdout(io.StringIO()):
@@ -767,8 +767,7 @@ def step_script(name):
 class Workflow(unittest.TestCase):
     def test_it_runs_for_main_and_dispatches_with_nothing_to_steal(self):
         triggers = WORKFLOW[WORKFLOW.index("\non:"):WORKFLOW.index("\npermissions:")]
-        self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["push", "workflow_dispatch"])
-        self.assertIn("  push:\n    branches:\n      - main\n    paths-ignore:\n", triggers)
+        self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["workflow_run", "workflow_dispatch"])
         self.assertEqual(re.findall(r"permissions:\n((?:  +.+\n)+)", WORKFLOW), ["  contents: read\n  # To start from what an earlier run of main built.\n  actions: read\n"])
         self.assertNotIn("secrets.", WORKFLOW)
         self.assertNotIn("actions/cache", WORKFLOW)
@@ -787,8 +786,21 @@ class Workflow(unittest.TestCase):
                                        "Keep the build output"})
         self.assertLessEqual(sum(limits.values()) + 5, int(job))
 
-    def test_every_job_tests_the_events_own_commit(self):
-        self.assertIsNone(re.search(r"^\s*ref:", WORKFLOW, re.MULTILINE))
+    def test_main_is_tested_at_each_commit_that_compiled_and_no_other(self):
+        self.assertIn("  workflow_run:\n    workflows:\n      - Rust compile\n    types:\n      - completed\n    branches:\n      - main\n", WORKFLOW)
+        self.assertTrue(COMPILE_WORKFLOW.startswith("name: Rust compile\n"))
+        # A run that has nothing to test must not replace one that waits.
+        self.assertEqual(re.findall(r"^    if: (.+)$", WORKFLOW, re.MULTILINE),
+                         ["github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' "
+                          "&& github.event.workflow_run.event == 'push'"])
+        self.assertIn("rust-${{ github.event.workflow_run.conclusion != 'success' && github.run_id\n", WORKFLOW)
+
+    def test_every_job_tests_the_commit_its_run_is_named_after(self):
+        self.assertIn("      TESTED: ${{ github.event.workflow_run.head_sha || github.sha }}\n", WORKFLOW)
+        self.assertEqual(re.findall(r"^\s*ref: (.+)$", WORKFLOW, re.MULTILINE), ["${{ env.TESTED }}"])
+        self.assertIn('test "$(git rev-parse HEAD)" = "$TESTED"\n', steps()["Verify the source remains unchanged"])
+        [title] = re.findall(r"^run-name: (.+)$", WORKFLOW, re.MULTILINE)
+        self.assertIn("format('Rust at {0}', github.event.workflow_run.head_sha)", title)
 
     def test_no_run_step_expands_what_a_caller_wrote(self):
         for step in steps().values():
@@ -899,11 +911,10 @@ class Workflow(unittest.TestCase):
         # Only main's own runs leave anything that another run builds on, and only
         # of the sources their commit has.
         self.assertEqual([conditions.pop(name) for name in KEEPING],
-                         [["steps.build.outcome != 'skipped' && steps.source.outcome == 'success' && github.event_name == 'push' && !cancelled()"],
+                         [["steps.build.outcome != 'skipped' && steps.source.outcome == 'success' && github.event_name == 'workflow_run' && !cancelled()"],
                           ["steps.keep.outcome == 'success' && !cancelled()"]])
         self.assertEqual({condition for found in conditions.values() for condition in found}, {needed})
         self.assertTrue(all(len(found) == 1 for found in conditions.values()), conditions)
-        self.assertEqual(re.findall(r"^    if:", WORKFLOW, re.MULTILINE), [])
 
     def test_the_plan_step_passes_on_the_answer_or_fails(self):
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:
@@ -933,7 +944,7 @@ class Workflow(unittest.TestCase):
         # Two groups, so that one run of main compiles while the other tests.
         group = " ".join(re.search(r"^  group: >-\n((?:    .*\n)+)", WORKFLOW, re.MULTILINE)[1].split())
         even = " || ".join(f"endsWith(github.run_number, '{digit}')" for digit in "02468")
-        self.assertEqual(group, "rust-${{ github.event_name != 'push' && github.run_id "
+        self.assertEqual(group, "rust-${{ github.event.workflow_run.conclusion != 'success' && github.run_id "
                                 f"|| ({even}) && 'main-even' || 'main-odd' }}}}")
         self.assertNotIn("cancel-in-progress", WORKFLOW)
 
@@ -948,11 +959,7 @@ class CompileWorkflow(unittest.TestCase):
     def test_it_runs_for_main_alone_in_a_queue_of_its_own(self):
         triggers = COMPILE_WORKFLOW[COMPILE_WORKFLOW.index("\non:"):COMPILE_WORKFLOW.index("\npermissions:")]
         self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["push"])
-
-        def ignored(workflow):
-            return re.search(r"^    branches:\n      - main\n    paths-ignore:\n(?:      - .*\n)+", workflow, re.MULTILINE)[0]
-
-        self.assertEqual(ignored(COMPILE_WORKFLOW), ignored(WORKFLOW))
+        self.assertIn("  push:\n    branches:\n      - main\n    paths-ignore:\n", triggers)
         self.assertEqual(re.findall(r"^ *concurrency:\n(?:.*#.*\n)*(.+)\n", COMPILE_WORKFLOW, re.MULTILINE), ["  group: rust-compile-main"])
         self.assertNotIn("cancel-in-progress", COMPILE_WORKFLOW)
         self.assertIn(f"        lane: [{', '.join(ci.LANES)}]\n", COMPILE_WORKFLOW)
@@ -976,8 +983,10 @@ class CompileWorkflow(unittest.TestCase):
             return steps(workflow)[name].split("        run: ")[1].split("\n      #")[0].strip()
 
         for name in ("Install the pinned toolchain", "Download crates", "Download Ghostty's release", "Install the pinned Zig",
-                     "Verify the source remains unchanged", "Pack the build output for later runs"):
+                     "Pack the build output for later runs"):
             self.assertEqual(script(COMPILE_WORKFLOW, name), script(WORKFLOW, name))
+        self.assertEqual(script(COMPILE_WORKFLOW, "Verify the source remains unchanged"),
+                         script(WORKFLOW, "Verify the source remains unchanged").replace("$TESTED", "$GITHUB_SHA"))
 
         def libraries(workflow, name):
             return set(re.findall(r"\S+-dev\b", steps(workflow)[name]))
@@ -1174,7 +1183,7 @@ class WarmStart(unittest.TestCase):
         self.assertFalse((self.scratch / f"run-{self.now}" / "target").exists())
         self.assertNotIn("warm-target", os.listdir(self.scratch / "rust-ci"))
 
-    def test_only_a_push_to_main_here_is_built_on(self):
+    def test_only_a_run_of_main_here_that_nobody_asked_for_is_built_on(self):
         artifact = {"id": 1, "expired": False, "created_at": "2026-12-24T10:00:00Z",
                     "workflow_run": {"id": 7, "head_branch": "main", "repository_id": 1, "head_repository_id": 1}}
         run = {"event": "push", "path": warm.WORKFLOW}
@@ -1185,6 +1194,7 @@ class WarmStart(unittest.TestCase):
             return github.newest("ui", "main")
 
         self.assertEqual(newest(artifact, run)["id"], 1)
+        self.assertEqual(newest(artifact, run | {"event": "workflow_run"})["id"], 1)
         of = artifact["workflow_run"]
         for changed, by in ((artifact | {"expired": True}, run), (artifact | {"workflow_run": of | {"head_branch": "fix"}}, run),
                             (artifact | {"workflow_run": of | {"head_repository_id": 2}}, run),

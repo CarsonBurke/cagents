@@ -2755,16 +2755,20 @@ frontend and its retry on one thread after a crash. The log then has a
 `cargo-gate:` note naming the crate. The tests' temporary files are on an ext4
 image in memory, where a sync costs nothing.
 
-Nothing runs on a pull request. A push to `main` runs all four lanes, unless it
-changes only guides, the website or the mobile clients, which no lane builds or
-reads; `tests/lane_reads.py` holds the workflow to that. Two runs go at a
-time, even and odd by number, so one compiles what landed while the other tests,
-and each always finishes. Pushes made meanwhile wait: GitHub keeps only the
-newest queued run of each kind, so it tests everything that landed before it. A
-failure therefore belongs to one of the commits after the last run that passed.
+Nothing runs on a pull request. `main` is tested only at commits that compile:
+`.github/workflows/rust-compile.yml`, `Rust compile`, runs for every push to it,
+unless the push changes only guides, the website or the mobile clients, which no
+lane builds or reads; `tests/lane_reads.py` holds the workflow to that. When it
+passes, `Rust` runs all four lanes at the commit it checked. GitHub lists that run
+at `main`'s newest commit, so its title, `Rust at COMMIT`, names the one tested. Two
+runs go at a time, even and odd by number, so one compiles what landed while the
+other tests, and each always finishes. Commits that compile meanwhile wait: GitHub
+keeps only the newest queued run of each kind, so it tests everything that landed
+before it. A failure therefore belongs to one of the commits after the last run
+that passed. After a commit that doesn't compile, `Rust` has a run whose jobs were
+all skipped.
 
-`.github/workflows/rust-compile.yml`, `Rust compile`, answers first whether `main`
-compiles. For each lane it checks and lints every target, then the executable as a
+For each lane `Rust compile` checks and lints every target, then the executable as a
 release selects it, which its verdict calls `shipped`. It links no executable and
 runs no test, and has its own queue, so it doesn't wait for tests. When it fails,
 the issue "Main GitHub sentinel: Rust compile failed" names the errors and
