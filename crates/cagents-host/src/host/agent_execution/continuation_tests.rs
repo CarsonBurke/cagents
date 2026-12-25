@@ -9686,10 +9686,15 @@ impl Limited {
     fn opened_after(&mut self, session: &chat::Session, boot: &str, mode: &str) -> String {
         self.left_in(session, boot, mode);
         let opened = resume::reopen(&self.host, session, resume::Basis::Boot).unwrap();
-        let handle = self.handle(opened.session.id);
+        self.goes_on_in(opened.session.id)
+    }
+
+    /// The mode `opened` has once it takes a message.
+    fn goes_on_in(&self, opened: TerminalId) -> String {
+        let handle = self.handle(opened);
         eventually("it having the mode it is to have", || {
             self.scan();
-            handle.takes_courier() && !awaits_mode(&self.host, opened.session.id)
+            handle.takes_courier() && !awaits_mode(&self.host, opened)
         });
         handle.permission_mode().unwrap()
     }
@@ -9699,6 +9704,12 @@ impl Limited {
         let conversation = session.launch.session_id.clone().unwrap();
         self.reboot_into(boot);
         owed_modes::owe(&self.host, &conversation, None).unwrap();
+        self.records(session, mode);
+    }
+
+    /// Claude has recorded that the last message was sent in `mode`.
+    fn records(&self, session: &chat::Session, mode: &str) {
+        let conversation = session.launch.session_id.as_ref().unwrap();
         let sent = serde_json::json!({
             "type": "user", "sessionId": conversation, "permissionMode": mode,
             "timestamp": "2026-11-01T00:00:00.000Z", "uuid": uuid::Uuid::new_v4().to_string(),
@@ -9722,6 +9733,208 @@ impl Limited {
     fn is_from_before(&self, session: &chat::Session) -> bool {
         with_registry(&self.host, |registry| registry.has_earlier_mode(session.id)).unwrap()
     }
+}
+
+#[cfg(target_os = "linux")]
+impl Limited {
+    /// What an update notes of the chat before it kills the daemon.
+    fn noted(&self, at_work: bool) -> crate::update::Hosted {
+        let id = self.chat.id;
+        let snapshot = self.handle(id).snapshot(None).unwrap();
+        let mut hosted = crate::update::Hosted::default();
+        hosted.note(
+            at_work.then(|| "Limited".into()),
+            &self.session(id),
+            &snapshot,
+        );
+        hosted
+    }
+
+    /// An update kills the daemon, and the chat's provider ends with it. The
+    /// next one is given what was `noted`.
+    /// Nothing looks for work there until a courier starts.
+    fn replaced_at_once(&mut self, noted: &crate::update::Hosted) {
+        use crate::host::model::Registry;
+        let note = self.root.join("hosted.json");
+        std::fs::write(&note, serde_json::to_vec(noted).unwrap()).unwrap();
+        self.save_pane(self.session(self.chat.id));
+
+        // A killed daemon writes nothing more to its store, unlike this one.
+        let store = self.root.join("registry.sqlite3");
+        let left = self.root.join("left.sqlite3");
+        rusqlite::Connection::open(&store)
+            .unwrap()
+            .execute("VACUUM INTO ?1", [left.to_str().unwrap()])
+            .unwrap();
+        self.courier = None;
+        crate::host::finish_chat_shutdown(&self.host).unwrap();
+        for file in ["registry.sqlite3-wal", "registry.sqlite3-shm"] {
+            let _ = std::fs::remove_file(self.root.join(file));
+        }
+        std::fs::rename(&left, &store).unwrap();
+        Registry::downgrade_at(&store, 65).unwrap();
+
+        let (next, ..) = fixture_served("execution-fixture", "a-later-boot".into());
+        crate::host::update_recovery::continue_ended(&next, &note).unwrap();
+        Registry::at(&store)
+            .unwrap()
+            .interrupt_unproven_agent_runs(now())
+            .unwrap();
+        next.lock().unwrap().register_client(WINDOW);
+        self.host = next;
+    }
+
+    /// Opens the conversation of `session` again. Its last message was sent in
+    /// the mode `sent`, as Claude recorded it. Returns the mode it goes on in.
+    fn opened_again(&mut self, session: &chat::Session, sent: &str) -> String {
+        self.records(session, sent);
+        self.courier = Some(Courier::start(&self.host).unwrap());
+        self.scan();
+        assert!(self.running().is_empty(), "nothing opens a chat at rest");
+        assert_eq!(self.prompts().len(), 1, "nothing is sent to a chat at rest");
+        let opened = resume::reopen(&self.host, session, resume::Basis::Boot).unwrap();
+        self.goes_on_in(opened.session.id)
+    }
+}
+
+/// The update notes the mode each chat had, also at rest.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chat_at_rest_that_an_update_ended_keeps_the_mode_it_had() {
+    if isolated("host::agent_execution::continuation::tests::a_chat_at_rest_that_an_update_ended_keeps_the_mode_it_had").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    chat.choose_mode(chat.chat.id, "plan");
+    let session = chat.session(chat.chat.id);
+    let conversation = chat.named(chat.chat.id);
+    chat.replaced_at_once(&chat.noted(false));
+
+    let modes = chat.host.services().owed_modes();
+    assert_eq!(modes.get(&conversation).as_deref(), Some("plan"));
+    assert_eq!(chat.mode_kept(&conversation).as_deref(), Some("plan"));
+    assert!(!chat.is_from_before(&session));
+    assert_eq!(chat.opened_again(&session, "bypassPermissions"), "plan");
+    let mail = chat.mail();
+    chat.assert_given(&mail);
+}
+
+/// Also one that allows more than the launch.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chat_at_rest_that_an_update_ended_keeps_a_wider_mode_it_was_given() {
+    if isolated("host::agent_execution::continuation::tests::a_chat_at_rest_that_an_update_ended_keeps_a_wider_mode_it_was_given").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked_as(&["--permission-mode", "plan"]);
+    chat.choose_mode(chat.chat.id, "acceptEdits");
+    let session = chat.session(chat.chat.id);
+    let conversation = chat.named(chat.chat.id);
+    chat.replaced_at_once(&chat.noted(false));
+
+    assert_eq!(
+        chat.mode_kept(&conversation).as_deref(),
+        Some("acceptEdits")
+    );
+    assert_eq!(chat.opened_again(&session, "plan"), "acceptEdits");
+    let mail = chat.mail();
+    chat.assert_given(&mail);
+}
+
+/// It opens in that one by itself. An older one that its provider's record
+/// names doesn't count.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chat_that_an_update_ended_in_the_mode_it_was_launched_in_opens_in_that() {
+    if isolated("host::agent_execution::continuation::tests::a_chat_that_an_update_ended_in_the_mode_it_was_launched_in_opens_in_that").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked_as(&["--permission-mode", "acceptEdits"]);
+    let session = chat.session(chat.chat.id);
+    let conversation = chat.named(chat.chat.id);
+    chat.replaced_at_once(&chat.noted(false));
+
+    assert_eq!(chat.mode_kept(&conversation), None);
+    assert!(!chat.is_from_before(&session));
+    assert_eq!(chat.opened_again(&session, "plan"), "acceptEdits");
+}
+
+/// Its run goes on by itself once a courier looks, and has the mode before it
+/// is sent anything. Without the note of its chat, as after an update that
+/// stopped the run itself, that is the one saved for the agent.
+#[cfg(target_os = "linux")]
+fn an_agent_at_work_that_an_update_ended_goes_on_in_the_mode_it_had(
+    launched: &str,
+    chosen: &str,
+    change: impl FnOnce(&mut crate::update::Hosted),
+    owed: Option<&str>,
+) {
+    let mut agent = LimitedAgent::new(|_, request| {
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some(launched.into());
+    });
+    let accounts = &agent.chat.accounts;
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    agent.chat.choose_mode_unadmitted(chosen);
+    let run = agent.at_work();
+    agent.name_conversation();
+    let conversation = agent.chat.named(agent.chat.chat.id);
+    let mut noted = agent.chat.noted(true);
+    change(&mut noted);
+    agent.chat.replaced_at_once(&noted);
+
+    let modes = agent.chat.host.services().owed_modes();
+    assert_eq!(modes.get(&conversation).as_deref(), owed);
+    agent.chat.courier = Some(Courier::start(&agent.chat.host).unwrap());
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    assert_eq!(agent.chat.prompts().len(), 3);
+    let opened = session(&agent.chat.host, agent.agent);
+    assert_eq!(agent.chat.goes_on_in(opened), chosen);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_at_work_that_an_update_ended_keeps_the_mode_noted_of_its_chat() {
+    if isolated("host::agent_execution::continuation::tests::an_agent_at_work_that_an_update_ended_keeps_the_mode_noted_of_its_chat").is_some() {
+        return;
+    }
+    an_agent_at_work_that_an_update_ended_goes_on_in_the_mode_it_had(
+        "acceptEdits",
+        "plan",
+        |_| (),
+        Some("plan"),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_whose_run_goes_on_after_an_update_keeps_the_mode_saved_for_it() {
+    if isolated("host::agent_execution::continuation::tests::an_agent_whose_run_goes_on_after_an_update_keeps_the_mode_saved_for_it").is_some() {
+        return;
+    }
+    an_agent_at_work_that_an_update_ended_goes_on_in_the_mode_it_had(
+        "acceptEdits",
+        "plan",
+        |noted| noted.modes.clear(),
+        None,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_whose_run_goes_on_after_an_update_keeps_a_wider_mode_saved_for_it() {
+    if isolated("host::agent_execution::continuation::tests::an_agent_whose_run_goes_on_after_an_update_keeps_a_wider_mode_saved_for_it").is_some() {
+        return;
+    }
+    an_agent_at_work_that_an_update_ended_goes_on_in_the_mode_it_had(
+        "plan",
+        "acceptEdits",
+        |noted| noted.modes.clear(),
+        None,
+    );
 }
 
 /// Its provider's own record tells which mode a chat had under a version that
