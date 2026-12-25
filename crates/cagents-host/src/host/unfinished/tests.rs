@@ -1215,6 +1215,47 @@ fn planning_neither_picks_nor_drops_a_mode() {
     }
 }
 
+/// The daemon looks at the chats' modes now and then, and a mode can be picked
+/// and be there while it does.
+#[test]
+fn an_older_mode_noted_late_does_not_drop_the_picked_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, _writer) = Handle::at(&directory.path().join("chats.sqlite3")).unwrap();
+    let chat = session(Some("conversation"));
+    let process = uuid::Uuid::new_v4();
+    let looks = || handle.pick_of(&chat).unwrap();
+    handle.pick_mode("conversation", "acceptEdits");
+    let before = looks();
+    handle.mode_seen(&chat, process, "acceptEdits");
+    handle.mode_read(&chat, process, "manual", &before);
+    assert_eq!(handle.picked_mode(&chat).as_deref(), Some("acceptEdits"));
+
+    // Left for another one, and picked again.
+    let before = looks();
+    handle.pick_mode("conversation", "acceptEdits");
+    handle.mode_seen(&chat, process, "acceptEdits");
+    handle.mode_read(&chat, process, "manual", &before);
+    assert_eq!(handle.picked_mode(&chat).as_deref(), Some("acceptEdits"));
+
+    // Two picked in a row: that the first one came can be noted last.
+    handle.pick_mode("conversation", "auto");
+    handle.pick_mode("conversation", "bypassPermissions");
+    for _ in 0..2 {
+        handle.picked_mode_came(&chat, process, "auto");
+    }
+    assert!(handle.is_picked(&chat, "bypassPermissions"));
+    handle.picked_mode_came(&chat, process, "bypassPermissions");
+    handle.picked_mode_came(&chat, process, "auto");
+    assert_eq!(
+        handle.picked_mode(&chat).as_deref(),
+        Some("bypassPermissions")
+    );
+
+    // With nothing picked since, the conversation has left it.
+    handle.mode_read(&chat, process, "manual", &looks());
+    assert!(!handle.has_pick(&chat));
+}
+
 /// One its provider never takes doesn't stay picked, and leaves the one before.
 #[test]
 fn a_mode_a_chat_never_takes_falls_away() {

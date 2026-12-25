@@ -10017,6 +10017,35 @@ fn a_mode_still_on_its_way_at_an_update_is_kept_once_it_arrives() {
     assert_eq!(chat.mode_kept(&conversation).as_deref(), Some("plan"));
 }
 
+/// Its process ends with this daemon, and the next one opens it again.
+#[test]
+fn a_mode_changed_just_before_an_update_is_kept() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_mode_changed_just_before_an_update_is_kept",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    chat.courier = None;
+    let id = chat.chat.id;
+    let conversation = chat.named(id);
+    chat.choose_mode(id, "plan");
+    eventually("the chosen mode being kept", || {
+        last_look(&chat.host, id);
+        chat.mode_kept(&conversation).as_deref() == Some("plan")
+    });
+    chat.takes_mode_unseen("acceptEdits");
+    assert_eq!(chat.mode_kept(&conversation).as_deref(), Some("plan"));
+    let gone = parting::let_go(&chat.host);
+    assert!(matches!(gone, crate::supervisor::LetGo::Done(..)));
+    assert_eq!(
+        chat.mode_kept(&conversation).as_deref(),
+        Some("acceptEdits")
+    );
+}
+
 /// Its provider can start in another mode than its launch names, which nobody
 /// chose.
 #[test]
@@ -10807,7 +10836,7 @@ fn a_request_is_turned_down_while_a_mode_is_owed() {
     let chat = Limited::worked();
     let id = chat.chat.id;
     let handle = chat.handle(id);
-    chat.prompt(id, "ASK_PERMISSION");
+    chat.prompt(id, "ASK_PLAN");
     eventually("the request", || !handle.requests().is_empty());
     let request_id = handle.requests()[0].id.clone();
     let _refusal = refuse_modes(&chat.accounts.default);
@@ -10828,9 +10857,56 @@ fn a_request_is_turned_down_while_a_mode_is_owed() {
         let error = answer(wider).unwrap_err();
         assert!(error.message.contains(&not_in_plan()), "{wider}: {error:?}");
     }
+    // As from `cagents agent answer`, by a person or an agent that may.
+    let command = Control::Answer {
+        request_id: request_id.clone(),
+        action: "approve:acceptEdits".into(),
+        answers: Vec::new(),
+    };
+    let named = AgentId::from_uuid(id.as_uuid());
+    let error =
+        super::super::control(&chat.host, &Authority::default(), named, command).unwrap_err();
+    assert!(error.contains(&not_in_plan()), "{error}");
     answer("deny").unwrap();
     eventually("the answer arriving", || {
         std::fs::read_to_string(chat.root.join("decisions")).is_ok_and(|said| said == "deny\n")
+    });
+}
+
+/// An answer from `cagents agent answer` that lasts past its request waits for
+/// the mode chosen last, as the person's does. One for the request alone doesn't.
+#[test]
+fn an_answer_that_lasts_waits_for_the_owed_mode_whoever_gives_it() {
+    if isolated(
+        "host::agent_execution::continuation::tests::an_answer_that_lasts_waits_for_the_owed_mode_whoever_gives_it",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::worked();
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    chat.prompt(id, "ASK_LASTING");
+    eventually("the request", || !handle.requests().is_empty());
+    let request_id = handle.requests()[0].id.clone();
+    let _refusal = refuse_modes(&chat.accounts.default);
+    let conversation = place(&chat.host, id).unwrap().name;
+    owed_modes::owe(&chat.host, &conversation, Some("plan")).unwrap();
+    let answer = |action: &str| {
+        let command = Control::Answer {
+            request_id: request_id.clone(),
+            action: action.into(),
+            answers: Vec::new(),
+        };
+        let named = AgentId::from_uuid(id.as_uuid());
+        super::super::control(&chat.host, &Authority::default(), named, command).map(drop)
+    };
+    let error = answer("allow_session").unwrap_err();
+    assert!(error.contains(&not_in_plan()), "{error}");
+    answer("allow").unwrap();
+    eventually("the answer arriving", || {
+        std::fs::read_to_string(chat.root.join("decisions")).is_ok_and(|said| said == "allow\n")
     });
 }
 
@@ -12146,6 +12222,30 @@ fn a_chat_started_in_full_access_has_it_again_after_an_account_that_refuses_it()
     assert_eq!(chat.mode(id).as_deref(), Some("yolo"));
     let last = chat.works_then_moves(id, &third);
     assert_eq!(chat.mode(last).as_deref(), Some("yolo"));
+}
+
+/// Codex confirms the thread before it answers to the mode, so its refusal can
+/// come once the chat is open there.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_account_that_refuses_full_access_late_does_not_take_the_chat_over() {
+    if isolated("host::agent_execution::continuation::tests::an_account_that_refuses_full_access_late_does_not_take_the_chat_over").is_some() {
+        return;
+    }
+    let chat = Limited::codex_launched(&[], CODEX_FULL_ACCESS_CONFIG);
+    let refuses = chat.accounts.other.resolved_home().unwrap();
+    std::fs::write(refuses.join("fixture-mode-updates"), "refused late").unwrap();
+    ignore_resumes(&refuses);
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    eventually("Codex becoming ready", || handle.is_ready());
+    chat.prompt(id, "Hello");
+    eventually("the turn ending", || {
+        handle.finished_at().is_some() && handle.is_idle()
+    });
+    let refused = chat.switch_to(id, &chat.accounts.other).unwrap_err();
+    let why = &refused.message;
+    assert!(why.contains("refuses this permission mode"), "{refused:?}");
 }
 
 #[cfg(target_os = "linux")]
