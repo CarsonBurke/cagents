@@ -2421,9 +2421,14 @@ impl State {
     }
 
     /// Scrolls the diff to the comment being written, if it is on the file
-    /// shown. One on a line is drawn beneath it, and only near the screen, so
-    /// it takes the keyboard only once its line is there.
+    /// shown or above every file. One on a line is drawn beneath it, and only
+    /// near the screen, so it takes the keyboard only once its line is there.
     fn reveal_draft(&mut self) {
+        let composer = self.discussion.composer.as_ref();
+        if composer.is_some_and(|composer| self.adrift(composer)) {
+            self.effects.push(Effect::RevealFileDiscussion);
+            return;
+        }
         let Some(path) = self.draft_path().filter(|path| {
             self.selected
                 .as_ref()
@@ -2435,10 +2440,8 @@ impl State {
             return;
         };
         let line = match &composer.destination {
-            Destination::Line(anchor) if !self.composer_stale(composer) => {
-                Some((anchor.side, anchor.line))
-            }
-            Destination::Line(_) | Destination::File(_) => None,
+            Destination::Line(anchor) => Some((anchor.side, anchor.line)),
+            Destination::File(_) => None,
             Destination::Reply(_) | Destination::Edit(_) => {
                 self.discussion.threads.get(path).and_then(|file| {
                     file.lines

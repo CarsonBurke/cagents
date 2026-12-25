@@ -1597,6 +1597,19 @@ fn a_draft_that_was_not_sent_takes_the_keyboard_back() {
     let (effects, state) = settled(cache::Sent::Summary, false);
     let review = Effect::ReturnKeyboard(Some(state.question_ids.review.clone()));
     assert_eq!(effects, [review]);
+
+    // A reply whose discussion is gone by then is above every file.
+    let mut state = ready();
+    read_discussion(&mut state, pending_comment());
+    drop(state.update_discussion(Action::Reply("thread".into())));
+    write_draft(&mut state, "Agreed");
+    state.discussion.sent = Some(cache::Sent::Composer);
+    state.discussion.unknown = Some("reply lost".into());
+    read_discussion(&mut state, PullRequestConversation::default());
+    drop(state.take_effects());
+    drop(state.update_discussion(Action::Settle { arrived: false }));
+    let draft = Effect::ReturnKeyboard(Some(state.question_ids.composer.clone()));
+    assert_eq!(state.take_effects(), [Effect::RevealFileDiscussion, draft]);
 }
 
 /// The popover opens with the keyboard in the review's summary, so Tab goes
