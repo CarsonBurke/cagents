@@ -629,6 +629,7 @@ impl LocalHandle {
                 let held = actor.native_holder.as_ref().filter(|_| !cancelled);
                 let memory = held.is_some_and(Holder::memory_exit);
                 let exit = held.and_then(Holder::provider_exit);
+                let held_status = exit.as_ref().and_then(|exit| exit.status);
                 // A lost connection alone proves nothing about the server: a slow
                 // or handed over one keeps its holder. Only the end of the
                 // confirmed server itself does, never that of its launcher.
@@ -933,7 +934,8 @@ impl LocalHandle {
                 }
                 for (run, update) in actor.execution.ended(
                     cancelled,
-                    exit,
+                    // A server a holder keeps is no child of this process.
+                    exit.or(held_status),
                     last_error.as_deref(),
                     usage,
                     without_usage,
