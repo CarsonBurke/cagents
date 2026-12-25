@@ -317,15 +317,19 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
             .map(|(checkout, branch)| (checkout.as_path(), branch.as_str())),
         cancellation,
     );
-    let mut availability = match service.remotes(worktree, cancellation) {
-        Ok(remotes) => {
+    let (remotes, mut availability) = match service.remotes(worktree, cancellation) {
+        Ok(remotes) => (
+            Some(remotes.iter().map(|remote| remote.name.clone()).collect()),
             github
                 .read_repository(worktree, &remotes, revalidate, cancellation)
-                .availability
-        }
-        Err(error) => GitHubAvailability::Failed {
-            detail: error.to_string(),
-        },
+                .availability,
+        ),
+        Err(error) => (
+            None,
+            GitHubAvailability::Failed {
+                detail: error.to_string(),
+            },
+        ),
     };
     let sources = branches
         .iter()
@@ -361,6 +365,7 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
     GitHubRead {
         availability,
         head_repositories,
+        remotes,
     }
 }
 

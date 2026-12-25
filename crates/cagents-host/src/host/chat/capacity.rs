@@ -375,12 +375,18 @@ fn input_waits(state: &HostState, id: TerminalId, record: &Record) -> bool {
             .services
             .mailbox()
             .is_some_and(|courier| courier.has_pending_compaction(id))
-        || state
-            .chat_work_instances
-            .get(&id)
-            .is_some_and(|(instance, work)| {
-                *instance == record.execution_instance() && work.has_pending()
-            })
+        || is_handed_work(state, id, record)
+}
+
+/// Whether a message is on its way to the provider of chat `id`, which says
+/// that it is at work only once it has it.
+pub(in crate::host) fn is_handed_work(state: &HostState, id: TerminalId, record: &Record) -> bool {
+    state
+        .chat_work_instances
+        .get(&id)
+        .is_some_and(|(instance, work)| {
+            *instance == record.execution_instance() && work.has_pending()
+        })
 }
 
 /// `id`'s agent, if any, when stopping it holds up nothing the daemon owes
