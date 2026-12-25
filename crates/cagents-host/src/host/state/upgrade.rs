@@ -592,6 +592,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
     }
     let mut checkpoint = Checkpoint::new(proof, saved, carried, chats);
     checkpoint.preserve_carried = require_continuity;
+    checkpoint.saved_at_ms = Some(store.next_saved_at_ms());
     let counts = (
         (checkpoint.terminals.len() + checkpoint.carried.len()) as u64,
         checkpoint.chats.len() as u64,

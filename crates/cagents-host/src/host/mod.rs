@@ -282,6 +282,10 @@ pub enum HostError {
     /// Another runtime directory's daemon serves this instance's saved data.
     #[error("{0}")]
     StateInUse(crate::instance::state_claim::StateInUse),
+    /// The saved data holds an update's checkpoint from another boot, and
+    /// nothing shows that the boot was this computer's.
+    #[error("{}", crate::terminal::HostedTerminalStartError::UpdateFromAnotherBoot)]
+    UpdateFromAnotherBoot,
 }
 
 impl From<PlatformError> for HostError {
@@ -989,9 +993,12 @@ pub(crate) fn observe_fixture_startup(phase: &'static str, error: Option<&str>) 
 /// Saves the conversation IDs and terminal resume hints an abandoned update's
 /// checkpoint alone records, so the panes they name resume their conversations
 /// rather than start new ones. The archive stays as evidence; a later start
-/// finds nothing to save.
+/// finds nothing to save. An update a reboot ended stays pending on disk until
+/// all it recorded is saved and what couldn't be is reported, so a start that
+/// ends anywhere in between leaves the rest to the next.
 fn save_abandoned_identities(host: &SharedHost) {
-    use crate::upgrade::handoff::UnattachedChat;
+    use crate::model::TerminalId;
+    use crate::upgrade::handoff::{AbandonedArchive, UnattachedChat};
     use std::collections::BTreeSet;
     // A daemon without its shared model has nothing to save them to.
     let Ok(registry) = agent_execution::registry(host) else {
@@ -1023,21 +1030,73 @@ fn save_abandoned_identities(host: &SharedHost) {
             state.update_ended_by_reboot.take(),
         )
     };
+    // Latest last. This start's own is missing on disk if noting it failed.
+    let mut pending = store.set_aside();
+    if let Some(ended) = ended
+        && !pending.contains(&ended)
+    {
+        pending.push(ended);
+    }
+    let (mut unread, mut undecodable) = (false, false);
     let mut checkpoints: Vec<_> = checkpoints
-        .filter_map(|checkpoint| {
-            checkpoint
-                .inspect_err(|error| {
-                    tracing::warn!(%error, "cannot read an abandoned update's conversation IDs");
-                })
-                .ok()
+        .filter_map(|archive| match archive {
+            Ok(AbandonedArchive::Read(checkpoint)) => Some(checkpoint),
+            Ok(AbandonedArchive::Undecodable { name, error }) => {
+                undecodable = true;
+                tracing::warn!(archive = name, %error, "cannot understand an abandoned update's checkpoint");
+                None
+            }
+            Err(error) => {
+                unread = true;
+                tracing::warn!(%error, "cannot read an abandoned update's checkpoint");
+                None
+            }
         })
         .collect();
-    // An archive fills only what a pane lacks, so the one this start set aside
-    // goes first: an older update must not name a conversation it moved on from.
-    checkpoints.sort_by_key(|checkpoint| Some(&checkpoint.proof) != ended.as_ref());
-    let mut lost = Vec::new();
+    let missing: Vec<_> = pending
+        .iter()
+        .filter(|ended| {
+            !checkpoints
+                .iter()
+                .any(|checkpoint| checkpoint.proof == **ended)
+        })
+        .cloned()
+        .collect();
+    if unread && !missing.is_empty() {
+        // Its conversations could then learn an older update's IDs, which
+        // nothing replaces later.
+        tracing::warn!(
+            "cannot read the update this computer's restart ended; the next start saves what it recorded"
+        );
+        return;
+    }
+    // An archive fills only what a pane lacks, so the newest goes first: an
+    // older update must not name a conversation the pane moved on from. One
+    // that doesn't say when it was saved comes after all that do. The order in
+    // which reboots ended updates settles the rest.
+    checkpoints.sort_by_key(|checkpoint| {
+        let ended = pending.iter().position(|ended| *ended == checkpoint.proof);
+        std::cmp::Reverse((checkpoint.saved_at_ms, ended))
+    });
+    // One whose archive is gone has nothing left to save.
+    let mut unsaved = if undecodable { missing } else { Vec::new() };
+    // What a newer archive couldn't save here, no older one may.
+    let mut unsettled = BTreeSet::<TerminalId>::new();
+    let mut hinted = BTreeSet::<TerminalId>::new();
+    let mut settled = Vec::<TerminalId>::new();
+    let mut lost: Vec<UnattachedChat> = Vec::new();
     for checkpoint in checkpoints {
-        let just_ended = Some(&checkpoint.proof) == ended.as_ref();
+        let just_ended = pending.contains(&checkpoint.proof);
+        let mut failed = false;
+        // Without a terminal's full lineage, fewer panes are known to be its.
+        let checkpoint = match store.expand_terminal_history((*checkpoint).clone()) {
+            Ok(expanded) => expanded,
+            Err(error) => {
+                failed = true;
+                tracing::warn!(%error, "cannot read which terminals an abandoned update's came from");
+                *checkpoint
+            }
+        };
         for (source, previous) in checkpoint
             .terminals
             .iter()
@@ -1050,22 +1109,33 @@ fn save_abandoned_identities(host: &SharedHost) {
             )
             .filter(|(source, _)| !hosted.contains(&source.id))
         {
+            if unsettled.contains(&source.id) {
+                continue;
+            }
+            // Only the newest to name a terminal may replace its pane's hint.
+            let newest = hinted.insert(source.id);
             let saved = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .save_checkpoint_hint(source, previous, just_ended);
+                .save_checkpoint_hint(source, previous, just_ended && newest);
             match saved {
                 Ok(true) => tracing::info!(terminal = %source.id,
                     "saved a resume hint only the abandoned update recorded"),
                 Ok(false) => {}
-                Err(error) => tracing::warn!(terminal = %source.id, %error,
-                    "cannot save the abandoned update's resume hint for this terminal"),
+                Err(error) => {
+                    failed = true;
+                    unsettled.insert(source.id);
+                    tracing::warn!(terminal = %source.id, %error,
+                        "cannot save the abandoned update's resume hint for this terminal");
+                }
             }
         }
         let unheld: Vec<_> = checkpoint
             .chats
             .into_iter()
-            .filter(|chat| !restored.contains(&chat.source.id))
+            .filter(|chat| {
+                !restored.contains(&chat.source.id) && !unsettled.contains(&chat.source.id)
+            })
             .collect();
         let saved = registry
             .lock()
@@ -1073,11 +1143,20 @@ fn save_abandoned_identities(host: &SharedHost) {
             .save_checkpoint_identities(&unheld);
         if !saved.written.is_empty() {
             tracing::info!(chats = ?saved.written, "saved conversation IDs only the abandoned update recorded");
+            // An earlier start may have reported that it couldn't.
+            if just_ended {
+                settled.extend(&saved.written);
+            }
         }
+        failed |= !saved.failed.is_empty();
+        unsettled.extend(saved.failed.iter().map(|(chat, _)| *chat));
         // A person learns once of an ID this reboot cost its card. Older
         // archives are read at every start, long after they were acted on.
-        let mut tell = |chat: crate::model::TerminalId, reason: String| {
-            if just_ended && let Some(entry) = unheld.iter().find(|entry| entry.source.id == chat) {
+        let mut tell = |chat: TerminalId, reason: String| {
+            if just_ended
+                && !lost.iter().any(|told| told.summary.id == chat)
+                && let Some(entry) = unheld.iter().find(|entry| entry.source.id == chat)
+            {
                 lost.push(UnattachedChat::stopped(entry.clone(), reason));
             }
         };
@@ -1105,9 +1184,17 @@ fn save_abandoned_identities(host: &SharedHost) {
                 ),
             );
         }
+        if failed && just_ended {
+            unsaved.push(checkpoint.proof);
+        }
     }
-    if let Err(error) = store.record_unattached(&lost, &[]) {
+    if let Err(error) = store.record_unattached(&lost, &settled) {
         tracing::warn!(%error, "cannot report the chats whose conversation IDs were not saved");
+        return;
+    }
+    pending.retain(|ended| !unsaved.contains(ended));
+    if let Err(error) = store.forget_set_aside(&pending) {
+        tracing::warn!(%error, "cannot note that a restart's update is settled; the next start checks it again");
     }
 }
 
@@ -1656,7 +1743,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     // Before anything reads the checkpoint to replay, park or settle it.
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let ended_by_reboot =
-        update_recovery::set_aside_ended_by_reboot(&host).map_err(io::Error::other)?;
+        update_recovery::set_aside_ended_by_reboot(&host, saved_state_claim.as_ref())?;
     #[cfg(target_os = "macos")]
     let mut cutover_checkpoint = Some(if parked_installed.is_some() || ended_by_reboot {
         crate::update::CutoverStartupCheckpoint::Unsettled

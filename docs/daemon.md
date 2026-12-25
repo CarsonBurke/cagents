@@ -593,9 +593,19 @@ the daemon replays nothing: it keeps the update's checkpoint in
 `daemon-upgrade/` as `daemon-upgrade.abandoned.json`, or as
 `daemon-upgrade.abandoned.ID.json` beside an earlier one, and starts. It then
 saves the conversation IDs and terminal resume hints that only the checkpoint
-recorded to the cards still showing those exact sessions. `cagents daemon
-status` names each chat whose ID could not be saved, until the next daemon
-start.
+recorded to the cards still showing those exact sessions. Archives are read
+newest first, by the time saved in them, and one from a version that recorded no
+time comes last. `daemon-upgrade.set-aside.json` lists each update a reboot
+ended until all of that is saved and reported, so a start that ends in between
+leaves the rest to the next. `cagents daemon status` names each chat whose ID
+could not be saved, until the next daemon start.
+
+The daemon does this only when its claim on the saved data shows that this
+computer ran the boot that saved the checkpoint. Otherwise another computer that
+shares the data could still be updating, so the daemon changes nothing and
+refuses to start. That includes a reboot during an update when nothing recorded
+the computer: before a version that records it had claimed the data, or after an
+unreadable claim was moved aside.
 
 The daemon also stops itself rather than stay wedged. Everything it hosts
 serializes on one internal lock; if a single hold keeps another thread waiting

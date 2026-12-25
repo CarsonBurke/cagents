@@ -1597,6 +1597,36 @@ pub mod handoff {
         pub chats: Vec<Chat>,
         #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         terminal_history: std::collections::BTreeMap<crate::model::TerminalId, TerminalHistory>,
+        /// When the update saved this, in Unix milliseconds, to order archives
+        /// by; see [`Store::next_saved_at_ms`]. Earlier versions left it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub saved_at_ms: Option<u64>,
+    }
+
+    /// One checkpoint set aside for good.
+    #[cfg(any(feature = "host", test))]
+    #[derive(Debug)]
+    pub enum AbandonedArchive {
+        /// Its terminals name only their latest earlier descriptor until
+        /// [`Store::expand_terminal_history`] adds the rest.
+        Read(Box<Checkpoint>),
+        /// It was read, but says nothing this version understands.
+        Undecodable { name: String, error: String },
+    }
+
+    /// What [`Store::archive_ended_by_reboot`] found.
+    #[cfg(any(feature = "host", test))]
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum EndedByReboot {
+        /// No checkpoint of another boot than the current one.
+        No,
+        SetAside {
+            source: HostSessionProof,
+            archive: PathBuf,
+        },
+        /// Another boot saved it, and nothing shows that it was this
+        /// computer's. It was left where it is.
+        Unproven,
     }
 
     impl Checkpoint {
@@ -1616,6 +1646,7 @@ pub mod handoff {
                 preserve_carried: false,
                 chats,
                 terminal_history: Default::default(),
+                saved_at_ms: None,
             }
         }
 
@@ -2190,6 +2221,38 @@ pub mod handoff {
     const UNATTACHED_FILE: &str = "daemon-upgrade.unattached.json";
     const UNATTACHED_VERSION: u16 = 1;
 
+    /// Updates a reboot ended whose checkpoints were set aside, until what
+    /// only those record is saved.
+    #[cfg(any(feature = "host", test))]
+    const SET_ASIDE_FILE: &str = "daemon-upgrade.set-aside.json";
+    #[cfg(any(feature = "host", test))]
+    const SET_ASIDE_VERSION: u16 = 1;
+    #[cfg(any(feature = "host", test))]
+    const MAX_SET_ASIDE_BYTES: u64 = 64 * 1024;
+    /// Only repeated failures to save leave more than one.
+    #[cfg(any(feature = "host", test))]
+    const MAX_SET_ASIDE: usize = 64;
+
+    #[cfg(any(feature = "host", test))]
+    #[derive(Serialize, Deserialize)]
+    struct SetAside {
+        version: u16,
+        /// Latest last.
+        sources: Vec<HostSessionProof>,
+    }
+
+    #[cfg(any(feature = "host", test))]
+    fn decode_set_aside(bytes: &[u8]) -> Result<Vec<HostSessionProof>, String> {
+        if bytes.len() as u64 > MAX_SET_ASIDE_BYTES {
+            return Err("it exceeds its limit".into());
+        }
+        let record: SetAside = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        if record.version != SET_ASIDE_VERSION {
+            return Err(format!("unsupported version {}", record.version));
+        }
+        Ok(record.sources)
+    }
+
     /// A conversation whose provider-confirmed ID only an update checkpoint
     /// records.
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -2589,6 +2652,16 @@ pub mod handoff {
                 .is_some_and(|checkpoint| checkpoint.phase != Phase::Ready))
         }
 
+        /// Whether another boot than the current one saved the checkpoint. A
+        /// daemon that can't show it was this computer's refuses to start.
+        pub(crate) fn holds_update_from_another_boot(&self) -> Result<bool, String> {
+            let Some(checkpoint) = self.checkpoint_status()? else {
+                return Ok(false);
+            };
+            let boot = crate::daemon::read_boot_id().map_err(|error| error.to_string())?;
+            Ok(checkpoint.proof.boot_id != boot)
+        }
+
         fn startup_inventory(&self) -> Result<StartupInventory, String> {
             self.open_evidence(FILE).map(StartupInventory)
         }
@@ -2950,29 +3023,165 @@ pub mod handoff {
         }
 
         /// Set aside, like an abandoned one, a checkpoint an earlier boot than
-        /// `boot` saved, and return whose it was. The reasons to replay or
-        /// refuse a checkpoint, whatever its phase, are writers that can
-        /// outlive a daemon. None outlives a reboot, so there is nothing to
-        /// adopt, to run twice, or for a person to decide.
+        /// `boot` saved. The reasons to replay or refuse a checkpoint, whatever
+        /// its phase, are writers that can outlive a daemon. None outlives a
+        /// reboot, so there is nothing to adopt, to run twice, or for a person
+        /// to decide.
         ///
-        /// One that can't say which boot saved it stays for restore to refuse.
+        /// Another computer that shares this data runs another boot too, and
+        /// its update may be at work. `was_here` says whether this computer ran
+        /// the boot it is given. A checkpoint that can't say which boot saved
+        /// it stays for restore to refuse.
         #[cfg(any(feature = "host", test))]
         pub fn archive_ended_by_reboot(
             &self,
             boot: &crate::model::BootId,
-        ) -> Result<Option<(HostSessionProof, PathBuf)>, String> {
-            let checkpoint = match self.checkpoint_status() {
-                Ok(Some(checkpoint)) => checkpoint,
-                Ok(None) => return Ok(None),
+            was_here: impl FnOnce(&crate::model::BootId) -> bool,
+        ) -> Result<EndedByReboot, String> {
+            let source = match self.checkpoint_status() {
+                Ok(Some(checkpoint)) => checkpoint.proof,
+                Ok(None) => return Ok(EndedByReboot::No),
                 Err(error) => {
                     tracing::warn!(%error, "cannot tell which boot saved the upgrade checkpoint");
-                    return Ok(None);
+                    return Ok(EndedByReboot::No);
                 }
             };
-            if checkpoint.proof.boot_id == *boot {
-                return Ok(None);
+            if source.boot_id == *boot {
+                return Ok(EndedByReboot::No);
             }
-            Ok(Some((checkpoint.proof, self.archive()?)))
+            if !was_here(&source.boot_id) {
+                return Ok(EndedByReboot::Unproven);
+            }
+            // First, so that a start that ends right after the archive still
+            // leaves a later one to save what only the archive records.
+            if let Err(error) = self.add_set_aside(&source) {
+                tracing::warn!(%error, "cannot note the update this computer's restart ended; only this start can finish saving what it recorded");
+            }
+            let archive = self.archive()?;
+            Ok(EndedByReboot::SetAside { source, archive })
+        }
+
+        /// The updates a reboot ended whose conversations no start has finished
+        /// saving yet, latest last. A record this version can't understand
+        /// counts as none and is moved out of the way: it must never hold back
+        /// a start.
+        #[cfg(any(feature = "host", test))]
+        pub fn set_aside(&self) -> Vec<HostSessionProof> {
+            let bytes = match self.read_set_aside() {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return Vec::new(),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot read the record of updates a restart ended");
+                    return Vec::new();
+                }
+            };
+            let error = match decode_set_aside(&bytes) {
+                Ok(sources) => return sources,
+                Err(error) => error,
+            };
+            let kept = format!(
+                "daemon-upgrade.set-aside.{}.unreadable.json",
+                uuid::Uuid::new_v4()
+            );
+            let moved = fs_safety::rename_new_within(
+                &self.root,
+                OsStr::new(SET_ASIDE_FILE),
+                OsStr::new(&kept),
+            )
+            .map_err(|error| error.to_string())
+            .and_then(|()| self.sync());
+            match moved {
+                Ok(()) => {
+                    tracing::warn!(%error, kept, "moved an unreadable record of updates a restart ended out of the way");
+                }
+                Err(unmoved) => {
+                    tracing::warn!(%error, %unmoved, "cannot understand or move the record of updates a restart ended");
+                }
+            }
+            Vec::new()
+        }
+
+        #[cfg(any(feature = "host", test))]
+        fn read_set_aside(&self) -> Result<Option<Vec<u8>>, String> {
+            self.open_evidence(SET_ASIDE_FILE)?
+                .map(|mut file| fs_safety::read_bounded(&mut file, MAX_SET_ASIDE_BYTES))
+                .transpose()
+                .map_err(|error| error.to_string())
+        }
+
+        #[cfg(any(feature = "host", test))]
+        fn add_set_aside(&self, source: &HostSessionProof) -> Result<(), String> {
+            let mut sources = self.set_aside();
+            sources.retain(|earlier| earlier != source);
+            sources.push(source.clone());
+            let excess = sources.len().saturating_sub(MAX_SET_ASIDE);
+            sources.drain(..excess);
+            self.write_set_aside(sources)
+        }
+
+        /// Forgets updates set aside once all they recorded is durable.
+        #[cfg(any(feature = "host", test))]
+        pub fn forget_set_aside(&self, saved: &[HostSessionProof]) -> Result<(), String> {
+            let Some(bytes) = self.read_set_aside()? else {
+                return Ok(());
+            };
+            let mut sources = decode_set_aside(&bytes)?;
+            let before = sources.len();
+            sources.retain(|source| !saved.contains(source));
+            if sources.len() == before {
+                return Ok(());
+            }
+            if !sources.is_empty() {
+                return self.write_set_aside(sources);
+            }
+            fs_safety::unlink_within(&self.root, OsStr::new(SET_ASIDE_FILE))
+                .map_err(|error| error.to_string())?;
+            self.sync()
+        }
+
+        #[cfg(any(feature = "host", test))]
+        fn sync(&self) -> Result<(), String> {
+            fs_safety::sync_directory(&self.root).map_err(|error| error.to_string())
+        }
+
+        #[cfg(any(feature = "host", test))]
+        fn write_set_aside(&self, sources: Vec<HostSessionProof>) -> Result<(), String> {
+            // One that couldn't be read or moved is still evidence.
+            if let Some(bytes) = self.read_set_aside()? {
+                decode_set_aside(&bytes)?;
+            }
+            let bytes = serde_json::to_vec(&SetAside {
+                version: SET_ASIDE_VERSION,
+                sources,
+            })
+            .map_err(|error| error.to_string())?;
+            if bytes.len() as u64 > MAX_SET_ASIDE_BYTES {
+                return Err("The record of updates a restart ended exceeds its limit".into());
+            }
+            self.write_named(SET_ASIDE_FILE, &bytes)
+        }
+
+        /// The time to record in a checkpoint saved now: later than in any
+        /// archive here, even after the clock was set back. At the largest
+        /// value it repeats, and archives no longer order by it.
+        #[cfg(any(feature = "host", test))]
+        pub fn next_saved_at_ms(&self) -> u64 {
+            #[derive(Deserialize)]
+            struct Saved {
+                #[serde(default)]
+                saved_at_ms: Option<u64>,
+            }
+            let newest = self
+                .abandoned_names()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|name| {
+                    let bytes = self.read_named(&name).ok()??;
+                    serde_json::from_slice::<Saved>(&bytes).ok()?.saved_at_ms
+                })
+                .max();
+            let now = crate::chat::now_ms().unwrap_or(0);
+            newest.map_or(now, |newest| now.max(newest.saturating_add(1)))
         }
 
         /// Keep the exact failed job separate from any earlier abandonment.
@@ -3038,10 +3247,25 @@ pub mod handoff {
 
         /// An abandoned checkpoint supplies only saved conversation IDs. One
         /// unreadable archive leaves the other archives available to the caller.
+        /// An error is one that couldn't be read this time.
         #[cfg(any(feature = "host", test))]
         pub fn abandoned_checkpoints(
             &self,
-        ) -> Result<impl Iterator<Item = Result<Checkpoint, String>> + '_, String> {
+        ) -> Result<impl Iterator<Item = Result<AbandonedArchive, String>> + '_, String> {
+            Ok(self.abandoned_names()?.into_iter().filter_map(|name| {
+                let bytes = match self.read_named(&name) {
+                    Ok(bytes) => bytes?,
+                    Err(error) => return Some(Err(error)),
+                };
+                Some(Ok(match decode_checkpoint(&bytes) {
+                    Ok(saved) => AbandonedArchive::Read(Box::new(saved)),
+                    Err(error) => AbandonedArchive::Undecodable { name, error },
+                }))
+            }))
+        }
+
+        #[cfg(any(feature = "host", test))]
+        fn abandoned_names(&self) -> Result<Vec<String>, String> {
             let mut later: Vec<_> =
                 fs_safety::directory_entries_beneath(&self.root, Path::new(""), 65_536)
                     .map_err(|error| error.to_string())?
@@ -3054,16 +3278,8 @@ pub mod handoff {
                     })
                     .collect();
             later.sort_unstable();
-            Ok(std::iter::once(ABANDONED_FILE.to_owned())
-                .chain(later)
-                .filter_map(|name| match self.read_named(&name) {
-                    Ok(Some(bytes)) => Some(
-                        decode_checkpoint(&bytes)
-                            .and_then(|saved| self.expand_terminal_history(saved)),
-                    ),
-                    Ok(None) => None,
-                    Err(error) => Some(Err(error)),
-                }))
+            later.insert(0, ABANDONED_FILE.to_owned());
+            Ok(later)
         }
 
         /// Preserve deferred setup evidence without leaving a replayable

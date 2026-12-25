@@ -288,3 +288,119 @@ fn an_update_keeps_the_saved_data_for_its_own_successor() {
     );
     stop(successor);
 }
+
+/// The daemon's claim on the saved data, as a person or another version of
+/// cagents could leave it while no daemon runs.
+struct Claim(PathBuf);
+
+impl Claim {
+    fn of(instance: &Instance) -> Self {
+        let path = files(&instance.path("data"))
+            .into_keys()
+            .find(|path| path.ends_with("claims/daemon.lock"));
+        Self(path.expect("a daemon that served left its claim"))
+    }
+
+    fn read(&self) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(&self.0).unwrap()).unwrap()
+    }
+
+    fn write(&self, record: &serde_json::Value) {
+        fs::write(&self.0, serde_json::to_vec(record).unwrap()).unwrap();
+    }
+}
+
+/// Leaves the checkpoint of an update that another boot never finished.
+fn save_checkpoint_of_another_boot(instance: &Instance) -> PathBuf {
+    use cagents::{
+        model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
+        upgrade::handoff::{Checkpoint, Store},
+    };
+    let ready = instance.ready_outcome().unwrap();
+    let store = Store::open(ready.parent().unwrap()).unwrap();
+    let proof = HostSessionProof {
+        host_session_id: HostSessionId::new("source"),
+        boot_id: BootId::new("earlier-boot"),
+        host_incarnation: HostIncarnation::new("source"),
+    };
+    store
+        .save(&Checkpoint::new(proof, Vec::new(), Vec::new(), Vec::new()))
+        .unwrap();
+    store.path.clone()
+}
+
+const NOT_SHOWN: &str = "Cagents can't tell which, so it changed nothing.";
+
+#[test]
+fn an_update_from_another_boot_is_set_aside_only_on_the_computer_shown_to_have_run_it() {
+    let instance = Instance::new();
+    stop(instance.start("run-a"));
+    let claim = Claim::of(&instance);
+    let mut served = claim.read();
+    let this_computer = served["computer"].clone();
+    assert!(this_computer.is_string(), "this computer has an identity");
+    served["boot"] = "earlier-boot".into();
+    let checkpoint = save_checkpoint_of_another_boot(&instance);
+    let saved = fs::read(&checkpoint).unwrap();
+
+    // An earlier version names no computer.
+    for computer in [None, Some("another computer")] {
+        let mut left = served.clone();
+        match computer {
+            Some(computer) => left["computer"] = computer.into(),
+            None => drop(left.as_object_mut().unwrap().remove("computer")),
+        }
+        claim.write(&left);
+        for attempt in 0..2 {
+            let stderr = refused(&instance, "run-a");
+            assert!(stderr.contains(NOT_SHOWN), "{computer:?}: {stderr}");
+            assert_eq!(fs::read(&checkpoint).unwrap(), saved);
+            let earlier = &claim.read()["earlier"];
+            assert_eq!(earlier["boot"], "earlier-boot", "attempt {attempt}");
+            assert_eq!(earlier["computer"].as_str(), computer);
+        }
+    }
+
+    // The computer that ran the update starts after the other's refusals.
+    let mut record = claim.read();
+    record["earlier"]["computer"] = this_computer;
+    claim.write(&record);
+    let daemon = instance.start("run-a");
+    assert!(!checkpoint.exists());
+    let archive = checkpoint.with_file_name("daemon-upgrade.abandoned.json");
+    assert_eq!(fs::read(archive).unwrap(), saved);
+    // Now that it serves, only its own boot counts.
+    let deadline = Instant::now() + STARTUP;
+    while claim.read().get("earlier").is_some() {
+        assert!(Instant::now() < deadline, "the claim still names it");
+        thread::sleep(Duration::from_millis(20));
+    }
+    stop(daemon);
+}
+
+#[test]
+fn moving_an_unreadable_claim_aside_frees_the_data_but_shows_nothing_of_an_update() {
+    let instance = Instance::new();
+    stop(instance.start("run-a"));
+    let claim = Claim::of(&instance);
+    let cut = fs::read(&claim.0).unwrap()[..40].to_vec();
+    fs::write(&claim.0, &cut).unwrap();
+    for _attempt in 0..2 {
+        let stderr = refused(&instance, "run-a");
+        assert!(
+            stderr.contains("is unreadable") && stderr.contains(claim.0.to_str().unwrap()),
+            "the refusal names the file: {stderr}"
+        );
+        assert_eq!(fs::read(&claim.0).unwrap(), cut);
+    }
+
+    let checkpoint = save_checkpoint_of_another_boot(&instance);
+    let saved = fs::read(&checkpoint).unwrap();
+    fs::rename(&claim.0, instance.path("moved-aside")).unwrap();
+    let stderr = refused(&instance, "run-a");
+    assert!(stderr.contains(NOT_SHOWN), "{stderr}");
+    assert_eq!(fs::read(&checkpoint).unwrap(), saved);
+
+    fs::remove_file(&checkpoint).unwrap();
+    stop(instance.start("run-a"));
+}

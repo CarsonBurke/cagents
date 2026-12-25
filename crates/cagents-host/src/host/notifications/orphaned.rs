@@ -3,6 +3,7 @@ use crate::{
     daemon::holder_registry::{self, Kind},
     model::TerminalId,
     terminal_ipc::StartupState,
+    upgrade::handoff::AbandonedArchive,
 };
 
 use super::{super::model::Registry, SharedHost, journal::Journal};
@@ -139,8 +140,13 @@ fn include_abandoned(
 ) -> Result<(), String> {
     // Archives remain after identity reconciliation and never replay. Keep
     // attention for the exact sessions each archive names.
-    for checkpoint in evidence.abandoned_checkpoints()? {
-        let checkpoint = checkpoint?;
+    for archive in evidence.abandoned_checkpoints()? {
+        let checkpoint = match archive? {
+            AbandonedArchive::Read(checkpoint) => checkpoint,
+            AbandonedArchive::Undecodable { name, error } => {
+                return Err(format!("cannot understand {name}: {error}"));
+            }
+        };
         for (current, previous) in checkpoint
             .terminals
             .iter()
