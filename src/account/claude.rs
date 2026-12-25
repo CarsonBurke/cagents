@@ -1010,10 +1010,10 @@ fn update_reset_holds(
 ///
 /// A live event reports only the account-wide windows and Fable's, so every
 /// window it does not mention - another model's weekly allowance, most of
-/// all - keeps its probed figure. Fable's window is the probe's, whatever
-/// version of the name Claude scoped it to. A probe's binding mark survives
-/// unless a competing window tightens and outranks it, or the marked window
-/// loosens and falls behind a competitor.
+/// all - keeps its probed figure until its reset passes. Fable's window is
+/// the probe's, whatever version of the name Claude scoped it to. A probe's
+/// binding mark survives unless a competing window tightens and outranks it,
+/// or the marked window loosens and falls behind a competitor.
 ///
 /// Returns whether the update renews account-wide evidence, as Codex's
 /// [`super::codex::merge_update`] does. A report about one model's allowance
@@ -1036,9 +1036,20 @@ pub(super) fn merge_live_at(
             .windows
             .iter()
             .any(|window| window.kind != WindowKind::Scoped);
-    snapshot
-        .windows
-        .retain(|window| window.key != RETIRED_FABLE);
+    // The account's time moves to this report's, which would make a window it
+    // doesn't mention look read after a reset that has emptied it. That figure
+    // is gone: the window waits for the next full reading.
+    let read_at = snapshot.observed_at;
+    snapshot.windows.retain(|window| {
+        let key = stable_window_key(&window.key);
+        let emptied = account_wide
+            && window.reset_since(read_at, observed_at)
+            && !update
+                .windows
+                .iter()
+                .any(|reported| stable_window_key(&reported.key) == key);
+        window.key != RETIRED_FABLE && !emptied
+    });
     update_reset_holds(
         snapshot,
         &update.windows,
@@ -1976,6 +1987,77 @@ mod tests {
             parse_rate_limit_event(&json!({"status": "rejected", "rateLimitType": "overage"}))
                 .is_none()
         );
+    }
+
+    /// Claude's live reports never name Opus' weekly limit, so one that was
+    /// spent stops counting at its reset, not at the next full reading.
+    #[test]
+    fn a_spent_window_no_report_mentions_stops_counting_at_its_reset() {
+        let spent = parse_usage(
+            &json!({"rate_limits": {"limits": [
+                {"kind": "session", "percent": 20, "resets_at": "1970-01-01T01:00:00Z"},
+                {"kind": "weekly_all", "percent": 40, "resets_at": "1970-01-02T00:00:00Z"},
+                {"kind": "weekly_scoped", "percent": 100, "resets_at": "1970-01-01T00:01:00Z",
+                    "scope": {"model": {"display_name": "Opus"}}},
+            ]}}),
+            10_000,
+        );
+        let report = json!({"status": "allowed", "unifiedWindows": {
+            "five_hour": {"utilization": 0.3, "resetsAt": 3_600},
+            "seven_day": {"utilization": 0.41, "resetsAt": 86_400},
+        }});
+        for (at, reset) in [(59_000, false), (61_000, true)] {
+            let mut usage = spent.clone();
+            assert!(merge_live(
+                &mut usage,
+                parse_rate_limit_event(&report).unwrap(),
+                at
+            ));
+            assert_eq!(usage.observed_at, at);
+            assert_eq!(
+                usage
+                    .windows
+                    .iter()
+                    .any(|window| window.key == "weekly_scoped:Opus"),
+                !reset
+            );
+            assert!(super::super::routing::available(&usage, at));
+            #[cfg(feature = "host")]
+            {
+                use super::super::{Account, cache, routing};
+                let reading = cache::RoutingEntry::of(cache::Entry {
+                    identity: None,
+                    snapshot: usage,
+                    inventory_observed_at: None,
+                });
+                let account = Account::system(crate::agent::Provider::Claude);
+                let refuses = |model| routing::refuses(&account, &reading, at, Some(model), None);
+                assert_eq!(refuses("claude-opus-5-6"), !reset);
+                assert!(!refuses("claude-sonnet-5-6"));
+            }
+        }
+    }
+
+    /// Claude can leave the session limit out of a report. One spent before
+    /// its reset no longer holds an account Claude says is working.
+    #[test]
+    fn a_spent_session_that_has_reset_does_not_hold_a_working_account() {
+        let mut usage = parse_usage(
+            &json!({"rate_limits": {"limits": [
+                {"kind": "session", "percent": 100, "resets_at": "1970-01-01T00:01:00Z"},
+                {"kind": "weekly_all", "percent": 40, "resets_at": "1970-01-02T00:00:00Z"},
+            ]}}),
+            10_000,
+        );
+        assert_eq!(usage.status, UsageStatus::Limited);
+        assert_eq!(usage.back_at(59_000), Some(60_000));
+        let report = json!({"status": "allowed", "unifiedWindows": {
+            "seven_day": {"utilization": 0.41, "resetsAt": 86_400},
+        }});
+        merge_live(&mut usage, parse_rate_limit_event(&report).unwrap(), 61_000);
+        assert_eq!(usage.summary_status(61_000), UsageStatus::Ok);
+        assert_eq!(usage.lead_window(61_000).unwrap().key, WEEKLY);
+        assert!(super::super::routing::available(&usage, 61_000));
     }
 
     #[test]
