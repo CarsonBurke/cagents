@@ -121,6 +121,19 @@ inline_padding_survives_a_same_font_ligature_edge and
 inline_padding_of_ltr_code_in_an_rtl_paragraph cover it. Monospace width matching rounds advances to the cell width, so the
 room is not meant for monospace-matched editors.
 
+Breaks in inline code
+
+Under Wrap::WordOrGlyph a word wider than the line is broken at the last glyph
+that fits, which cut a name such as receipts_account_created_idx two letters
+from its end. In a span with inline padding, which cagents gives to inline code
+alone, such a word is broken after the last separator that fits (`_`, `/`, `.`,
+`-` or `::`), and at the last glyph only where no separator does.
+ShapeLine::mark_code_breaks marks ShapeGlyph::break_after once per shaped line;
+layout_to_buffer goes back to the last mark. Words that fit a line, other spans,
+other wrap modes and spans against their paragraph's direction wrap as upstream.
+tests/richtext_layout.rs a_long_name_in_code_breaks_after_its_separators
+covers it.
+
 Inline box (cagents#6610)
 
 Attrs::inline_box lays a span out as one atomic box of a width in EM, like a
@@ -281,8 +294,12 @@ this crate closed the application, or failed every draw after it.
 `FontSystem::contain` catches one and renews the scratch state it interrupted.
 `BufferLine` then shapes that text with `Shaping::Basic`, and leaves the line
 blank if that panics as well; `SwashCache` leaves the glyph out. The font
-system remembers what panicked, so the next frame does not repeat it. A panic hook can ask
-`is_containing_panics`. Without the `std` feature nothing is caught.
+system remembers what panicked, so the next frame does not repeat it. A panic
+hook can ask `is_containing_panics`. Without the `std` feature nothing is caught.
+
+`BidiParagraphs::new` runs outside `FontSystem::contain`, so it no longer calls
+`BidiInfo::new`. It needs only where paragraphs end, which is after each
+character of class B. `tests/bidi_paragraphs.rs` compares it with `BidiInfo`.
 
 Fallback glyphs are merged in one pass
 

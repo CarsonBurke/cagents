@@ -13,6 +13,7 @@ use super::{
 };
 use crate::{
     account::{UsageStatus, routing::AUTOMATIC_MARKER},
+    agent::standing::Standing,
     agent_execution::{
         Accepted, Authority, Control, Destination, Operation, Reply, Run, Start, State as RunState,
         Submit,
@@ -526,6 +527,27 @@ impl Limited {
             panic!("sent receipt");
         };
         mail.message
+    }
+
+    /// How a listing shows the conversation.
+    fn listed(&self) -> crate::agent_execution::directory::Member {
+        let listing = super::super::directory::sessions(
+            &self.host,
+            &Authority::default(),
+            crate::agent_execution::directory::Scope::All,
+        );
+        let mut members = listing.unwrap().sessions.into_iter();
+        members
+            .find(|member| member.session.id == self.chat.id)
+            .expect("the conversation is listed")
+    }
+
+    fn standing(&self) -> Standing {
+        let mut standings = super::super::standings(&self.host).into_iter();
+        let (_, standing) = standings
+            .find(|(chat, _)| *chat == self.chat.id)
+            .expect("the conversation is hosted");
+        standing
     }
 
     fn is_pending(&self, mail: &crate::agent_execution::mailbox::Message) -> bool {
@@ -1451,6 +1473,76 @@ fn a_message_from_another_session_waits_for_usage_after_a_reboot() {
     assert!(prompts[2].contains(&mail.body), "{prompts:?}");
 }
 
+/// Who asks it then is told so, and waits for no answer that can't come, until
+/// the person has the conversation stay stopped.
+#[test]
+fn a_conversation_that_waits_after_a_reboot_is_limited_to_whoever_asks() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_that_waits_after_a_reboot_is_limited_to_whoever_asks").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    let asked = process(
+        &chat.host,
+        Authority::default(),
+        Operation::Send(Outgoing {
+            to: To::Session(chat.chat.id.to_string()),
+            body: "a question".into(),
+            wait_ms: Some(60_000),
+        }),
+    );
+    let Reply::Delivered(asked) = asked.unwrap() else {
+        panic!("delivery reply");
+    };
+    assert!(chat.is_pending(&asked.sent.message));
+    assert_eq!(asked.sent.message.wait_until_ms, None);
+    let limit = asked.recipient.unwrap().limit.expect("the limit is told");
+    assert_eq!(limit.summary, "Claude usage limit reached");
+    let back = chat.wait().unwrap().until_ms().unwrap();
+    assert_eq!(limit.resets_at, Some(back.div_ceil(1000) as i64));
+    assert_eq!(chat.listed().limit, Some(limit));
+    assert_eq!(chat.standing(), Standing::Limited);
+
+    chat.plan(Some(LimitWaitChange::Stop));
+    assert_eq!(chat.listed().limit, None);
+    assert_ne!(chat.standing(), Standing::Limited);
+}
+
+/// Nor is it limited once its usage is back, though it can't go on yet.
+#[test]
+fn a_conversation_whose_usage_is_back_after_a_reboot_is_not_limited() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_whose_usage_is_back_after_a_reboot_is_not_limited").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    network::OFFLINE.store(true, std::sync::atomic::Ordering::Relaxed);
+    chat.reset_passed(RECHECK);
+    assert_eq!(chat.listed().limit, None);
+    assert_ne!(chat.standing(), Standing::Limited);
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+}
+
+/// Nor once the person went on with it, also before the courier sees that.
+#[test]
+fn a_conversation_the_person_went_on_with_after_a_reboot_is_not_limited() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_the_person_went_on_with_after_a_reboot_is_not_limited").is_some() {
+        return;
+    }
+    let mut chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    chat.show(chat.chat.id);
+    chat.courier = None;
+    chat.prompt(chat.chat.id, "something else");
+    let handle = chat.handle(chat.chat.id);
+    eventually("the message's turn ending", || {
+        handle.turn_generation() > 0 && handle.is_idle()
+    });
+    assert!(chat.wait().is_some(), "nothing has ended the wait yet");
+    assert_eq!(chat.listed().limit, None);
+    assert_ne!(chat.standing(), Standing::Limited);
+}
+
 /// Where nobody knows when usage is back, each look at the accounts puts off
 /// when the conversation gives up, but not how long messages wait for it.
 #[test]
@@ -1546,6 +1638,35 @@ fn a_conversation_carried_on_elsewhere_is_not_asked_after_a_reboot() {
     });
     assert_eq!(chat.running(), []);
     assert_eq!(chat.prompts().len(), 1);
+}
+
+/// The provider read what its background work came to before it ended. Opened
+/// again, its conversation shows that as the last turn, which nobody sent.
+#[test]
+fn a_turn_the_provider_began_leaves_the_stopped_one_to_go_on_after_a_reboot() {
+    if isolated("host::agent_execution::continuation::tests::a_turn_the_provider_began_leaves_the_stopped_one_to_go_on_after_a_reboot").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    let stopped = chat.wait().unwrap().point.unwrap();
+    let path = chat.history(&chat.accounts.default);
+    let own = uuid::Uuid::new_v4().to_string();
+    let read = serde_json::json!({
+        "type": "user", "sessionId": path.file_stem().unwrap().to_str().unwrap(),
+        "uuid": own, "parentUuid": stopped.turn(),
+        "timestamp": "2026-11-01T00:00:01.000Z",
+        "origin": {"kind": "task-notification"},
+        "message": {"role": "user", "content": "<task-notification><task-id>agent-1</task-id><status>completed</status><summary>Agent finished</summary><result>Done</result></task-notification>"},
+    });
+    let saved = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{saved}{read}\n")).unwrap();
+    chat.account_is_back();
+    chat.assert_goes_on_where_it_is();
+    let snapshot = chat.handle(chat.running()[0].0).snapshot(None).unwrap();
+    assert!(
+        snapshot.items.iter().any(|item| item.id.starts_with(&own)),
+        "the conversation shows the provider's own turn"
+    );
 }
 
 /// Claude may never have saved the message the limit refused. The last turn in
@@ -1824,6 +1945,34 @@ fn a_move_waits_for_a_subagent_that_still_works() {
     });
     // It looks again within seconds.
     chat.assert_moved();
+}
+
+/// Nobody went on with the conversation when its provider began a turn to read
+/// what its subagent came to.
+#[test]
+fn a_turn_the_provider_begins_by_itself_leaves_the_stopped_one_to_go_on() {
+    if isolated("host::agent_execution::continuation::tests::a_turn_the_provider_begins_by_itself_leaves_the_stopped_one_to_go_on").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    std::fs::write(chat.root.join("reads-reports"), "").unwrap();
+    chat.hold(true);
+    chat.run_out_with("USAGE_LIMIT LIMIT_BEHIND_SUBAGENT");
+    let handle = chat.handle(chat.chat.id);
+    std::fs::write(chat.root.join("subagent-release"), "").unwrap();
+    eventually("the stop being saved", || {
+        chat.scan();
+        chat.wait().is_some()
+    });
+    let stopped = handle.turn_generation();
+    std::fs::write(chat.root.join("report-turn"), "").unwrap();
+    eventually("the provider's own turn ending", || {
+        handle.turn_generation() > stopped && handle.is_idle() && handle.finished_at().is_some()
+    });
+    chat.scan();
+    assert!(chat.wait().is_some(), "it still goes on");
+    chat.hold(false);
+    chat.assert_goes_on_where_it_is();
 }
 
 /// A first turn can be seen to run out before it confirms its conversation.
@@ -5599,4 +5748,24 @@ fn a_move_that_fails_says_that_the_agent_is_the_persons_now() {
     let other = &agent.chat.accounts.other;
     agent.chat.assert_refused(other, TAKEN_OVER);
     assert!(agent.registry(|registry| registry.agent_is_interactive(agent.agent).unwrap()));
+}
+
+/// A choice the provider never answered counts unless it allows more.
+#[test]
+fn a_chat_whose_provider_ended_goes_on_in_the_narrower_of_shown_and_chosen() {
+    let keeps = |shown: Option<&str>, chosen: Option<&str>| {
+        mode_to_keep(
+            Provider::Codex,
+            shown.map(str::to_owned),
+            chosen.map(str::to_owned),
+        )
+    };
+    let (narrow, wide) = (Some("readOnly"), Some("yolo"));
+    assert_eq!(keeps(wide, None).as_deref(), wide);
+    assert_eq!(keeps(wide, narrow).as_deref(), narrow);
+    assert_eq!(keeps(narrow, wide).as_deref(), narrow);
+    assert_eq!(keeps(None, narrow), None);
+    // It asks before more, but may write.
+    assert_eq!(keeps(Some("untrusted/workspace-write"), narrow), None);
+    assert_eq!(keeps(Some("unheard/of"), narrow), None);
 }

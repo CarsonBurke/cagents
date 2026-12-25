@@ -1294,7 +1294,7 @@ impl Runtime {
             // Where Stop also ends background work, say so: that is the
             // difference that makes Send now worth choosing.
             let stop = if self.snapshot.capabilities.interrupt_stops_background {
-                " Stop cancels the turn and its background work."
+                " Stop ends the turn and its background work."
             } else {
                 ""
             };
@@ -1765,25 +1765,34 @@ impl Runtime {
         purpose: selection::Purpose,
     ) -> Task<Message> {
         // Notes that the document changed, where it has since it was shown.
-        drop(self.ready_selection_catalog());
-        let document = self.find_navigation.document_epoch();
+        self.observe_selection_document();
         let bookmark = *self.selection_bookmark().borrow();
-        if bookmark.unverified_in(document) {
-            return Task::none();
-        }
-        selection::CopyRequest::of(bookmark, document, purpose)
-            .map_or_else(Task::none, |request| self.request_selection_copy(request))
+        selection::CopyRequest::of(
+            bookmark,
+            self.selected_subagent.clone(),
+            self.find_navigation.document_epoch(),
+            purpose,
+        )
+        .map_or_else(Task::none, |request| self.request_selection_copy(request))
     }
 
+    /// Copies what `request` was made for. A chunk of a streaming answer may
+    /// have arrived since, so the text is checked against the document of now
+    /// rather than refused because that moved on.
     pub(in crate::app::chat_ui) fn request_selection_copy(
         &self,
         request: selection::CopyRequest,
     ) -> Task<Message> {
         let catalog = self.ready_selection_catalog();
-        if request.document != self.find_navigation.document_epoch() || !request.intent.is_current()
-        {
+        let Some(request) = request
+            .still_for(
+                self.selected_subagent.as_deref(),
+                self.find_navigation.document_epoch(),
+            )
+            .filter(|request| request.intent.is_current())
+        else {
             return Task::none();
-        }
+        };
         if let Some(catalog) = catalog {
             return request.copy(self.target, move || catalog);
         }
@@ -2008,6 +2017,7 @@ impl Runtime {
             {
                 return;
             }
+            self.select_delivery_heading(builder, item);
             literal.catalog(builder, item, self.row_expanded(item));
             return;
         }
@@ -2032,6 +2042,7 @@ impl Runtime {
             {
                 let _ = body; // Literal Notice is indexed only from its exact accepted DTO above.
             } else {
+                self.select_delivery_heading(builder, item);
                 builder.markdown(&item.id, &[0], cached.markdown.snapshot_items());
             }
         }
@@ -2052,8 +2063,8 @@ impl Runtime {
                     Some(open) => open[place],
                     None => self.row_expanded(item),
                 };
-                for content in step.contents() {
-                    if shown {
+                for (content, drawn) in step.drawn_contents(item, card.is_some()) {
+                    if shown && drawn {
                         builder.markdown(&item.id, &[1, index as u32], content.snapshot_items());
                     }
                     index += 1;
@@ -2088,7 +2099,10 @@ impl Runtime {
             None => self.row_expanded(item),
         };
         if detail && raw {
-            if let Some(input) = &cached.tool_input {
+            let drawn = step::drawn_call(&item.content, cached);
+            if drawn.input
+                && let Some(input) = &cached.tool_input
+            {
                 builder.indexed(
                     &item.id,
                     &[4],
@@ -2096,7 +2110,8 @@ impl Runtime {
                     input.reader_source.prefixes(),
                 );
             }
-            if let Some(output) = &cached.tool_output
+            if drawn.output == step::DrawnOutput::Text
+                && let Some(output) = &cached.tool_output
                 && !output.text.is_empty()
             {
                 builder.indexed(
@@ -3082,7 +3097,7 @@ impl Runtime {
         if let Some((url, instructions)) = &snapshot.open_url {
             content.push(
                 widget::column::with_children(vec![
-                    body(instructions.as_str()),
+                    body(crate::chat::subject::spelled_out(instructions)),
                     widget::button::custom(design::body("Open authorization page"))
                         .class(crate::ui_controls::control_style(false, None))
                         .on_press(action(Action::OpenUrl(url.clone())))
@@ -4251,10 +4266,11 @@ impl Runtime {
             card_control_id(target.card, "chat-composer"),
             transcript_slot_id,
             // The key that took the control away, pressed twice, sends no
-            // draft. Here rather than in what each control does, so that
-            // none that goes is left out.
-            move || {
-                self.rest_composer_keys();
+            // draft, nor does one meant for a control that left by itself.
+            // Here rather than in what each control does, so that none that
+            // goes is left out.
+            move |by_itself| {
+                self.rest_composer_after(by_itself);
                 self.composer_keys_rest()
                     .then(|| action(Action::ComposerRests))
             },
