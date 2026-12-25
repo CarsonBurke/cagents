@@ -11,6 +11,7 @@ program=$1
 shift
 
 # A power cut can leave an empty file, which a shell runs without complaint.
+unset CAGENTS_REPLACED_CURRENT
 code=127
 if [ -s "$prefix/current/bin/$program" ]; then
     "$prefix/current/bin/$program" "$@"

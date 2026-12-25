@@ -133,15 +133,9 @@ pub(super) fn recover_from_broken_current(host: &SharedHost, broken_name: String
     let spawned = thread::Builder::new()
         .name("cagents-kept-fallback".into())
         .spawn(move || {
-            let started = Instant::now();
-            let wait = fallback_trial();
-            while started.elapsed() < wait {
-                if host.is_shutting_down() {
-                    return;
-                }
-                thread::sleep(POLL.min(wait.saturating_sub(started.elapsed())));
-            }
-            if host.is_shutting_down() || host.startup_state() != StartupState::Ready {
+            if !wait_until_healthy_for(fallback_trial(), POLL, || {
+                (!host.is_shutting_down()).then(|| host.startup_state())
+            }) {
                 return;
             }
             let mut warned = false;
@@ -188,6 +182,33 @@ fn fallback_trial() -> Duration {
         .ok()
         .and_then(|seconds| seconds.parse().ok())
         .map_or(FALLBACK_TRIAL, Duration::from_secs)
+}
+
+/// Waits until `state()` reaches `StartupState::Ready` (returning `false` if
+/// shutting down or `StartupState::Retained`), then requires `trial` of
+/// continuous `Ready` service before returning `true`.
+fn wait_until_healthy_for(
+    trial: Duration,
+    poll: Duration,
+    mut state: impl FnMut() -> Option<StartupState>,
+) -> bool {
+    loop {
+        match state() {
+            Some(StartupState::Ready) => break,
+            Some(StartupState::Restoring { .. }) => thread::sleep(poll),
+            Some(StartupState::Retained { .. }) | None => return false,
+        }
+    }
+    let ready_since = Instant::now();
+    while ready_since.elapsed() < trial {
+        match state() {
+            Some(StartupState::Ready) => {
+                thread::sleep(poll.min(trial.saturating_sub(ready_since.elapsed())));
+            }
+            _ => return false,
+        }
+    }
+    matches!(state(), Some(StartupState::Ready))
 }
 
 fn replace_broken_current(install: &Install, running: &Tree, broken_name: &str) -> Result<bool> {
@@ -328,5 +349,40 @@ mod tests {
         assert!(!replace_broken_current(&install, &trees[0], "0.2.19").unwrap());
         assert_eq!(install.current().unwrap().name(), "0.2.21");
         assert!(install.state().failed.is_empty());
+    }
+
+    #[test]
+    fn fallback_waits_for_ready_before_starting_healthy_timer() {
+        let trial = Duration::from_millis(40);
+        let poll = Duration::from_millis(10);
+        let mut restoring_polls = 5;
+        let mut ready_at = None;
+        let ok = wait_until_healthy_for(trial, poll, || {
+            if restoring_polls > 0 {
+                restoring_polls -= 1;
+                Some(StartupState::Restoring { awaiting: 1 })
+            } else {
+                ready_at.get_or_insert_with(Instant::now);
+                Some(StartupState::Ready)
+            }
+        });
+        assert!(ok);
+        assert!(ready_at.unwrap().elapsed() >= trial);
+
+        assert!(!wait_until_healthy_for(trial, poll, || {
+            Some(StartupState::Retained {
+                detail: "failed".into(),
+            })
+        }));
+
+        let mut ready_polls = 2;
+        assert!(!wait_until_healthy_for(trial, poll, || {
+            if ready_polls > 0 {
+                ready_polls -= 1;
+                Some(StartupState::Ready)
+            } else {
+                None
+            }
+        }));
     }
 }

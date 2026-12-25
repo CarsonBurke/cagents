@@ -1355,6 +1355,8 @@ fn spawn_daemon(
     let mut command = daemon_launch_command(daemon_binary, application, scoped);
     if let Some(broken) = replaced_current {
         command.env(crate::install::REPLACED_CURRENT_ENV, broken);
+    } else {
+        command.env_remove(crate::install::REPLACED_CURRENT_ENV);
     }
     // SAFETY: the hook performs only the close_range syscall before exec.
     unsafe {

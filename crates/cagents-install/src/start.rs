@@ -93,6 +93,23 @@ mod tests {
 
         install.keep(&lock, &trees[1]).unwrap();
         assert_eq!(start().1, "0.2.21 daemon a b\n");
+        // A stale caller marker is cleared before starting a healthy `current`.
+        write_program(
+            &new,
+            "#!/bin/sh\necho \"current ${CAGENTS_REPLACED_CURRENT-} $*\"\n",
+        );
+        let output = Command::new("/bin/sh")
+            .arg(&starter)
+            .args(["cagents", "daemon", "a b"])
+            .env(REPLACED_CURRENT_ENV, "stale-version")
+            .current_dir("/")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "current  daemon a b\n"
+        );
         let broken_name = trees[1].name().to_owned();
         for (ends, passed_over) in [
             ("exit 0", false),
@@ -129,5 +146,20 @@ mod tests {
         }
         fs::remove_file(&new).unwrap();
         assert_eq!(start().1, format!("older {broken_name} daemon a b\n"));
+
+        // A stale caller marker is cleared when `current` does not name a version.
+        fs::remove_file(install.prefix().join("current")).unwrap();
+        let output = Command::new("/bin/sh")
+            .arg(&starter)
+            .args(["cagents", "daemon", "a b"])
+            .env(REPLACED_CURRENT_ENV, "stale-version")
+            .current_dir("/")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "older  daemon a b\n"
+        );
     }
 }

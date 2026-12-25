@@ -7679,6 +7679,7 @@ fn every_inherited_marker_is_dropped_from_the_child_environment() {
         command.env(name, "planted");
     }
     command.env(holder::CUSTODY_MARKER_ENV, "planted");
+    command.env(crate::install::REPLACED_CURRENT_ENV, "0.2.21");
     command.env("CLAUDE_CONFIG_DIR", "/home/a/.claude");
 
     scrub_inherited_markers(&mut command);
@@ -7691,6 +7692,12 @@ fn every_inherited_marker_is_dropped_from_the_child_environment() {
         None,
         "{} survived the scrub",
         holder::CUSTODY_MARKER_ENV
+    );
+    assert_eq!(
+        command.get_env(crate::install::REPLACED_CURRENT_ENV),
+        None,
+        "{} survived the scrub",
+        crate::install::REPLACED_CURRENT_ENV
     );
     assert_eq!(
         command.get_env("CLAUDE_CONFIG_DIR"),
