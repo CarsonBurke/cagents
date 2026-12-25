@@ -3014,7 +3014,10 @@ impl Cagents {
 
     /// What open editors in `worktrees` hold that a deletion drops: edits,
     /// and saves that never finished.
-    fn unsaved_editors_in(&self, worktrees: &[&Path]) -> impl Iterator<Item = &'static str> {
+    pub(super) fn unsaved_editors_in(
+        &self,
+        worktrees: &[&Path],
+    ) -> impl Iterator<Item = &'static str> {
         let inside = || {
             self.cards.values().filter_map(|runtime| match runtime {
                 CardRuntime::Repository(runtime)

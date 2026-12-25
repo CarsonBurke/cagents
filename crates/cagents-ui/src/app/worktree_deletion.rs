@@ -517,6 +517,53 @@ pub(super) fn deletes_branch_by_default(review: &Review) -> bool {
     review.merged_pull_request.is_some() && landed_branch(review).is_some()
 }
 
+/// Why a worktree is left out where many are deleted at once, and nobody reads
+/// closely what each would lose: it has work that is nowhere else, or that
+/// can't be known.
+pub(super) fn left_out(answer: &Answer) -> Option<String> {
+    let review = match answer {
+        Answer::Reviewed(review) => review,
+        Answer::Refused(reason) => return Some(reason.clone()),
+        Answer::DeviceRemovable(_) => {
+            return Some(
+                "That computer's cagents is too old to say whether its commits are pushed.".into(),
+            );
+        }
+    };
+    let Some(inspection) = review.inspection() else {
+        return Some("Its folder isn't there, so nobody can tell what was in it.".into());
+    };
+    if review.working() > 0 {
+        return Some("An agent is still working in it.".into());
+    }
+    let has = |what: &str| Some(format!("It has {what}."));
+    match &inspection.verdict {
+        Verdict::Blocked(_) => review.refusal(),
+        Verdict::Unsaved {
+            beyond_snapshot: true,
+            ..
+        } => Some(NEEDS_ITS_OWN_CONFIRMATION.into()),
+        Verdict::Unsaved {
+            uncommitted: true,
+            unreachable: true,
+            ..
+        } => has("changes nobody committed, and commits that are on no branch"),
+        Verdict::Unsaved {
+            unreachable: true, ..
+        } => has("commits that are on no branch"),
+        Verdict::Unsaved { .. } => has("changes nobody committed"),
+        Verdict::Landed => None,
+        Verdict::CommitsKept if review.merged_pull_request.is_some() => None,
+        Verdict::CommitsKept => match review.unpushed {
+            Some(0) => None,
+            Some(1) => has("1 commit that isn't pushed"),
+            Some(commits) => has(&format!("{commits} commits that aren't pushed")),
+            // The repository has no remote to push them to.
+            None => has("commits that are only on this computer"),
+        },
+    }
+}
+
 /// Where a worktree's consequences are told.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Telling {

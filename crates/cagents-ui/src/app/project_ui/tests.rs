@@ -4960,6 +4960,61 @@ fn dismissed_worktrees_go_only_on_their_reviews() {
     }
 }
 
+/// Clearing out many worktrees at once leaves those with work that is nowhere
+/// else, and neither they nor one still being checked is deleted.
+#[test]
+fn deleting_many_worktrees_leaves_out_those_with_work_only_they_have() {
+    use candidates_selection_ui::Action as Group;
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    let [first, second] = worktrees.each_ref().map(|worktree| worktree.id);
+    let running = |app: &Cagents| [first, second].map(|id| app.project_ui.is_deleting(id));
+    let unlisted = PathBuf::from("/elsewhere/third");
+    let asked = (worktrees.iter().map(|worktree| worktree.path.clone()))
+        .chain([unlisted])
+        .map(|worktree| crate::candidates_ui::Clearable {
+            title: "Fix".into(),
+            detail: "repo · feature".into(),
+            worktree,
+        })
+        .collect();
+    drop(app.ask_candidates_deletion(asked));
+    let confirm = |app: &mut Cagents| drop(app.update_candidates_selection(Group::Confirm));
+    let review = |change: &dyn Fn(&mut crate::worktree_deletion::Review)| {
+        let Answer::Reviewed(review) = Answer::clean() else {
+            unreachable!()
+        };
+        let mut review = Arc::unwrap_or_clone(review);
+        change(&mut review);
+        Answer::Reviewed(Arc::new(review))
+    };
+    let pushed = review(&|review| review.unpushed = Some(0));
+
+    app.project_ui.answer_deletion_check(first, pushed.clone());
+    confirm(&mut app);
+    assert_eq!(running(&app), [false; 2], "the second is still checked");
+    assert!(app.candidates_selection_dialog().is_some());
+
+    let unpushed = review(&|review| review.unpushed = Some(2));
+    app.project_ui.answer_deletion_check(second, unpushed);
+    assert!(app.candidates_selection_dialog().is_some());
+    confirm(&mut app);
+    assert_eq!(running(&app), [true, false]);
+    assert!(app.candidates_selection_ui.dialog.is_none());
+
+    // With nothing that can go, there is nothing to confirm.
+    let asked = vec![crate::candidates_ui::Clearable {
+        title: "Fix".into(),
+        detail: "repo · feature".into(),
+        worktree: worktrees[1].path.clone(),
+    }];
+    drop(app.ask_candidates_deletion(asked));
+    app.project_ui
+        .answer_deletion_check(second, losing_a_nested_repository());
+    confirm(&mut app);
+    assert_eq!(running(&app), [true, false]);
+    assert!(app.candidates_selection_ui.dialog.is_some());
+}
+
 /// The daemon can fail after it saved work and dropped Git's record, when the
 /// row's own reason would otherwise be all the person reads.
 #[test]

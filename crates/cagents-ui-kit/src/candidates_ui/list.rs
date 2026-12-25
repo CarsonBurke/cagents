@@ -18,10 +18,10 @@ use cosmic::{
 
 use super::{
     Action, CHAT_KEY, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, STEWARD_KEY, State,
-    candidates, files, old_id,
+    candidates, files, fold_id,
     outbox::{self, Standing},
     row_id,
-    rows::{self, Group, Line, Row},
+    rows::{self, Fold, Group, Line, Row},
 };
 use crate::{
     candidates::{
@@ -72,8 +72,8 @@ const ABOUT_LINE: f32 = 19.0;
 const TITLE_CENTER: f32 = ROW_TOP + TITLE_LINE / 2.0;
 /// The line that names a project over its rows.
 const HEADING_HEIGHT: f32 = 34.0;
-/// The line that folds the old rows away.
-const OLD_HEIGHT: f32 = 32.0;
+/// A line that folds rows away.
+const FOLD_HEIGHT: f32 = 32.0;
 /// Between one line and the next.
 const LINE_GAP: f32 = design::BORDER_WIDTH;
 
@@ -89,7 +89,7 @@ pub(super) fn height_of(lines: &[Line]) -> f32 {
         .map(|line| match line {
             Line::Project(_) => HEADING_HEIGHT,
             Line::Row(_) => row_height(WIDE_LINES.max(SLIM_LINES)),
-            Line::Old => OLD_HEIGHT,
+            Line::Fold(_) => FOLD_HEIGHT,
         })
         .sum();
     tall + lines.len().saturating_sub(1) as f32 * LINE_GAP
@@ -430,7 +430,7 @@ impl<'a> View<'a> {
                     Line::Row(row) => {
                         view.row(&state.rows[row], wide, option, &calendar, &theme, &marks)
                     }
-                    Line::Old => view.old(option),
+                    Line::Fold(fold) => view.fold(fold, option),
                 }
             })
             .spacing(LINE_GAP)
@@ -588,15 +588,42 @@ impl<'a> View<'a> {
         .into()
     }
 
-    /// How much work nobody touched for long, listing it below or folding it
-    /// away.
-    fn old(&self, place: Place) -> Element<'a, Action> {
-        let unfolded = self.state.unfolds();
-        let number = self.state.listing.old.len();
+    /// How many rows are apart from the rest and why, listing them below or
+    /// folding them away. Finished worktrees are there to be cleared away
+    /// together, so the room before theirs selects them all.
+    fn fold(&self, fold: Fold, place: Place) -> Element<'a, Action> {
+        let state = self.state;
+        let unfolded = state.unfolds(fold);
+        let folded = state.listing.folded(fold);
+        let number = folded.len();
+        let words = match (fold, number) {
+            (Fold::Old, number) => format!("{number} older"),
+            (Fold::Finished, 1) => "1 worktree with nothing left to review".to_owned(),
+            (Fold::Finished, number) => {
+                format!("{number} worktrees with nothing left to review")
+            }
+        };
+        let lead: Element<'a, Action> = match fold {
+            Fold::Old => widget::Space::new().width(MARK_WIDTH).into(),
+            Fold::Finished => {
+                let picked = folded
+                    .iter()
+                    .filter(|row| state.selection.contains(&state.rows[**row].card))
+                    .count();
+                row_mark(
+                    widget::Space::new(),
+                    Checked::of(picked, number),
+                    format!("Select all {words}"),
+                )
+                .width(MARK_WIDTH)
+                .on_press_maybe(self.gated(Action::CheckFold(fold)))
+                .into()
+            }
+        };
         let button = widget::button::custom(
             widget::row::with_children(vec![
-                widget::Space::new().width(MARK_WIDTH).into(),
-                design::body(format!("{number} older"))
+                lead,
+                design::body(words.clone())
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .wrapping(iced::widget::text::Wrapping::None)
                     .into(),
@@ -615,15 +642,17 @@ impl<'a> View<'a> {
             .align_y(Alignment::Center),
         )
         .name(format!(
-            "{} {number} older",
+            "{} {words}",
             if unfolded { "Hide" } else { "Show" }
         ))
-        .id(old_id())
-        .class(sidebar_button_style(self.state.cursor == Some(Cursor::Old)))
+        .id(fold_id(fold))
+        .class(sidebar_button_style(
+            state.cursor == Some(Cursor::Fold(fold)),
+        ))
         .padding(0)
         .width(Length::Fill)
-        .height(OLD_HEIGHT)
-        .on_press_maybe(self.gated(Action::Old(!unfolded)));
+        .height(FOLD_HEIGHT)
+        .on_press_maybe(self.gated(Action::Fold(fold, !unfolded)));
         place.option(button, false)
     }
 
@@ -736,7 +765,9 @@ impl<'a> View<'a> {
         .height(Length::Shrink)
         .on_press_maybe(self.gated(Action::Click(row.card.clone())));
         let mut button = owned(row.card.clone(), hover_reveal::region(button, &hover));
-        if let Some((queue, item)) = state.steward.as_deref().zip(entry.item) {
+        if let Some((queue, item)) =
+            (state.steward.as_deref().zip(entry.item)).filter(|_| !row.is_finished())
+        {
             button = context_menu_lazy(button, move || {
                 let choices = state.steward_choices(queue, item, selected);
                 steward_ui::menu_choices(&choices, Action::Steward)
@@ -838,6 +869,12 @@ impl<'a> View<'a> {
                 class,
             });
         };
+        if let Some(because) = (entry.item)
+            .filter(|_| entry.row.is_finished())
+            .and_then(rows::finished_because)
+        {
+            say(because.into(), design::muted_text);
+        }
         let agent = entry.attention();
         if let Some(waiting) = agent.filter(|agent| agent.waits_on_user()) {
             say(waiting.look().label.into(), design::warning_text);
@@ -931,7 +968,7 @@ impl<'a> View<'a> {
     fn lead(&self, entry: &Entry<'a>) -> Option<String> {
         let state = self.state;
         let row = entry.row;
-        let project = (row.old && state.several_projects)
+        let project = (row.fold.is_some() && state.several_projects)
             .then(|| state.facts.project_name(&row.card.project).into_owned());
         let branch = entry
             .item
@@ -1267,6 +1304,21 @@ impl<'a> View<'a> {
                     format!("Dismiss {count}…")
                 }),
                 Action::DismissSelected,
+            ));
+        }
+        let clearable = state.clearable().count();
+        if clearable > 0 {
+            let all = if clearable == 1 {
+                "Delete worktree…"
+            } else {
+                "Delete worktrees…"
+            };
+            toolbar = toolbar.push(act(
+                some(clearable, all, &|count| match count {
+                    1 => "Delete 1 worktree…".to_owned(),
+                    count => format!("Delete {count} worktrees…"),
+                }),
+                Action::DeleteSelected,
             ));
         }
         let toolbar = toolbar

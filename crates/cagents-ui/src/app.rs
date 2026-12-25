@@ -180,6 +180,7 @@ pub use cagents_ui_settings::{SettingsCategory, SettingsField};
 use cagents_ui_settings::{
     SettingsDecision, SettingsDraft, SettingsFeedback, refusal, settings_update,
 };
+mod candidates_deletion;
 mod candidates_selection_ui;
 mod same_names;
 mod shared_views;

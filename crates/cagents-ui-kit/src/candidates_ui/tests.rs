@@ -120,7 +120,10 @@ fn shown(state: &State) -> Vec<String> {
                 format!("# {}", state.facts.project_name(project))
             }
             Line::Row(row) => state.rows[*row].title.clone(),
-            Line::Old => format!("{} older", state.listing.old.len()),
+            Line::Fold(Fold::Old) => format!("{} older", state.listing.folded(Fold::Old).len()),
+            Line::Fold(Fold::Finished) => {
+                format!("{} finished", state.listing.folded(Fold::Finished).len())
+            }
         })
         .collect()
 }
@@ -389,7 +392,7 @@ fn leaving_a_page_returns_the_keyboard_to_its_row() {
     state.update(Action::Back);
     assert_eq!(shown(&state), ["First"]);
     state.update(Action::Query(String::new()));
-    assert!(!state.unfolds());
+    assert!(!state.unfolds(Fold::Old));
 
     // A row folded away is unfolded to come back to.
     state.open_page(id(1));
@@ -1433,7 +1436,7 @@ const SCANNED: u64 = NOW - 60 * 1000;
 fn unread(state: &State) -> Vec<&str> {
     let rows = state.lines.iter().filter_map(|line| match line {
         Line::Row(row) => Some(&state.rows[*row]),
-        Line::Project(_) | Line::Old => None,
+        Line::Project(_) | Line::Fold(_) => None,
     });
     rows.filter(|row| state.unread.contains(&row.card))
         .map(|row| row.title.as_str())
@@ -2426,6 +2429,48 @@ fn a_projects_mark_selects_all_of_its_rows_and_lets_them_go() {
     assert_eq!(picked(&state), ["First", "Second", "Third"]);
     mark(&mut state, "/atlas/.git");
     assert_eq!(picked(&state), ["Third"]);
+}
+
+/// A project can have hundreds of worktrees nobody needs any more. One press
+/// selects them all, and they are asked about together.
+#[test]
+fn finished_worktrees_are_selected_and_asked_about_together() {
+    let mut merged = branch("atlas", "fix/done", "Done", 1);
+    merged.pull_request = Some(work::PullRequest {
+        state: work::PullRequestState::Merged,
+        ..pull_request(4, "Done")
+    });
+    let mut open = branch("atlas", "feat/open", "Open", 1);
+    open.pull_request = Some(pull_request(5, "Open"));
+    let items = vec![open, branch("atlas", "a", "First", 2), merged];
+    let mut state = viewing(board(&["atlas"], items), Vec::new());
+    state.set_pull_request_filter(PullRequestFilter::With);
+    assert_eq!(shown(&state), ["Open"]);
+    state.update(Action::SelectAll);
+    assert!(state.update(Action::DeleteSelected).is_empty());
+    state.update(Action::ClearSelection);
+
+    state.set_pull_request_filter(PullRequestFilter::Without);
+    assert_eq!(shown(&state), ["First", "1 finished"]);
+    let done = work::ItemKey::Branch("fix/done".to_owned());
+    assert!(state.items().iter().all(|item| item.key != done));
+    state.update(Action::CheckFold(Fold::Finished));
+    assert_eq!(shown(&state), ["First", "1 finished", "Done"]);
+    assert_eq!(picked(&state), ["Done"]);
+    let effects = state.update(Action::DeleteSelected);
+    let [Effect::ConfirmDelete(asked)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(
+        asked[..],
+        [Clearable {
+            title: "Done".to_owned(),
+            detail: "atlas · fix/done".to_owned(),
+            worktree: "/trees/atlas-fix-done".into(),
+        }]
+    );
+    state.update(Action::CheckFold(Fold::Finished));
+    assert!(picked(&state).is_empty());
 }
 
 /// Given the keyboard, the list takes it on a row, where Enter opens it: the

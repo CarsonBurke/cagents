@@ -446,6 +446,7 @@ impl Cagents {
                 self.steward_command(command, steward_ui::Place::Candidates)
             }
             Effect::ConfirmDismiss(targets) => self.ask_candidates_dismissal(targets),
+            Effect::ConfirmDelete(worktrees) => self.ask_candidates_deletion(worktrees),
             Effect::Discard {
                 ids,
                 delete_worktrees,
