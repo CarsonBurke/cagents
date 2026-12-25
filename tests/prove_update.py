@@ -199,7 +199,8 @@ class Ending(unittest.TestCase):
 
         def rehearse(*arguments):
             if arguments == ("drive", "--json", "observe"):
-                return json.dumps({"runs": [{"ref": "t1", "text": text, "x": 9} for text in says(at[0])]})
+                return json.dumps({"runs": [{"ref": f"t{number}", "text": text, "x": 9}
+                                            for number, text in enumerate(says(at[0]))]})
             return ""
 
         def window_versions(watchers=False):
