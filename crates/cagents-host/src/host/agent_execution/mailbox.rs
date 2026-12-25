@@ -800,7 +800,7 @@ fn to_agent(
     {
         return Ok(AgentDelivery::Managed(None));
     }
-    let (request, ahead) = {
+    let (request, ahead, waits_for_inbox) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         // The same judgement that orders a follow-up behind this message.
         if !store.takes_messages_as_runs(&agent)? {
@@ -824,7 +824,17 @@ fn to_agent(
             .unfinished_agent_runs(agent.id)?
             .first()
             .map(|run| run.id);
-        (request, ahead)
+        let waits_for_inbox = !ahead_of_prompt
+            && ahead.is_some()
+            && (message.wait_until_ms.is_some()
+                || message
+                    .from
+                    .lineage
+                    .map(|sender| store.agent_of_lineage(sender))
+                    .transpose()?
+                    .flatten()
+                    .is_some_and(|child| child.origin == Origin::Child { parent: lineage }));
+        (request, ahead, waits_for_inbox)
     };
     let Some(crate::agent_execution::HostedSession::Chat(session)) = &agent.session else {
         return Ok(AgentDelivery::Conversation(None));
@@ -851,6 +861,17 @@ fn to_agent(
         return Ok(AgentDelivery::Conversation(Some(Handoff::Held {
             agent: agent.id,
             reason: "A usage limit stops its conversation; it receives the message once the limit resets".into(),
+        })));
+    }
+    // Leave an awaited question, or any message from a child, pending while
+    // the recipient has an active run so it can wake `cagents agent wait` or
+    // `cagents inbox` and answer in-turn. If the turn finishes without
+    // reading it, the courier hands it over as the agent's next run once its
+    // current work ends.
+    if waits_for_inbox {
+        return Ok(AgentDelivery::Managed(Some(Handoff::Waiting {
+            agent: agent.id,
+            behind: ahead,
         })));
     }
     // A busy agent takes it too, as a run that waits behind its current work:

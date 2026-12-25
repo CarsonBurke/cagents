@@ -1,6 +1,6 @@
 //! A closed historical execution can accompany an actually retired cleanup
 //! actor. The pending intent itself still grants no history or input access.
-use super::native_actor_retirement::read_error;
+use super::native_actor_retirement::{names_unknown_provider, read_error};
 use super::{NativeActorOwnership, NativeActorRetirement, Registry};
 use crate::chat::protocol::SetupError;
 use crate::{
@@ -120,8 +120,11 @@ impl Registry {
                 if count > 4096 || encoded.len() > 256 * 1024 || bytes > 64 * 1024 * 1024 {
                     return Err("Archived history exceeds its ownership metadata bound".into());
                 }
-                let other: NativeActorOwnership =
-                    super::execution::decode(&encoded).map_err(SetupError::Invalid)?;
+                let other: NativeActorOwnership = match super::execution::decode(&encoded) {
+                    Ok(other) => other,
+                    Err(_) if names_unknown_provider(&encoded) => continue,
+                    Err(error) => return Err(SetupError::Invalid(error)),
+                };
                 if other.actor().is_nil() || key != other.actor().to_string() {
                     return Err("Archived history changed its actor census identity".into());
                 }

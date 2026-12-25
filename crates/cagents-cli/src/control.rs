@@ -71,6 +71,7 @@ use cagents::{
     model::{
         ChannelId, HostSessionProof, LaunchRecipe, TerminalContinuity, TerminalId, TerminalSession,
     },
+    serving_version,
     terminal::{
         self, TerminalSpawnOptions,
         ipc::{
@@ -491,7 +492,9 @@ where
     run_from_with_staged_lookup(arguments, |executable, recover| {
         #[cfg(target_os = "macos")]
         let mut progress = |message: &str| {
-            let _ = writeln!(io::stderr().lock(), "{message}");
+            if human_output() {
+                let _ = writeln!(io::stderr().lock(), "{message}");
+            }
         };
         cagents::install_guard::staged_owner_bin(
             executable,
@@ -500,6 +503,21 @@ where
             Some(cagents::install_guard::ReadyLaunch::Terminal(&mut progress)),
         )
     })
+}
+
+/// Whether the command line asks for JSON output before any `--` separator.
+/// `--fields` implies `--json`, so its usage errors are JSON too.
+fn arguments_want_json(arguments: &[OsString]) -> bool {
+    arguments
+        .iter()
+        .skip(1)
+        .take_while(|argument| argument.as_os_str() != OsStr::new("--"))
+        .any(|argument| {
+            let argument = argument.as_os_str();
+            argument == OsStr::new("--json")
+                || argument == OsStr::new("--fields")
+                || argument.as_encoded_bytes().starts_with(b"--fields=")
+        })
 }
 
 fn run_from_with_staged_lookup<I, T>(
@@ -511,13 +529,7 @@ where
     T: Into<OsString> + Clone,
 {
     let arguments = arguments.into_iter().map(Into::into).collect::<Vec<_>>();
-    // `--fields` implies `--json`, so its usage errors are JSON too.
-    let wants_json = arguments.iter().any(|argument| {
-        let argument = argument.as_os_str();
-        argument == OsStr::new("--json")
-            || argument == OsStr::new("--fields")
-            || argument.as_encoded_bytes().starts_with(b"--fields=")
-    });
+    let wants_json = arguments_want_json(&arguments);
     if let Err(error) = cagents::daemon::lease_handoff::initialize_inherited_lease() {
         emit_error(wants_json, &AppError::new("daemon_startup", error));
         return ExitCode::FAILURE;
@@ -597,6 +609,16 @@ where
         .as_deref()
         .is_none_or(|name| name == "local")
         && !cagents::device::is_remote();
+    // The service may have been replaced by a version that no longer reads this
+    // one's messages, while what started this command goes on. The serving
+    // version's CLI then does all of it: what this one would refuse, read or
+    // ask from here on, it can no longer do.
+    if local
+        && asks_the_service(&cli.command)
+        && let Some(serving) = serving_version::cli(serving_version::WAIT)
+    {
+        serving_version::become_cli(&serving, &arguments[1..]);
+    }
     if hosted
         && let Some(error) = match &cli.command {
             TopCommand::Account { command } => accounts::hosted_refusal(command),
@@ -743,6 +765,7 @@ where
                 | TopCommand::SelectInstall { .. }
                 | TopCommand::SettleEditorInstall { .. }
                 | TopCommand::RestartWindows { .. }
+                | TopCommand::Network
         )
     {
         emit_error(
@@ -753,6 +776,18 @@ where
             ),
         );
         return ExitCode::FAILURE;
+    }
+
+    // Answers from what is installed here, also while the service is off, being
+    // replaced or of another version, so it starts and selects none.
+    if matches!(cli.command, TopCommand::Network) {
+        return match cagents::device::serve_network() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("cagents network: {error}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     // Page removal shares the artifact store's lock and needs no daemon.
@@ -878,12 +913,12 @@ where
     // Local evidence must remain readable when a staged owner, backend, or
     // daemon cannot start. Do not select/prepare a device or follow a route.
     if matches!(cli.command, TopCommand::Diagnostics) {
-        if cli.global.device.is_some() {
+        if !local {
             emit_error(
                 cli.global.json,
                 &AppError::new(
                     "diagnostics_local_only",
-                    "Diagnostics inspect this device; omit --device",
+                    "Diagnostics inspect this device; omit --device or select local",
                 ),
             );
             return ExitCode::FAILURE;
@@ -1221,6 +1256,29 @@ where
     }
 }
 
+/// Whether `command` is one the running service answers, rather than one that
+/// starts, ends or replaces it, or that needs none.
+fn asks_the_service(command: &TopCommand) -> bool {
+    match command {
+        TopCommand::Daemon { .. }
+        | TopCommand::Ui { .. }
+        | TopCommand::Provider {
+            command: ProviderCommand::Storage { .. },
+        }
+        | TopCommand::Artifact {
+            command: ArtifactCommand::Remove { .. },
+        }
+        | TopCommand::Chat {
+            command: ChatCommand::ImageAssets { .. },
+        }
+        | TopCommand::Account {
+            command: AccountCommand::LoginHistory { .. } | AccountCommand::Forecasts,
+        } => false,
+        TopCommand::Linear(_) => true,
+        command => staged_command_requires_daemon(command),
+    }
+}
+
 fn staged_command_requires_daemon(command: &TopCommand) -> bool {
     match command {
         TopCommand::Mobile { command } => command.uses_daemon(),
@@ -1260,7 +1318,10 @@ fn staged_command_requires_daemon(command: &TopCommand) -> bool {
 
 fn routes_to_staged_owner(command: &TopCommand) -> bool {
     #[cfg(target_os = "linux")]
-    if matches!(command, TopCommand::FinishUpdateHandoff) {
+    if matches!(
+        command,
+        TopCommand::FinishUpdateHandoff | TopCommand::TakeOverUpdate { .. }
+    ) {
         return false;
     }
     // `daemon upgrade` enters the served candidate's updater. An older owner's
@@ -1326,6 +1387,7 @@ fn execute_with_model_context(
 ) -> Result<CommandOutput, AppError> {
     match command {
         TopCommand::Completions { shell } => Ok(completions::execute(shell)),
+        TopCommand::Network => unreachable!("answered before a service is looked for"),
         TopCommand::Diagnostics => {
             let report = cagents::diagnostics::inspect().map_err(|_| {
                 AppError::new(
@@ -1518,6 +1580,16 @@ fn execute_with_model_context(
                 command: "update.worker",
                 data: json!({ "job_id": job_id, "complete": true }),
                 human: "Application update complete".into(),
+            })
+        }
+        #[cfg(target_os = "linux")]
+        TopCommand::TakeOverUpdate { job_id } => {
+            let taken_over = cagents::update::take_over(&job_id)
+                .map_err(|error| AppError::new("update", error))?;
+            Ok(CommandOutput {
+                command: "update.take_over",
+                data: json!({ "job_id": job_id, "taken_over": taken_over }),
+                human: String::new(),
             })
         }
         #[cfg(target_os = "linux")]
@@ -2083,8 +2155,12 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             let mut data = json!({ "instance": instance::NAME, "running": true, "socket": socket });
             // Installers discard a successful start's output, but a daemon that
             // came up without some retained conversations must still say so.
+            // Under --json, stdout already carries `upgrade_attention`, so
+            // stderr stays silent on success.
             if let Some((attention, warning)) = upgrade_attention() {
-                eprintln!("cagents: {warning}");
+                if human_output() {
+                    eprintln!("cagents: {warning}");
+                }
                 data["upgrade_attention"] = attention;
             }
             Ok(CommandOutput {
@@ -2740,11 +2816,9 @@ fn finish_daemon_stop(
                 return Ok(output);
             }
         };
-        if io::stderr().is_terminal() {
-            eprintln!(
-                "Shutdown accepted; waiting up to {} seconds for the background service to exit…",
-                timeout.as_secs()
-            );
+        if let Some(notice) = stop_wait_notice(human_output(), io::stderr().is_terminal(), timeout)
+        {
+            eprintln!("{notice}");
         }
         let stopped = target
             .wait(timeout)
@@ -2766,6 +2840,15 @@ fn finish_daemon_stop(
         );
     }
     Ok(output)
+}
+
+fn stop_wait_notice(human: bool, stderr_is_terminal: bool, timeout: Duration) -> Option<String> {
+    (human && stderr_is_terminal).then(|| {
+        format!(
+            "Shutdown accepted; waiting up to {} seconds for the background service to exit…",
+            timeout.as_secs()
+        )
+    })
 }
 
 fn shutdown_output(outcome: ShutdownOutcome) -> Result<CommandOutput, AppError> {

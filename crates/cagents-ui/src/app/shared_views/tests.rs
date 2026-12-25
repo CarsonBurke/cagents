@@ -2891,6 +2891,7 @@ fn repository_loads_project_only_their_affected_views() {
             github: GitHubAvailability::NotAssociated,
             review_binding: None,
             head_repositories: HashMap::new(),
+            default_remote: None,
         });
     }
     app.shared_views.view_projection_count.set(0);
