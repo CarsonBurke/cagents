@@ -53,7 +53,7 @@ person.
 | An agent's browser pane: a terminal agent in a channel runs `cagents browser open` with its own authority, against pages that show which profile's cookies they were sent, and drives one over CDP with its own endpoint | [`tests/fixtures/agent-browser-scene.sh`](../tests/fixtures/agent-browser-scene.sh), with the app built `--integrated` (CEF by default); its header lists its commands |
 | Importing browser logins: two browsers' profiles with several pages of sites, cookies that are skipped, or only a profile that can't be read | [`tests/fixtures/browser-import-profiles.py`](../tests/fixtures/browser-import-profiles.py), run with the fixture's HOME before **Find browsers**, with the app built `--integrated` |
 | A device window, connected to a second daemon on the same computer | [The fixture device](#a-device), `fixture-device`, reached through the fixture's offline `ssh` |
-| A device with projects and agent histories of its own, for Resume chat in a device window | `native-evidence seed-device fixture-device --profile website --seed 5`; see [A device](#a-device) |
+| A device with projects and agent histories of its own, for Resume chat in a device window | `native-evidence seed-device fixture-device --profile build-server --seed 5`; see [A device](#a-device) |
 | A day of ten things handed to agents: a usage limit, a restart, a conflict, failed checks and two reviewers' "no", until all ten are merged; or ten things spread over three accounts; or ten items in the steward queue | [`tests/fixtures/factory-day.py`](#a-day-of-ten-things-handed-over), run over plain SSH with a matched `cagents` and `cagentsd`; it needs no compositor |
 | Test a script's contract without a compositor or Cargo | The stubbed Python suites in `tests/*.py`, such as `tests/native_evidence.py` |
 
@@ -328,7 +328,13 @@ native-evidence scenes.
 
 The screenshots on the website come from
 [`tests/fixtures/website-scene.sh`](../tests/fixtures/website-scene.sh), which
-builds on the sidebar seed. It gives acme-api a channel, **Fix the token
+builds on the `website` workspace profile. That profile's projects, worktrees,
+channels, conversations and pull requests are written out by hand in
+[`scripts/fixture_workspace/scenes.py`](../scripts/fixture_workspace/scenes.py),
+so that each reads as somebody's work; change the pictures' tasks there. Titles
+are at most 45 characters, which the app shows whole.
+
+The scene gives acme-api a channel, **Fix the token
 refresh race**, where a Claude Code chat fixes the race and a Codex chat adds
 its regression test. It also adds a chat on a second Claude Code account in the
 feat-webhook-retries worktree, whose uncommitted `src/api.rs` and `notes.md`
@@ -336,8 +342,12 @@ are the review's and the editor's subject. Every Claude Code and Codex login
 is invented, and their usage and reset times are in
 [`tests/fixtures/website-scene.py`](../tests/fixtures/website-scene.py). Its
 `board` step dates the other worktrees and seeds their pull requests on the
-[offline forge](#an-offline-github), so the Work board has cards in Active,
-Started, In review and Stale.
+[offline forge](#an-offline-github), so the Work board has cards in every
+column. `live` also starts two agents that stay busy for 50 minutes, on
+acme-api's audit export and billing-service's invoice PDFs, and one in
+web-dashboard that waits for its plan's approval, so Active shows agents at
+work and one that needs an answer. Every agent has a worktree of its own: one
+in a project's main checkout would put a card named `main` on the board.
 
 ```sh
 export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/website
@@ -517,15 +527,18 @@ of its own, as a computer someone has worked on for a while has, generate a
 [fixture workspace](fixture-workspace.md) into it with the session stopped:
 
 ```sh
-evidence seed-device fixture-device --profile website --seed 5
+evidence seed-device fixture-device --profile build-server --seed 5
 ```
 
 The device's `home/` then holds the profile's projects and its Claude Code
 and Codex histories, so **Resume chat** in a window on the device
 lists them, read by the device's daemon, and none of this computer's. The
 command replaces only that device, keeps the rest of the fixture, and saves
-the seed, so both sides of a comparison start with the same histories. Use a
-seed other than the fixture's own so the two computers' conversations differ.
+the seed, so both sides of a comparison start with the same histories. The
+`build-server` profile's conversations are its own, unlike the `website`
+profile's. With another profile, use a seed other than the fixture's own, so
+the two computers' conversations differ. Add `--epoch "$(date +%s)"` to date
+them from now rather than from a fixed day.
 
 To exercise **Device files** with 20,000 entries, start a native evidence
 session with `--ui-trace`. Seed the folder once inside that session:

@@ -176,6 +176,12 @@ class Conversation:
             self.emit(self.base("user", message={"role": "user", "content": notification},
                                 origin={"kind": "task-notification"}))
 
+    def answered(self, prompt, reply):
+        """A turn whose reply is written out by hand, with no tools."""
+        self.user_text(prompt)
+        self.assistant({"type": "text", "text": reply}, "msg_" + self.stream.token(24))
+        self.emit({"type": "last-prompt", "lastPrompt": prompt, "sessionId": self.session_id}, chain=False)
+
     def turn(self, prompt, long, subagent):
         self.user_text(prompt)
         message_id = "msg_" + self.stream.token(24)
@@ -244,7 +250,10 @@ def write(home, spec, stream):
         conversation.parent = copied[-1]["uuid"] if copied else None
     for name in spec.get("noise", ()):
         conversation.noise(name)
-    for index, prompt in enumerate(spec["prompts"]):
+    if spec.get("reply"):
+        (prompt,) = spec["prompts"]
+        conversation.answered(prompt, spec["reply"])
+    for index, prompt in enumerate([] if spec.get("reply") else spec["prompts"]):
         conversation.turn(prompt, long=index in spec["long_turns"], subagent=index in spec["subagent_turns"])
         if edge == "sidechain" and index == 0:
             # A branch the main chain does not continue from.

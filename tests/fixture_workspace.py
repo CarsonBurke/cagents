@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -23,7 +24,7 @@ REPOSITORY = Path(__file__).resolve().parent.parent
 SCRIPT = REPOSITORY / "scripts" / "fixture-workspace"
 sys.path.insert(0, str(REPOSITORY / "scripts"))
 
-from fixture_workspace import apply, claude, codex, codex_check, content, profiles  # noqa: E402
+from fixture_workspace import apply, claude, codex, codex_check, content, profiles, scenes  # noqa: E402
 from fixture_workspace.generate import OWNER, PLAN_FORMAT  # noqa: E402
 from fixture_workspace.workspace import Planner  # noqa: E402
 
@@ -516,7 +517,7 @@ class Profiles(unittest.TestCase):
                 self.assertTrue(card["kind"]["session_id"], card["title"])
 
     def test_titles_repeat_only_once_every_topic_is_used(self):
-        planner = self.plan("website")
+        planner = self.plan("sidebar")
         uses = Counter(card["title"] for card in planner.cards
                        if card["kind"]["type"] == "chat" and card["closed_at_ms"] is None
                        and card["kind"]["session_id"] and card["id"] not in planner.kept_titles)
@@ -529,6 +530,123 @@ class Profiles(unittest.TestCase):
         doubled = profiles.resolve("small", scale=2)
         self.assertEqual(doubled.projects, base.projects)
         self.assertEqual(doubled.claude_transcripts, base.claude_transcripts * 2)
+
+
+class Scenes(unittest.TestCase):
+    """What the website's pictures show: tasks somebody would have, each
+    named once and whole."""
+
+    HOME = "/nonexistent/fixture/home"
+
+    def plan(self, name, seed=4):
+        return Planner(profiles.resolve(name), seed, "/nonexistent/fixture").plan()
+
+    def assert_titles(self, titles):
+        titles = list(titles)
+        self.assertEqual([], [title for title, uses in Counter(titles).items() if uses > 1])
+        for title in titles:
+            with self.subTest(title=title):
+                self.assertLessEqual(len(title), scenes.LONGEST_TITLE)
+                self.assertRegex(title, r"^[A-Z]")
+                self.assertRegex(title, r"[A-Za-z0-9?]$")
+                self.assertIn(" ", title)
+
+    def live_channels(self):
+        """The channels website-scene.sh's `live` opens, as (project, title,
+        worktree), read from the script."""
+        script = (REPOSITORY / "tests/fixtures/website-scene.sh").read_text()
+        live = script[script.index("\nlive)"):script.index("\nhero-prepare)")]
+        found = re.findall(r"open_channel (\S+) '([^']+)' ([^\s)]+)", live)
+        self.assertEqual(len(found), live.count("$(open_channel "))
+        return found
+
+    def test_the_longest_title_is_the_apps(self):
+        rule = (REPOSITORY / "src/workspace_model/conversation_titles.rs").read_text()
+        self.assertIn(f"SHORT_WHOLE: usize = {scenes.LONGEST_TITLE};", rule)
+
+    def test_sidebar_titles_are_unique_and_whole(self):
+        planner = self.plan("website")
+        self.assert_titles([channel["title"] for channel in planner.channels]
+                           + [title for _, title, _ in self.live_channels()])
+
+    def test_board_titles_are_unique_and_whole(self):
+        self.assert_titles(worktree.title for project in scenes.WEBSITE.values()
+                           for worktree in project.worktrees.values())
+
+    def test_conversation_titles_are_unique_and_whole(self):
+        titles = []
+        for name in ("website", "build-server"):
+            planner = self.plan(name)
+            chats = [card for card in planner.cards if card["kind"]["type"] == "chat"]
+            titles += [card["title"] for card in chats]
+            specs = {spec.get("session_id") or spec.get("thread_id"): spec for spec in planner.claude + planner.codex}
+            for card in chats:
+                self.assertEqual(specs.pop(card["kind"]["session_id"])["prompts"], [card["title"]])
+            self.assertEqual(specs, {})
+            (window,) = planner.windows
+            self.assertEqual((window["user_titles"], window["drafts"]), ({}, {}))
+        self.assert_titles(titles)
+
+    def test_every_open_chat_works_in_a_worktree_the_board_describes(self):
+        # An agent in a main checkout puts a card named after the default
+        # branch on the board, and a worktree the board leaves out is named
+        # after its own.
+        planner = self.plan("website")
+        described = {f"{self.HOME}/projects/{project}/.worktrees/{branch}"
+                     for project, work in scenes.WEBSITE.items() for branch in work.worktrees}
+        self.assertEqual({worktree["path"] for project in planner.projects for worktree in project["worktrees"]
+                          if not worktree["main"]}, described)
+        live = {f"{self.HOME}/projects/{project}/.worktrees/{branch}" for project, _, branch in self.live_channels()}
+        opened = {card["scope"] for card in planner.cards
+                  if card["kind"]["type"] == "chat" and card["closed_at_ms"] is None}
+        self.assertLessEqual(live | opened, described)
+        self.assertFalse(live & opened)
+
+    def test_the_board_has_cards_in_every_column(self):
+        columns = Counter()
+        numbers = []
+        for project, work in scenes.WEBSITE.items():
+            for branch, worktree in work.worktrees.items():
+                pull = worktree.pull_request
+                if pull:
+                    self.assertTrue(work.owner, f"{project} has a pull request and no remote")
+                    numbers.append((project, pull.number))
+                if pull and pull.merged:
+                    self.assertFalse(worktree.dirty, f"{branch} would not count as landed")
+                    columns["landed"] += 1
+                elif worktree.age <= 3 * scenes.HOUR:
+                    columns["active"] += 1
+                elif worktree.age > 7 * scenes.DAY:
+                    columns["stale"] += 1
+                else:
+                    columns["review" if pull and not pull.draft else "started"] += 1
+        self.assertEqual(len(numbers), len(set(numbers)))
+        self.assertGreaterEqual(min(columns[name] for name in ("active", "started", "review", "stale")), 2)
+        self.assertGreaterEqual(columns["landed"], 1)
+
+    def test_the_scene_dates_and_names_the_board(self):
+        """website-scene.py on a generated workspace: every worktree gets its
+        commit, and each planned pull request is on the offline forge."""
+        with tempfile.TemporaryDirectory(prefix="fixture-website-", dir="/var/tmp") as root:
+            run("generate", "--profile", "website", "--seed", "4", "--root", root)
+            for step in ("homes", "code", "board", "busy"):
+                subprocess.run([sys.executable, "-I", str(REPOSITORY / "tests/fixtures/website-scene.py"), step, root],
+                               check=True)
+            seeds = {pull["title"]: pull for pull in json.loads(
+                Path(root, "home/.config/fixture-forge-prs.json").read_text())}
+            for project, work in scenes.WEBSITE.items():
+                for branch, planned in work.worktrees.items():
+                    checkout = Path(root, "home/projects", project, ".worktrees", branch)
+                    head, title = subprocess.run(
+                        ["git", "-C", str(checkout), "log", "--format=%H %s", "main..HEAD"],
+                        check=True, capture_output=True, text=True).stdout.strip().split(" ", 1)
+                    self.assertEqual(title, planned.title)
+                    pull = seeds.pop(title, None)
+                    self.assertEqual(bool(pull), bool(planned.pull_request), title)
+                    if pull:
+                        self.assertEqual((pull["headRefOid"], pull["headRefName"], pull["number"]),
+                                         (head, branch, planned.pull_request.number))
+            self.assertEqual(seeds, {})
 
 
 STUB = """\

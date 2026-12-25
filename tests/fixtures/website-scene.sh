@@ -2,8 +2,9 @@
 # The scene behind the website's screenshots: the website seed's ten projects,
 # three Claude Code accounts and one Codex account with usage to compare, a
 # channel where Claude Code fixes a token refresh race while Codex adds its
-# regression test, and a Work board with cards in Active, Started, In
-# review and Stale. Every login is an invented example.test address and every
+# regression test, and a Work board with cards in every column. What each
+# project is working on is written out in scripts/fixture_workspace/scenes.py.
+# Every login is an invented example.test address and every
 # path lies under the fixture's HOME, so the app shows it from ~.
 #
 # Run from a checkout on the build host, with CAGENTS_EVIDENCE_TASK naming a
@@ -30,10 +31,13 @@
 # (website-scene.py board), links the two extra Claude Code accounts, names
 # them Work and Side project, Claude Code's own login Personal and Codex's
 # ChatGPT, and starts the channel's two chats, and a chat on the work account
-# in acme-api's feat-webhook-retries worktree. It prints the channel's id.
-# The chats finish their first turn within seconds and stay idle, so the
-# dark and light frames of a scene, taken one after the other from the same
-# window, show the same content. docs/fixtures.md ("The website
+# in acme-api's feat-webhook-retries worktree. Those finish their first turn
+# within seconds and stay idle, so the dark and light frames of a scene, taken
+# one after the other from the same window, show the same content. Then it
+# starts agents for the board: Work's Claude Code and Codex stay busy for 50
+# minutes, on acme-api's audit export and billing-service's invoice PDFs, and
+# Side project's waits for its plan's approval in web-dashboard. It prints the
+# channel's id. docs/fixtures.md ("The website
 # scene") explains how to switch theme between them. `board` only dates the
 # worktrees, for a session of the Work board alone: without live's chats, no
 # card's age is counted in minutes, so it reads the same in both frames. `cli`
@@ -81,18 +85,34 @@ link() {
     printf '%s\n' "$error" >&2
     return 1
 }
+# A channel of live's: project title worktree.
+open_channel() {
+    evidence cli --json channel spawn --repository "$fixture/home/projects/$1" --title "$2" \
+        --checkout "$fixture/home/projects/$1/.worktrees/$3" | jq -er '.data.channel.id // .data.id'
+}
+# An agent in it: channel project worktree provider prompt [option...].
+start() {
+    local into=$1 repository=$fixture/home/projects/$2 worktree=$3 provider=$4 prompt=$5
+    shift 5
+    [ "$provider" != claude ] || set -- --model default "$@"
+    evidence cli --json agent spawn --provider "$provider" --channel "$into" --repository "$repository" \
+        --directory "$repository/.worktrees/$worktree" "$@" "$prompt" |
+        jq -er '.data.agent.id'
+}
 scene=$here/tests/fixtures/website-scene.py
 project=$fixture/home/projects/acme-api
 
 case "${1:-}" in
 prepare)
-    evidence seed --profile website --seed 4
+    # Dated from now, so chats and commits are as old as the board says.
+    now=$(date +%s)
+    evidence seed --profile website --seed 4 --epoch "$now"
     python3 -I "$scene" homes "$fixture"
     # A second computer for the device menu, named as a real one would be:
     # the fixture's ssh resolves every host under devices/ to its own daemon.
     # Its home keeps projects and agent histories of its own, which a window
     # on it lists in Resume conversation.
-    evidence seed-device build-server --profile website --seed 5
+    evidence seed-device build-server --profile build-server --seed 5 --epoch "$now"
     mkdir -p "$fixture/config/cagents-development"
     printf '%s\n' '{"devices":[{"name":"build-server","host":"build-server"}]}' \
         >"$fixture/config/cagents-development/devices.json"
@@ -108,22 +128,37 @@ live)
     python3 -I "$scene" homes "$fixture"
     python3 -I "$scene" code "$fixture"
     python3 -I "$scene" board "$fixture"
-    python3 -I "$scene" regression-turn "$fixture" "$project"
+    race=$project/.worktrees/fix-token-refresh-race
+    python3 -I "$scene" regression-turn "$fixture" "$race"
     work=$(link '~/claude-work' |
         jq -er '[.. | strings | select(startswith("claude/"))] | first')
-    link '~/claude-side' >/dev/null
+    side=$(link '~/claude-side' |
+        jq -er '[.. | strings | select(startswith("claude/"))] | first')
     python3 -I "$scene" labels "$fixture"
-    channel=$(evidence cli --json channel spawn --repository "$project" \
-        --title 'Fix the token refresh race' | jq -er '.data.channel.id // .data.id')
-    evidence cli agent spawn --provider claude --model default --channel "$channel" \
-        --repository "$project" \
-        'Fix the token refresh race in the auth middleware, then run the focused tests.' >/dev/null
-    evidence cli agent spawn --provider codex --channel "$channel" --repository "$project" \
-        'Add a regression test for the refresh race.' >/dev/null
+    # Every agent works in a worktree: one in a project's main checkout would
+    # put a card named `main` on the Work board.
+    channel=$(open_channel acme-api 'Fix the token refresh race' fix-token-refresh-race)
+    fixer=$(start "$channel" acme-api fix-token-refresh-race claude \
+        'Fix the token refresh race in the auth middleware, then run the focused tests.')
+    tester=$(start "$channel" acme-api fix-token-refresh-race codex \
+        'Add a regression test for the refresh race.')
     # The editor's and the review's worktree, with the work account's chat.
-    evidence cli agent spawn --provider claude --model default --account "$work" \
-        --worktree "$project/.worktrees/feat-webhook-retries" \
-        'Review the empty-cart case in src/api.rs.' >/dev/null
+    reviewer=$(start "$(open_channel acme-api 'Review the empty-cart case' feat-webhook-retries)" \
+        acme-api feat-webhook-retries claude 'Review the empty-cart case in src/api.rs.' --account "$work")
+    # Once those have finished, agents that stay at work through the session
+    # and one that waits for its plan's approval.
+    evidence cli agent wait "$fixer" "$tester" "$reviewer" --timeout 60 >/dev/null || {
+        printf 'website-scene: the first chats have not finished; start the session again\n' >&2
+        exit 1
+    }
+    python3 -I "$scene" busy "$fixture"
+    start "$(open_channel acme-api 'Stream the audit log export' feat-audit-export)" \
+        acme-api feat-audit-export claude 'Stream the audit log export as CSV.' --account "$work" >/dev/null
+    start "$(open_channel web-dashboard 'Dark mode for charts' feat-chart-dark-mode)" \
+        web-dashboard feat-chart-dark-mode claude 'Plan dark mode for the charts and tables.' \
+        --account "$side" >/dev/null
+    start "$(open_channel billing-service 'Render invoices as PDF' feat-invoice-pdf)" \
+        billing-service feat-invoice-pdf codex 'Render invoices as PDF, with the same totals.' >/dev/null
     printf '%s\n' "$channel"
     ;;
 hero-prepare)
