@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use super::{ExecutionError, Registry};
 use crate::{
     agent_execution::{Agent, HostedSession, Origin, Run, State},
-    automations::{Firing, LifecycleCause, Trigger},
+    automations::{Firing, FiringState, LifecycleCause, Trigger},
     model::RunId,
     notifications::{Content, Event, Evidence, Kind, Target, presentation},
 };
@@ -449,9 +449,27 @@ fn pause_of(db: &Connection, firing: &Firing, kind: Kind) -> Option<String> {
     Some(format!("{ITS_AUTOMATION_IS_PAUSED} {what_to_do}"))
 }
 
-/// Whether the person edited, enabled or removed the automation since `firing`
-/// paused it, which ends every other notice of the pause as well.
+/// Whether the person dealt with the pause of its automation that `firing`
+/// caused: enabled or removed that, or edited what it runs. Off as `firing`
+/// left it, or blocked, it is still paused, whatever it is called by now.
 fn pause_is_over(db: &Connection, firing: &Firing) -> Result<bool, String> {
+    let stands: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM automations
+                 WHERE id=?1 AND deleted_ms IS NULL AND enabled=0
+                   AND (json_extract(record,'$.execution_revision')=?2
+                        OR ?3 AND json_extract(record,'$.blocked') IS NOT NULL))",
+            params![
+                firing.automation.to_string(),
+                firing.revision,
+                firing.state == FiringState::Interrupted
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if stands {
+        return Ok(false);
+    }
     let paused: Option<u64> = db
         .query_row(
             "SELECT MAX(sequence) FROM automation_lifecycle
