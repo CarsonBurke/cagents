@@ -325,8 +325,9 @@ fn disabling_an_automation_skips_its_firing_waiting_for_a_slot() {
         .create_automation(definition, 100, test_identity())
         .unwrap();
     let waiting = slot_wait_claim(&mut registry, automation.id, 200).firing;
+    let enabled = enable_fixture(&mut registry, &automation);
     registry
-        .set_automation_enabled(automation.id, automation.revision, None, false, 250)
+        .set_automation_enabled(automation.id, enabled.revision, None, false, 250)
         .unwrap();
 
     // The scheduler need not wait for a slot to end it.
@@ -397,8 +398,9 @@ fn enabling_an_automation_keeps_the_run_started_by_hand_while_it_was_paused() {
         .create_automation(definition, 100, test_identity())
         .unwrap();
     let waiting = slot_wait_claim(&mut registry, automation.id, 200).firing;
+    let enabled = enable_fixture(&mut registry, &automation);
     let paused = registry
-        .set_automation_enabled(automation.id, automation.revision, None, false, 250)
+        .set_automation_enabled(automation.id, enabled.revision, None, false, 250)
         .unwrap();
     let enabled = registry
         .set_automation_enabled(automation.id, paused.revision, Some(next), true, 260)

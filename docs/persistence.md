@@ -28,7 +28,10 @@ Pane membership has two writers:
   window's store (`SessionRuntime::initialize_window`), then saves
   independently. A reused slot restores the old copy, never a fresh one.
   Text typed outside chats and not sent (`unsent_text`) stays out of the
-  copy, and a stale device window's store that holds any is kept.
+  copy, and a stale device window's store that holds any is kept. Messages
+  waiting in a chat for its next turn or an update (`chat_update_held`,
+  `chat_reader_held`) stay out too, so only the window they were written in
+  sends them.
 
 The window's `cards` table carries the same descriptor the daemon's pane
 carries (`shared_kind` strips only browser scroll and the repository project),
@@ -557,6 +560,44 @@ recognize those records, so the logs stay at their original paths and remain
 subject to the same retention limits after a downgrade. Each window converts
 claims from intermediate builds when it opens its store. Startup pruning also
 attempts to convert claims in other windows' stores.
+
+## Attached images
+
+Owned image assets persist separately from disposable preview caches. The
+physical-device store is bounded to 4096 images and 2 GiB; accepted images and
+persisted drafts are not silently removed to admit new images. Preview memory
+and provider-specific input limits still apply.
+
+Inspect the receipts of these images from the user's CLI on the device holding
+them. These commands work without a daemon and reject hosted-agent or
+remote-device authority:
+
+```sh
+cagents chat image-assets list
+cagents --json chat image-assets list
+cagents chat image-assets remove UUID --sha256 EXACT_SHA256 --acknowledge-history-loss
+```
+
+Use the exact UUID and SHA-256 shown by `list` to remove one image. Removal is
+explicit and can make that image unavailable in drafts and saved history; it
+does not delete the chat or reuse its image number. A stale digest is
+refused. The inventory prints labels, UUIDs, hashes and byte counts, without
+image bytes, original filenames or private source paths. Omit `--device`, or
+use `--device local`; the command always addresses this physical device.
+Provider history that does not retain verifiable image data cannot reconstruct
+a trusted reference from its label alone.
+
+## Worktree creation
+
+Worktree creation is journaled: a versioned request and an exclusive mutation
+identity are recorded before any directory or Git effects, and progress stays
+visible through validation, base resolution, Git, and reconciliation.
+**Cancel** requests termination once; it does not promise rollback. After a
+restart, journal records are rehydrated without replaying commands, and process
+leases, Git locks, checkout identity, and completion evidence are checked. Only
+a proven **NotCreated** outcome permits a fresh attempt; **OutcomeUnknown**
+requires manual inspection. The Git ownership lock is held through the durable
+Created commit, and a failure to release it is reported rather than hidden.
 
 ## Provider history index
 

@@ -275,22 +275,43 @@ class TimelineTest {
         assertEquals(TimelineRow.Ended(TurnOutcome.Finished, 1), rows.last())
     }
 
+    private fun refused(body: String, from: String = "provider-error:codex") =
+        Item(id(), Role.System, ItemBody.Delivery(DeliveryKind.Notice, from = from, sender = "Codex", summary = "Provider request failed", body = body))
+
+    private fun kinds(state: ConversationState, vararg items: Item) =
+        conversationTimeline(rows(*items), state).map { it::class.simpleName }
+
     @Test
-    fun aFailedTurnSaysWhyOnce() {
-        val why = "Selected model is at capacity. Please try a different model."
-        fun report(body: String, clipped: Boolean = false) =
-            Item(id(), Role.System, ItemBody.Delivery(DeliveryKind.Notice, summary = "Provider request failed", body = body, clipped = clipped))
-        val state = ConversationState(error = why, finished = TurnEnd(TurnOutcome.Failed, 1))
-        val closing = listOf(TimelineRow.Failure(why), TimelineRow.Ended(TurnOutcome.Failed, 1))
-        assertEquals(closing, conversationTimeline(rows(user("Go"), report(why)), state).drop(1))
-        assertEquals(closing, conversationTimeline(rows(user("Go"), report(why.take(20), clipped = true)), state).drop(1))
-        // Another error doesn't take its place, and an earlier turn's stays where it happened.
-        val other = report("Something else")
-        assertEquals(listOf(TimelineRow.Prose(other)) + closing, conversationTimeline(rows(user("Go"), other), state).drop(1))
-        val earlier = report(why)
-        assertEquals(TimelineRow.Prose(earlier), conversationTimeline(rows(user("Go"), earlier, user("Again")), state)[1])
-        // Once the error no longer stands, the conversation still has it.
-        assertEquals(TimelineRow.Prose(earlier), conversationTimeline(rows(user("Go"), earlier), state.copy(error = null))[1])
+    fun aFailureIsSaidOnceWhetherItsItemOrTheErrorCameFirst() {
+        val ended = ConversationState(finished = TurnEnd(TurnOutcome.Failed, 1))
+        val standing = ended.copy(error = "Usage limit reached.")
+        val item = refused("Usage limit reached.")
+        assertEquals(listOf("Prompt", "Prose", "Ended"), kinds(ended, user("Go"), item))
+        assertEquals(listOf("Prompt", "Failure", "Ended"), kinds(standing, user("Go")))
+        val both = conversationTimeline(rows(user("Go"), said("On it."), item), standing)
+        assertEquals(listOf("Prompt", "Prose", "Failure", "Ended"), both.map { it::class.simpleName })
+        assertEquals("On it.", ((both[1] as TimelineRow.Prose).item.body as ItemBody.Text).text)
+    }
+
+    @Test
+    fun aFailureThatAlsoSaysWhatToDoKeepsThat() {
+        val error = "Claude sign-in expired. Sign in to the account on your computer to continue."
+        val rows = conversationTimeline(
+            rows(user("Go"), refused("Claude sign-in expired.", from = "provider-error:claude")),
+            ConversationState(error = error),
+        )
+        assertEquals(listOf("Prompt", "Failure"), rows.map { it::class.simpleName })
+        assertEquals(TimelineRow.Failure(error), rows.last())
+    }
+
+    @Test
+    fun anErrorHidesNoOtherFailureOrNotice() {
+        val state = ConversationState(error = "Usage limit reached.")
+        // Another failure of the same turn, and the same one of an earlier turn.
+        assertEquals(listOf("Prompt", "Prose", "Failure"), kinds(state, user("Go"), refused("Stream closed.")))
+        assertEquals(listOf("Prompt", "Prose", "Prompt", "Failure"), kinds(state, user("Go"), refused("Usage limit reached."), user("Again")))
+        // Words no provider reported as its failure.
+        assertEquals(listOf("Prompt", "Prose", "Failure"), kinds(state, user("Go"), refused("Usage limit reached.", from = "tests")))
     }
 
     @Test

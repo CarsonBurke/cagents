@@ -535,6 +535,7 @@ impl Editor {
                 } else {
                     self.checkout_dialog = None;
                     self.checkout_history_open = false;
+                    return self.resume_pending_files();
                 }
             }
         }

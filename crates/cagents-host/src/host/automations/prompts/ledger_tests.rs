@@ -284,6 +284,110 @@ fn a_prompt_left_long_before_a_restart_stays_the_persons_while_it_waits() {
     assert!(due_for(&ledger, A).is_empty());
 }
 
+/// A Codex command approval as 0.2.19 kept it, and as this version shows it.
+fn reworded(command: &str) -> (chat::Request, chat::Request) {
+    let record = serde_json::json!({
+        "kind": "Approval",
+        "id": "7",
+        "title": "Command approval",
+        "description": format!("Publish it\n{command}\nWorking directory: /work"),
+        "fields": [],
+        "actions": [
+            {"id": "accept", "label": "Allow once", "description": ""},
+            {"id": "acceptForSession", "label": "Allow for session", "description": ""},
+        ],
+    });
+    let kept: chat::Request = serde_json::from_value(record).unwrap();
+    let mut shown = kept.clone();
+    shown.actions[1].label = "Allow in this chat".into();
+    shown.subject = Some(Box::new(chat::Subject {
+        heading: "Codex wants to run a command".into(),
+        reason: "Publish it".into(),
+        literal: command.into(),
+        ..chat::Subject::default()
+    }));
+    (kept, shown)
+}
+
+#[test]
+fn a_prompt_left_for_the_person_before_an_update_reworded_it_stays_theirs() {
+    let session = TerminalId::new();
+    let key = || (session, "7".to_owned());
+    let (kept, shown) = reworded("git push");
+    let mut ledger = Ledger::default();
+    ledger.restore([(key(), kept.clone(), 0)]);
+    let stored = ledger.observe(to_a([(session, shown.clone())]), none(), 1);
+    assert!(due_for(&ledger, A).is_empty());
+    assert_eq!(stored, [(key(), shown.clone())], "kept as it reads now");
+    let again = ledger.observe(to_a([(session, shown.clone())]), none(), 2);
+    assert!(again.is_empty(), "and only once");
+
+    // A file change without its patches in the old words, and one whose kind
+    // this version doesn't know.
+    for (literal, unshown) in [("", ""), ("a patch", "An unknown kind of change.")] {
+        let (kept, mut shown) = (kept.clone(), shown.clone());
+        shown.description = "Publish it, in other words".into();
+        let subject = shown.subject.as_mut().unwrap();
+        subject.literal = literal.into();
+        subject.unshown = unshown.into();
+        let mut ledger = Ledger::default();
+        ledger.restore([(key(), kept, 0)]);
+        ledger.observe(to_a([(session, shown)]), none(), 1);
+        assert!(due_for(&ledger, A).is_empty(), "{literal:?}");
+    }
+
+    // A tool approval, which has no subject: an answer has another name, one
+    // is new, and a line was added.
+    let mut renamed = kept.clone();
+    renamed.actions[1].label = "Allow in this chat".into();
+    renamed.actions.push(chat::Choice {
+        id: "always".into(),
+        label: "Allow and remember".into(),
+        description: String::new(),
+    });
+    renamed.description.push_str("\nAsked for by a server.");
+    let mut ledger = Ledger::default();
+    ledger.restore([(key(), kept.clone(), 0)]);
+    ledger.observe(to_a([(session, renamed)]), none(), 1);
+    assert!(due_for(&ledger, A).is_empty());
+
+    // Another command under the same ID is a prompt of its own.
+    let (_, other) = reworded("git tag");
+    let mut ledger = Ledger::default();
+    ledger.restore([(key(), kept, 0)]);
+    ledger.observe(to_a([(session, other)]), none(), 1);
+    assert_eq!(due_for(&ledger, A).len(), 1);
+}
+
+#[test]
+fn a_large_change_left_for_the_person_stays_theirs_in_its_new_file() {
+    let session = TerminalId::new();
+    let in_file = |name: &str| {
+        let mut request = request("r1", "File change approval");
+        request.subject = Some(Box::new(chat::Subject {
+            whole: Some(format!("/var/tmp/{name}.diff")),
+            ..chat::Subject::default()
+        }));
+        request
+    };
+    let mut ledger = Ledger::default();
+    ledger.restore([((session, "r1".into()), in_file("before"), 0)]);
+    ledger.observe(to_a([(session, in_file("after"))]), none(), 1);
+    assert!(due_for(&ledger, A).is_empty());
+}
+
+#[test]
+fn what_waits_at_turning_on_is_the_persons_though_its_id_was_settled_before() {
+    let session = TerminalId::new();
+    let waiting = request("1", "Delete the branch");
+    let mut ledger = Ledger::default();
+    ledger.restore([((session, "1".into()), request("1", "Read a file"), 0)]);
+    let settled = ledger.settle_untracked([(session, waiting.clone())], 1);
+    assert_eq!(settled.len(), 1);
+    ledger.observe(to_a([(session, waiting)]), none(), 2);
+    assert!(due_for(&ledger, A).is_empty());
+}
+
 #[test]
 fn a_prompt_left_for_the_person_stays_theirs_when_it_reappears() {
     let session = TerminalId::new();

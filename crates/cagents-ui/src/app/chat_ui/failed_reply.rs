@@ -46,7 +46,8 @@ impl Runtime {
             || self.auth_error().is_some()
             || self.unanswered().is_some()
             // A later message may have arrived; its own row asks about it.
-            || !self.commands.unconfirmed().is_empty()
+            // One marked lost has its own row too, and holds nothing back.
+            || !self.commands.unconfirmed().iter().all(|message| message.outgoing.lost)
         {
             return None;
         }
@@ -504,6 +505,32 @@ mod tests {
                 assert_eq!(sent(&app, card), [asks], "{provider:?}");
                 assert!(chat_runtime(&app, card).composer_is_untouched());
             }
+        }
+    }
+
+    /// A message lost with the turn has a row of its own; one that may still
+    /// arrive has the reader wait for it.
+    #[test]
+    fn a_message_lost_with_the_turn_leaves_it_to_try_again() {
+        for lost in [true, false] {
+            let (mut app, card, target, _) =
+                failed(Provider::Claude, vec![asked("ask", "Tidy the notes")], None);
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .commands
+                .restore_unconfirmed(vec![crate::model::UnconfirmedMessage {
+                    text: "And sort them".into(),
+                    attachments: Vec::new(),
+                    mode: chat::PromptMode::Steer,
+                    distinct: true,
+                    sending: crate::model::MessageSending {
+                        key: chat::DeliveryKey::new_v4(),
+                        service: None,
+                        lost,
+                    },
+                    earlier: Vec::new(),
+                }]);
+            assert_eq!(chat_runtime(&app, card).failed_reply().is_some(), lost);
         }
     }
 

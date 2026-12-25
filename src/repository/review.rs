@@ -78,6 +78,11 @@ pub trait PullRequestGit: Send + Sync {
     ) -> Result<Vec<u64>, RepositoryError>;
 }
 
+/// How long a review on this computer lets its fetch run. A large repository
+/// takes longer than most commands may, and a fetch that is cut short starts
+/// over. The review pane gives up on the whole read after five minutes.
+const REVIEW_FETCH_LIMIT: Duration = Duration::from_secs(4 * 60);
+
 impl<E: ProcessExecutor> PullRequestGit for RepositoryService<E> {
     fn remotes(
         &self,
@@ -103,7 +108,12 @@ impl<E: ProcessExecutor> PullRequestGit for RepositoryService<E> {
         fetch: &PullRequestFetch,
         cancellation: &CancellationToken,
     ) -> Result<PullRequestRange, RepositoryError> {
-        RepositoryService::fetch_pull_request_range(self, worktree, fetch, cancellation)
+        self.fetch_pull_request_range_within(
+            worktree,
+            fetch,
+            Some(REVIEW_FETCH_LIMIT),
+            cancellation,
+        )
     }
 
     fn range_diff_entries(

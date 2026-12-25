@@ -169,9 +169,12 @@ impl Codex {
                 self.history_loading = false;
             }
             // The composer that wrote the message waits for this answer.
-            let prompt = matches!(pending, Pending::Steer | Pending::QueueAdd)
-                .then(|| string(&frame, "id").map(str::to_owned))
-                .transpose()?;
+            let prompt = matches!(
+                pending,
+                Pending::Steer | Pending::QueueAdd | Pending::Turn { steered: true, .. }
+            )
+            .then(|| string(&frame, "id").map(str::to_owned))
+            .transpose()?;
             let releases_reservation =
                 matches!(pending, Pending::Turn { .. }) && self.activity.is_busy();
             if releases_reservation {
@@ -410,6 +413,10 @@ impl Codex {
                 if releases_reservation {
                     self.publish_released_start(&mut step);
                 }
+                // What was queued behind it waits for it no longer.
+                if matches!(pending, Pending::Turn { .. }) {
+                    self.read_stopped_queue(&mut step);
+                }
                 return Ok(step);
             }
             let result = frame
@@ -580,6 +587,10 @@ impl Codex {
                     if result["initialTurnsPage"].is_object() {
                         let turn = self.page(&result["initialTurnsPage"], &mut step, false)?;
                         self.observe_latest_turn_page(&result["initialTurnsPage"], source_order);
+                        // As a stop seen here, it left the queue where it was.
+                        if result["initialTurnsPage"]["data"][0]["status"] == "interrupted" {
+                            self.stop_queue();
+                        }
                         if self.activity.is_busy() && self.turn().is_none() {
                             self.history_turn = turn;
                         }
@@ -899,9 +910,11 @@ impl Codex {
                     tier,
                     mut early,
                     terminal_ids_overflowed,
+                    steered: _,
                 } => {
                     self.materialized = true;
                     let id = string(&result["turn"], "id")?;
+                    self.turn_taken_up(&frame["id"]);
                     let owns_current = notification_revision == self.notification_revision
                         || self.turn_boundary.current() == Some(id);
                     let early_completion = early.remove(id);
@@ -1038,7 +1051,11 @@ impl Codex {
                     }
                     self.reread(&mut step)?;
                 }
-                Pending::QueueAdd | Pending::QueueStart => self.read_queue(&mut step)?,
+                Pending::QueueAdd => self.read_queue(&mut step)?,
+                Pending::QueueStart => {
+                    self.turn_taken_up(&frame["id"]);
+                    self.read_queue(&mut step)?;
+                }
                 Pending::QueueDelete(id) => {
                     self.submissions.removed(&id);
                     step.events.push(Event::QueueRemoval(chat::QueueRemoval {
@@ -1299,7 +1316,16 @@ impl Codex {
                         )?;
                     }
                 }
-                Pending::Other | Pending::PermissionMode => {
+                Pending::PermissionMode { mode } => {
+                    // The report may have come first. With another choice
+                    // still unreported, the mode shown may not be the last.
+                    if self.mode_unreported.is_some()
+                        || self.permission_mode.as_deref() != Some(mode.as_str())
+                    {
+                        self.mode_unreported = Some((mode, std::time::Instant::now()));
+                    }
+                }
+                Pending::Other => {
                     if result["thread"].is_object() {
                         // This reply was not a fenced read of thread activity.
                         self.thread_state(&result["thread"], true, false, &mut step)?;
@@ -1840,6 +1866,7 @@ impl Codex {
                     if current {
                         self.notification_revision = self.notification_revision.wrapping_add(1);
                         self.turn_boundary.retire();
+                        self.queue_after_turn(turn["status"] == "interrupted", &mut step);
                     }
                     if current
                         && prediction_turn

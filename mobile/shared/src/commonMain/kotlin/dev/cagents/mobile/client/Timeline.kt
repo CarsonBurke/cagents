@@ -102,19 +102,20 @@ fun conversationTimeline(rows: List<TranscriptRow>, state: ConversationState): L
         label?.let { out += TimelineRow.Working(it) }
     }
     val finished = state.finished
+    val lastTurn = out.indexOfLast { it is TimelineRow.Prompt } + 1
     // The computer marks a stop where it happened, which other notices can follow; the closing row says it, with its
     // time, instead.
     val stop = if (!state.busy && finished?.at != null && finished.outcome == TurnOutcome.Stopped) {
-        val lastTurn = out.indexOfLast { it is TimelineRow.Prompt } + 1
         (lastTurn..out.lastIndex).lastOrNull { (out[it] as? TimelineRow.Prose)?.item?.stopNotice != null }
             ?.let { (out.removeAt(it) as TimelineRow.Prose).item.stopNotice }
     } else {
         null
     }
     state.error?.takeIf { it.isNotBlank() }?.let { error ->
-        // The computer also writes what ended the turn where it happened; the closing row says it instead.
-        val lastTurn = out.indexOfLast { it is TimelineRow.Prompt } + 1
-        (lastTurn..out.lastIndex).lastOrNull { (out[it] as? TimelineRow.Prose)?.item?.reports(error) == true }?.let(out::removeAt)
+        // A provider's failure is also an item of the turn it ended, which can arrive before or after the error. The
+        // error says it whole, with what to do about it, so while it stands the item gives way.
+        (lastTurn..out.lastIndex).lastOrNull { at -> (out[at] as? TimelineRow.Prose)?.item?.failure?.let { said -> error.trimStart().startsWith(said) } == true }
+            ?.let { out.removeAt(it) }
         out += TimelineRow.Failure(error)
     }
     // The computer has already told a failure from a notice, such as a
@@ -131,11 +132,11 @@ private val STOP_NOTICES = setOf("You stopped this turn", "cagents stopped this 
 val Item.stopNotice: String?
     get() = (body as? ItemBody.Delivery)?.takeIf { it.delivery == DeliveryKind.Notice && it.body.isBlank() }?.summary?.takeIf { it in STOP_NOTICES }
 
-/** Whether [this] is how the computer writes [error] into a conversation, as `mark_provider_error` in src/chat/failure.rs does. */
-private fun Item.reports(error: String): Boolean {
-    val notice = (body as? ItemBody.Delivery)?.takeIf { it.delivery == DeliveryKind.Notice && it.summary == "Provider request failed" }
-    return notice != null && notice.body.isNotBlank() && if (notice.clipped) error.startsWith(notice.body) else error == notice.body
-}
+/** What [this] says of a request that failed, when the provider itself reported it: `mark_provider_error` in src/chat/failure.rs. */
+private val Item.failure: String?
+    get() = (body as? ItemBody.Delivery)
+        ?.takeIf { role == Role.System && it.delivery == DeliveryKind.Notice && it.from.startsWith("provider-error:") }
+        ?.body?.trim()?.ifEmpty { null }
 
 /**
  * What the closing row says while a turn works, as the desktop's
