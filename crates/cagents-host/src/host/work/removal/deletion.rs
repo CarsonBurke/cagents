@@ -9,7 +9,7 @@ use std::{
 };
 
 use super::{
-    CancellationToken, ContentError, DISCARDING, abandoned_in, analysis, branch, forget_in,
+    CancellationToken, ContentError, DISCARDING, abandoned_in, analysis, branch, forget_in, restore,
 };
 use crate::{
     host::{
@@ -19,8 +19,8 @@ use crate::{
     },
     repository::{RepositoryService, WorktreeRecord, refuse_nested_worktrees},
     worktree_cleanup::{
-        FencedTarget, WORKTREE_CHANGED, WRITTEN_MEANWHILE, remove_confirmed, running_windows,
-        survey,
+        FencedTarget, WORKTREE_CHANGED, WRITTEN_MEANWHILE, recover_now, remove_confirmed,
+        running_windows, survey, underway,
     },
     worktree_content::{self, Verdict},
     worktree_deletion::{Confirmed, Content, Deleted, Reply, Review, Session},
@@ -99,9 +99,17 @@ fn locate(
     };
     if folder.is_none() {
         if record.lock.locked {
-            return Err(
-                "This worktree is locked. Unlock it with git worktree unlock first.".into(),
-            );
+            let reason = record.lock.reason.as_deref();
+            // As for a restore, asking again tries again.
+            if reason.is_some_and(|reason| underway(repository, path, reason).is_some()) {
+                recover_now(repository);
+            }
+            // One that can still be put back couldn't be once it is unlocked.
+            return Err(restore::progress(repository, path, reason, cancellation)?
+                .and_then(|progress| restore::unfinished(repository, path, &progress))
+                .unwrap_or_else(|| {
+                    "This worktree is locked. Unlock it with git worktree unlock first.".into()
+                }));
         }
         refuse_nested_worktrees(path, &records)?;
     }

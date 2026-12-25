@@ -6,8 +6,10 @@
 // (crates/cagents-ui-kit/src/diff_view.rs) draws them. A new file's lines are
 // plain code, and a deleted file's card is its heading alone.
 //
-// Replaced lines are paired as diff_view's replacement_changes pairs them;
-// their changed words come from a longest common subsequence of their
+// Replaced lines are paired as diff_view's replacement_changes pairs them in a
+// hunk of up to 2304 line pairs (removed times added); the app first splits a
+// larger one at the lines that differ only in indentation, which this doesn't.
+// Their changed words come from a longest common subsequence of their
 // tokens, which agrees with the app's histogram diff on lines like these. The tokens are
 // told apart by a small Rust tokenizer, into the scopes syntect's Rust
 // grammar gives them, which lib/themes.js colours per theme, as each

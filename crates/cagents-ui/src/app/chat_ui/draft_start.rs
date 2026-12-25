@@ -119,7 +119,7 @@ impl Cagents {
             return;
         };
         let (state, background) = handle.take_activity();
-        let activity = Activity::new(runtime.session.launch.provider, state);
+        let activity = runtime.observed_activity(state);
         self.observe_agent_status_for_card(target.card, Some(activity), background);
     }
     /// The chat runtime the card `target` names shows, never one parked
@@ -218,6 +218,7 @@ impl Cagents {
                 && (channel.title_source == crate::model::ChannelTitleSource::Manual
                     && !channel.title.is_empty()
                     || channel.title == title && channel.title_source == source
+                    || !channel.title.is_empty() && self.agent_leads(channel, target.card)
                     // One that names no task is only for a channel with none.
                     || source == crate::model::ChannelTitleSource::Prompt
                         && !channel.title.is_empty()
@@ -247,12 +248,20 @@ impl Cagents {
     }
 
     /// The name channel `id`'s conversation has given it, as this window's
-    /// copy of that conversation knows it.
+    /// copy of that conversation knows it. None where an agent in a terminal
+    /// names the channel first: only the daemon knows what it is called.
     pub(in crate::app) fn automatic_channel_name(
         &self,
         id: crate::model::ChannelId,
     ) -> Option<&str> {
         let target = self.channel_naming_chat(id)?;
+        let channels = &self.durable.channels;
+        if channels
+            .iter()
+            .any(|channel| channel.id == id && self.agent_leads(channel, target.card))
+        {
+            return None;
+        }
         self.chat_ui
             .channel_names
             .get(&target)?
@@ -806,6 +815,18 @@ impl Cagents {
         // The start names the chosen model and effort; the started chat's
         // launch, which identity checks compare, keeps no draft choice.
         candidate.launch.draft_model = None;
+        // With no model named, nothing sets the effort once the chat has
+        // started, so it goes with the launch and the model stays the
+        // settings' own.
+        if candidate.launch.provider == Provider::Claude
+            && runtime.draft_model_chosen
+            && runtime.snapshot.selected_model.is_none()
+        {
+            set_launch_effort(
+                &mut candidate.launch.recipe,
+                runtime.snapshot.reasoning.as_deref(),
+            );
+        }
         let text = runtime.composer.text();
         let skills = Self::draft_start_skills(runtime, automatic_account, backend.is_some());
         let resolved_text =
@@ -1937,6 +1958,11 @@ impl Cagents {
             // holds them: a turn that runs long is no reason to give up.
             runtime.restored_wait = None;
         }
+        // What the person has finished first begins before what waits here.
+        let chat = runtime.session.id;
+        if let Some(looks_again) = self.queue_waits_for_start(target, chat, &latest) {
+            return looks_again;
+        }
         if self.queue_leaves_spent_account(target)
             && !self.chat_submit_blocked(&Action::Submit(target, PromptMode::Send))
         {
@@ -2599,6 +2625,12 @@ impl Cagents {
         {
             return Task::none();
         }
+        if runtime.goes_to_own_message() {
+            return self.go_on_to_own_message(target);
+        }
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
         let scroll = runtime.settled_history_scroll();
         let edge = runtime.scroll_memory.edge(None);
         // A hidden pane with follow-ups still receives updates. Otherwise
@@ -2644,7 +2676,11 @@ impl Cagents {
         {
             return Task::none();
         }
-        let page = match runtime.deferred_page.take() {
+        // One who has gone elsewhere reads on there, beside what is loaded.
+        let deferred = runtime.deferred_page.take().filter(|page| {
+            *page != HistoryNavigation::CatchUp || runtime.scroll_memory.catching_up()
+        });
+        let page = match deferred {
             Some(page) => page,
             // A reader held at the start while its history is fetched is
             // what asks for the next page. A refresh, a reconnect or a
@@ -2679,13 +2715,18 @@ impl Cagents {
                 self.handle_chat_action(Action::Latest(target))
             }
             // The fetch survives Home, Find, or a wheel; its original snap does not.
-            HistoryNavigation::Latest if runtime.needs_latest_history() => self.chat_send_step(
-                target,
-                Command::Refresh,
-                Carrying::Nothing,
-                None,
-                LatestReader::Preserve,
-            ),
+            HistoryNavigation::Latest | HistoryNavigation::CatchUp
+                if runtime.needs_latest_history() =>
+            {
+                self.chat_send_step(
+                    target,
+                    Command::Refresh,
+                    Carrying::Nothing,
+                    None,
+                    LatestReader::Preserve,
+                )
+            }
+            HistoryNavigation::CatchUp => Task::none(),
             // Home since: the reader waits at the start instead.
             HistoryNavigation::Latest if edge != Some(scroll::Edge::Start) => Task::none(),
             HistoryNavigation::NewerEdge
@@ -2782,41 +2823,6 @@ impl Cagents {
             // as End takes them there.
             view::Sought::Latest => self.handle_chat_action(Action::Latest(target)),
         }
-    }
-
-    /// Scrolls `session`'s open conversation to the transcript item `item`,
-    /// when its loaded window holds that item; whether it did.
-    pub(in crate::app) fn reveal_transcript_item(
-        &mut self,
-        session: TerminalId,
-        item: &str,
-    ) -> Option<Task<Message>> {
-        let (target, index, id) = self.cards.values().find_map(|runtime| {
-            let CardRuntime::Chat(runtime) = runtime else {
-                return None;
-            };
-            if runtime.session.id != session {
-                return None;
-            }
-            let (offset, id) = runtime
-                .window_items()
-                .enumerate()
-                .find_map(|(offset, row)| {
-                    let id = runtime.snapshot.items[row].id.as_str();
-                    (chat::TranscriptPart::parse(id).map_or(id, |part| part.item) == item)
-                        .then(|| (offset, id.to_owned()))
-                })?;
-            Some((
-                runtime.target,
-                runtime.snapshot.history.before + u64::try_from(offset).ok()?,
-                id,
-            ))
-        })?;
-        // It lands on the item, not on the line of a fold holding it.
-        if let Some(runtime) = self.chat_runtime_mut(target) {
-            runtime.open_fold_holding(&id);
-        }
-        Some(self.seek_history(target, index, Some(0.0)))
     }
 
     /// Moves the transcript window to the conversation's item at `index`,
@@ -3756,5 +3762,30 @@ impl Cagents {
             _ => false,
         };
         local.then(|| self.apply_chat_ui_action(action))
+    }
+}
+
+/// Names `effort` for a Claude launch of `recipe`, in place of any it named.
+pub(super) fn set_launch_effort(recipe: &mut LaunchRecipe, effort: Option<&str>) {
+    let arguments = &mut recipe.arguments;
+    let mut end = arguments
+        .iter()
+        .position(|argument| argument == "--")
+        .unwrap_or(arguments.len());
+    let mut index = 0;
+    while index < end {
+        let length = if arguments[index] == "--effort" {
+            2.min(end - index)
+        } else if arguments[index].starts_with("--effort=") {
+            1
+        } else {
+            index += 1;
+            continue;
+        };
+        arguments.drain(index..index + length);
+        end -= length;
+    }
+    if let Some(effort) = effort {
+        arguments.splice(end..end, ["--effort".to_owned(), effort.to_owned()]);
     }
 }

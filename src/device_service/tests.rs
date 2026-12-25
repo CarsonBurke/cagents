@@ -2336,7 +2336,7 @@ fn a_device_save_retains_the_folder_selected_for_its_lock() {
     crate::repository::editor_file::publish_replacement(
         &selected,
         path,
-        b"saved",
+        b"saved".as_slice(),
         || verify_editor_text(&selected, path, "first", Some(revision)),
         crate::fs_safety::sync_directory,
     )

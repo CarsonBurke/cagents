@@ -772,6 +772,7 @@ fn run(initialized: bool) {
                         Action::Retired(_, Ok(()))
                             | Action::DraftSkills(..)
                             | Action::DraftPermissionResolved(..)
+                            | Action::DraftModelConfigured(..)
                     )
                 ),
                 "unexpected peer task output: {message:?}"

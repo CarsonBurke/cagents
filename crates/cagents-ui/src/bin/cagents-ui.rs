@@ -74,8 +74,8 @@ impl StartupTrouble {
                 "cagents could not start",
                 message.to_owned(),
                 vec![
-                    "This may be temporary. Retry starts cagents again; Close leaves no window open.",
-                    "Run `cagents diagnostics` to inspect retained private startup evidence.",
+                    "Retry starts cagents again. Close leaves no window open.",
+                    "If it keeps happening, report it with this message and what cagents diagnostics prints in a terminal. That includes your home folder's path, but no project names or chats.",
                 ],
             ),
             Self::StillStarting => (
@@ -777,6 +777,16 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         #[cfg(target_os = "linux")]
         if !first_frame_probe {
             *gpu_wake.borrow_mut() = cagents_ui::gpu_wake::start();
+        }
+        // The installed fonts can be read during the daemon check and the
+        // workspace read. The application waits for this before it shapes any
+        // text, and reads them itself if the thread can't start.
+        if !first_frame_probe
+            && let Err(error) = std::thread::Builder::new()
+                .name("font-scan".into())
+                .spawn(cagents_ui_terminal::drop_faces_without_advances)
+        {
+            tracing::debug!(%error, "Could not read the fonts ahead");
         }
         let device_source = if device_window_scoped && source.is_some() {
             source.map(str::to_owned)

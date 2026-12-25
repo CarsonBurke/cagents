@@ -12,13 +12,13 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    agent::{ActivityState, Provider},
+    agent::{ActivityState, Provider, standing::Standing},
     model::TerminalId,
 };
 
 use super::{
     Lineage,
-    directory::{Member, Members, Owner, Relation, Sessions},
+    directory::{Member, Members, Owner, Relation, Sessions, Shown},
 };
 
 /// Filter predicate for narrowing session listings, lineage trees, and rollups.
@@ -33,8 +33,8 @@ pub struct SessionFilter {
 /// is waiting or failed. Exited sessions need no attention.
 pub fn member_needs_attention(member: &Member) -> bool {
     !member.exited
-        && (member.limit.is_some()
-            || member.failure.is_some()
+        && (member.shown() == Some(Shown::Limited)
+            || failed(member)
             || member.session.state.waits_on_user()
             || member
                 .session
@@ -46,6 +46,16 @@ pub fn member_needs_attention(member: &Member) -> bool {
                         Some(super::State::Waiting | super::State::Failed)
                     )
                 }))
+}
+
+/// Whether what went wrong with `member` still wants a look. What its
+/// provider said of it stays after the user settled it or it went on.
+fn failed(member: &Member) -> bool {
+    match member.standing {
+        Some(Standing::Failed(_)) => true,
+        Some(Standing::Idle | Standing::Background) => false,
+        _ => member.failure.is_some(),
+    }
 }
 
 impl SessionFilter {
@@ -87,6 +97,10 @@ impl SessionFilter {
 /// One session in a parent → child orchestration tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TopologyNode {
+    /// What the listing says it is doing, which `member` reports less of.
+    /// None for a live terminal with no agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
     pub member: Member,
     pub children: Vec<TopologyNode>,
 }
@@ -118,6 +132,18 @@ pub struct Topology {
     /// Those that do nothing until a turn they scheduled is due.
     #[serde(default)]
     pub scheduled_sessions: usize,
+    #[serde(default)]
+    pub starting_sessions: usize,
+    #[serde(default)]
+    pub stopping_sessions: usize,
+    #[serde(default)]
+    pub failed_sessions: usize,
+    /// Agents nobody can say anything of for now.
+    #[serde(default)]
+    pub unknown_sessions: usize,
+    /// Live terminals with no agent, which do nothing a listing could name.
+    #[serde(default)]
+    pub shell_sessions: usize,
     pub exited_sessions: usize,
     pub delegated_agents: usize,
     #[serde(default)]
@@ -143,6 +169,18 @@ pub struct ScopeRollup {
     pub left_running_sessions: usize,
     #[serde(default)]
     pub scheduled_sessions: usize,
+    #[serde(default)]
+    pub starting_sessions: usize,
+    #[serde(default)]
+    pub stopping_sessions: usize,
+    #[serde(default)]
+    pub failed_sessions: usize,
+    /// See [`Topology::unknown_sessions`].
+    #[serde(default)]
+    pub unknown_sessions: usize,
+    /// See [`Topology::shell_sessions`].
+    #[serde(default)]
+    pub shell_sessions: usize,
     pub exited_sessions: usize,
     pub delegated_agents: usize,
     #[serde(default)]
@@ -173,23 +211,36 @@ impl ScopeRollup {
         if !member.exited && member.request.is_some() {
             self.pending_requests += 1;
         }
-        if !member.exited && member.limit.is_some() {
+        let shown = member.shown();
+        if shown == Some(Shown::Limited) {
             self.rate_limited_sessions += 1;
         }
-        if member.exited {
-            self.exited_sessions += 1;
-        } else if is_waiting(member) {
+        // As the listing names each, except that one waiting on the user is
+        // counted so even while a limit stops it.
+        if is_waiting(member) && !member.exited {
             self.waiting_sessions += 1;
-        } else if member.session.state == ActivityState::Working {
-            self.active_sessions += 1;
-        } else if member.session.state == ActivityState::Background {
-            self.background_sessions += 1;
-        } else if member.session.state == ActivityState::LeftRunning {
-            self.left_running_sessions += 1;
-        } else if member.session.state == ActivityState::Scheduled {
-            self.scheduled_sessions += 1;
         } else {
-            self.idle_sessions += 1;
+            match shown {
+                Some(Shown::Exited) => self.exited_sessions += 1,
+                // Counted above.
+                Some(Shown::Limited) => {}
+                Some(Shown::Failed(_)) => self.failed_sessions += 1,
+                Some(Shown::Starting) => self.starting_sessions += 1,
+                Some(Shown::Stopping) => self.stopping_sessions += 1,
+                Some(Shown::Reported(activity)) => match activity {
+                    ActivityState::Working => self.active_sessions += 1,
+                    ActivityState::Background => self.background_sessions += 1,
+                    ActivityState::LeftRunning => self.left_running_sessions += 1,
+                    ActivityState::Scheduled => self.scheduled_sessions += 1,
+                    ActivityState::Idle => self.idle_sessions += 1,
+                    ActivityState::Unknown => self.unknown_sessions += 1,
+                    ActivityState::Waiting
+                    | ActivityState::Approval
+                    | ActivityState::Question
+                    | ActivityState::Plan => self.waiting_sessions += 1,
+                },
+                None => self.shell_sessions += 1,
+            }
         }
         if let Some(context) = &member.context {
             self.total_context_tokens = self.total_context_tokens.saturating_add(context.tokens);
@@ -335,8 +386,10 @@ pub fn build_topology(sessions: &Sessions) -> Topology {
                     .collect()
             })
             .unwrap_or_default();
+        let member = &members[index];
         TopologyNode {
-            member: members[index].clone(),
+            state: member.state_label().map(|state| state.replace(' ', "_")),
+            member: member.clone(),
             children,
         }
     }
@@ -376,6 +429,11 @@ pub fn build_topology(sessions: &Sessions) -> Topology {
         background_sessions: totals.background_sessions,
         left_running_sessions: totals.left_running_sessions,
         scheduled_sessions: totals.scheduled_sessions,
+        starting_sessions: totals.starting_sessions,
+        stopping_sessions: totals.stopping_sessions,
+        failed_sessions: totals.failed_sessions,
+        unknown_sessions: totals.unknown_sessions,
+        shell_sessions: totals.shell_sessions,
         exited_sessions: totals.exited_sessions,
         delegated_agents: totals.delegated_agents,
         pending_requests: totals.pending_requests,
@@ -543,18 +601,17 @@ fn member_rank(member: &Member) -> (u8, u8, &str, TerminalId) {
     } else {
         1
     };
-    let activity_tier = if member.exited {
-        4
-    } else if is_waiting(member) {
-        0
-    } else if member.session.state == ActivityState::Working {
-        1
-    } else if member.session.state.runs_in_background()
-        || member.session.state == ActivityState::Scheduled
-    {
-        2
-    } else {
-        3
+    let activity_tier = match member.shown() {
+        Some(Shown::Exited) => 5,
+        _ if is_waiting(member) => 0,
+        Some(Shown::Limited | Shown::Failed(_)) => 1,
+        Some(Shown::Starting | Shown::Stopping | Shown::Reported(ActivityState::Working)) => 2,
+        Some(Shown::Reported(activity))
+            if activity.runs_in_background() || activity == ActivityState::Scheduled =>
+        {
+            3
+        }
+        _ => 4,
     };
     let title = member.session.title.as_deref().unwrap_or("");
     (caller_tier, activity_tier, title, member.session.id)
@@ -621,6 +678,7 @@ mod tests {
             context: tokens.map(|(tokens, budget)| ContextUsage { tokens, budget }),
             request: None,
             background: None,
+            standing: None,
         }
     }
 
@@ -806,6 +864,94 @@ mod tests {
                 totals.idle_sessions
             ),
             (0, 1, 1, 1, 1)
+        );
+    }
+
+    /// Only an agent that says it is idle counts as idle.
+    #[test]
+    fn counts_each_session_as_the_listing_names_it() {
+        use crate::agent::standing::{Failure, Standing};
+        let agent = |state, standing| Member {
+            standing,
+            ..member(
+                "agent",
+                Provider::Claude,
+                state,
+                Lineage(TerminalId::new()),
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        let mut limited = agent(ActivityState::Idle, None);
+        limited.limit = Some(crate::agent_execution::directory::UsageLimit {
+            summary: "Claude limit reached".into(),
+            reset: None,
+            resets_at: None,
+        });
+        let mut shell = agent(ActivityState::Unknown, None);
+        shell.session.provider = None;
+        let settled = Member {
+            failure: Some("The provider refused the request".into()),
+            ..agent(ActivityState::Idle, Some(Standing::Idle))
+        };
+        assert!(!member_needs_attention(&settled));
+        let went_on = Member {
+            failure: Some("The provider refused the request".into()),
+            ..agent(ActivityState::Background, Some(Standing::Background))
+        };
+        assert!(!member_needs_attention(&went_on));
+        // The limit can be known before the listing has its words for it.
+        let refused = agent(ActivityState::Idle, Some(Standing::Limited));
+        assert!(member_needs_attention(&refused));
+        assert!(
+            member_rank(&refused).1 < member_rank(&agent(ActivityState::Working, None)).1,
+            "one held up comes before those at work"
+        );
+        let crashed = agent(
+            ActivityState::Unknown,
+            Some(Standing::Failed(Failure::Crashed)),
+        );
+        assert!(member_needs_attention(&crashed));
+        let listed = Sessions {
+            caller: None,
+            scope: Scope::All,
+            sessions: vec![
+                limited,
+                shell,
+                settled,
+                crashed,
+                agent(ActivityState::Idle, Some(Standing::Starting)),
+                agent(ActivityState::Working, Some(Standing::Stopping)),
+                agent(ActivityState::Unknown, None),
+            ],
+        };
+        let totals = build_rollup(&listed).totals;
+        assert_eq!(
+            (
+                totals.rate_limited_sessions,
+                totals.shell_sessions,
+                totals.failed_sessions,
+                totals.starting_sessions,
+                totals.stopping_sessions,
+                totals.unknown_sessions,
+                totals.idle_sessions,
+                totals.active_sessions,
+            ),
+            (1, 1, 1, 1, 1, 1, 1, 0)
+        );
+        let mut states: Vec<_> = build_topology(&listed)
+            .roots
+            .into_iter()
+            .map(|node| node.state.unwrap_or_default())
+            .collect();
+        states.sort_unstable();
+        assert_eq!(
+            states,
+            [
+                "", "crashed", "idle", "limited", "starting", "stopping", "unknown"
+            ]
         );
     }
 

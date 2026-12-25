@@ -50,17 +50,16 @@ pub use operation_store::{
 #[cfg(all(test, feature = "ui"))]
 use worktree_journal::worktree_lease;
 pub use worktree_journal::{
-    RemovedWorktree, WorktreeOperationReport, WorktreeOperationState, WorktreeProgressEvent,
-    WorktreeProgressStage, release_deleted_worktree_creations,
+    RemovedWorktree, WorktreeOperationReport, WorktreeOperationState, WorktreeProgress,
+    WorktreeProgressEvent, WorktreeProgressStage, release_deleted_worktree_creations,
+    release_vanished_worktree_creations,
 };
 use worktree_journal::{
     WorktreeJournal, canonical_future_path, canonical_managed_directory,
-    destination_within_managed_root, journal_identity,
+    destination_within_managed_root, inherited_worktree_lease, journal_identity,
 };
 #[cfg(feature = "ui")]
-use worktree_journal::{
-    inherited_worktree_lease, lease_file_identity, lock_worktree_lease, open_worktree_lease,
-};
+use worktree_journal::{lease_file_identity, lock_worktree_lease, open_worktree_lease};
 mod private_index;
 pub use private_index::{IndexCopy, PrivateIndexes};
 #[cfg(feature = "ui")]
@@ -93,6 +92,7 @@ mod discard_checkout;
 pub use discard_checkout::DiscardCheckout;
 #[cfg(feature = "host")]
 pub use discard_checkout::check_checkout_location;
+mod base_refresh;
 mod push_preview;
 pub use push_preview::{PushPreview, RemoteBranch, submodules_unpushed};
 mod mention_files;
@@ -1229,7 +1229,7 @@ pub struct RemoteHead {
 }
 
 /// Everything one `for-each-ref` walk yields.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RefListing {
     pub local: Vec<LocalRefRecord>,
     pub remote: Vec<RemoteRefRecord>,
@@ -1662,9 +1662,25 @@ pub enum DiffBasis {
         head: Oid,
         merge_base: Oid,
     },
+    /// What a pull request changed in a file between the head it was viewed
+    /// at and the current one. It names the pull request for the chrome only;
+    /// Git is asked for it as [`Self::CommitToParent`], see [`Self::to_read`].
+    PullRequestSince { number: u64, head: Oid, viewed: Oid },
 }
 
 impl DiffBasis {
+    /// The comparison to ask Git, or a device's older cagents, for.
+    #[must_use]
+    pub fn to_read(&self) -> Self {
+        match self {
+            Self::PullRequestSince { head, viewed, .. } => Self::CommitToParent {
+                oid: head.clone(),
+                parent: Some(viewed.clone()),
+            },
+            basis => basis.clone(),
+        }
+    }
+
     /// Whether the comparison names immutable objects, so a working-tree
     /// mutation or a background refresh can neither change nor invalidate it.
     pub fn is_immutable(&self) -> bool {
@@ -1672,7 +1688,8 @@ impl DiffBasis {
             Self::IndexToWorktree | Self::HeadToIndex => false,
             Self::MergeBaseToHead { .. }
             | Self::CommitToParent { .. }
-            | Self::PullRequest { .. } => true,
+            | Self::PullRequest { .. }
+            | Self::PullRequestSince { .. } => true,
         }
     }
 }
@@ -2272,6 +2289,12 @@ pub struct MutationLocks(Registry);
 /// The service is constructed per call, so the registry lives for the process.
 static PULL_REQUEST_FETCH_LOCKS: LazyLock<MutationLocks> = LazyLock::new(MutationLocks::new);
 
+/// Fetches of tracking branches running in this process. Two of one
+/// repository would update the same ones, and Git fails the one that comes
+/// second.
+#[doc(hidden)]
+pub static REMOTE_FETCHES: LazyLock<MutationLocks> = LazyLock::new(MutationLocks::new);
+
 impl MutationLocks {
     pub fn new() -> Self {
         Self::default()
@@ -2300,11 +2323,34 @@ impl MutationLocks {
         common_dir: &Path,
         cancellation: &CancellationToken,
     ) -> Option<MutationGuard> {
-        /// How soon a waiter notices that it was cancelled.
-        const RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
+        self.lock_until(common_dir, None, cancellation)
+    }
+
+    /// [`Self::lock_unless_cancelled`], waiting no longer than `limit`.
+    pub fn lock_within(
+        &self,
+        common_dir: &Path,
+        limit: Duration,
+        cancellation: &CancellationToken,
+    ) -> Option<MutationGuard> {
+        self.lock_until(common_dir, Some(Instant::now() + limit), cancellation)
+    }
+
+    fn lock_until(
+        &self,
+        common_dir: &Path,
+        deadline: Option<Instant>,
+        cancellation: &CancellationToken,
+    ) -> Option<MutationGuard> {
+        /// How soon a waiter notices that it was cancelled, or is late.
+        const RECHECK: Duration = Duration::from_millis(50);
+        let given_up = || {
+            cancellation.is_cancelled()
+                || deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        };
         let waiter = self.waiter(common_dir);
         let mut held = waiter.entry.lock();
-        while *held && !cancellation.is_cancelled() {
+        while *held && !given_up() {
             held = waiter
                 .entry
                 .released
@@ -2547,7 +2593,7 @@ fn missing_registration(worktree: &WorktreeRecord, destination: &Path) -> bool {
 }
 
 /// User intent, resolved without creating directories or changing Git refs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeInput {
     pub repository: PathBuf,
     pub input: String,
@@ -2773,6 +2819,9 @@ pub struct RepositoryService<E = SystemProcessExecutor> {
     indexes: Option<Arc<PrivateIndexes>>,
     /// See [`RepositoryService::waits_for_hooks`].
     waits_for_hooks: bool,
+    /// See [`RepositoryService::with_shell_tools`]. Asked for each command, as
+    /// the shell may answer after a long-lived service was made.
+    tool_path: fn() -> Option<OsString>,
     /// Whether a directory given to a read may itself be the repository's Git
     /// directory; see [`RepositoryService::discover_file_worktree_root`].
     accepts_git_directories: bool,

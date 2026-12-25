@@ -126,20 +126,44 @@ pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String
 pub(crate) fn create_for_start(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    create_inner(launch, None, false, None)
+    create_inner(launch, None, false, Reading::Whole)
+}
+
+/// The launch and prepared identity of a conversation another process will
+/// serve, which reads its history itself. The transcript is found and opened
+/// here, so that a missing one refuses the start, but not read: that takes
+/// seconds for a long conversation.
+pub fn create_unread(
+    launch: &Launch,
+    settings: Option<ResumeSettings>,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
+    let prepared = settings
+        .map(|settings| PreparedIdentity::resuming(launch, settings))
+        .transpose()?;
+    create_inner(launch, prepared, false, Reading::None)
 }
 
 pub(super) fn create_history_for_start(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    create_inner(launch, None, true, None)
+    create_inner(launch, None, true, Reading::Whole)
 }
 
 pub(super) fn create_history_ending(
     launch: &Launch,
     bytes: u64,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    create_inner(launch, None, true, Some(bytes))
+    create_inner(launch, None, true, Reading::Ending(bytes))
+}
+
+/// How much of a resumed conversation's transcript to read.
+#[derive(Clone, Copy)]
+enum Reading {
+    Whole,
+    /// About this many of its last bytes.
+    Ending(u64),
+    /// None of it, once it is known to be there, when a provider resumes it.
+    None,
 }
 
 /// Whether a non-JSON stdout line carries a complete Claude frame next to other
@@ -227,6 +251,17 @@ pub struct PreparedIdentity {
     settings: ResumeSettings,
 }
 impl PreparedIdentity {
+    fn resuming(launch: &Launch, settings: ResumeSettings) -> Result<Self, super::SetupError> {
+        let session_id = launch
+            .session_id
+            .clone()
+            .ok_or("Claude settings require an exact conversation to resume")?;
+        Ok(Self {
+            session_id,
+            resumed: true,
+            settings,
+        })
+    }
     fn validate(&self, launch: &Launch) -> Result<(), String> {
         validate_id(&self.session_id)?;
         if self.resumed != launch.session_id.is_some()
@@ -276,20 +311,8 @@ pub fn create_with_resume_settings(
     launch: &Launch,
     settings: ResumeSettings,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    let session_id = launch
-        .session_id
-        .clone()
-        .ok_or("Claude settings require an exact conversation to resume")?;
-    create_inner(
-        launch,
-        Some(PreparedIdentity {
-            session_id,
-            resumed: true,
-            settings,
-        }),
-        false,
-        None,
-    )
+    let prepared = PreparedIdentity::resuming(launch, settings)?;
+    create_inner(launch, Some(prepared), false, Reading::Whole)
 }
 
 pub(crate) fn create_prepared(
@@ -297,14 +320,14 @@ pub(crate) fn create_prepared(
     identity: PreparedIdentity,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     identity.validate(launch)?;
-    create_inner(launch, Some(identity), false, None).map_err(|error| error.to_string())
+    create_inner(launch, Some(identity), false, Reading::Whole).map_err(|error| error.to_string())
 }
 
 fn create_inner(
     launch: &Launch,
     prepared: Option<PreparedIdentity>,
     forced_history: bool,
-    ending: Option<u64>,
+    reading: Reading,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
     if forced_history
         && (launch
@@ -355,10 +378,21 @@ fn create_inner(
         Some(saved::Source::claude(config, cwd))
     });
     let (history, history_error) = match transcript
-        .map(|((config, cwd), id)| History::open(&config, &cwd, id, saved_root.as_deref(), ending))
+        .map(|((config, cwd), id)| {
+            let saved_root = saved_root.as_deref();
+            let ending = match reading {
+                Reading::None if !history_only => {
+                    return History::confirm(&config, &cwd, id).map(|()| None);
+                }
+                // A reader with no provider is all that will show it.
+                Reading::Whole | Reading::None => None,
+                Reading::Ending(bytes) => Some(bytes),
+            };
+            History::open(&config, &cwd, id, saved_root, ending).map(Some)
+        })
         .transpose()
     {
-        Ok(history) => (history, None),
+        Ok(history) => (history.flatten(), None),
         Err(HistoryUnavailable::Unreadable(error)) if !history_only => {
             tracing::warn!(%error, "Resuming a Claude conversation without its saved history");
             (None, Some(error.to_string()))
@@ -379,6 +413,11 @@ fn create_inner(
     if launch.session_id.is_none() {
         spec.arguments.push(format!("--session-id={session_id}"));
     }
+    // Until a turn reports what runs, what the launch asked for is what the
+    // conversation is on.
+    let launch_option = |flag| {
+        cagents::chat::fresh::claude_option(&launch.recipe.arguments, flag).map(str::to_owned)
+    };
     Ok((
         spec,
         Box::new(Claude {
@@ -400,7 +439,8 @@ fn create_inner(
             saved_root,
             saved_source,
             titles: super::claude_titles::ClaudeTitles::new(launch),
-            selected: launch_model(&launch.recipe.arguments),
+            selected: launch_option("--model"),
+            reasoning: launch_option("--effort"),
             plans: config_dir(launch, &launch.recipe.working_directory)
                 .map(|config| plan::directory(&config)),
             ..Claude::default()
@@ -474,22 +514,6 @@ pub(super) fn config_dir(launch: &Launch, cwd: &Path) -> Option<PathBuf> {
         Some(config) => Some(cwd.join(config)),
         None => value("HOME").map(|home| cwd.join(home).join(".claude")),
     }
-}
-
-/// The model a launch asks for with `--model`, the last one where it repeats,
-/// as Claude Code reads it: until a turn reports what runs, this is the
-/// conversation's model.
-fn launch_model(arguments: &[String]) -> Option<String> {
-    let mut model = None;
-    let mut args = arguments.iter();
-    while let Some(arg) = args.next() {
-        if let Some(value) = arg.strip_prefix("--model=") {
-            model = Some(value);
-        } else if arg == "--model" {
-            model = args.next().map(String::as_str);
-        }
-    }
-    model.filter(|model| !model.is_empty()).map(str::to_owned)
 }
 
 /// Record a provider-confirmed rotation in the recipe: after an
@@ -1317,6 +1341,8 @@ struct Claude {
     /// to being handed a new one that names nothing until its first prompt.
     resumed: bool,
     cwd: PathBuf,
+    /// What this process's calls did to the folder its Bash runs in.
+    shell_place: shell_place::ShellPlace,
     ready: bool,
     activity: ParentActivity,
     /// Only advertised for a CLI whose async input contract we have verified.
@@ -1799,8 +1825,14 @@ fn session_permission_suggestions(request: &Value) -> Option<Value> {
 /// what it is. The input used to follow the sentences as one line of JSON,
 /// which the surface could only set as more of the sentence. A command is
 /// shown as the command, an edit as the patch it would make, and anything
-/// else as its input with one argument to a line.
-fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> String {
+/// else as its input with one argument to a line. `place` says what isn't
+/// known of where a command runs.
+fn permission_description(
+    name: &str,
+    input: &Value,
+    sentences: &[&str],
+    place: Option<&str>,
+) -> String {
     let mut question: Vec<&str> = sentences
         .iter()
         .map(|sentence| sentence.trim())
@@ -1815,7 +1847,9 @@ fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> Stri
         }
         notes
     } else if name == "Bash" {
-        bash_notes(input)
+        let mut notes = bash_notes(input);
+        notes.extend(place.map(str::to_owned));
+        notes
     } else {
         Vec::new()
     };
@@ -1844,23 +1878,31 @@ fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> Stri
         // them.
         _ => ("text", crate::chat::readable::value(input)),
     };
+    let question = question.join("\n");
     // A call without arguments has nothing to show beneath the question.
     if payload.trim().is_empty() {
-        return question.join("\n");
+        return question;
     }
+    // No fence ahead of the block may open it early, whether Claude's own
+    // words hold one or an argument does.
+    let question = question.replace("```", "'''");
     // The surface reads the block as running from the first fence to the
     // last, so a fence inside the payload is part of it and needs no longer
     // fence around it.
     format!(
-        "{}\n\n```{language}\n{}\n```",
-        question.join("\n"),
+        "{question}\n\n```{language}\n{}\n```",
         payload.trim_end_matches('\n')
     )
 }
 
 /// What a permission request asks, in the parts its card lays out: the same
 /// as [`permission_description`] says in one text.
-fn permission_subject(name: &str, request: &Value, sentences: &[&str]) -> chat::Subject {
+fn permission_subject(
+    name: &str,
+    request: &Value,
+    sentences: &[&str],
+    place: Option<&str>,
+) -> chat::Subject {
     let input = &request["input"];
     let agent = if string(request, "agent_id").is_empty() {
         "Claude"
@@ -1889,6 +1931,7 @@ fn permission_subject(name: &str, request: &Value, sentences: &[&str]) -> chat::
         subject.heading = format!("{agent} wants to run a command");
         subject.literal = string(input, "command").to_owned();
         subject.notes = bash_notes(input);
+        subject.notes.extend(place.map(str::to_owned));
         reason.push(string(input, "description").trim());
         reason.retain(|sentence| !sentence.is_empty());
     } else {
@@ -2094,14 +2137,8 @@ const BASH_DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// request says so. Each counts only when set: Claude sends them as
 /// `false` too.
 const BASH_WIDENING: [(&str, &str); 2] = [
-    (
-        "dangerouslyDisableSandbox",
-        "The command would run outside the sandbox.",
-    ),
-    (
-        "run_in_background",
-        "The command would keep running in the background.",
-    ),
+    ("dangerouslyDisableSandbox", "Runs outside the sandbox."),
+    ("run_in_background", "Keeps running in the background."),
 ];
 
 /// Whether a Bash call's input is its command and nothing that widens
@@ -2138,10 +2175,7 @@ fn bash_notes(input: &Value) -> Vec<String> {
     let timeout = &input["timeout"];
     let readable_limit = timeout.as_u64().filter(|_| long_timeout(timeout));
     if let Some(limit) = readable_limit {
-        notes.push(format!(
-            "The command may run for up to {}.",
-            duration_words(limit)
-        ));
+        notes.push(format!("Time limit: {}.", duration_words(limit)));
     }
     let others: serde_json::Map<String, Value> = input
         .as_object()
@@ -3811,6 +3845,7 @@ mod blocked_calls;
 mod events;
 mod history;
 mod history_branches;
+mod history_scan;
 #[cfg(test)]
 mod history_tests;
 mod login;
@@ -3821,6 +3856,7 @@ mod session;
 mod session_messages;
 mod session_prompts;
 mod session_tasks;
+mod shell_place;
 use super::saved;
 mod schedule;
 mod stop_markers;

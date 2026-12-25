@@ -11,6 +11,7 @@ pub mod compose;
 pub mod coordination;
 #[cfg(any(test, feature = "ui", feature = "host"))]
 pub mod cut_markdown;
+pub mod draft_model;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod draft_permission;
 pub mod edit_preview;
@@ -47,8 +48,8 @@ pub use read_only::ReadOnlyReason;
 pub use request_answer::{AnswerError, PlainAnswer, QUICK_CHOICES, QUICK_LABEL_CHARS, QuickAnswer};
 pub use request_summary::{
     ApprovalLine, ApprovalTarget, CLAUDE_QUESTION_WAITING, CODEX_OPTIONAL_QUESTION,
-    CODEX_QUESTION_WAITING, QUESTION_WAITING, RequestReading, RequestSummary, SUMMARY_CHARS,
-    redact_credentials,
+    CODEX_QUESTION_WAITING, CONFIRM, QUESTION_WAITING, RequestReading, RequestSummary,
+    SUMMARY_CHARS, redact_credentials, runs_commands,
 };
 pub use schedule::{Schedule, ScheduledJob, Wakeup};
 pub use subject::{Detail, Subject};
@@ -163,6 +164,9 @@ pub fn requires_sign_in(provider: Provider, message: &str) -> bool {
     }
     if provider != Provider::Codex {
         return false;
+    }
+    if let Some((code, _)) = failure::codex_error_parts(message) {
+        return code == failure::CodexErrorCode::Unauthorized;
     }
     let lower = message.to_ascii_lowercase();
     [
@@ -2051,6 +2055,38 @@ impl Snapshot {
     /// the background; see [`WAITING_ON_BACKGROUND_WORK`].
     pub fn waits_on_background_work(&self) -> bool {
         self.busy && self.detail == WAITING_ON_BACKGROUND_WORK
+    }
+
+    /// Whether the plan is pinned over the conversation, and if so whether
+    /// the agent is at work on its step in hand. The plan last changed in
+    /// `plan_turn`, or in `fallback_plan_turn` where the daemon didn't say.
+    ///
+    /// It is pinned through the turn that last changed it. Only that turn is
+    /// at work on its step in hand: a later one may be about anything else
+    /// until it changes the plan again. A finished plan is put away once a
+    /// later turn starts; an unfinished one stays while the next turn runs,
+    /// which may take it up again, and is put away once a turn has ended
+    /// without touching it.
+    pub fn pinned_plan(&self, fallback_plan_turn: u64) -> Option<bool> {
+        if self.plan.is_empty() {
+            return None;
+        }
+        let plan_turn = self.plan_turn.unwrap_or(fallback_plan_turn);
+        let current = plan_turn == self.turn_generation;
+        let finished = self.plan.iter().all(|step| step.status == PlanState::Done);
+        let resumable = !finished
+            && self.turn_accepted()
+            && self.turn_generation.checked_sub(plan_turn) == Some(1);
+        (current || resumable).then(|| current && self.works_on_plan())
+    }
+
+    /// Whether the agent is at work on its plan's step in hand. A turn that
+    /// ended, or one waiting on the reader, leaves the step pointed at
+    /// instead: a spinner there would say work goes on that doesn't.
+    /// A turn kept open only by background commands is not at work on it
+    /// either.
+    pub fn works_on_plan(&self) -> bool {
+        self.busy && !self.waiting && self.requests.is_empty() && !self.waits_on_background_work()
     }
 
     /// What goes on for an agent that does nothing itself, in the states

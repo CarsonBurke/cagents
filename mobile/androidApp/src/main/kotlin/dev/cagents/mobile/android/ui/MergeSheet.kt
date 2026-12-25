@@ -33,11 +33,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,16 +70,26 @@ internal fun mergeHeading(question: MergeQuestion, number: Long, gone: Boolean =
     }
 }
 
+/** What a message says of a merge that came to nothing, or may have, with its sheet closed. */
+internal fun mergeUnseen(question: MergeQuestion): String {
+    val number = question.offer?.number ?: 0
+    return when {
+        question.offer?.merged == true -> "#$number is merged."
+        question.lost -> "#$number may have merged: the answer was lost."
+        else -> listOfNotNull("#$number wasn't merged.", question.problem).joinToString(" ")
+    }
+}
+
 /**
  * Asks before a pull request is merged, as the desktop does: which commit goes
  * where, what stands against that, and what the commit will say. The computer
- * merges what was confirmed here and nothing else.
+ * merges what was confirmed here and nothing else. Closed while it merges, it
+ * leaves the merge going.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun MergeSheet(model: WorkItemModel, question: MergeQuestion, number: Long, gone: Boolean, unpushed: Boolean, live: Boolean) {
+internal fun MergeSheet(merge: PullRequestMerge, question: MergeQuestion, number: Long, gone: Boolean, unpushed: Boolean, live: Boolean) {
     val busy = question.doing == Doing.Merging
-    val latestBusy by rememberUpdatedState(busy)
     // The button comes where another was, so a second tap on that one mustn't merge what nobody has read.
     var seen by remember(question.doing == Doing.Waiting) { mutableStateOf(false) }
     LaunchedEffect(question.doing == Doing.Waiting) {
@@ -89,11 +99,14 @@ internal fun MergeSheet(model: WorkItemModel, question: MergeQuestion, number: L
         }
     }
     // Back after a lost answer, whether it merged is known again.
-    LaunchedEffect(live) { if (live && question.doing == Doing.Unanswered) model.askMerge() }
-    // While it is under way the sheet stays, to say how it went.
-    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { it != SheetValue.Hidden || !latestBusy })
+    LaunchedEffect(live) { if (live && question.doing == Doing.Unanswered) merge.askAgain() }
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    DisposableEffect(sheet.targetValue) {
+        merge.seen = sheet.targetValue != SheetValue.Hidden
+        onDispose { merge.seen = false }
+    }
     ModalBottomSheet(
-        onDismissRequest = { if (!latestBusy) model.merging = false },
+        onDismissRequest = { merge.open = false },
         sheetState = sheet,
         contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
     ) {
@@ -119,13 +132,13 @@ internal fun MergeSheet(model: WorkItemModel, question: MergeQuestion, number: L
                     offer.held != null -> {
                         Text(offer.held.orEmpty(), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                         // What was typed isn't lost to a merge that has to wait.
-                        if (question.edited && !offer.merged) MergeMessage(question, model::editMerge)
+                        if (question.edited && !offer.merged) MergeMessage(question, merge::edit)
                     }
                     else -> {
                         // Before the message, so that none of it is out of sight below.
-                        if (offer.against.isNotEmpty()) Against(offer.against, question.anyway, enabled = question.doing == Doing.Waiting) { model.editMerge { copy(anyway = it) } }
+                        if (offer.against.isNotEmpty()) Against(offer.against, question.anyway, enabled = question.doing == Doing.Waiting) { merge.edit { copy(anyway = it) } }
                         if (offer.message != null) {
-                            MergeMessage(question, model::editMerge)
+                            MergeMessage(question, merge::edit)
                         } else {
                             Spacer(Modifier.padding(top = 8.dp))
                             SheetNote("Its commits go in as they are and keep their messages.")
@@ -139,11 +152,11 @@ internal fun MergeSheet(model: WorkItemModel, question: MergeQuestion, number: L
                     busyLabel = "Merging…",
                     busy = busy,
                     enabled = live && seen && question.confirmed("") != null,
-                    onClick = model::confirmMerge,
+                    onClick = merge::confirm,
                 )
                 question.mayAskAgain || offer != null && question.doing == Doing.Asking ->
-                    GoOnButton(if (question.lost) "Check again" else "Try again", "Checking…", busy = question.doing == Doing.Asking, enabled = live, onClick = model::askMerge)
-                question.doing != Doing.Asking -> GoOnButton("Close", "", busy = false, enabled = true) { model.merging = false }
+                    GoOnButton(if (question.lost) "Check again" else "Try again", "Checking…", busy = question.doing == Doing.Asking, enabled = live, onClick = merge::askAgain)
+                question.doing != Doing.Asking -> GoOnButton("Close", "", busy = false, enabled = true) { merge.open = false }
             }
         }
     }

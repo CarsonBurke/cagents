@@ -51,6 +51,8 @@ mod device_load_ui;
 mod device_mirrors;
 mod device_reconnect;
 mod device_refusals;
+mod device_source_watch;
+mod device_statuses;
 mod device_ui;
 mod device_update_ui;
 pub(crate) mod dialog_ui;
@@ -183,6 +185,7 @@ mod shared_views;
 mod sidebar_selection_ui;
 mod sidebar_ui;
 mod source_control_ui;
+mod standing;
 mod start_ui;
 mod startup_gate;
 mod startup_restore;
@@ -200,6 +203,7 @@ mod terminal_release;
 mod terminal_save;
 mod terminal_transfer;
 mod terminal_ui;
+mod unsent_pull_request;
 mod update_resume;
 mod update_ui;
 mod work_ui;
@@ -296,7 +300,9 @@ use crate::{
         RepositoryService, RepositorySnapshot, SnapshotRead, StageRequest, StatusSnapshot,
         UnstageRequest, WorktreeRecord,
     },
-    repository_widget::{self, HunkStaging, LspIntent, RepositoryAction, RepositoryRuntime},
+    repository_widget::{
+        self, ClosingSave, HunkStaging, LspIntent, RepositoryAction, RepositoryRuntime,
+    },
     session::{
         QuarantinedWrite, ReplacedIdentity, SessionRuntime, SessionSaveHealth,
         SessionSaveHealthEvent, WriteSubject, quarantine_guidance,
@@ -1154,21 +1160,11 @@ impl Cagents {
 
     /// The strip's entry for `card`, at its saved width.
     fn workspace_card(card: &CardState) -> WorkspaceCard {
-        let width = if card.width_fraction.is_finite() && card.width_fraction > 0.0 {
-            CardWidth::Fraction(card.width_fraction.min(1.0))
-        } else {
-            CardWidth::Fraction(0.5)
-        };
-        WorkspaceCard::new(
+        WorkspaceCard::from_saved(
             card.id,
             browser_host::presentation_title(&card.kind, &card.title),
-            width,
+            card.width_fraction,
         )
-        .unwrap_or_else(|_| WorkspaceCard {
-            id: card.id,
-            accessible_name: "Pane".into(),
-            width: CardWidth::Fraction(0.5),
-        })
     }
 
     fn repository_load_task(
@@ -1535,7 +1531,8 @@ impl Application for Cagents {
         reconcile_restored_projects(&mut projects, &mut worktrees, &durable.project_order);
         let browser_agents =
             browser_agents::State::beside(session.as_ref().map(|session| session.database_path()));
-        let retired = worktree_ui::retire_missing_worktrees(&mut worktrees);
+        let mut retired = worktree_ui::retire_missing_worktrees(&mut worktrees);
+        retired.extend(worktree_ui::retire_key_rows(&projects, &mut worktrees));
         let scope_project = durable.active_worktree.as_ref().and_then(|scope| {
             worktrees
                 .iter()
@@ -1567,27 +1564,34 @@ impl Application for Cagents {
             .iter()
             .filter(|project| project.existence.is_open())
             .map(|project| {
-                SidebarProject::new(
+                let rows = worktrees
+                    .iter()
+                    .filter(|worktree| {
+                        worktree.project_id == project.id && worktree.existence.is_open()
+                    })
+                    .map(|worktree| {
+                        SidebarWorktree::from_durable(
+                            worktree.id,
+                            worktree.path.clone(),
+                            worktree.branch.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let primary = repository_load::saved_primary(
+                    project,
+                    rows.iter().map(|row| row.path.as_path()),
+                );
+                let mut row = SidebarProject::new(
                     project.id,
                     RepositoryId(project.id.as_uuid()),
                     project.name.clone(),
                     project.repository.clone(),
-                    worktrees
-                        .iter()
-                        .filter(|worktree| {
-                            worktree.project_id == project.id && worktree.existence.is_open()
-                        })
-                        .map(|worktree| {
-                            SidebarWorktree::from_durable(
-                                worktree.id,
-                                worktree.path.clone(),
-                                worktree.branch.clone(),
-                            )
-                        })
-                        .collect(),
+                    rows,
                     Vec::new(),
                 )
-                .with_kind(project.kind)
+                .with_kind(project.kind);
+                row.primary = primary;
+                row
             })
             .collect();
         let workspace = Self::rebuild_workspace(&durable);
@@ -1959,9 +1963,7 @@ impl Application for Cagents {
                 _ => None,
             };
             if let Some(terminal) = terminal {
-                app.terminal_recovery
-                    .pending_handoffs
-                    .insert(terminal.id, terminal.clone());
+                app.terminal_recovery.owe_handoff(terminal);
             }
         }
         app.refresh_sidebar_channels();
@@ -2046,7 +2048,6 @@ impl Application for Cagents {
             part!("review request", self.review_request_subscription()),
             part!("git", self.git_subscription()),
             part!("account", self.account_subscription()),
-            part!("start page", self.start_subscription()),
             part!("automation", self.automation_subscription()),
             part!("prompt answering", self.prompt_answering_subscription()),
             part!("work", self.work_subscription()),
@@ -2103,12 +2104,16 @@ impl Application for Cagents {
             )
             .map(|activation| match activation.update {
                 Some(request) => Message::UiUpdate(request),
-                None => match activation.session {
-                    Some(session) => Message::ActivateSession {
+                None => match (activation.session, activation.notice) {
+                    (Some(session), _) => Message::ActivateSession {
                         session,
                         token: activation.token,
                     },
-                    None => Message::ActivateUi {
+                    (None, Some(notice)) => Message::ActivateNotice {
+                        notice,
+                        token: activation.token,
+                    },
+                    (None, None) => Message::ActivateUi {
                         token: activation.token,
                     },
                 },
@@ -2165,6 +2170,21 @@ impl Application for Cagents {
                 _ => None,
             }),
         ];
+        if self.refresh_ui.focused && self.left_in_front() {
+            // Whatever takes the press, someone is here again.
+            subscriptions.push(event::listen_with(|event, _, _| {
+                matches!(
+                    event,
+                    iced::Event::Keyboard(keyboard::Event::KeyPressed { .. })
+                        | iced::Event::Mouse(
+                            iced::mouse::Event::ButtonPressed(_)
+                                | iced::mouse::Event::WheelScrolled { .. }
+                        )
+                        | iced::Event::Touch(iced::touch::Event::FingerPressed { .. })
+                )
+                .then_some(Message::NotificationUi(notification_ui::Action::Used))
+            }));
+        }
         subscriptions.extend(self.device_health_subscription());
         subscriptions.extend(part!("device mirrors", self.device_mirror_subscription()));
         if let Some(session) = &self.session {

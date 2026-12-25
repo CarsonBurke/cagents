@@ -601,7 +601,10 @@ impl Cagents {
     ) -> Task<Message> {
         self.status = Some(TransientNotice::success(
             Raised::Asked,
-            format!("Merged #{} into {}", merged.number, merged.base_ref_name),
+            format!(
+                "Merged #{} into {} on GitHub. Fetch and pull to update your copy.",
+                merged.number, merged.base_ref_name
+            ),
         ));
         self.show_merged(merged, read)
     }

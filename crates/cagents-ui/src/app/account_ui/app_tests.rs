@@ -5341,12 +5341,12 @@ fn linked_homes_with_the_same_login_have_distinct_picker_names() {
 }
 
 #[test]
-fn only_a_managed_account_can_be_removed_and_only_after_confirming() {
+fn only_an_added_account_can_be_removed_and_only_after_confirming() {
     let mut app = context_inspector_test_app(false);
     let system = signed_out(&mut app);
     let _ = app.update(Message::AccountUi(Action::Remove(system)));
     assert_eq!(app.account_ui.table.confirm_remove, None);
-    let managed = app.account_ui.add_managed_fixture(Provider::Claude, 4);
+    let managed = app.account_ui.add_managed_fixture(Provider::Antigravity, 4);
     let _ = app.update(Message::AccountUi(Action::Remove(managed.clone())));
     assert_eq!(app.account_ui.table.confirm_remove.as_ref(), Some(&managed));
     let _ = app.update(Message::AccountUi(Action::RemoveConfirm(managed.clone())));
@@ -8469,6 +8469,86 @@ async fn selected_daemon_removal_refusal_keeps_managed_history_and_linked_forget
     );
 }
 
+/// Removing an account cagents made asks what becomes of its saved chats,
+/// then archives it, copying them to the account that was chosen.
+#[tokio::test]
+async fn a_managed_account_is_archived_with_its_chats_where_the_person_chose() {
+    use crate::account::remote::{Archived, Operation, RemovalPlan};
+    let mut app = context_inspector_test_app(false);
+    let source = app.account_ui.add_managed_fixture(Provider::Claude, 71);
+    let target = app.account_ui.add_managed_fixture(Provider::Claude, 72);
+    let other = app.account_ui.add_managed_fixture(Provider::Codex, 73);
+    let offered: Vec<AccountId> = {
+        let state = &app.account_ui;
+        state
+            .copy_targets(state.account(&source).unwrap())
+            .map(|account| account.id.clone())
+            .collect()
+    };
+    assert!(offered.contains(&target));
+    assert!(!offered.contains(&source) && !offered.contains(&other));
+
+    drop(app.update(Message::AccountUi(Action::Remove(source.clone()))));
+    assert_eq!(
+        app.account_ui.table.confirm_chats,
+        table::SavedChats::Counting
+    );
+    // A count that arrives for another account's question isn't this one's.
+    drop(app.update(Message::AccountUi(Action::RemovalPlanned {
+        id: target.clone(),
+        result: Ok(RemovalPlan { conversations: 3 }),
+    })));
+    assert_eq!(
+        app.account_ui.table.confirm_chats,
+        table::SavedChats::Counting
+    );
+    drop(app.update(Message::AccountUi(Action::RemovalPlanned {
+        id: source.clone(),
+        result: Ok(RemovalPlan { conversations: 12 }),
+    })));
+    assert_eq!(
+        app.account_ui.table.confirm_chats,
+        table::SavedChats::Counted(12)
+    );
+    drop(app.update(Message::AccountUi(Action::RemoveCopyTo(Some(
+        target.clone(),
+    )))));
+
+    let (id, move_to) = (source.clone(), Some(target.clone()));
+    let task = app.archive_account_via(source.clone(), move |operation| {
+        assert_eq!(operation, Operation::Archive { id, move_to });
+        Ok(Archived {
+            revision: 9,
+            moved: 12,
+        })
+    });
+    assert!(app.account_ui.removing.contains(&source));
+    assert_eq!(app.account_ui.table.confirm_remove, None);
+    drop(app.update(lifecycle_message(task).await));
+    assert!(app.account_ui.removing.is_empty());
+    let messages = notice_messages(&app);
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("Its 12 saved chats are now also on")),
+        "{messages:?}"
+    );
+
+    // The choice made for one account doesn't carry over to the next, and
+    // finishing an interrupted sign-out copies nothing.
+    app.account_ui.table.confirm_copy_to = Some(source.clone());
+    let id = target.clone();
+    let task = app.archive_account_via(target.clone(), move |operation| {
+        assert_eq!(operation, Operation::Archive { id, move_to: None });
+        Err(RequestError::Failed(
+            "An open pane still uses this account.".into(),
+        ))
+    });
+    drop(app.update(lifecycle_message(task).await));
+    assert!(app.account_ui.removing.is_empty());
+    assert!(app.account_ui.account(&target).is_some());
+}
+
 #[tokio::test]
 async fn pending_abandon_keeps_original_key_home_and_unrelated_parked_history() {
     use std::os::unix::fs::MetadataExt;
@@ -9872,4 +9952,29 @@ fn cancelling_an_existing_home_returns_the_keyboard_to_add_account() {
     keyboard.update(Message::AccountUi(Action::LinkCancel));
     assert!(keyboard.app.account_ui.table.link.is_none());
     assert_eq!(keyboard.focused(), Some(table::add_id()));
+}
+
+/// Pressed again, Install goes to the tab it runs in, which another project's
+/// page can't reach by focusing a pane of its own.
+#[tokio::test]
+async fn pressing_install_again_opens_the_install_wherever_it_is() {
+    use cosmic::iced::futures::StreamExt;
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.installed.insert(Provider::Claude, false);
+    drop(app.update(Message::AccountUi(Action::Install(Provider::Claude))));
+    let install = app.workspace.focused().expect("the install's terminal");
+    let sent: Vec<_> = iced::runtime::task::into_stream(app.install_agent(Provider::Claude))
+        .expect("a second press goes to the tab")
+        .collect()
+        .await;
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [iced::runtime::Action::Output(cosmic::Action::App(Message::Sidebar(
+                SidebarAction::OpenCard { card }
+            )))] if *card == install
+        ),
+        "{} messages",
+        sent.len()
+    );
 }

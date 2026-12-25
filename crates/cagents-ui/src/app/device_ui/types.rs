@@ -13,13 +13,7 @@ pub(in crate::app) enum SidebarRoute {
         project_id: ProjectId,
         worktree_id: Option<crate::model::WorktreeId>,
     },
-    /// The device's worktree tools stand in for the worktree creation
-    /// dialogs, which run Git on this computer (#688).
-    DeviceWorktrees {
-        project_id: ProjectId,
-        from: Option<crate::model::WorktreeId>,
-    },
-    /// A checkout's pull request opens on its forge, or one is created by
+    /// A checkout's pull request opens in this window, or one is created by
     /// the device's gh.
     PullRequest {
         project_id: ProjectId,
@@ -27,14 +21,12 @@ pub(in crate::app) enum SidebarRoute {
     },
     /// The project's repository opens on GitHub.
     GitHub { project_id: ProjectId },
-    /// Not available on a device yet. The reason is shown as it is.
-    Unavailable(&'static str),
 }
 
 /// Routes a sidebar action in a device window, or `None` to run it as
 /// locally. Nothing here opens the device tools for an action that has
-/// nothing to do with them: a command either runs, uses its device
-/// equivalent, or says why it can't.
+/// nothing to do with them: a command either runs or uses its
+/// device equivalent.
 pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
     use crate::sidebar::ProjectCommand;
     // Exhaustive, so a new action has to be classified here.
@@ -102,8 +94,8 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::DeleteSelectedRows
         | SidebarAction::RetryWorktreeDeletion { .. }
         | SidebarAction::DismissWorktreeDeletion { .. }
-        // Only a local worktree operation can be dismissed, and dismissing or
-        // cancelling a confirmation changes nothing outside this window.
+        // Dismissing a finished creation's row, or cancelling a confirmation,
+        // changes nothing outside this window.
         | SidebarAction::DismissWorktreeOperation(_)
         // The review is this window's dialog, over requests it already read.
         | SidebarAction::ReviewRequest { .. }
@@ -115,6 +107,9 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         // and a change opens in an editor pane on the device's checkout, so
         // the Changes panel works as a local one does.
         | SidebarAction::ChangeGroup { .. }
+        | SidebarAction::SelectChanges { .. }
+        | SidebarAction::ClearPickedChanges { .. }
+        | SidebarAction::ChangePicked { .. }
         | SidebarAction::ChangePage { .. }
         | SidebarAction::OpenCommit { .. }
         | SidebarAction::CloseCommit { .. }
@@ -184,18 +179,14 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
             | ProjectCommand::Remove
             // The queue is the daemon's this window works with, on the device.
             | ProjectCommand::Steward(_)
-            | ProjectCommand::Delete => return None,
+            | ProjectCommand::Delete
+            // The dialog is this window's while the device's Git resolves and
+            // creates what it asks for.
+            | ProjectCommand::NewWorktree
+            | ProjectCommand::NewWorktreeFromBranch => return None,
             ProjectCommand::Reveal => SidebarRoute::BrowseOnDevice {
                 project_id: *project_id,
                 worktree_id: *worktree_id,
-            },
-            ProjectCommand::NewWorktree => SidebarRoute::DeviceWorktrees {
-                project_id: *project_id,
-                from: None,
-            },
-            ProjectCommand::NewWorktreeFromBranch => SidebarRoute::DeviceWorktrees {
-                project_id: *project_id,
-                from: Some((*worktree_id)?),
             },
             ProjectCommand::PullRequest => SidebarRoute::PullRequest {
                 project_id: *project_id,
@@ -205,22 +196,16 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
                 project_id: *project_id,
             },
         },
-        SidebarAction::NewWorktree { project_id, .. } => SidebarRoute::DeviceWorktrees {
-            project_id: *project_id,
-            from: None,
-        },
         // Pull requests are reviewed here with the device's gh and Git, and
         // the dialog is this window's while the device's gh creates one.
         SidebarAction::OpenPullRequest { .. }
         | SidebarAction::BrowsePullRequests { .. }
-        | SidebarAction::CreatePullRequest { .. } => return None,
-        // A device's worktrees are created in Device worktrees, so there is
-        // no local creation to resume.
-        SidebarAction::CancelWorktreeOperation(_)
+        | SidebarAction::CreatePullRequest { .. }
+        // So are the creation dialog and the rows of what it started.
+        | SidebarAction::NewWorktree { .. }
+        | SidebarAction::CancelWorktreeOperation(_)
         | SidebarAction::EditWorktreeOperation(_)
-        | SidebarAction::RetryWorktreeOperation(_) => SidebarRoute::Unavailable(
-            "A device's worktrees are managed in Device worktrees, in the device menu.",
-        ),
+        | SidebarAction::RetryWorktreeOperation(_) => return None,
         // Files lists the device's checkout as Changes does. A file opens
         // in a pane that reads it on the device; Reveal shows its folder in
         // Device files.

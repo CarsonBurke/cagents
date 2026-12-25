@@ -1586,6 +1586,10 @@ fn word_and_paragraph_units_preserve_unicode_and_extend_in_both_directions() {
     let text = "cafe\u{301} naïve\nsecond line\n";
     assert_eq!(&text[Unit::Word.range(text, 2)], "cafe\u{301}");
     assert_eq!(&text[Unit::Paragraph.range(text, 2)], "cafe\u{301} naïve\n");
+    let inside = "cafe\u{301}".len() - 1;
+    for unit in [Unit::Character, Unit::Word, Unit::Paragraph] {
+        assert_eq!(unit.range(text, inside), unit.range(text, inside - 1));
+    }
     assert_eq!(
         &text[Unit::Paragraph.range(text, text.find("second").unwrap())],
         "second line\n"
@@ -1716,6 +1720,77 @@ fn native_link_release_accepts_equal_reparsed_uri_and_refuses_changed_destinatio
                 "equal destination bytes in a reparsed allocation preserve the actual native click and original shared payload"
             );
         }
+    }
+}
+
+/// Ctrl+Shift+click opens a link after an earlier click in the chat, where
+/// Shift+click alone selects up to it (#6548).
+#[test]
+fn a_link_gesture_opens_its_link_after_an_earlier_click() {
+    let renderer = crate::app::tests::headless_renderer();
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let limits = layout::Limits::new(Size::ZERO, Size::new(300.0, 100.0));
+    let viewport = Rectangle::with_size(Size::new(300.0, 100.0));
+    for (modifiers, opens) in [
+        (keyboard::Modifiers::SHIFT, false),
+        (
+            keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT,
+            true,
+        ),
+    ] {
+        let mut element = surface(super::super::selectable_prose::text(
+            vec![
+                iced::widget::text::Span::new("before "),
+                iced::widget::text::Span::new("a long link").link(Arc::from("https://example.com")),
+            ]
+            .into(),
+            16.0.into(),
+            iced::Font::default(),
+            target,
+            None,
+        ));
+        let mut tree = Tree::new(&element);
+        let mut node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let mut messages = Vec::new();
+        let mut opened = Vec::new();
+        for (at, modifiers) in [
+            (Point::new(4.0, 8.0), keyboard::Modifiers::empty()),
+            (Point::new(90.0, 8.0), modifiers),
+        ] {
+            for event in [
+                Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ] {
+                let mut shell = Shell::new(&mut messages);
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &event,
+                    Layout::new(&node),
+                    mouse::Cursor::Available(at),
+                    &renderer,
+                    &mut ClipboardText::default(),
+                    &mut shell,
+                    &viewport,
+                );
+                if shell.is_layout_invalid() {
+                    node = element
+                        .as_widget_mut()
+                        .layout(&mut tree, &renderer, &limits);
+                }
+            }
+            opened.push(messages.iter().any(|message| {
+                matches!(message, Message::ChatUi(Action::OpenSharedDocument(found, _)) if *found == target)
+            }));
+        }
+        assert_eq!(opened, [false, opens], "{modifiers:?}");
+        let state = tree.state.downcast_ref::<State>();
+        assert_eq!(state.anchor == state.end, opens, "{modifiers:?}");
     }
 }
 

@@ -24,19 +24,6 @@ On Linux, `echo $XDG_SESSION_TYPE` shows `wayland` in a Wayland session. If it
 shows `x11`, log out and choose the Wayland session on the login screen.
 [Requirements](installation.md#requirements) has the full list.
 
-## Install an agent and sign in
-
-Install at least one. If you already use one in a terminal, it is ready: cagents
-uses the sign-in it has.
-
-- **Claude Code:** follow [Anthropic's instructions](https://code.claude.com/docs/en/setup),
-  then run `claude` in a terminal and sign in when it asks.
-- **Codex:** follow [OpenAI's instructions](https://developers.openai.com/codex/cli/),
-  then run `codex` in a terminal and sign in when it asks.
-
-Oh My Pi, Antigravity and Muse work too. You can add more accounts later, in
-[Accounts](account-configuration.md).
-
 ## Install cagents
 
 ### On Linux
@@ -72,6 +59,22 @@ There is also a [Debian package](installation.md#debian-packages) and an
 3. If macOS blocks it, close the message. Open **System Settings → Privacy &
    Security**, scroll to **Security** and click **Open Anyway**, then **Open**.
 
+## Get an agent ready
+
+The window lists the agents and how each stands. You need one that says **Ready**.
+If you have signed in to one in a terminal, it usually is: cagents uses the
+sign-in it has.
+
+- **Install** runs the maker's own command in a terminal in the window. When the
+  agent is found, the terminal closes and its row says what is left, usually
+  **Sign in**. Otherwise the terminal stays open and offers **Try again**.
+- **Sign in** opens the agent's own sign-in, which continues in your browser.
+
+To install one yourself, follow the instructions for
+[Claude Code](https://code.claude.com/docs/en/setup) or
+[Codex](https://developers.openai.com/codex/cli/). You can add more accounts later,
+in [Accounts](account-configuration.md).
+
 ## Open your project
 
 Press `Ctrl+Shift+O`, or `Cmd+O` on a Mac, and choose your project's folder. It
@@ -83,11 +86,13 @@ steps below.
 
 ## Ask an agent for something
 
-1. Select your project on the left, then press `Ctrl+T`, or `Cmd+T` on a Mac, for
-   a new chat.
+1. Your project opens on a new chat. If it shows **No agent is ready yet**
+   instead, install an agent or sign in to one there, and the chat opens by
+   itself. Later, `Ctrl+T`, or `Cmd+T` on a Mac, starts another.
 2. Look under the message box. It shows the agent's model and what it may do
-   without asking. Click either to change it. For a first try, choose permissions
-   that ask before it edits. Oh My Pi has none to choose from.
+   without asking. Click either to change it. For a first try, choose **Ask
+   before edits** for Claude Code or **Read only** for Codex. The agent then
+   asks you before it changes a file. Oh My Pi has none to choose from.
 3. Type something small that you can check, such as:
 
    ```text
@@ -120,14 +125,14 @@ If the agent you want isn't offered, see [If something goes wrong](#if-something
 To commit only some of the files, point at each one and click the **+** that appears.
 The button then says **Commit** and takes just those.
 
-That is a finished piece of work. If the project has a remote, such as GitHub, the
-same place offers to push it.
+That is a finished piece of work. If the project has a remote, such as GitHub,
+the up arrow at the top of the same place pushes it.
 
 ## What to do next
 
 - **Work on several things at once.** Give each its own worktree, a second copy of
   the project on its own branch, so agents don't edit the same files. Right-click
-  the project and choose **New worktree**. When the work is good, open a pull
+  the project and choose **New worktree…**. When the work is good, open a pull
   request, or ask the agent to merge it into your main branch if you don't use GitHub.
   See [Worktrees](user-guide.md#worktrees).
 - **Bring in a chat you already had** in a terminal, from

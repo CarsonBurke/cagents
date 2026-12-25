@@ -1160,6 +1160,46 @@ fn a_cancelled_search_is_no_unreadable_log() {
     ));
 }
 
+/// Such a repository is known by its Git directory, where Git then runs.
+#[test]
+fn a_missing_worktree_of_a_bare_repository_keeps_what_it_moved_away_from() {
+    let fixture = Fixture::new();
+    let bare = fixture.repository.with_file_name("bare.git");
+    let linked = fixture.repository.with_file_name("linked");
+    let (bare_name, linked_name) = (bare.to_str().unwrap(), linked.to_str().unwrap());
+    git(
+        &fixture.repository,
+        &["clone", "-q", "--bare", ".", bare_name],
+    );
+    git(
+        &bare,
+        &["worktree", "add", "-q", "--detach", linked_name, "main"],
+    );
+    git(
+        &linked,
+        &["commit", "-q", "--allow-empty", "-m", "moved away from"],
+    );
+    let left = git(&linked, &["rev-parse", "HEAD"]);
+    git(&linked, &["reset", "-q", "--hard", "main"]);
+    let admin = PathBuf::from(git(&linked, &["rev-parse", "--absolute-git-dir"]));
+    std::fs::remove_dir_all(&linked).unwrap();
+
+    let cancellation = CancellationToken::new();
+    let commits = abandoned(&bare, &bare, &admin, true, &cancellation).unwrap();
+    assert_eq!(commits, [left.as_str()]);
+    let records = crate::repository::RepositoryService::system("git")
+        .list_worktrees(&bare, &cancellation)
+        .unwrap();
+    let record = records.iter().find(|record| record.path == linked).unwrap();
+    let snapshot = crate::worktree_snapshot::save_abandoned(&bare, record, &commits, &cancellation)
+        .unwrap()
+        .unwrap();
+    let kept = format!("{}^2^2", snapshot.refname);
+    assert_eq!(git(&bare, &["rev-parse", &kept]), left);
+    assert!(forget(&bare, &admin, &snapshot, &cancellation));
+    assert_eq!(git(&bare, &["for-each-ref", SNAPSHOT_REFS]), "");
+}
+
 /// Its log may be all that knows some commits.
 #[test]
 fn the_record_of_a_missing_worktree_stays_where_its_log_cannot_be_read() {

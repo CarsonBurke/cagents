@@ -1489,28 +1489,9 @@ fn source_clock_never_rewinds_when_new_publications_arrive() {
     assert_eq!(clock.unwrap().at(received + Duration::from_secs(4)), 15_000);
 }
 
-fn handoff_terminal() -> crate::model::TerminalSession {
-    use crate::model::{LaunchRecipe, TerminalContinuity, TerminalSession};
-    let recipe = LaunchRecipe {
-        unset_environment: Default::default(),
-        program: "unused".into(),
-        arguments: Vec::new(),
-        working_directory: "/".into(),
-        environment: BTreeMap::new(),
-    };
-    TerminalSession {
-        owned_codex_listener: None,
-        recovery_origin: None,
-        predecessor: None,
-        id: TerminalId::new(),
-        launch: recipe.clone(),
-        continuity: TerminalContinuity::RelaunchAvailable {
-            recipe,
-            last_exit: None,
-        },
-        resume_hint: None,
-        transcript_path: None,
-    }
+/// A saved terminal without a live proof, as an ended one is.
+fn handoff_terminal() -> (TerminalId, Option<HostSessionProof>) {
+    (TerminalId::new(), None)
 }
 
 fn handoff_proof() -> HostSessionProof {
@@ -1577,12 +1558,11 @@ fn handoff_batch_continues_after_a_refusal_and_an_incomplete_saved_proof() {
         handoff_terminal(),
         handoff_terminal(),
     ];
-    terminals[1].continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+    terminals[1].1 = Some(HostSessionProof {
         host_session_id: crate::model::HostSessionId::new(""),
-        boot_id: handoff_proof().boot_id,
-        host_incarnation: handoff_proof().host_incarnation,
-    };
-    let expected = [terminals[0].id, terminals[2].id, terminals[3].id];
+        ..handoff_proof()
+    });
+    let expected = [terminals[0].0, terminals[2].0, terminals[3].0];
     let (client, mut server) = UnixStream::pair().unwrap();
     let worker = thread::spawn(move || {
         let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
@@ -1643,11 +1623,10 @@ fn handoff_batch_preserves_success_but_stops_using_a_failed_connection() {
             handoff_terminal(),
             handoff_terminal(),
         ];
-        terminals[3].continuity = crate::model::TerminalContinuity::DetachedSameBoot {
-            host_session_id: handoff_proof().host_session_id,
-            boot_id: handoff_proof().boot_id,
+        terminals[3].1 = Some(HostSessionProof {
             host_incarnation: crate::model::HostIncarnation::new("previous"),
-        };
+            ..handoff_proof()
+        });
         let (client, mut server) = UnixStream::pair().unwrap();
         let worker = thread::spawn(move || {
             let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
@@ -1750,46 +1729,13 @@ const CONVERSATION: &str = "01a0ab66-21d6-7065-9fe5-95f302b669e1";
 
 #[test]
 fn exited_terminal_commit_discovers_host_but_pins_the_acknowledgement() {
-    use crate::model::{
-        BootId, HostIncarnation, HostSessionId, LaunchRecipe, TerminalContinuity, TerminalSession,
-    };
-    let proof = HostSessionProof {
-        host_session_id: HostSessionId::new("session"),
-        boot_id: BootId::new("boot"),
-        host_incarnation: HostIncarnation::new("incarnation"),
-    };
-    let recipe = LaunchRecipe {
-        unset_environment: Default::default(),
-        program: "unused".into(),
-        arguments: Vec::new(),
-        working_directory: "/".into(),
-        environment: BTreeMap::new(),
-    };
-    let terminal = TerminalSession {
-        owned_codex_listener: None,
-        recovery_origin: None,
-        predecessor: None,
-        id: TerminalId::new(),
-        launch: recipe.clone(),
-        continuity: TerminalContinuity::RelaunchAvailable {
-            recipe,
-            last_exit: None,
-        },
-        resume_hint: None,
-        transcript_path: None,
-    };
+    use crate::model::HostIncarnation;
+    let proof = handoff_proof();
     // A persisted descriptor with no live proof still commits on the
     // discovered host, as one naming that host does. An incarnation change
     // after discovery must fail.
     for (live, changed) in [(false, false), (false, true), (true, false), (true, true)] {
-        let mut terminal = terminal.clone();
-        if live {
-            terminal.continuity = TerminalContinuity::DetachedSameBoot {
-                host_session_id: proof.host_session_id.clone(),
-                boot_id: proof.boot_id.clone(),
-                host_incarnation: proof.host_incarnation.clone(),
-            };
-        }
+        let terminal = (TerminalId::new(), live.then(|| proof.clone()));
         let (client, mut server) = UnixStream::pair().unwrap();
         let proof = proof.clone();
         let worker = thread::spawn(move || {
@@ -1855,40 +1801,18 @@ fn exited_terminal_commit_discovers_host_but_pins_the_acknowledgement() {
 
 #[test]
 fn a_replacement_daemon_retires_the_previous_daemons_handoff() {
-    use crate::model::{
-        BootId, HostIncarnation, HostSessionId, LaunchRecipe, TerminalContinuity, TerminalSession,
-    };
+    use crate::model::HostIncarnation;
     let previous = HostSessionProof {
-        host_session_id: HostSessionId::new("session"),
-        boot_id: BootId::new("boot"),
         host_incarnation: HostIncarnation::new("previous"),
+        ..handoff_proof()
     };
     let replacement = HostSessionProof {
         host_incarnation: HostIncarnation::new("replacement"),
-        ..previous.clone()
+        ..handoff_proof()
     };
     // A closed card saved before its daemon was replaced still carries the
     // previous daemon's identity; its receipt went away with that daemon.
-    let terminal = TerminalSession {
-        owned_codex_listener: None,
-        recovery_origin: None,
-        predecessor: None,
-        id: TerminalId::new(),
-        launch: LaunchRecipe {
-            unset_environment: Default::default(),
-            program: "unused".into(),
-            arguments: Vec::new(),
-            working_directory: "/".into(),
-            environment: BTreeMap::new(),
-        },
-        continuity: TerminalContinuity::DetachedSameBoot {
-            host_session_id: previous.host_session_id.clone(),
-            boot_id: previous.boot_id.clone(),
-            host_incarnation: previous.host_incarnation.clone(),
-        },
-        resume_hint: None,
-        transcript_path: None,
-    };
+    let terminal = (TerminalId::new(), Some(previous));
     let (client, mut server) = UnixStream::pair().unwrap();
     let worker = thread::spawn(move || {
         server
@@ -5490,8 +5414,35 @@ fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
     handle.set_interest(true, true).unwrap();
     assert!(matches!(next(), Wake::Changed), "what it holds is shown");
     assert!(matches!(next(), Wake::Changed), "and then what it reads");
+    assert!(!handle.is_behind());
     drop(handle);
     worker.join().unwrap();
+}
+
+#[test]
+fn a_chat_shown_again_is_behind_until_a_read_is_answered_in_sight() {
+    let reads = Reads::new(
+        Arc::new(Publications::new(Snapshot::default())),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let visible = AtomicBool::new(false);
+    assert!(!reads.left_behind());
+    reads.fall_behind();
+    assert!(reads.left_behind(), "a read is to be made");
+    reads.mark_due();
+    assert!(!reads.left_behind(), "one is");
+    {
+        let mut state = reads.state();
+        state.due = false;
+        state.pending = Some(SentRead { id: 1, hidings: 0 });
+    }
+    assert!(!reads.left_behind(), "one is on its way");
+    assert!(!reads.catch_up(&visible), "answered out of sight");
+    assert!(reads.state().behind);
+    visible.store(true, Ordering::Release);
+    assert!(reads.catch_up(&visible));
+    assert!(!reads.state().behind);
+    assert!(!reads.catch_up(&visible), "it was already caught up");
 }
 
 #[test]
@@ -8025,6 +7976,7 @@ fn find_request(client: &ClientHandle) -> crate::chat::find::Request {
         retry: false,
         known: None,
         words: false,
+        message: None,
     }
 }
 
@@ -8172,9 +8124,9 @@ fn find_is_answered_on_the_chats_own_connection() {
     let request = find_request(&client);
     let first = client.ask_find(&request).unwrap().unwrap();
     let second = client.ask_find(&request).unwrap().unwrap();
-    assert_eq!(first.wait(), Ok(Some(found)));
+    assert_eq!(first.wait(FIND_TIMEOUT), Ok(Some(found)));
     assert_eq!(
-        second.wait(),
+        second.wait(FIND_TIMEOUT),
         Err("The transcript could not be read".to_owned())
     );
     assert!(client.inner.find_pending.lock().unwrap().is_empty());
@@ -8236,7 +8188,7 @@ fn a_search_asked_before_the_daemon_hears_the_chat_is_shown_goes_out_behind_that
     )
     .unwrap();
     assert_eq!(
-        asked.wait(),
+        asked.wait(FIND_TIMEOUT),
         Err("The transcript could not be read".to_owned())
     );
     assert!(client.inner.wire.lock().unwrap().waiting_finds.is_empty());

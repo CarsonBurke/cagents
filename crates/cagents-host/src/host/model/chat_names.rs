@@ -18,7 +18,8 @@ pub(in crate::host) struct SavedNames {
     channel: Option<String>,
     started_as: Option<String>,
     /// The title the channel took from its first chat, which is this one. A
-    /// chat that has not begun gave it none: an earlier one did.
+    /// chat that has not begun gave it none: an earlier one did. Nor may one
+    /// right of a terminal's agent have, which names the channel first.
     learned: Option<String>,
 }
 
@@ -59,7 +60,11 @@ impl Registry {
                 .db
                 .prepare_cached(
                     "SELECT p.user_title, p.agent_title, c.title, c.title_source,
-                            p.provider_session IS NOT NULL
+                            p.provider_session IS NOT NULL AND NOT EXISTS (
+                                SELECT 1 FROM panes earlier
+                                 WHERE earlier.scope = p.scope AND earlier.kind = 'terminal'
+                                   AND json_extract(earlier.descriptor, '$.resume_hint') IS NOT NULL
+                                   AND (earlier.position, earlier.id) < (p.position, p.id))
                        FROM panes p
                        JOIN view_scopes s ON s.id = p.scope
                        LEFT JOIN channels c ON c.id = s.channel AND c.title <> ''
@@ -82,12 +87,12 @@ impl Registry {
                 })
                 .optional()
                 .map_err(error)?;
-            if let Some((person, agent, title, source, begun)) = row {
+            if let Some((person, agent, title, source, gave)) = row {
                 names.person = person;
                 names.agent = agent;
                 if source == Some(crate::model::ChannelTitleSource::Manual as i64) {
                     names.channel = title;
-                } else if begun && source != Some(crate::model::ChannelTitleSource::Agent as i64) {
+                } else if gave && source != Some(crate::model::ChannelTitleSource::Agent as i64) {
                     names.learned = title.filter(|title| title != UNNAMED_CONVERSATION);
                 }
             }

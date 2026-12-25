@@ -1406,6 +1406,24 @@ pub fn open_or_create_within(
 pub fn rename_within(directory: &Root, from: &OsStr, to: &OsStr) -> Result<(), ResolveError> {
     let source = c_component(from, &directory.path)?;
     let destination = c_component(to, &directory.path)?;
+    rename_components(directory, &source, &destination)
+        .map_err(|error| ResolveError::io(&directory.path.join(to), &error))
+}
+
+/// [`rename_within`], for a caller that has to tell by the system's own error
+/// whether the rename may have happened all the same.
+///
+/// # Errors
+///
+/// Returns the underlying [`io::Error`] when the rename fails, and another
+/// when either name is not a single component.
+pub fn rename_within_or_errno(directory: &Root, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    let source = c_component(from, &directory.path).map_err(io::Error::other)?;
+    let destination = c_component(to, &directory.path).map_err(io::Error::other)?;
+    rename_components(directory, &source, &destination)
+}
+
+fn rename_components(directory: &Root, source: &CStr, destination: &CStr) -> io::Result<()> {
     // SAFETY: both names outlive the call and both descriptors are owned by
     // `directory`.
     let status = unsafe {
@@ -1417,10 +1435,7 @@ pub fn rename_within(directory: &Root, from: &OsStr, to: &OsStr) -> Result<(), R
         )
     };
     if status < 0 {
-        return Err(ResolveError::io(
-            &directory.path.join(to),
-            &io::Error::last_os_error(),
-        ));
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }

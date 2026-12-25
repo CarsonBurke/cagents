@@ -458,6 +458,24 @@ fn rows_sort_by_headroom_reset_or_name_with_unknowns_last() {
 }
 
 #[test]
+fn a_figure_that_is_not_a_number_sorts_after_those_that_are() {
+    let state = State {
+        accounts: vec![
+            account_with(Provider::Claude, 1, Some((0.9, 500))),
+            account_with(Provider::Claude, 2, Some((f32::NAN, 900))),
+            account_with(Provider::Claude, 3, Some((0.2, 100))),
+        ],
+        now_ms: 1_000,
+        ..State::default()
+    };
+    let last = rows(&state, Provider::Claude, Sort::Headroom)
+        .last()
+        .and_then(|row| row.account.registry_key())
+        .map(|key| key.as_u128());
+    assert_eq!(last, Some(2));
+}
+
+#[test]
 fn an_absent_system_account_is_not_listed_but_a_managed_one_always_is() {
     let mut state = State::default();
     let mut system = account_with(Provider::Codex, 0, None);
@@ -1136,7 +1154,9 @@ fn a_missing_cli_is_explained_once_for_the_group_with_its_remedy() {
     let texts = texts.0;
     let count = |wanted: &str| texts.iter().filter(|text| text.as_str() == wanted).count();
     assert_eq!(
-        count("Codex CLI not found on PATH. Install it; Accounts will pick it up automatically."),
+        count(
+            "Codex isn't installed on this computer. Install runs its maker's own command in a terminal."
+        ),
         1
     );
     assert_eq!(count("Install Codex"), 1);
@@ -1293,7 +1313,7 @@ fn one_escape_in_an_account_menu_answers_only_the_innermost_thing() {
 }
 
 #[test]
-fn removal_menus_keep_managed_files_and_only_allow_linked_forget() {
+fn removal_menus_say_what_stays_and_send_the_confirmation() {
     use iced::advanced::{clipboard, widget::Operation};
     use iced::runtime::{UserInterface, user_interface::Cache};
     use iced::{Event, Point, Rectangle, Size, mouse};
@@ -1329,7 +1349,26 @@ fn removal_menus_keep_managed_files_and_only_allow_linked_forget() {
     let linked = Account::linked(Provider::Codex, linked_key, linked_home).id();
     let mut renderer = crate::app::tests::headless_renderer();
     for width in [700.0, 320.0] {
-        for (id, enabled) in [(managed.clone(), false), (linked.clone(), true)] {
+        let gone = Account::linked(Provider::Codex, uuid::Uuid::new_v4(), "/gone".into()).id();
+        for (id, forget, chats, copy_to, enabled) in [
+            // Removing one waits until its chats are counted.
+            (&managed, false, SavedChats::Counting, None, false),
+            (&managed, false, SavedChats::Counted(12), None, true),
+            (
+                &managed,
+                false,
+                SavedChats::Counted(12),
+                Some(&linked),
+                true,
+            ),
+            // Its chats aren't left behind because their new place is gone.
+            (&managed, false, SavedChats::Counted(12), Some(&gone), false),
+            (&linked, true, SavedChats::Counted(12), None, true),
+        ] {
+            let id = id.clone();
+            app.account_ui.table.confirm_chats = chats;
+            app.account_ui.table.confirm_copy_to = copy_to.cloned();
+            app.account_ui.table.forget_missing(|id| *id != gone);
             app.account_ui.table.confirm_remove = Some(id.clone());
             app.account_ui.table.confirm_in_use = 1;
             let account = app.account_ui.account(&id).unwrap();
@@ -1342,10 +1381,10 @@ fn removal_menus_keep_managed_files_and_only_allow_linked_forget() {
             );
             let mut texts = Texts::default();
             ui.operate(&renderer, &mut texts);
-            let button = if enabled {
+            let button = if forget {
                 "Forget home"
             } else {
-                "Removal unavailable"
+                "Remove account"
             };
             assert!(
                 !texts
@@ -1353,10 +1392,10 @@ fn removal_menus_keep_managed_files_and_only_allow_linked_forget() {
                     .iter()
                     .any(|(text, _)| text.contains("Resuming saved chats will require"))
             );
-            let caption = if enabled {
+            let caption = if forget {
                 "This only removes the home from cagents. Its login, sessions and files stay where they are."
             } else {
-                "Managed accounts can't be removed yet. This one stays, with its login, chats and files unchanged."
+                "It is signed out and moves to Archived. Its files stay on this computer, where you can restore it and sign in again."
             };
             let bounds = texts
                 .0
@@ -1393,7 +1432,7 @@ fn removal_menus_keep_managed_files_and_only_allow_linked_forget() {
             } else {
                 assert!(
                     messages.is_empty(),
-                    "managed removal has no native callback"
+                    "nothing is removed before it is settled where its chats go"
                 );
             }
         }

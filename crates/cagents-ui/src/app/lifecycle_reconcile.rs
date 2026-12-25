@@ -218,11 +218,13 @@ impl Cagents {
             tasks.push(self.rebind_source_control());
             tasks.push(self.refresh_git_interest());
         }
-        // A pane the pointer only passed over is not read.
+        // A pane just opened has the saved focus before it comes here, so
+        // `focus_changed` misses it. One the pointer only passed over was
+        // not chosen.
+        if self.input_focus.hover_focus.is_none() {
+            self.end_walk_away_from(focused);
+        }
         if focus_changed {
-            if self.input_focus.hover_focus.is_none() {
-                self.decision_inbox.note_focus_moved(focused);
-            }
             tasks.push(self.acknowledge_active_pane());
         }
         if self.chrome_ui.tabs_focus != focused {
@@ -761,7 +763,7 @@ impl Cagents {
         if self.chat_start_pending(card) {
             return (Task::none(), Projection::Unchanged);
         }
-        let (proof, worker, collected, clear, resumed) = {
+        let (proof, worker, collected, clear, resumed, typing_lost) = {
             let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
                 return (Task::none(), Projection::Unchanged);
             };
@@ -774,8 +776,17 @@ impl Cagents {
                 collected,
                 handle.take_scrollback_clear_updates(),
                 handle.take_input_resumed(),
+                handle.take_typing_lost(),
             )
         };
+        if typing_lost && self.ended_terminal(card).is_none() && !self.terminal_close_pending(card)
+        {
+            // Recorded, not set as the status: the failure that lost it may
+            // be told in this same update.
+            let pane = self.terminal_notice_pane(card);
+            self.notices
+                .record(terminal_notices::typing_lost_notice(card, &pane));
+        }
         if clear.accepted {
             self.terminal_scrollback_clear_accepted(card);
         }

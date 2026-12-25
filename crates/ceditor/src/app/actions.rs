@@ -330,7 +330,7 @@ impl Editor {
     /// settings writer, which read and *migrated* settings.toml on the way —
     /// so expanding a folder silently rewrote the user's preferences file.
     pub(super) fn capture_session_save(&mut self) -> Option<PreferenceSave> {
-        if self.exiting || self.restoring_session || !self.settings_writable || !self.owns_session {
+        if self.exiting || self.restoring_session || !self.owns_session {
             return None;
         }
         let session = self.session();
@@ -351,7 +351,7 @@ impl Editor {
     /// Shutdown has no later frame to deliver an acknowledgment on, so the
     /// final navigation write is the one place this blocks.
     pub(super) fn save_session_now(&mut self) {
-        if self.exiting || self.restoring_session || !self.settings_writable || !self.owns_session {
+        if self.exiting || self.restoring_session || !self.owns_session {
             return;
         }
         // A matching captured snapshot may still be waiting in the blocking
@@ -445,6 +445,7 @@ impl Editor {
             self.settings.editor_find_options,
             self.settings.editor_replace_preserve_case,
         );
+        runtime.set_diff_ignore_whitespace(self.settings.diff_ignore_whitespace);
         // Only the file this tab opens: an untitled tab shares its root with
         // every other note, and a note's choice must not reach its siblings.
         if let (Some(file), Some(language)) = (&opened.file, opened.language) {
@@ -1503,13 +1504,22 @@ impl Editor {
         if !blocked && !(untitled_note && !self.close_confirmed) {
             return None;
         }
-        Some(if untitled_note || tab.runtime.can_save() {
+        // Replacing a newer file takes more than the Enter that closes.
+        Some(if self.closing_overwrites(tab) {
+            "ceditor.close.cancel"
+        } else if untitled_note || tab.runtime.can_save() {
             "ceditor.close.save"
         } else if tab.runtime.can_abandon_unsaved_changes() && tab.mutation.is_none() {
             "ceditor.close.discard"
         } else {
             "ceditor.close.cancel"
         })
+    }
+
+    /// Whether saving `tab` before closing replaces something newer on disk.
+    /// Text saved as a new file asks where, and replaces nothing here.
+    pub(super) fn closing_overwrites(&self, tab: &Tab) -> bool {
+        !self.saves_as(tab) && tab.runtime.closing_save() == ClosingSave::Overwrite
     }
 
     pub(super) fn review_panel_visible(&self, tab: &Tab) -> bool {
@@ -2035,7 +2045,7 @@ impl Editor {
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result);
-            Message::Snapshot(id, result)
+            Message::Snapshot(id, Box::new(result))
         })
     }
 
@@ -2212,7 +2222,7 @@ impl Editor {
         }
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                Index::new(&RepositoryService::system("git"))
+                Index::new(&changing_git())
                     .apply_index_patch(&request, &CancellationToken::default())
             })
             .await
@@ -2335,7 +2345,7 @@ impl Editor {
         cosmic::task::future(async move {
             let refused = selection.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let service = RepositoryService::system("git");
+                let service = changing_git();
                 let token = CancellationToken::default();
                 if stage {
                     Index::new(&service).stage(
@@ -2446,11 +2456,10 @@ impl Editor {
             return Task::none();
         };
         cosmic::task::future(async move {
-            let result =
-                tokio::task::spawn_blocking(move || run(&RepositoryService::system("git"), &root))
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result.map_err(|error| error.to_string()));
+            let result = tokio::task::spawn_blocking(move || run(&changing_git(), &root))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result.map_err(|error| error.to_string()));
             report(result)
         })
     }

@@ -350,18 +350,6 @@ impl Cagents {
         self.locate_accounts_for(None)
     }
 
-    /// Looks whether an agent the person is installing is there yet, unless a
-    /// look is already under way: one begun over another would drop its
-    /// answer, and a slow device would never give one.
-    pub(in crate::app) fn watch_for_installed(&mut self) -> Task<Message> {
-        if self.account_ui.discovery_running.is_some() {
-            return Task::none();
-        }
-        let look = self.locate_accounts();
-        self.account_ui.discovery_running = Some(Discovery::Watching);
-        look
-    }
-
     pub(super) fn locate_accounts_for(
         &mut self,
         manual: Option<(AccountId, u64)>,
@@ -1579,18 +1567,14 @@ impl Cagents {
                 if generation != self.account_ui.discovery_generation {
                     return Task::none();
                 }
-                let watching =
-                    self.account_ui.discovery_running.take() == Some(Discovery::Watching);
+                self.account_ui.discovery_running = false;
                 let snapshot = match result {
                     Ok(snapshot) => *snapshot,
                     Err(error) => {
+                        self.account_ui.discovery_failed = true;
                         let requested = !self.account_ui.discovery_manual.is_empty();
                         self.account_ui.discovery_manual.clear();
                         self.account_ui.focus_discovery_pending = false;
-                        if watching && !requested {
-                            tracing::debug!(%error, "couldn't look for an agent on the device");
-                            return Task::none();
-                        }
                         self.status = Some(TransientNotice::failure(
                             Raised::asked_if(requested),
                             "Couldn't read the device's accounts. Try again.",
@@ -1705,7 +1689,7 @@ impl Cagents {
                 let now = now_ms();
                 let current_discovery = loaded.generation == self.account_ui.discovery_generation;
                 if current_discovery {
-                    self.account_ui.discovery_running = None;
+                    self.account_ui.discovery_running = false;
                     self.account_ui.installed = loaded.installed;
                     self.account_ui.installed_provisional = loaded.provisional;
                 }
@@ -1780,7 +1764,7 @@ impl Cagents {
                     // A newer discovery is in flight and drains manual intent.
                     return Task::none();
                 }
-                self.account_ui.discovery_running = None;
+                self.account_ui.discovery_running = false;
                 if owners != self.account_ui.discovery_owners() {
                     // Accounts changed while this ran, so its result may
                     // describe a removed or replaced row. Ask again rather than
@@ -1903,6 +1887,9 @@ impl Cagents {
                 self.escape_account_popup(opener)
             }
             Action::Dismiss(opener) => {
+                let opened_for = self
+                    .popup_opened_for()
+                    .filter(|_| self.accounts_popup_is_open());
                 let open = self.close_account_popover()
                     | std::mem::take(&mut self.account_ui.table.add_menu)
                     | self.account_ui.table.menu.take().is_some()
@@ -1911,7 +1898,7 @@ impl Cagents {
                 if !open {
                     return Task::none();
                 }
-                crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
+                self.leave_popup(opened_for, opener)
             }
             Action::Popover(id) => {
                 let shown = self.account_popover().map(|account| account.id.clone());
@@ -2426,9 +2413,8 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Action::Install(provider) => self.open_clicked_link(
-                url::Url::parse(install_url(provider)).expect("fixed install URL"),
-            ),
+            Action::Install(provider) => self.install_agent(provider),
+            Action::Installed(card) => self.leave_install(card),
             Action::RenameCommit => {
                 // The field stays, with what was typed, and says why.
                 if let Some((id, draft)) = &self.account_ui.table.rename
@@ -2472,7 +2458,8 @@ impl Cagents {
                         .account_ui
                         .account(&id)
                         .is_some_and(|state| state.account.can_forget());
-                    return iced::widget::operation::focus(
+                    // One that is archived first has its chats counted.
+                    let focus = iced::widget::operation::focus(
                         dialog_ui::Question::ForgetHome.initial_focus_if(
                             removable,
                             table::forget_cancel_id(&id),
@@ -2480,6 +2467,7 @@ impl Cagents {
                         ),
                     )
                     .map(cosmic::Action::App);
+                    return Task::batch([focus, self.count_saved_chats(id)]);
                 }
                 Task::none()
             }
@@ -2489,7 +2477,80 @@ impl Cagents {
                     .map(cosmic::Action::App),
                 None => Task::none(),
             },
-            Action::RemoveConfirm(id) => self.remove_account(id),
+            Action::RemovalPlanned { id, result } => {
+                let table = &mut self.account_ui.table;
+                if table.confirm_remove.as_ref() == Some(&id) {
+                    table.confirm_chats = match result {
+                        Ok(plan) => table::SavedChats::Counted(plan.conversations),
+                        Err(error) => {
+                            tracing::warn!(%error, "couldn't count an account's saved chats");
+                            table::SavedChats::Unknown
+                        }
+                    };
+                }
+                Task::none()
+            }
+            Action::RemoveCopyTo(target) => {
+                self.account_ui.table.confirm_copy_to = target;
+                Task::none()
+            }
+            Action::RemoveConfirm(id) => {
+                if self
+                    .account_ui
+                    .account(&id)
+                    .is_some_and(|state| state.account.can_archive())
+                {
+                    self.archive_account(id)
+                } else {
+                    self.remove_account(id)
+                }
+            }
+            Action::Archived {
+                id,
+                copied_to,
+                result,
+            } => {
+                self.account_ui.removing.remove(&id);
+                let name = self.account_ui.account(&id).map_or_else(
+                    || "The account".to_owned(),
+                    |state| self.account_ui.display_name(state),
+                );
+                let notice = match result {
+                    Ok(archived) => {
+                        let copied = match (archived.moved, copied_to) {
+                            (0, _) | (_, None) => String::new(),
+                            (count, Some(target)) => format!(
+                                " {} now also on {target}.",
+                                if count == 1 {
+                                    "Its saved chat is".to_owned()
+                                } else {
+                                    format!("Its {count} saved chats are")
+                                }
+                            ),
+                        };
+                        TransientNotice::success(
+                            Raised::Asked,
+                            format!("{name} is signed out and in Archived.{copied}"),
+                        )
+                    }
+                    Err(RequestError::Refused(refusal)) => TransientNotice::warning(
+                        Raised::Asked,
+                        format!(
+                            "{}, so {name} was not removed. Try again in a moment.",
+                            refusal.cause()
+                        ),
+                    ),
+                    // It may be archived with its sign-out unfinished, which
+                    // the list read again below shows.
+                    Err(RequestError::Failed(error)) => TransientNotice::failure(
+                        Raised::Asked,
+                        format!("Couldn't finish removing {name}."),
+                        error,
+                    ),
+                };
+                self.status = Some(notice.with_key(NoticeKey::AccountRemove(id)));
+                self.reload_registry()
+            }
             Action::ArchiveDuplicate(id) => {
                 let Some((key, retained)) = self.account_ui.account(&id).and_then(|account| {
                     Some((
@@ -4267,8 +4328,9 @@ impl Cagents {
     }
 
     /// Uses the same scoped daemon lifecycle operation on this device and
-    /// remote devices. Managed deletion is unsupported; linked forget keeps
-    /// all files and still requires the daemon's live-owner reservation.
+    /// remote devices. It keeps all files and still requires the daemon's
+    /// live-owner reservation. A managed Claude or Codex account is archived
+    /// instead, by [`Self::archive_account`].
     pub(super) fn remove_account(&mut self, id: AccountId) -> Task<Message> {
         self.remove_account_via(id, remote_lifecycle::<(Registry, Option<String>)>)
     }
@@ -4302,6 +4364,78 @@ impl Cagents {
             Message::AccountUi(Action::Removed {
                 id,
                 result: result.map(Box::new),
+            })
+        })
+    }
+
+    /// Asks the daemon how many saved chats the account being removed has,
+    /// where they are the person's to place.
+    fn count_saved_chats(&mut self, id: AccountId) -> Task<Message> {
+        let table = &mut self.account_ui.table;
+        table.confirm_chats = table::SavedChats::default();
+        table.confirm_copy_to = None;
+        if !self
+            .account_ui
+            .account(&id)
+            .is_some_and(|state| state.account.can_archive())
+        {
+            return Task::none();
+        }
+        cosmic::task::future(async move {
+            let counted = id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                remote_lifecycle(account::remote::Operation::RemovalPlan { id: counted })
+            })
+            .await
+            .map_err(|error| RequestError::Failed(error.to_string()))
+            .and_then(|result| result);
+            Message::AccountUi(Action::RemovalPlanned { id, result })
+        })
+    }
+
+    /// Signs a managed account out and archives it, after copying its saved
+    /// chats where the question says to. Also finishes a sign-out that was
+    /// interrupted, whose chats are copied already.
+    fn archive_account(&mut self, id: AccountId) -> Task<Message> {
+        self.archive_account_via(id, remote_lifecycle)
+    }
+
+    pub(super) fn archive_account_via(
+        &mut self,
+        id: AccountId,
+        request: impl FnOnce(
+            account::remote::Operation,
+        ) -> Result<account::remote::Archived, RequestError>
+        + Send
+        + 'static,
+    ) -> Task<Message> {
+        let table = &mut self.account_ui.table;
+        let asked = table.confirm_remove.as_ref() == Some(&id);
+        let move_to = table.confirm_copy_to.take().filter(|_| asked);
+        table.close_popups();
+        let state = &mut self.account_ui;
+        if state.account(&id).is_none() || !state.removing.insert(id.clone()) {
+            return Task::none();
+        }
+        let copied_to = move_to
+            .as_ref()
+            .and_then(|target| state.account(target))
+            .map(|target| state.referred_name(target));
+        cosmic::task::future(async move {
+            let archived = id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                request(account::remote::Operation::Archive {
+                    id: archived,
+                    move_to,
+                })
+            })
+            .await
+            .map_err(|error| RequestError::Failed(error.to_string()))
+            .and_then(|result| result);
+            Message::AccountUi(Action::Archived {
+                id,
+                copied_to,
+                result,
             })
         })
     }
@@ -4601,9 +4735,8 @@ impl Cagents {
             .flat_map(|project| {
                 std::iter::once(project.repository.as_path())
                     .chain(
-                        project.repository.parent().filter(|parent| {
-                            sidebar::is_primary_worktree(&project.repository, parent)
-                        }),
+                        Some(project.primary_worktree())
+                            .filter(|primary| *primary != project.repository),
                     )
                     .chain(
                         project
@@ -4638,10 +4771,8 @@ impl Cagents {
             .find(|project| project.id == id)?;
         let roots = std::iter::once(project.repository.clone())
             .chain(
-                project
-                    .repository
-                    .parent()
-                    .filter(|parent| sidebar::is_primary_worktree(&project.repository, parent))
+                Some(project.primary_worktree())
+                    .filter(|primary| *primary != project.repository)
                     .map(Path::to_path_buf),
             )
             .chain(

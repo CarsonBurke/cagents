@@ -13,6 +13,10 @@ use crate::{
     model::{RunId, TerminalId},
 };
 
+/// Ends the evidence key of a notice that a scheduled run failed before it had
+/// an agent; one its schedule skipped has the same key without it.
+pub const FAILED_RUN: &str = ":failed";
+
 /// Why a merged worktree alert was raised, without naming any user files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum MergedWorktreeReason {
@@ -281,8 +285,7 @@ impl Kind {
             Self::ReviewRequested => "Your review was requested",
             Self::Interrupted => "Agent outcome unknown",
             Self::MessageReceived => "Session messages waiting",
-            Self::AutomationPaused => "Automation pause recorded",
-            Self::AutomationBlocked => "Automation block recorded",
+            Self::AutomationPaused | Self::AutomationBlocked => "Automation paused",
             Self::NotResumed => "Did not resume when this computer started",
             Self::MergedWorktree => "Merged worktree needs review",
         }
@@ -473,7 +476,8 @@ impl Event {
                             .key
                             .starts_with(&format!("automation:{id}:{what}:"))
                     }),
-                    // Its schedule skipped a run.
+                    // Its schedule skipped a run, or one failed before it had
+                    // an agent.
                     Kind::Failed => self
                         .evidence
                         .key
@@ -613,6 +617,27 @@ impl Notice {
 pub struct Snapshot {
     pub notices: Vec<Notice>,
     pub diagnostic: Option<String>,
+}
+
+/// Which windows on a computer's work are meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    /// The computer's own.
+    Here,
+    /// Those that work with it from another computer.
+    Away,
+}
+
+impl Side {
+    /// The side the window in `slot` is on.
+    pub fn of_window(slot: &str) -> Self {
+        if slot.starts_with("device-") {
+            Self::Away
+        } else {
+            Self::Here
+        }
+    }
 }
 
 /// Reading a target clears its existing alert on a focus edge. An opted-in
@@ -793,6 +818,34 @@ mod tests {
         });
         let bytes = postcard::to_stdvec(&event).unwrap();
         assert_eq!(postcard::from_bytes::<Event>(&bytes).unwrap(), event);
+    }
+
+    #[test]
+    fn a_devices_notice_names_the_device_first_and_never_calls_it_this_computer() {
+        let mut event = Event::session(
+            TerminalId::new(),
+            Provider::Codex,
+            "/srv/project".into(),
+            Evidence {
+                key: "resume".into(),
+                kind: Kind::NotResumed,
+            },
+        );
+        let here = presentation::message(&event, true);
+        assert_eq!(here.title, "Codex · project");
+        assert_eq!(here.body, "Did not resume when this computer started");
+        let there = presentation::device_message(&event, true, "build-host");
+        assert_eq!(there.title, "build-host · Codex · project");
+        assert_eq!(there.body, "Did not resume when build-host started");
+        event.content = Some(Content {
+            conversation: "Fix the parser".into(),
+            preview: "Ran out of memory".into(),
+            request: None,
+        });
+        event.evidence.kind = Kind::Failed;
+        let there = presentation::device_message(&event, true, "build-host");
+        assert_eq!(there.title, "build-host · Fix the parser");
+        assert_eq!(there.body, "Run failed: Ran out of memory\nCodex · project");
     }
 
     #[test]

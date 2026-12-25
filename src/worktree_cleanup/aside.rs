@@ -85,6 +85,10 @@ struct Record {
     made: Made,
     /// Git's locks that the removal holds until it is over.
     locks: Vec<Lock>,
+    /// The device and the directory the worktree lies in, where the file
+    /// system tells directories apart for good; see [`Removal::is_lost`].
+    #[serde(default)]
+    within: Option<(u64, Made)>,
 }
 
 /// Tells a directory from a later one at the same path, which can get the same
@@ -132,19 +136,25 @@ impl Lock {
         })
     }
 
-    /// Removes the lock if it is still the one the removal made.
-    fn release(&self) {
+    /// Removes the lock if it is still the one the removal made. An error
+    /// means that it may still be there.
+    fn release(&self) -> io::Result<()> {
         let path = Path::new(OsStr::from_bytes(&self.path));
         if path.extension() != Some(OsStr::new("lock")) {
-            return;
+            return Ok(());
         }
-        let ours = fs::symlink_metadata(path).is_ok_and(|metadata| {
-            metadata.is_file()
+        let removed = fs::symlink_metadata(path).and_then(|metadata| {
+            let ours = metadata.is_file()
                 && metadata.ino() == self.inode
-                && (metadata.ctime(), metadata.ctime_nsec()) == self.changed
+                && (metadata.ctime(), metadata.ctime_nsec()) == self.changed;
+            if ours { fs::remove_file(path) } else { Ok(()) }
         });
-        if ours && let Err(error) = fs::remove_file(path) {
-            tracing::warn!(path = %path.display(), %error, "the lock of an interrupted worktree removal was kept");
+        match removed {
+            Err(error) if !is_absent(&error) => {
+                tracing::warn!(path = %path.display(), %error, "the lock of an interrupted worktree removal was kept");
+                Err(error)
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -160,6 +170,9 @@ pub(super) struct Removal {
     undecided: u64,
     /// Whether the record ends in [`UNCHECKED`].
     unchecked: bool,
+    /// Whether the record says that the files go, or may, as writing that was
+    /// begun.
+    decided: bool,
     common: PathBuf,
     parent: Root,
     name: OsString,
@@ -186,6 +199,85 @@ fn try_lock(file: &File) -> io::Result<bool> {
     }
 }
 
+/// Whether `error` says that the file system has no such call. Network file
+/// systems and those run by a program lack some.
+fn is_unsupported(error: &io::Error) -> bool {
+    // The last two are one number on Linux.
+    error.raw_os_error().is_some_and(|code| {
+        [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+    })
+}
+
+/// Whether `error` leaves open what became of the call, as one that got lost on
+/// its way to a server or back does.
+fn is_unanswered(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EIO
+                | libc::ETIMEDOUT
+                | libc::ESTALE
+                | libc::EINTR
+                | libc::ENOTCONN
+                | libc::ECONNABORTED
+                | libc::EHOSTDOWN
+        )
+    )
+}
+
+/// The result of waiting until something is on the disk. A file system that
+/// can't say so keeps nothing any safer for whoever insists.
+fn synced(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if is_unsupported(&error) => {
+            tracing::debug!(%error, "a file system can't say what would outlast a power loss");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn sync_directory(directory: &Root) -> io::Result<()> {
+    synced(fs_safety::sync_directory(directory))
+}
+
+/// Gives the file `from` in `directory` the name `to`, unless something has it.
+fn take_name(directory: &Root, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    match fs_safety::rename_new_within(directory, from, to) {
+        Ok(()) => Ok(()),
+        Err(error) if error.is_already_exists() => Err(io::Error::other("it has been locked")),
+        Err(error) => {
+            tracing::debug!(%error, "a file is linked, as it can't be renamed without replacing");
+            link_name(directory, from, to)
+        }
+    }
+}
+
+/// [`take_name`] where a rename can't be told to replace nothing. A link never
+/// does. The file keeps its other name.
+fn link_name(directory: &Root, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    let directory = directory.path();
+    fs::hard_link(directory.join(from), directory.join(to)).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            io::Error::other("it has been locked")
+        } else if is_unsupported(&error) || error.raw_os_error() == Some(libc::EPERM) {
+            io::Error::other(
+                "the file system the repository is on has no safe way to lock the worktree for Git. Use `git worktree remove` instead",
+            )
+        } else {
+            error
+        }
+    })
+}
+
+/// Tells the directory `parent` from any other that is ever at its path, such
+/// as the one a disk is mounted on.
+fn identity(parent: &Root) -> Option<(u64, Made)> {
+    let metadata = fs::symlink_metadata(parent.path()).ok()?;
+    let made = Made::of(&metadata);
+    made.at.is_some().then(|| (metadata.dev(), made))
+}
+
 /// The directory `path` lies in, and its name there.
 fn place(path: &Path) -> io::Result<(Root, OsString)> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
@@ -201,13 +293,13 @@ fn sync_file_system(directory: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     // SAFETY: the descriptor is open for the whole call.
     if unsafe { libc::syncfs(directory.as_raw_fd()) } != 0 {
-        return Err(io::Error::last_os_error());
+        return synced(Err(io::Error::last_os_error()));
     }
     #[cfg(not(target_os = "linux"))]
     {
         // SAFETY: it takes nothing and always succeeds.
         unsafe { libc::sync() };
-        directory.sync_all()?;
+        synced(directory.sync_all())?;
     }
     Ok(())
 }
@@ -231,14 +323,16 @@ impl Removal {
                 .iter()
                 .map(|lock| Lock::of(lock))
                 .collect::<Result<_, _>>()?,
+            within: None,
         };
         Self::write(common, checkout.path(), record, b"")
     }
 
     /// Records `record`, which is about the worktree at `path`. `decision` is
     /// empty or [`UNCHECKED`].
-    fn write(common: &Path, path: &Path, record: Record, decision: &[u8]) -> io::Result<Self> {
+    fn write(common: &Path, path: &Path, mut record: Record, decision: &[u8]) -> io::Result<Self> {
         let (parent, name) = place(path)?;
+        record.within = identity(&parent);
         let mut line = serde_json::to_vec(&record)?;
         line.push(b'\n');
         let undecided = line.len() as u64;
@@ -252,7 +346,7 @@ impl Removal {
         // Under this name nobody takes it for the record of a stopped daemon
         // before it is locked and written.
         let unfinished = directory.join(format!("{id}.new"));
-        let file = Self::write_record(&unfinished, &line)
+        let file = Self::write_record(&unfinished, &line, record.being_made)
             .and_then(|file| {
                 fs::rename(&unfinished, directory.join(id.to_string()))?;
                 Ok(file)
@@ -266,27 +360,38 @@ impl Removal {
             file,
             undecided,
             unchecked: decision == UNCHECKED,
+            decided: false,
             common: common.to_owned(),
             parent,
             name,
             keep: false,
         };
-        fs_safety::sync_directory(&Root::open(&directory)?)?;
+        sync_directory(&Root::open(&directory)?)?;
         Ok(removal)
     }
 
-    fn write_record(path: &Path, line: &[u8]) -> io::Result<File> {
+    fn write_record(path: &Path, line: &[u8], being_made: bool) -> io::Result<File> {
         let mut file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(path)?;
-        if !try_lock(&file)? {
-            return Err(io::Error::other("its record is in use"));
+        match try_lock(&file) {
+            Ok(true) => {}
+            Ok(false) => return Err(io::Error::other("its record is in use")),
+            // Another daemon would take a running one for one cut short.
+            Err(error) if is_unsupported(&error) || error.raw_os_error() == Some(libc::ENOLCK) => {
+                return Err(io::Error::other(if being_made {
+                    "cagents can't restore worktrees safely on this file system"
+                } else {
+                    "cagents can't delete worktrees safely on this file system, and saved nothing of this one. Before you use `git worktree remove`, put commits that are on no branch on one with `git branch NAME COMMIT`, and move ignored files that you need elsewhere, as Git deletes those too"
+                }));
+            }
+            Err(error) => return Err(error),
         }
         file.write_all(line)?;
-        file.sync_all()?;
+        synced(file.sync_all())?;
         Ok(file)
     }
 
@@ -304,29 +409,78 @@ impl Removal {
             self.keep = self.let_go().is_err();
             return Err(refused(&error));
         }
-        if let Err(error) = fs_safety::rename_within(&self.parent, &self.name, &hidden(self.id)) {
+        // From here on, only the record and the lock may lead to the folder.
+        self.keep = true;
+        let Err((error, whereabouts)) = self.hide() else {
+            return Ok(());
+        };
+        if whereabouts == Whereabouts::Kept {
             self.keep = self.let_go().is_err();
             return Err(refused(&error));
         }
-        self.keep = true;
-        Ok(())
+        // By then, nobody answers from memory any more.
+        leave(self.id);
+        Err(format!(
+            "It isn't certain whether the worktree's folder was taken away: {error}. If it isn't {}, it is {}. cagents looks again in a few minutes and puts it back. None of its files were deleted.",
+            self.place().display(),
+            self.aside().display()
+        ))
+    }
+
+    /// Where the folder belongs.
+    fn place(&self) -> PathBuf {
+        self.parent.path().join(&self.name)
+    }
+
+    /// Gives the folder its hidden name. An error comes with where it is then.
+    fn hide(&self) -> Result<(), (io::Error, Whereabouts)> {
+        let place = self.place();
+        let folder = |metadata: &fs::Metadata| (metadata.dev(), Made::of(metadata));
+        let before = look(&place).ok().flatten().as_ref().map(folder);
+        // Nothing can be replaced: the name is this record's own and free.
+        // Some network file systems refuse a rename that is told not to.
+        let Err(error) =
+            fs_safety::rename_within_or_errno(&self.parent, &self.name, &hidden(self.id))
+        else {
+            return Ok(());
+        };
+        // Over a network, the answer alone can get lost.
+        let at_place = match look(&place) {
+            Ok(Some(now)) => before.map(|before| before == folder(&now)),
+            Ok(None) => Some(false),
+            Err(_) => None,
+        };
+        let at_hidden = look(&self.aside()).ok().map(|there| there.is_some());
+        match whereabouts(at_place, at_hidden) {
+            Whereabouts::Moved => Ok(()),
+            // The looks may show what this computer remembers from before.
+            Whereabouts::Kept if is_unanswered(&error) => Err((error, Whereabouts::Unknown)),
+            whereabouts => Err((error, whereabouts)),
+        }
     }
 
     /// Puts the folder back, after `reason` stopped the removal.
     pub(super) fn put_back(mut self, reason: &str) -> String {
         // It is let go of before Git's record goes, which may have failed.
-        if self.is_known()
-            && !self.holds()
+        if matches!(self.is_known(), Ok(true))
+            && !matches!(self.holds(), Ok(true))
             && let Err(error) = self.hold()
         {
             tracing::warn!(%error, "a worktree couldn't be locked while its folder is put back");
         }
         // Were this written after the folder is back, a power loss in between
         // could bring back the decision to delete it alone.
-        let undecided = self.undecide();
+        let undecided = match self.undecide() {
+            // Such a record never lets files go, so it may stay as it is.
+            Err(error) if !self.decided => {
+                tracing::debug!(%error, "the record of a worktree being made was left as it is");
+                Ok(())
+            }
+            undecided => undecided,
+        };
         let (place, error) = match self.return_folder() {
             // The record has to outlast what it says.
-            Ok(()) => match fs_safety::sync_directory(&self.parent) {
+            Ok(()) => match sync_directory(&self.parent) {
                 Ok(()) => {
                     self.keep = self.let_go().is_err() && undecided.is_ok();
                     return reason.to_owned();
@@ -336,13 +490,22 @@ impl Removal {
                     error.to_string(),
                 ),
             },
-            Err(error) => (
-                format!(
-                    "Its folder couldn't be put back and is now {}",
-                    self.aside().display()
-                ),
-                error.to_string(),
-            ),
+            Err(error) => {
+                let aside = self.aside();
+                let place = if matches!(look(&aside), Ok(Some(_))) {
+                    format!(
+                        "Its folder couldn't be put back and is now {}",
+                        aside.display()
+                    )
+                } else {
+                    format!(
+                        "It isn't certain whether its folder was put back. If it isn't {}, it is {}",
+                        self.place().display(),
+                        aside.display()
+                    )
+                };
+                (place, error.to_string())
+            }
         };
         if let Err(error) = undecided {
             // It still says that the files go. Without it, they stay.
@@ -354,9 +517,12 @@ impl Removal {
 
     /// Whether Git still has the very record of the worktree that this is
     /// about, and not a later one of the same name.
-    fn is_known(&self) -> bool {
-        fs::symlink_metadata(self.admin())
-            .is_ok_and(|metadata| Made::of(&metadata) == self.record.made)
+    fn is_known(&self) -> io::Result<bool> {
+        match fs::symlink_metadata(self.admin()) {
+            Ok(metadata) => Ok(Made::of(&metadata) == self.record.made),
+            Err(error) if is_absent(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     fn admin(&self) -> &Path {
@@ -366,7 +532,22 @@ impl Removal {
     /// Whatever has come to be at its place stays: a folder can't replace a
     /// file, nor a folder with anything in it.
     fn return_folder(&self) -> Result<(), fs_safety::ResolveError> {
-        fs_safety::rename_within(&self.parent, &hidden(self.id), &self.name)
+        fs_safety::rename_within(&self.parent, &hidden(self.id), &self.name).or_else(|error| {
+            // As in [`Self::hide`].
+            if is_free(&self.aside()) && matches!(self.is_back(&self.place()), Ok(true)) {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })
+    }
+
+    /// Whether the folder is gone for good, rather than on a disk that is
+    /// away: it isn't in the very directory it was in.
+    fn is_lost(&self) -> bool {
+        let there = || self.record.within.is_some() && identity(&self.parent) == self.record.within;
+        // A disk can come or go between two looks.
+        there() && is_free(&self.aside()) && is_free(&self.stored()) && there()
     }
 
     fn mark(&self) -> PathBuf {
@@ -378,13 +559,19 @@ impl Removal {
         format!("{doing} ({})\n", self.id)
     }
 
-    fn holds(&self) -> bool {
+    fn holds(&self) -> io::Result<bool> {
         self.is_mark(&self.mark())
     }
 
     /// Whether the lock at `path` is the one of this very record.
-    fn is_mark(&self, path: &Path) -> bool {
-        fs::read(path).is_ok_and(|reason| reason == self.reason().as_bytes())
+    fn is_mark(&self, path: &Path) -> io::Result<bool> {
+        match fs::read(path) {
+            Ok(reason) => Ok(reason == self.reason().as_bytes()),
+            Err(error) if is_absent(&error) || error.kind() == io::ErrorKind::IsADirectory => {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Locks the worktree as `git worktree lock` does. Git would otherwise
@@ -399,34 +586,35 @@ impl Removal {
             .open(&path)
             .and_then(|mut file| {
                 file.write_all(self.reason().as_bytes())?;
-                file.sync_all()
+                synced(file.sync_all())
             })
-            .and_then(|()| {
-                fs_safety::rename_new_within(&admin, OsStr::new(&unfinished), OsStr::new("locked"))
-                    .map_err(|error| {
-                        if error.is_already_exists() {
-                            io::Error::other("it has been locked")
-                        } else {
-                            io::Error::other(error)
-                        }
-                    })
-            })
-            .inspect_err(|_| {
-                let _ = fs::remove_file(&path);
-            });
-        held?;
-        fs_safety::sync_directory(&admin)
+            .and_then(|()| take_name(&admin, OsStr::new(&unfinished), OsStr::new("locked")));
+        // A rename has taken this name away already.
+        let _ = fs::remove_file(&path);
+        // The answer can get lost over a network, but not whose lock it is.
+        let holds = self.holds();
+        if !matches!(holds, Ok(true)) {
+            held?;
+            return Err(holds
+                .err()
+                .unwrap_or_else(|| io::Error::other("it has been locked")));
+        }
+        sync_directory(&admin)
     }
 
     /// Takes back [`Self::hold`], and no lock of anyone else. While that
     /// fails the record has to stay, as nothing else will ever try again.
     pub(super) fn let_go(&self) -> io::Result<()> {
         let mark = self.mark();
-        if !self.holds() {
-            return Ok(());
-        }
-        match fs::remove_file(&mark) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+        let removed = self.holds().and_then(|holds| {
+            if holds {
+                fs::remove_file(&mark)
+            } else {
+                Ok(())
+            }
+        });
+        match removed {
+            Err(error) if !is_absent(&error) => {
                 tracing::warn!(path = %mark.display(), %error, "a worktree whose removal is over stays locked");
                 Err(error)
             }
@@ -443,17 +631,24 @@ impl Removal {
 
     fn mark_decided(&mut self) -> io::Result<()> {
         // Where the folder is has to be known for as long as its files go.
-        fs_safety::sync_directory(&self.parent)?;
+        sync_directory(&self.parent)?;
+        self.decided = true;
         self.file.seek(io::SeekFrom::Start(self.undecided))?;
         self.file.write_all(DECIDED)?;
-        self.file.sync_all()?;
+        synced(self.file.sync_all())?;
         self.unchecked = false;
         Ok(())
     }
 
     fn undecide(&mut self) -> io::Result<()> {
+        if !self.decided && !self.unchecked {
+            return Ok(());
+        }
         self.file.set_len(self.undecided)?;
-        self.file.sync_all()
+        synced(self.file.sync_all())?;
+        self.decided = false;
+        self.unchecked = false;
+        Ok(())
     }
 
     /// Deletes the files behind the caller's back, one worktree at a time.
@@ -532,9 +727,44 @@ impl Removal {
     }
 }
 
-/// Whether nothing at all is at `path`.
+/// What is at `path`, if anything. An error leaves that open.
+fn look(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether nothing at all is at `path`, for certain.
 fn is_free(path: &Path) -> bool {
-    matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+    matches!(look(path), Ok(None))
+}
+
+/// Whether `error` says that a file isn't there, rather than leaving it open.
+fn is_absent(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// Where a folder is after a rename that was answered with an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whereabouts {
+    Kept,
+    Moved,
+    Unknown,
+}
+
+/// Tells that from whether the very folder is seen where it was, and whether
+/// anything is at its hidden name. `None` is for what couldn't be looked at.
+fn whereabouts(at_place: Option<bool>, at_hidden: Option<bool>) -> Whereabouts {
+    match (at_place, at_hidden) {
+        (Some(true), Some(false)) => Whereabouts::Kept,
+        (Some(false), Some(true)) => Whereabouts::Moved,
+        _ => Whereabouts::Unknown,
+    }
 }
 
 impl Drop for Removal {
@@ -804,9 +1034,13 @@ pub fn make_whole(
         admin: Vec::new(),
         made: Made { inode: 0, at: None },
         locks: Vec::new(),
+        within: None,
     };
     // Until it is whole, it is a worktree on its way out.
     let mut removal = Removal::write(&common, path, record, UNCHECKED).map_err(text)?;
+    // Were a lock unreadable only once there is something to find, every try
+    // would leave some behind.
+    removal.adopt().map_err(text)?;
     removal.keep = true;
     let taken = make(removal.reason().trim_end())
         .and_then(|()| removal.adopt().map_err(text))
@@ -832,7 +1066,7 @@ pub fn make_whole(
     if let Err(error) = whole {
         return Err(removal.give_up(path, error));
     }
-    if let Err(error) = fs_safety::sync_directory(&removal.parent) {
+    if let Err(error) = sync_directory(&removal.parent) {
         tracing::warn!(path = %path.display(), %error, "a worktree just made may not outlast a power loss");
     }
     removal.keep = removal.let_go().is_err();
@@ -843,9 +1077,14 @@ pub fn make_whole(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
     Running,
-    /// Its record is still there, so [`recover`] has yet to end it. The
-    /// worktree's folder may be this one, which only the record knows.
+    /// Its record is still there, so [`recover`] has yet to end the removal.
+    /// The worktree's folder may be this one, which only the record knows.
     Unfinished(PathBuf),
+    /// The same, but it was decided that the files in that folder go.
+    Decided(PathBuf),
+    /// As [`Self::Unfinished`], but the worktree was being made there, and may
+    /// lack files.
+    Unmade(PathBuf),
     /// Without a record nothing will ever take the lock back.
     Abandoned,
 }
@@ -859,7 +1098,13 @@ pub fn underway(project: &Path, path: &Path, reason: &str) -> Option<Progress> {
         return None;
     }
     let id = uuid::Uuid::try_parse(id).ok()?;
-    let unfinished = Progress::Unfinished(path.with_file_name(hidden(id)));
+    let folder = path.with_file_name(hidden(id));
+    let being_made = doing == MADE;
+    let unfinished = if being_made {
+        Progress::Unmade(folder.clone())
+    } else {
+        Progress::Unfinished(folder.clone())
+    };
     let Some(common) = crate::project_location::common_directory(project) else {
         return Some(unfinished);
     };
@@ -876,8 +1121,17 @@ pub fn underway(project: &Path, path: &Path, reason: &str) -> Option<Progress> {
     // SAFETY: the descriptor is open for the whole call.
     let free = unsafe { libc::flock(record.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0;
     let running = !free && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock;
-    Some(if running {
-        Progress::Running
+    if running {
+        return Some(Progress::Running);
+    }
+    let mut text = Vec::new();
+    let decided = !being_made
+        && (&record).take(RECORD_LIMIT).read_to_end(&mut text).is_ok()
+        && text
+            .strip_suffix(DECIDED)
+            .is_some_and(|line| line.ends_with(b"\n"));
+    Some(if decided {
+        Progress::Decided(folder)
     } else {
         unfinished
     })
@@ -951,18 +1205,20 @@ fn resume(common: &Path, id: uuid::Uuid) -> io::Result<()> {
     }
     let path = PathBuf::from(OsString::from_vec(record.path.clone()));
     let (parent, place) = place(&path)?;
+    let decision = &text[end + 1..];
     let removal = Removal {
         id,
         record,
         file,
         undecided: end as u64 + 1,
-        unchecked: &text[end + 1..] == UNCHECKED,
+        unchecked: decision == UNCHECKED,
+        decided: !decision.is_empty() && decision != UNCHECKED,
         common: common.to_owned(),
         parent,
         name: place,
         keep: true,
     };
-    if removal.unchecked || &text[end + 1..] == DECIDED {
+    if removal.unchecked || decision == DECIDED {
         removal.finish(&path)
     } else {
         removal.undo(&path)
@@ -972,9 +1228,27 @@ fn resume(common: &Path, id: uuid::Uuid) -> io::Result<()> {
 impl Removal {
     /// Whether the worktree's own folder is where it was: the one that leads
     /// to Git's directory for it.
-    fn is_back(&self, path: &Path) -> bool {
-        crate::project_location::git_directories(path)
-            .is_some_and(|directories| directories.private == self.admin())
+    fn is_back(&self, path: &Path) -> io::Result<bool> {
+        if let Some(directories) = crate::project_location::git_directories(path) {
+            return Ok(directories.private == self.admin());
+        }
+        // Nothing leads anywhere, or that couldn't be read.
+        let marker = path.join(".git");
+        let led = fs::metadata(&marker).and_then(|metadata| {
+            if !metadata.is_file() {
+                return Ok(false);
+            }
+            let text = fs::read(&marker)?;
+            let Some(led) = text.strip_prefix(b"gitdir: ") else {
+                return Ok(false);
+            };
+            let led = OsStr::from_bytes(led.trim_ascii_end());
+            Ok(fs::canonicalize(path.join(led))? == self.admin())
+        });
+        match led {
+            Err(error) if is_absent(&error) => Ok(false),
+            led => led,
+        }
     }
 
     /// Learns which directory of Git's belongs to the worktree being made, now
@@ -986,25 +1260,34 @@ impl Removal {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             entries => entries?,
         };
+        let mut unread = Ok(());
         for entry in entries {
             let admin = entry?.path();
             let mark = admin.join("locked");
-            if self.is_mark(&mark) {
+            let ours = self.is_mark(&mark).unwrap_or_else(|error| {
+                unread = Err(io::Error::new(
+                    error.kind(),
+                    format!("{} can't be read: {error}", mark.display()),
+                ));
+                false
+            });
+            if ours {
                 // As a folder's own marker is resolved, to compare them.
                 let admin = fs::canonicalize(admin)?;
                 // Git doesn't make it last a power loss, after which nothing
                 // else would tell whose this is.
-                File::open(&mark)?.sync_all()?;
-                fs_safety::sync_directory(&Root::open(&admin)?)?;
+                synced(File::open(&mark)?.sync_all())?;
+                sync_directory(&Root::open(&admin)?)?;
                 if let Some(worktrees) = admin.parent() {
-                    fs_safety::sync_directory(&Root::open(worktrees)?)?;
+                    sync_directory(&Root::open(worktrees)?)?;
                 }
                 self.record.made = Made::of(&fs::symlink_metadata(&admin)?);
                 self.record.admin = admin.into_os_string().into_vec();
-                break;
+                return Ok(());
             }
         }
-        Ok(())
+        // It may be the one that couldn't be read.
+        unread
     }
 
     /// Takes the folder Git just made at `path`, if it did, out of sight, and
@@ -1012,13 +1295,10 @@ impl Removal {
     /// the record doesn't let its files go.
     fn take_unused(&mut self, path: &Path) -> io::Result<()> {
         if is_free(&self.aside()) {
-            if !is_free(&self.stored()) || !self.is_known() || !self.is_back(path) {
+            if !is_free(&self.stored()) || !self.is_known()? || !self.is_back(path)? {
                 return Ok(());
             }
-            // Nothing can be replaced: the name is this record's own and free.
-            // Some network file systems refuse a rename that is told not to.
-            fs_safety::rename_within(&self.parent, &self.name, &hidden(self.id))
-                .map_err(io::Error::other)?;
+            self.hide().map_err(|(error, _)| error)?;
         }
         // Nobody can reach it by its path any more, so this stays true.
         if !is_empty_worktree(&self.aside())? {
@@ -1053,13 +1333,21 @@ impl Removal {
             Err(left) => {
                 leave(id);
                 tracing::warn!(path = %path.display(), error = %left, "a worktree that couldn't be made was left; the daemon tries again later");
-                error
+                format!(
+                    "{}. What was made of it couldn't be removed yet: {left}",
+                    error.trim_end_matches('.')
+                )
             }
         }
     }
 
-    fn release_locks(&self) {
-        self.record.locks.iter().for_each(Lock::release);
+    /// Tries every lock, whatever becomes of the others.
+    fn release_locks(&self) -> io::Result<()> {
+        let mut all = Ok(());
+        for lock in &self.record.locks {
+            all = all.and(lock.release());
+        }
+        all
     }
 
     fn undo(mut self, path: &Path) -> io::Result<()> {
@@ -1067,23 +1355,32 @@ impl Removal {
             self.adopt()?;
         }
         // Whoever took them is gone, whatever has become of the folder.
-        self.release_locks();
+        let released = self.release_locks();
         if !is_free(&self.aside()) {
             self.return_folder().map_err(io::Error::other)?;
-            fs_safety::sync_directory(&self.parent)?;
+            sync_directory(&self.parent)?;
             tracing::info!(path = %path.display(), "put back a worktree whose removal was interrupted");
-        } else if !self.is_back(path) && self.is_known() {
-            // The disk it is on may not be there yet. Nothing else than this
-            // record knows its name.
-            return Err(io::Error::other(format!(
-                "the worktree is neither at {} nor at {}",
-                path.display(),
-                self.aside().display()
-            )));
+        } else if !self.is_back(path)? && (self.is_known()? || self.holds()?) {
+            if !self.is_lost() {
+                // The disk it is on may not be there yet. Nothing else than
+                // this record knows its name.
+                return Err(io::Error::other(format!(
+                    "the worktree is neither at {} nor at {}",
+                    path.display(),
+                    self.aside().display()
+                )));
+            }
+            // What Git keeps of it is left to the person.
+            self.tell_lost(path);
         }
+        released?;
         self.let_go()?;
         self.keep = false;
         Ok(())
+    }
+
+    fn tell_lost(&self, path: &Path) {
+        tracing::info!(path = %path.display(), folder = %self.aside().display(), "stopped waiting for a worktree's folder, which someone deleted or moved while it was set aside");
     }
 
     fn finish(mut self, path: &Path) -> io::Result<()> {
@@ -1091,10 +1388,10 @@ impl Removal {
             return self.withdraw(path).map(drop);
         }
         self.keep = true;
-        self.release_locks();
+        self.release_locks()?;
         self.let_go()?;
-        if self.is_known() {
-            if self.is_gone() {
+        if self.is_known()? {
+            if self.is_gone() && !self.is_lost() {
                 // Files only go once Git's record has, so they are on a disk
                 // that isn't there yet.
                 return Err(io::Error::other(format!(
@@ -1105,7 +1402,7 @@ impl Removal {
             if is_free(path) {
                 let service = crate::repository::RepositoryService::system("git");
                 super::retire(&service, &self.common, path).map_err(io::Error::other)?;
-            } else if !self.is_back(path)
+            } else if !self.is_back(path)?
                 // A later worktree's record can have the same inode.
                 && crate::workspace_model::names_checkout(self.admin(), path)
             {
@@ -1122,21 +1419,22 @@ impl Removal {
     /// to say about one that someone uses as it is.
     fn withdraw(mut self, path: &Path) -> io::Result<Option<String>> {
         self.keep = true;
-        if !self.is_known() {
+        if !self.is_known()? {
             self.adopt()?;
         }
         if self.unchecked
             && let Err(error) = self.take_unused(path)
         {
-            if is_free(&self.aside()) {
+            // One that can't be looked at isn't known to hold anything.
+            if is_free(&self.aside()) || is_empty_worktree(&self.aside()).is_err() {
                 return Err(error);
             }
             let told = self.put_back(&error.to_string());
             tracing::info!(path = %path.display(), %told, "left a worktree that wasn't filled");
             return Ok(Some(told));
         }
-        if self.is_known() {
-            if self.is_back(path) {
+        if self.is_known()? {
+            if self.is_back(path)? {
                 // Someone copied the folder there, and uses that.
                 self.let_go()?;
             } else {
@@ -1146,19 +1444,25 @@ impl Removal {
                 let missing = nowhere
                     && (!self.unchecked || is_free(path) && !is_free(&self.admin().join("gitdir")));
                 if missing {
-                    // The disk it is on may not be there yet.
-                    return Err(io::Error::other(format!(
-                        "the folder made for the worktree at {} can't be found",
-                        path.display()
-                    )));
-                }
-                // Git may have stopped before it could remove this itself.
-                fs::rename(self.admin(), self.stored_admin())?;
-                fs_safety::sync_directory(&Root::open(&records(&self.common))?)?;
-                if nowhere {
-                    // It also makes the folder before it writes anything there.
-                    // This only ever removes an empty one.
-                    let _ = fs::remove_dir(path);
+                    if !self.is_lost() {
+                        // The disk it is on may not be there yet.
+                        return Err(io::Error::other(format!(
+                            "the folder made for the worktree at {} can't be found",
+                            path.display()
+                        )));
+                    }
+                    // Whoever moved it away may need what Git keeps of it.
+                    self.tell_lost(path);
+                    self.let_go()?;
+                } else {
+                    // Git may have stopped before it could remove this itself.
+                    fs::rename(self.admin(), self.stored_admin())?;
+                    sync_directory(&Root::open(&records(&self.common))?)?;
+                    if nowhere {
+                        // It also makes the folder before it writes anything
+                        // there. This only ever removes an empty one.
+                        let _ = fs::remove_dir(path);
+                    }
                 }
             }
         }

@@ -280,18 +280,17 @@ impl Cagents {
             }
         }
         self.register_channel_card(id);
-        let update = match self.workspace.add_card(
-            WorkspaceCard::new(id, title, CardWidth::Fraction(width))
-                .expect("utility card has a valid width"),
-            index,
-            true,
-        ) {
-            Ok(update) => update,
-            Err(error) => {
-                self.report_strip_error(StripAttempt::Open, Some(id), &error);
-                return Task::none();
-            }
-        };
+        let update =
+            match self
+                .workspace
+                .add_card(WorkspaceCard::from_saved(id, &title, width), index, true)
+            {
+                Ok(update) => update,
+                Err(error) => {
+                    self.report_strip_error(StripAttempt::Open, Some(id), &error);
+                    return Task::none();
+                }
+            };
         // Leaving a channel takes nothing out of its view, which never held
         // the pane: this moves only where the window shows it.
         self.apply_viewport(update, true, DurableChange::Navigation)
@@ -1186,6 +1185,9 @@ impl Cagents {
                     runtime.set_diff_hide_unchanged(self.settings.diff_hide_unchanged),
                 ));
             }
+        }
+        if previous.diff_ignore_whitespace != self.settings.diff_ignore_whitespace {
+            tasks.extend(self.update_diff_ignore_whitespace());
         }
         if previous.expand_description_sections != self.settings.expand_description_sections {
             self.synchronize_descriptions();

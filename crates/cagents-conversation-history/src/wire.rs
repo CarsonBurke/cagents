@@ -75,11 +75,57 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remembered: Option<String>,
     },
+    /// The model a draft of `launch` that names none runs on, as the
+    /// device's provider settings name it
+    /// ([`crate::chat::draft_model::configured`]).
+    DraftModel { launch: chat::Launch },
     /// The exact path listed by this device's history catalog.
     TranscriptMissing { path: PathBuf },
     /// Search the histories of this computer's own accounts, for a client
     /// that lists none itself, such as a paired phone's.
     Search(crate::conversation_search::Search),
+    /// Look for `query` in everything said in the conversations kept here,
+    /// for the person at a window that lists them itself. The first starts
+    /// reading what was said, and one of no words does only that.
+    Messages { query: String },
+}
+
+/// The conversations in which somebody said some of a query's words.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Messages {
+    pub heard: Vec<Heard>,
+    /// Transcripts looked through to their end, of how many there are.
+    pub read: usize,
+    pub total: usize,
+    /// Whether more is being read, so asking again can find more.
+    pub reading: bool,
+    /// Whether reading stopped short, so what was said may be missing.
+    pub failed: bool,
+}
+
+/// What was said in a conversation of a query's words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heard {
+    pub provider: crate::agent::Provider,
+    /// The conversation's ID.
+    pub conversation: String,
+    /// Which of the query's words were said, the first in the lowest bit.
+    pub words: u64,
+    /// Whether one message has the query as typed.
+    pub whole: bool,
+    /// Whether one message has all of its words.
+    pub together: bool,
+    /// What was said around the query as typed, or else around its words, the
+    /// first few that were said apart each on its own.
+    pub passages: Vec<Passage>,
+}
+
+/// A line of a message around what was looked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Passage {
+    /// Whether the person wrote the message, rather than the agent.
+    pub by_reader: bool,
+    pub text: String,
 }
 
 /// A remembered mode can enter the launch only if the device checked it.
@@ -120,9 +166,15 @@ pub enum Reply {
     Advanced(Vec<bool>),
     DraftPermission(Option<String>),
     DraftPermissionResolved(DraftPermissionResolution),
+    DraftModel(Option<String>),
     TranscriptMissing(bool),
     Search(crate::conversation_search::Found),
+    Messages(Messages),
 }
+
+/// What a daemon says of a request it doesn't know, which one from before the
+/// request existed says as well.
+pub const UNKNOWN: &str = "This computer asked for conversations in a way the device doesn't understand. Update cagents on both, then open Resume again.";
 
 fn yes() -> bool {
     true

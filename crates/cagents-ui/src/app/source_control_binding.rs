@@ -451,6 +451,7 @@ impl Cagents {
         self.cancel_source_read();
         // This read begins after every change the watcher has reported.
         self.refresh_ui.source_reload.read_started();
+        self.refresh_ui.device_source_watch.read_started();
         let request = self.refresh_ui.source_generation;
         let cancellation = CancellationToken::default();
         self.refresh_ui.source_cancel = Some(cancellation.clone());
@@ -823,7 +824,55 @@ impl Cagents {
         })
     }
 
-    /// Starts one mutation against the bound worktree.
+    /// The worktree `card`'s own Stage and Unstage act on: the one its file is
+    /// in, whichever worktree the panels show. A worktree no open project
+    /// lists has none, which the status bar says.
+    pub(super) fn staging_worktree(
+        &mut self,
+        card: CardId,
+        stage: bool,
+    ) -> Option<ActiveWorktreeKey> {
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        let worktree = &runtime.descriptor.worktree;
+        let key = self
+            .sidebar_model
+            .source_control
+            .as_ref()
+            .filter(|source| source.key.canonical_path == *worktree)
+            .map(|source| source.key.clone())
+            .or_else(|| self.sidebar_model.worktree_at(worktree));
+        if key.is_none() {
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                if stage {
+                    "The change wasn’t staged: its worktree isn’t in an open project."
+                } else {
+                    "The change wasn’t unstaged: its worktree isn’t in an open project."
+                },
+            ));
+        }
+        key
+    }
+
+    /// Whether `key`'s changes can be staged from what is open: a panel on
+    /// the worktree, or a pane showing one of its files.
+    pub(super) fn stages_from_open(&self, key: &ActiveWorktreeKey) -> bool {
+        self.source_control_is_active(key)
+            || self.cards.values().any(|runtime| {
+                matches!(runtime, CardRuntime::Repository(runtime)
+                    if runtime.descriptor.worktree == key.canonical_path
+                        || self
+                            .sidebar_model
+                            .worktree_at(&runtime.descriptor.worktree)
+                            .as_ref()
+                            == Some(key))
+            })
+    }
+
+    /// Starts one mutation against the bound worktree, or, to stage or
+    /// unstage, against that of an open file.
     ///
     /// Refused outright when the panel has moved on or a command is already
     /// running: two `git add` runs against one index corrupt each other's
@@ -835,7 +884,11 @@ impl Cagents {
         kind: MutationKind,
         commit_revision: Option<u64>,
     ) -> Option<uuid::Uuid> {
-        if !self.source_control_is_active(key)
+        let reachable = match kind {
+            MutationKind::Stage | MutationKind::Unstage => self.stages_from_open(key),
+            _ => self.source_control_is_active(key),
+        };
+        if !reachable
             || self.folder_scope(key)
             || self
                 .source_control_mutations
@@ -845,7 +898,7 @@ impl Cagents {
         }
         if self
             .source_control_model(key)
-            .is_none_or(SourceControlModel::busy)
+            .is_some_and(SourceControlModel::busy)
         {
             return None;
         }

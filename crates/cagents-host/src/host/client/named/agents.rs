@@ -283,6 +283,35 @@ pub(super) fn lost(
     reply::<AgentsLost>(frame, proof, AgentsLostReply(lost), Vec::new())
 }
 
+pub(super) fn standings(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::agent_execution::{Operation, directory::Scope};
+    let AgentStandings { authority } = payload::<AgentStandings>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Admitted as the listing of the same sessions is.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Agent {
+            authority,
+            operation: Operation::SessionsWithPlacement(Scope::All),
+        },
+    )?;
+    let standings = crate::host::agent_execution::standings(host)
+        .into_iter()
+        .map(|(session, standing)| AgentStanding {
+            session,
+            standing: standing.name().into(),
+        })
+        .collect();
+    reply::<AgentStandings>(frame, proof, AgentStandingsReply(standings), Vec::new())
+}
+
 pub(super) fn list_sessions(
     host: &SharedHost,
     client_id: ClientId,

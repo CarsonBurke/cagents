@@ -287,6 +287,9 @@ pub struct UnsentRun {
     /// The pull request or issue they entered, as they typed it.
     #[serde(default)]
     pub subject: Option<(SubjectKind, String)>,
+    /// `subject` is a link they had open instead, kept until its project is.
+    #[serde(default)]
+    pub held: bool,
     #[serde(default)]
     pub input: String,
     /// The project it was typed in, which a bare number belongs to.

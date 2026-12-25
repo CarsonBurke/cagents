@@ -85,7 +85,7 @@ pub fn git_command(directory: &Path) -> CommandSpec {
         .output_limits(MAX_FILE_INVENTORY_OUTPUT_BYTES, DEFAULT_STDERR_LIMIT)
         .args([
             "-c",
-            git_read::NO_FOUND_BARE_REPOSITORY,
+            git_read::bare_repositories(directory),
             "-c",
             "core.splitIndex=false",
             "-c",
