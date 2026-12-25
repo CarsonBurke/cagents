@@ -2395,7 +2395,7 @@ impl<'a> Attempt<'a> {
         let provider = self.wait.session.launch.provider;
         if self.begin.original
             && let Some(handle) = handle
-            && still_says_limit(provider, handle)
+            && speaks_of_usage(provider, handle)
         {
             // What its provider said, and every reading since, is known of
             // the process that was stopped.
@@ -4063,12 +4063,13 @@ fn change(
     }
 }
 
-/// Whether the last failure of `handle` is still the limit that stopped it,
-/// also once that has passed. One since, such as a command its provider
-/// refused, says nothing about usage.
-fn still_says_limit(provider: Provider, handle: &runtime::Handle) -> bool {
+/// Whether what `handle` last came to says something about usage: the limit
+/// that stopped it, also once that has passed, or a turn its provider began by
+/// itself since, which went well. Another failure, such as a command its
+/// provider refused, says nothing about usage.
+fn speaks_of_usage(provider: Provider, handle: &runtime::Handle) -> bool {
     use chat::failure::{Failure, FailureKind};
-    handle.failure().is_some_and(|failure| {
+    handle.failure().is_none_or(|failure| {
         Failure::parse(provider, &failure)
             .is_some_and(|failure| failure.kind == FailureKind::AccountLimit)
     })

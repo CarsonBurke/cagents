@@ -956,6 +956,7 @@ impl Limited {
             assert!(registry.archive_duplicate(key(default), other));
         });
     }
+
     /// Several looks at it later, the conversation was asked nothing.
     fn assert_rests(&self) {
         for _ in 0..3 {

@@ -22,7 +22,7 @@ use super::{
     SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State, Stop, Turn, Who,
     account_selection::AccountSelection, after, attempts, consoles, conversation_of, give_up,
     lineage_of, mailbox, narrowed_meanwhile, network, now, owed_modes, resume, runtime, sooner,
-    still_says_limit, unfinished, with_registry,
+    speaks_of_usage, unfinished, with_registry,
 };
 use crate::{
     account::AccountId,
@@ -607,7 +607,7 @@ impl Continuations {
         let lifted = original
             && limit.is_none()
             && live.as_ref().is_some_and(|(_, _, _, handle)| {
-                still_says_limit(wait.session.launch.provider, handle)
+                speaks_of_usage(wait.session.launch.provider, handle)
             });
         let reread = match self.due(host, &wait, &followed, original, lifted, now)? {
             Ok(reread) => reread,
