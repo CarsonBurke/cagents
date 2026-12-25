@@ -259,13 +259,21 @@ pub(super) fn draft_permission_preserves_authority(
 }
 
 /// Whether an account whose own configuration starts a Codex draft in
-/// `configured` can start it in `shown`. A start names a read-only mode, which
-/// can only narrow one that allows changes, but could ask less than another
-/// read-only one, or than one that can't be told.
+/// `configured` can start it in `shown`. A start names a read-only mode only
+/// where it allows no more than `configured`, narrowing one that allows
+/// changes without weakening its approval policy.
 pub(super) fn codex_keeps_shown_mode(shown: &str, configured: Option<&str>) -> bool {
     use chat::permission_mode::codex_reads_only;
     draft_permission_preserves_authority(Provider::Codex, Some(shown), configured)
-        || codex_reads_only(shown) && configured.is_some_and(|mode| !codex_reads_only(mode))
+        || codex_reads_only(shown)
+            && configured.is_some_and(|mode| {
+                !codex_reads_only(mode)
+                    && crate::agent_execution::permission::allows_no_more(
+                        Provider::Codex,
+                        mode,
+                        shown,
+                    )
+            })
 }
 
 /// The mode a Claude or Codex draft launched as `launch` starts in, by the

@@ -1727,12 +1727,17 @@ fn a_codex_draft_stays_where_its_permissions_hold() {
         let runtime = app.chat_runtime_mut(target).unwrap();
         Arc::make_mut(&mut runtime.snapshot).permission_mode = Some(mode.into());
     };
-    // Naming read-only narrows what allows changes. It would ask less than a
-    // stricter read-only mode, or than permissions nobody can tell.
+    // Naming read-only narrows what allows changes without weakening its
+    // approval policy, and won't stand in for permissions nobody can tell.
+    let untrusted = format!(
+        "[projects.\"{}\"]\ntrust_level = \"untrusted\"\n",
+        project.display()
+    );
     set_mode(&mut app, "readOnly");
     for (config, kept) in [
         ("", true),
         (trusted.as_str(), true),
+        (untrusted.as_str(), false),
         (
             "approval_policy = \"untrusted\"\nsandbox_mode = \"read-only\"\n",
             false,
@@ -1746,6 +1751,9 @@ fn a_codex_draft_stays_where_its_permissions_hold() {
             "{config}"
         );
     }
+    set_mode(&mut app, "never/read-only");
+    configure_other(&trusted);
+    assert!(!elsewhere(&app).unwrap().kept_on(&other.id()));
     set_mode(&mut app, "workspaceWrite");
 
     let send = |app: &mut Cagents| {
