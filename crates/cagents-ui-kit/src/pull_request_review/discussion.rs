@@ -61,6 +61,7 @@ pub struct PendingComment {
     side: ReviewDiffSide,
     line: Option<u64>,
     start_line: Option<u64>,
+    start_side: Option<ReviewDiffSide>,
 }
 
 pub fn pending_snapshot(
@@ -91,6 +92,7 @@ pub fn pending_snapshot(
                 side: thread.side,
                 line: thread.line,
                 start_line: thread.start_line,
+                start_side: thread.start_side,
             });
         }
     }

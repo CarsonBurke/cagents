@@ -1130,9 +1130,9 @@ impl AddReviewThreadRequest {
         validate_comment_body(&self.body)?;
         let ReviewThreadSubject::Lines {
             line,
+            side,
             start_line,
             start_side,
-            ..
         } = self.subject
         else {
             return Ok(());
@@ -1144,9 +1144,10 @@ impl AddReviewThreadRequest {
             });
         }
         // A one-line range (`start_line == line`) is legal; only an inverted
-        // range is not.
+        // same-side range is not. Cross-side ranges compare line numbers from
+        // two versions of the file, where `start > line` can be valid.
         if let Some(start) = start_line
-            && (start == 0 || start > line)
+            && (start == 0 || (start_side.unwrap_or(side) == side && start > line))
         {
             return Err(GitHubValidationError::InvalidField {
                 field: "start_line",
