@@ -1920,7 +1920,7 @@ impl Cagents {
 
     /// What [`Action::SwitchAnyway`] lets go of.
     fn changes_lost_by_switch(&self) -> Option<String> {
-        self.unsent_changes_lost_by("switch")
+        self.unsent_changes_lost_by(LeavingBy::SwitchDevice)
     }
 
     /// Whether the opened window has to wait beside this one.
@@ -2154,7 +2154,7 @@ impl Cagents {
             Action::FinishSwitch => return self.finish_device_switch(),
             Action::SwitchAnyway => {
                 if self.device_ui.ready_switch.is_some() && self.device_switch_blocker().is_none() {
-                    self.give_up_unsent_changes();
+                    self.give_up_unsent_changes(LeavingBy::SwitchDevice);
                 }
                 return self.finish_device_switch();
             }

@@ -832,7 +832,7 @@ impl Cagents {
         &mut self,
         update: update_ui::Action,
     ) -> Option<Task<Message>> {
-        self.unsent_changes_lost_by("update")?;
+        self.unsent_changes_lost_by(LeavingBy::Update)?;
         self.dialogs.automation_close_generation =
             self.dialogs.automation_close_generation.wrapping_add(1);
         self.dialogs.transient_work_close = Some(self.core.main_window_id()?);

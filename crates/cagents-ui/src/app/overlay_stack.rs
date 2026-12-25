@@ -793,10 +793,19 @@ impl Cagents {
             }
         }
         let (title, detail) = if let Some(blocker) = self.window_close_transient_blocker() {
-            ("Keep unsaved work before closing", Cow::Borrowed(blocker))
-        } else if let Some(lost) =
-            self.unsent_changes_lost_by(if updating { "update" } else { "close" })
-        {
+            (
+                if updating {
+                    "Keep unsaved work before updating"
+                } else {
+                    "Keep unsaved work before closing"
+                },
+                Cow::Borrowed(blocker),
+            )
+        } else if let Some(lost) = self.unsent_changes_lost_by(if updating {
+            LeavingBy::Update
+        } else {
+            LeavingBy::Close
+        }) {
             controls.push(
                 crate::ui_controls::button::destructive(if updating {
                     "Update anyway"
@@ -816,6 +825,19 @@ impl Cagents {
                     "Close before your changes are saved?"
                 },
                 Cow::Owned(lost),
+            )
+        } else if updating {
+            controls.push(
+                crate::ui_controls::button::primary("Update")
+                    .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
+                    .on_press(Message::DiscardUnsentChangesAndClose(
+                        self.dialogs.automation_close_generation,
+                    ))
+                    .into(),
+            );
+            (
+                "Your changes are saved",
+                Cow::Borrowed("The background service has them now. You can update."),
             )
         } else {
             (

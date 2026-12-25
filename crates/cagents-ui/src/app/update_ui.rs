@@ -40,8 +40,8 @@ pub(super) struct State {
     watch_review_fixture: bool,
     inspecting: bool,
     /// The installed UI executable this window has been left behind by.
-    superseded: Option<PathBuf>,
-    restarting: bool,
+    pub(super) superseded: Option<PathBuf>,
+    pub(super) restarting: bool,
     pub(super) confirmation: Option<crate::update::UpdateConfirmation>,
     submitted_confirmation: Option<String>,
     /// The conversations a confirmed update holds new turns in, by job.
