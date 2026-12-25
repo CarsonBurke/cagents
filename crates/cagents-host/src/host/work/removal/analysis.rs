@@ -6,10 +6,8 @@ use crate::{
     process::{
         CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
     },
-    repository::git_read,
-    worktree_content::{
-        Blocker, IgnoredEntry, Inspection, Operation, Request, SNAPSHOT_REFS, Snapshot, Verdict,
-    },
+    repository::{KEEPING_REFS, git_read},
+    worktree_content::{Blocker, IgnoredEntry, Inspection, Operation, Request, Snapshot, Verdict},
     worktree_snapshot::{self, Contents, IDENTITY},
 };
 use sha2::{Digest, Sha256};
@@ -1360,19 +1358,19 @@ fn analyze_with(
     let untracked = git.changed_by(&work_tree, &full_tree, Some("--diff-filter=A"))?;
     let lossy = filtered(&git, path, &full_tree, scratch.path())?;
 
-    // A remote-tracking ref disappears with a pruning fetch once its branch
-    // is deleted, so it never keeps commits alive.
-    let holders = git.read([
-        "for-each-ref",
-        // One more than `taken`, which may come first.
-        "--count=2",
-        "--format=%(refname)",
-        "--contains",
-        &head,
-        "refs/heads/",
-        "refs/tags/",
-        SNAPSHOT_REFS,
-    ])?;
+    // The default branch is among the targets below.
+    let holders = git.read(
+        [
+            "for-each-ref",
+            // One more than `taken`, which may come first.
+            "--count=2",
+            "--format=%(refname)",
+            "--contains",
+            &head,
+        ]
+        .into_iter()
+        .chain(KEEPING_REFS),
+    )?;
     let reachable = holders
         .split(|byte| *byte == b'\n')
         .any(|name| !name.is_empty() && taken.is_none_or(|taken| name != taken.as_bytes()));

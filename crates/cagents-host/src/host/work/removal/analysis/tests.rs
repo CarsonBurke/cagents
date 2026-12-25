@@ -1,6 +1,7 @@
 use super::*;
 use crate::process::{CancellationToken, DEFAULT_STDERR_LIMIT};
 use crate::repository::MAX_FILE_INVENTORY_OUTPUT_BYTES;
+use crate::worktree_content::SNAPSHOT_REFS;
 use std::path::Path;
 use std::time::Duration;
 

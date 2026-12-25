@@ -1,7 +1,7 @@
 //! The commits a worktree moved away from, by a reset, a rebase or leaving a
 //! detached HEAD. Its own log of HEAD, which goes with it, may be all that
 //! still knows them.
-use super::{ContentError, SNAPSHOT_REFS, Snapshot, checked, git_command, succeeded};
+use super::{ContentError, Snapshot, checked, git_command, succeeded};
 use crate::process::CancellationToken;
 use std::{
     collections::HashSet,
@@ -94,8 +94,8 @@ fn find(
         revisions.extend_from_slice(commit);
         revisions.push(b'\n');
     }
-    let default = crate::repository::RepositoryService::system("git")
-        .default_branch_ref(repository, cancellation)
+    let keeping = crate::repository::RepositoryService::system("git")
+        .keeping_revisions(repository, cancellation)
         .map_err(|error| error.to_string())?;
     let mut directory = OsString::from("--git-dir=");
     directory.push(admin);
@@ -116,11 +116,8 @@ fn find(
                 "ORIG_HEAD",
                 "--not",
                 "HEAD",
-                "--branches",
-                "--tags",
             ])
-            .arg(format!("--glob={SNAPSHOT_REFS}"))
-            .args(default.clone())
+            .args(keeping.clone())
             .stdin(revisions.clone())
             .env("LC_ALL", "C");
         let output = succeeded(&command, cancellation).map_err(|error| error.to_string())?;

@@ -3781,8 +3781,8 @@ fn deletion_keeps_commits_only_a_detached_head_holds() {
         .unwrap_err();
     assert!(
         failure.starts_with(
-            "Could not check whether detached HEAD 0123456789ab has commits on no branch, \
-                 tag or remote, so the worktree was kept:"
+            "Could not check whether detached HEAD 0123456789ab has commits on no branch \
+                 or tag, so the worktree was kept:"
         ),
         "{failure}"
     );
@@ -3790,15 +3790,33 @@ fn deletion_keeps_commits_only_a_detached_head_holds() {
     let refusal = service
         .refuse_losing_detached_commits(&repository, record(&detached), &cancellation)
         .unwrap_err();
-    assert_eq!(
-        refusal,
-        format!(
-            "Detached HEAD {short} has 2 commits on no branch, tag or remote, which deleting \
-                 the worktree would lose. Keep them on a branch first, for example with \
-                 `git branch NAME {short}`."
-        )
+    let expected = format!(
+        "Detached HEAD {short} has 2 commits on no branch or tag here, which deleting the \
+         worktree could lose, pushed or not. Keep them on a branch first, for example with \
+         `git branch NAME {short}`."
     );
+    assert_eq!(refusal, expected);
     assert!(detached.is_dir());
+
+    // A pruning fetch drops a remote-tracking branch, unless it is the
+    // default one.
+    let refused = || {
+        service
+            .refuse_losing_detached_commits(&repository, record(&detached), &cancellation)
+            .err()
+    };
+    let topic = "refs/remotes/origin/topic";
+    git(&repository, &["update-ref", topic, &head]);
+    assert_eq!(refused(), Some(expected));
+    git(
+        &repository,
+        &["symbolic-ref", "refs/remotes/origin/HEAD", topic],
+    );
+    assert_eq!(refused(), None);
+    git(
+        &repository,
+        &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
+    );
 
     // A tag holds them as well as a branch would.
     git(&repository, &["tag", "kept", &head]);

@@ -87,7 +87,7 @@ use std::{
 mod complete_inventory;
 mod created_base;
 mod default_branch;
-pub use default_branch::is_ref_of_branch;
+pub use default_branch::{KEEPING_REFS, is_ref_of_branch};
 mod discard_checkout;
 pub use discard_checkout::DiscardCheckout;
 #[cfg(feature = "host")]
