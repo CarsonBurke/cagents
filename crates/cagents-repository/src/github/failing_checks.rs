@@ -49,11 +49,21 @@ impl<E: ProcessExecutor> GitHubService<E> {
         wait: Duration,
         cancellation: &CancellationToken,
     ) {
-        let rows = pull_requests
+        let failing = pull_requests
             .into_iter()
-            .filter(|row| only_called_failing(row))
-            .take(ROWS)
-            .collect::<Vec<_>>();
+            .filter(|row| only_called_failing(row));
+        self.list_checks(repository, failing, wait, cancellation);
+    }
+
+    /// As [`Self::list_failing_checks`], for whichever rows these are.
+    fn list_checks<'a>(
+        &self,
+        repository: &GitHubRepoKey,
+        rows: impl Iterator<Item = &'a mut PullRequest>,
+        wait: Duration,
+        cancellation: &CancellationToken,
+    ) {
+        let rows = rows.take(ROWS).collect::<Vec<_>>();
         if rows.is_empty() {
             return;
         }
@@ -169,15 +179,34 @@ impl<E: ProcessExecutor> GitHubService<E> {
         wait: Duration,
         cancellation: &CancellationToken,
     ) {
-        let (first, rest) = pull_requests
-            .iter_mut()
-            .partition::<Vec<_>, _>(|row| checked_out.contains(&row.head_ref_name.as_str()));
         self.list_failing_checks(
             repository,
-            first.into_iter().chain(rest),
+            checked_out_first(pull_requests, checked_out),
             wait,
             cancellation,
         );
+    }
+
+    /// Brings the checks of a listing kept because GitHub says nothing changed
+    /// up to date, `checked_out` branches first: they are run again, and stop
+    /// or start holding up a merge, without a change it would show. Those
+    /// listed here or by another reader lately are only taken over, and
+    /// without a cache to share them the listing stays as it was.
+    pub(super) fn refresh_listed_checks(
+        &self,
+        repository: &GitHubRepoKey,
+        pull_requests: &mut [PullRequest],
+        checked_out: &[&str],
+        wait: Duration,
+        cancellation: &CancellationToken,
+    ) {
+        if polling::shared_root().is_none() {
+            return;
+        }
+        let failing = checked_out_first(pull_requests, checked_out).filter(|row| {
+            only_called_failing(row) || row.state.0 == "OPEN" && row.checks_read_at.is_some()
+        });
+        self.list_checks(repository, failing, wait, cancellation);
     }
 }
 
@@ -292,6 +321,17 @@ fn missed(
             count: count.saturating_add(1),
         }),
     }
+}
+
+/// The rows, those from `checked_out` branches before the others.
+fn checked_out_first<'a>(
+    pull_requests: &'a mut [PullRequest],
+    checked_out: &[&str],
+) -> impl Iterator<Item = &'a mut PullRequest> + use<'a> {
+    let (first, rest) = pull_requests
+        .iter_mut()
+        .partition::<Vec<_>, _>(|row| checked_out.contains(&row.head_ref_name.as_str()));
+    first.into_iter().chain(rest)
 }
 
 /// Whether all a row says of its checks is that GitHub calls them failing.
