@@ -272,6 +272,9 @@ fn dispatch(
         Some(AttachCheckedTerminal::CAPABILITY) => {
             terminals::attach_checked(host, client_id, stream, frame, proof)
         }
+        Some(crate::terminal::typing::Typing::CAPABILITY) => {
+            terminals::typing(host, client_id, stream, frame, proof)
+        }
         Some(ReopenObservedProject::CAPABILITY) => {
             workspace::reopen_project(host, client_id, stream, frame, proof)
         }

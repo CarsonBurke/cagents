@@ -157,6 +157,14 @@ impl Outbox {
         }
     }
 
+    /// Has `commands` go out before everything that waits.
+    pub(super) fn precede(&mut self, commands: Vec<ClientCommand>) {
+        for command in commands.into_iter().rev() {
+            self.bytes += command.weight();
+            self.waiting.push_front(command);
+        }
+    }
+
     /// Has `command` go out after everything that waits. Scrolling that follows
     /// scrolling adds to it.
     pub(super) fn queue(&mut self, command: ClientCommand) {
