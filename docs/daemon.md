@@ -453,8 +453,8 @@ automatically, and `cagents daemon upgrade` does the same from the command line
 (see [Updating](installation.md#updating)). The verified installer's
 `--restart-daemon` replaces the daemon at once, without that review.
 
-With that option, before switching any executable, the installer checks that the old installed
-CLI advertises `daemon prepare-upgrade`, calls it with
+Given that option, the installer first checks, before switching any executable,
+that the old installed CLI advertises `daemon prepare-upgrade`, calls it with
 `--json daemon prepare-upgrade --yes`, and waits for the old daemon to report
 that it has stopped. Preparation is daemon-owned: it validates recovery
 authority, freezes mutations, durably checkpoints supported sessions, and only

@@ -104,7 +104,6 @@ GH = r"""#!/usr/bin/python3 -I
 import json, os, shutil, subprocess, sys, zlib
 from datetime import datetime, timezone
 from pathlib import Path
-import re
 
 state = Path(os.environ["FAKE_GITHUB"])
 origin = os.environ["FAKE_ORIGIN"]

@@ -342,8 +342,9 @@ Agents that are working stop and carry on after the update; `--wait-for-idle` le
 finish first. `--yes` skips the question. Without `--version`, it finishes an update
 that is already downloaded.
 
-On Linux, running the installer again also updates. Your chats and terminals keep
-running and the background service stays on the earlier version. Run
+On Linux, running the installer again also updates. If cagents is
+running, your chats and terminals keep running and the background service stays on the
+earlier version. Run
 `cagents daemon upgrade` to update it too; it shows what that affects and asks first.
 If the new version needs a new service, the installer says so, and the update notice
 offers the same.
