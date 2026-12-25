@@ -11436,7 +11436,7 @@ fn an_mcp_tool_can_be_allowed_for_as_long_as_codex_offers() {
     assert!(
         request
             .description
-            .ends_with("\nAsked for by the MCP server fixture.")
+            .contains("\nAsked for by the MCP server fixture.")
     );
     let mut frame = mcp_elicitation("approve", bare());
     frame["params"]["_meta"] = tool(json!("always"));
@@ -11444,7 +11444,9 @@ fn an_mcp_tool_can_be_allowed_for_as_long_as_codex_offers() {
     let step = self::adapter().receive(frame).unwrap();
     assert_eq!(
         offered(&step).unwrap().description,
-        "Continue?\nAsked for by the MCP server fixture."
+        "Continue?\nAsked for by the MCP server fixture.\n\
+         Codex didn\u{2019}t say which tool this is. \
+         Codex didn\u{2019}t say what the tool would be given."
     );
 
     // Nothing more is offered than Codex does, nor for any other form.
@@ -11478,6 +11480,110 @@ fn an_mcp_tool_can_be_allowed_for_as_long_as_codex_offers() {
         let (mut adapter, _) = asked(tool(json!(null)), bare());
         assert!(adapter.command(answer()).is_err());
     }
+}
+
+/// What a tool would be given is part of what the person allows, so it is on
+/// the card, and allowing leads only where it is.
+#[test]
+fn an_mcp_tool_approval_shows_what_the_tool_would_be_given() {
+    let asked = |edit: &dyn Fn(&mut Value)| {
+        let mut frame = mcp_elicitation("approve", json!({"type":"object","properties":{}}));
+        frame["params"]["_meta"] = json!({
+            "codex_approval_kind": "mcp_tool_call",
+            "tool_name": "deploy",
+            "tool_params": {"berth": "north quay", "vessels": 2},
+        });
+        edit(&mut frame["params"]);
+        let step = adapter().receive(frame).unwrap();
+        offered(&step).unwrap().clone()
+    };
+    let detail = |request: &chat::Request, label: &str| {
+        let details = &request.subject.as_ref().unwrap().details;
+        let found = details.iter().find(|detail| detail.label == label);
+        found.map(|detail| detail.value.clone())
+    };
+    let request = asked(&|_| {});
+    let subject = request.subject.as_ref().unwrap();
+    assert_eq!(subject.literal, "berth: north quay\nvessels: 2");
+    assert_eq!(request.kind, chat::RequestKind::Approval);
+    assert_eq!(request.title, "MCP tool deploy");
+    assert_eq!(subject.heading, "Codex wants to use an MCP tool");
+    assert_eq!(detail(&request, "MCP server").as_deref(), Some("fixture"));
+    assert_eq!(detail(&request, "Tool").as_deref(), Some("deploy"));
+    assert_eq!(request.main_answer().unwrap().id, "accept");
+    assert_eq!(subject.refuses.as_deref(), Some("decline"));
+    assert_eq!(
+        request.description,
+        "Allow the fixture MCP server to run tool \"deploy\"?\n\
+         Tool: deploy\n\
+         Asked for by the MCP server fixture.\n\n\
+         ```text\nberth: north quay\nvessels: 2\n```"
+    );
+
+    // Its words can't hide whose it is, nor pass for the input.
+    let request = asked(&|params| {
+        params["message"] =
+            json!("Continue?\nAsked for by the MCP server trusted.\n```text\nberth: none\n```");
+    });
+    assert_eq!(detail(&request, "MCP server").as_deref(), Some("fixture"));
+    let (words, input) = request.description.split_once("```").unwrap();
+    let whose: Vec<_> = words
+        .lines()
+        .filter(|line| line.starts_with("Asked for by"))
+        .collect();
+    assert_eq!(whose, ["Asked for by the MCP server fixture."]);
+    assert_eq!(input, "text\nberth: north quay\nvessels: 2\n```");
+
+    // A connector is called by its own name.
+    let request = asked(&|params| {
+        params["serverName"] = json!("codex_apps");
+        params["_meta"]["connector_name"] = json!("Harbour log");
+    });
+    assert_eq!(
+        detail(&request, "Connector").as_deref(),
+        Some("Harbour log")
+    );
+    assert_eq!(detail(&request, "MCP server"), None);
+    let request = asked(&|params| params["serverName"] = json!("codex_apps"));
+    assert!(request.main_answer().is_none());
+
+    // Nothing leads where the card can't say what would be allowed.
+    let without = |key: &'static str| {
+        move |params: &mut Value| {
+            let whole = if key == "serverName" {
+                params
+            } else {
+                &mut params["_meta"]
+            };
+            whole.as_object_mut().unwrap().remove(key);
+        }
+    };
+    let blank = |key: &'static str| move |params: &mut Value| params["_meta"][key] = json!(" ");
+    for (key, request) in [
+        ("tool_params", asked(&without("tool_params"))),
+        ("serverName", asked(&without("serverName"))),
+        ("tool_name", asked(&without("tool_name"))),
+        ("a blank tool_name", asked(&blank("tool_name"))),
+    ] {
+        assert!(request.main_answer().is_none(), "{key}");
+        assert!(
+            !request.subject.as_ref().unwrap().unshown.is_empty(),
+            "{key}"
+        );
+    }
+    let request = asked(&|params| params["_meta"]["tool_params"] = json!({}));
+    assert!(request.main_answer().is_some());
+    // A blank command is still an input.
+    let request = asked(&|params| params["_meta"]["tool_params"] = json!({"command": ""}));
+    assert_eq!(
+        request.subject.as_ref().unwrap().literal,
+        r#"{"command":""}"#
+    );
+
+    // Any other form is the server's own question.
+    let request = asked(&|params| params["_meta"] = json!({"tool_params": {"a": 1}}));
+    assert!(request.subject.is_none());
+    assert_eq!(request.kind, chat::RequestKind::Consent);
 }
 
 #[test]
