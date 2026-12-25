@@ -1696,7 +1696,10 @@ impl Runtime {
             let default_effort = reasoning_default(&self.snapshot, model, catalog);
             settings.push(
                 widget::container(design::popover_section_label("Reasoning effort"))
-                    .padding([0.0, design::POPOVER_ROW_INSET_X])
+                    .padding(design::with_vertical_rail(iced::Padding::from([
+                        0.0,
+                        design::POPOVER_ROW_INSET_X,
+                    ])))
                     .into(),
             );
             settings.push(reasoning_control(
@@ -1731,7 +1734,10 @@ impl Runtime {
                             action(Action::Command(target, Command::SetFastMode { enabled }))
                         })),
                 )
-                .padding([space::XXS, design::POPOVER_ROW_INSET_X]),
+                .padding(design::with_vertical_rail(iced::Padding::from([
+                    space::XXS,
+                    design::POPOVER_ROW_INSET_X,
+                ]))),
                 fast_mode_tooltip(mode),
             ));
         }
@@ -1741,12 +1747,7 @@ impl Runtime {
             pane.push(
                 widget::column::with_children(settings)
                     .spacing(space::S)
-                    // Align the footer's trailing edge with the model rows above,
-                    // which reserve the vertical scrollbar gutter.
-                    .padding(design::with_vertical_rail(iced::Padding::from([
-                        space::XXS,
-                        0.0,
-                    ])))
+                    .padding(iced::Padding::from([space::XXS, 0.0]))
                     .into(),
             );
         }

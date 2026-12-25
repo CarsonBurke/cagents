@@ -19005,7 +19005,7 @@ fn large_or_long_reasoning_catalog_uses_full_width_rows() {
     let dozen = chat::Model {
         id: "acp-model".into(),
         label: "ACP Model".into(),
-        reasoning: levels.into(),
+        reasoning: levels,
     };
     let mut control: Element<'_, Message> = widget::container(reasoning_control(
         target,

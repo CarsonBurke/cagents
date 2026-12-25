@@ -540,7 +540,10 @@ pub(super) fn reasoning_control<'a>(
                 segment
             })
             .collect();
-        return crate::ui_controls::segmented_full_width(segments, true);
+        return widget::container(crate::ui_controls::segmented_full_width(segments, true))
+            .padding(design::with_vertical_rail(iced::Padding::ZERO))
+            .width(Length::Fill)
+            .into();
     }
 
     let options: Vec<Element<'a, Message>> = rows
