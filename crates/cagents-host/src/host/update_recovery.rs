@@ -2667,7 +2667,7 @@ mod tests {
         drop(crate::daemon::HostLease::acquire(&paths, &old).unwrap());
         let abandoned = crate::upgrade::abandon().unwrap();
         assert_eq!(abandoned.checkpoint_only.unwrap().len(), 4);
-        assert_eq!(store.set_aside().sources, [old.clone()]);
+        assert_eq!(store.set_aside().sources, std::slice::from_ref(&old));
         assert_eq!(store.set_aside().abandoned, [old]);
 
         let mut kept = [&unpaired, &paired, &legacy]
@@ -2798,7 +2798,7 @@ mod tests {
         // This start ends between setting the checkpoint aside and saving.
         let claim = claim_after_reboot(&root, None);
         assert!(set_aside_ended_by_reboot(&start(), Some(&claim)).unwrap());
-        assert_eq!(store.set_aside().sources, [old.clone()]);
+        assert_eq!(store.set_aside().sources, std::slice::from_ref(&old));
 
         // The next can't read the archives.
         let archives: Vec<_> = std::fs::read_dir(store.path.parent().unwrap())
@@ -2819,7 +2819,7 @@ mod tests {
         let host = start();
         super::super::save_abandoned_identities(&host);
         assert_eq!(named(&host), None);
-        assert_eq!(store.set_aside().sources, [old.clone()]);
+        assert_eq!(store.set_aside().sources, std::slice::from_ref(&old));
         set_mode(0o600);
 
         // The one after that can't save, and says so.

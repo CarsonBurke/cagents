@@ -4699,6 +4699,9 @@ pub(super) struct Runtime {
     settled_folds: HashSet<String>,
     /// The turn `settled_folds` was recorded for, by its generation.
     settled_generation: u64,
+    /// When the turn under way was asked for, in the daemon's time, where
+    /// this window knows which message asked for it.
+    turn_began: Option<u64>,
     /// The live previews the reader opened a row in, by group key, each as
     /// the id of the item naming the first row it shows.
     ///

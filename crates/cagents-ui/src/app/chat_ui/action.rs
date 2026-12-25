@@ -615,11 +615,13 @@ pub enum Action {
         Result<file_suggestions::ReadResult, file_suggestions::ReadError>,
     ),
     Find(Target, String),
-    /// To the next newer match where it says so, or the next older one.
+    /// Back to the match before where it says so, or on to the next: through
+    /// those in one message, then to the next newer or older one.
     FindNext(Target, bool),
-    /// The same with an arrow key, which opens the list of matches.
+    /// To the next newer message with a match, or the next older one, with an
+    /// arrow key, which opens the list of matches.
     FindArrow(Target, bool),
-    /// Takes the match the list is at, or goes on to the next older one.
+    /// Takes the match the list is at, or goes on to the next one.
     FindEnter(Target),
     /// Goes to the listed match in this item.
     FindChoose(Target, String),
@@ -646,7 +648,7 @@ pub enum Action {
     /// The first and last item on screen, where a search starts from.
     FindFrom(Target, Option<(String, String)>),
     /// Where the person's own message beyond the loaded window is, by the
-    /// reader's intent it was looked for with.
+    /// reader's trip it was looked for on.
     OwnMessage(
         Target,
         u64,

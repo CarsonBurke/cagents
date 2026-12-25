@@ -334,6 +334,20 @@ pub(in crate::app::chat_ui) fn default_display_parts(title: &str) -> Option<&str
         .filter(|inner| !inner.is_empty())
 }
 
+/// A footer's model label with a default named only by the model it resolves
+/// to, for one with room for little more: "Opus 5.5 · High" for
+/// "Default (Opus 5.5) · High".
+pub(super) fn without_default(label: Cow<'_, str>) -> Cow<'_, str> {
+    let (model, rest) = match label.find(" · ") {
+        Some(at) => label.split_at(at),
+        None => (&*label, ""),
+    };
+    match default_display_parts(model) {
+        Some(resolved) => format!("{resolved}{rest}").into(),
+        None => label,
+    }
+}
+
 /// The model picker's scrolling list, which starts at its top whenever what
 /// it lists changes.
 pub(in crate::app::chat_ui) const MODEL_LIST: &str = "chat-model-list";

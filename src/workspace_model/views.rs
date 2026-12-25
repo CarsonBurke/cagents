@@ -477,13 +477,17 @@ pub fn archived_console_matches(
 /// starts nothing. Only an automation's run is read this way, but once a
 /// person opened or answered one, the daemon calls its agent theirs, so the
 /// origin can't tell.
+///
+/// A Codex conversation is `ReconnectOnly` while it runs too, so only the
+/// proof tells its reader from the process. Whoever starts or sends from the
+/// pane is held to the agent's exact process by the daemon, not by this.
 pub fn reads_finished_run(
     agent: &crate::agent_execution::Agent,
     reader: &crate::chat::Session,
 ) -> bool {
     use crate::agent_execution::HostedSession;
     matches!(&agent.session, Some(HostedSession::Chat(original))
-        if original.native_continuity.retains_provider()
+        if (original.native_continuity.retains_provider() || original.owns_codex_listener())
             && reader.is_saved_history_projection_of(original))
 }
 
@@ -2335,6 +2339,40 @@ mod managed_display_tests {
         let mut other = reader.clone();
         other.launch.recipe.working_directory = "/different".into();
         assert!(!shows(&agent, &other));
+    }
+
+    #[test]
+    fn a_finished_codex_run_read_under_a_later_daemon_is_still_its_agents_pane() {
+        use crate::{agent_execution::HostedSession, chat::NativeContinuity};
+        let (mut agent, mut pane, _) = fixture();
+        let runtime = tempfile::tempdir().unwrap();
+        let Some(HostedSession::Chat(original)) = agent.session.as_mut() else {
+            unreachable!()
+        };
+        original.launch.provider = crate::agent::Provider::Codex;
+        original.launch.recipe.arguments = vec!["--remote".into(), "unix://".into()];
+        original.native_continuity = NativeContinuity::ReconnectOnly;
+        let thread = original.launch.session_id.take();
+        let proof = original.proof.clone().unwrap();
+        assert!(original.claim_owned_codex_listener(runtime.path(), &proof));
+        original.launch.session_id = thread;
+        assert!(original.owns_codex_listener());
+        let mut reader = original.clone();
+        reader.proof.as_mut().unwrap().host_incarnation = HostIncarnation::new("later-daemon");
+        let model = super::super::WorkspaceModel::default();
+        let index = ManagedDisplayIndex::new(&model);
+        let mut shows = |session: &crate::chat::Session| {
+            pane.kind = CardKind::Chat(session.clone());
+            index.permits_projection(&agent, &pane)
+        };
+        assert!(shows(&reader));
+
+        let mut theirs = reader.clone();
+        theirs.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        assert!(!shows(&theirs), "another conversation is not it");
+        let mut served = reader.clone();
+        served.owned_codex_listener = None;
+        assert!(!shows(&served), "another server's thread is not it");
     }
 
     #[test]

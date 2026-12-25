@@ -2277,6 +2277,7 @@ impl Runtime {
             opened: Revised::default(),
             settled_folds: HashSet::new(),
             settled_generation: 0,
+            turn_began: None,
             kept_previews: Revised::default(),
             edits_unfolded: Revised::default(),
             tool_groups_expanded: false,
@@ -2860,7 +2861,6 @@ impl Runtime {
             self.session.native_continuity,
             chat::NativeContinuity::ReconnectOnly
         ) && self.session.terminal.is_none()
-            && self.session.owned_codex_listener.is_none()
             && self
                 .session
                 .proof
@@ -3735,6 +3735,7 @@ impl Runtime {
 
     pub(in crate::app) fn awaits_history_viewport(&self) -> bool {
         self.deferred_hold
+            || self.awaits_own_place()
             || self
                 .deferred_page
                 .is_some_and(|page| page.needs_viewport(self.scroll_memory.edge(None)))
@@ -4250,7 +4251,12 @@ impl Runtime {
             self.find_matches.edit().clear();
             self.find_index = 0;
             self.switch_child_cache(selected.as_deref());
+            // A window held where they read is theirs to find unchanged.
+            if self.selected_subagent.is_none() && !self.window_held {
+                self.look_away();
+            }
             self.selected_subagent = selected;
+            self.look_back();
             self.row_owners.clear();
             self.dirty_transcript_items.borrow_mut().mark_all();
         }
