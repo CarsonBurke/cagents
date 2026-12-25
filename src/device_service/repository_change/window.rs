@@ -9,7 +9,7 @@ use crate::{
     process::CancellationToken,
     repository::{ExistingPrCheckoutPlan, VerifiedPrCheckout},
     terminal_ipc::{
-        ProtocolErrorCode,
+        FrameError, ProtocolErrorCode,
         capabilities::Capability,
         named::{RepositoryChange, WorktreeCreation},
     },
@@ -312,10 +312,12 @@ fn unreadable() -> Failure {
 fn failure(error: ControlError) -> Failure {
     let device = crate::device::selected().map_or("The device", |device| device.name.as_str());
     match &error {
-        ControlError::NotSent(cause) if cause.is_connection_closed() => {
+        ControlError::NotSent(cause)
+            if matches!(**cause, ControlError::Frame(FrameError::Io(_))) =>
+        {
             tracing::warn!(%error, "a change never reached the device");
             return Failure::Failed(format!(
-                "{device} was disconnected before it heard of this change, so it wasn't made. Try again."
+                "This change couldn't be sent to {device}, so it wasn't made. Try again."
             ));
         }
         ControlError::Remote {

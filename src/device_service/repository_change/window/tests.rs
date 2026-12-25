@@ -497,6 +497,7 @@ fn only_a_devices_refusal_says_that_a_whole_change_was_not_made() {
 /// The device can't have made a change that it never heard of.
 #[test]
 fn a_change_that_never_left_was_not_made() {
+    let not_made = |failure: &Failure| matches!(failure, Failure::Failed(reason) if reason.contains("wasn't made"));
     let (connect, peers) = device(true);
     let lost = || {
         let client = connect().unwrap();
@@ -504,7 +505,7 @@ fn a_change_that_never_left_was_not_made() {
         client
     };
     let whole = whole_through(&mut lost(), "commit".into());
-    assert!(matches!(whole, Err(Failure::Failed(_))));
+    assert!(whole.is_err_and(|failure| not_made(&failure)));
 
     let cancel = CancellationToken::new();
     let changed = change_through(
@@ -514,7 +515,11 @@ fn a_change_that_never_left_was_not_made() {
         || Ok(lost()),
         Arc::new(|| panic!("there is nothing to cancel")),
     );
-    assert!(matches!(changed, Err(Failure::Failed(_))));
+    assert!(changed.is_err_and(|failure| not_made(&failure)));
+
+    // The link took too little of a large change before its time was up.
+    let stalled = ControlError::Frame(FrameError::Io(std::io::ErrorKind::TimedOut.into()));
+    assert!(not_made(&failure(ControlError::NotSent(Box::new(stalled)))));
 }
 
 type CheckingOut = thread::JoinHandle<Result<VerifiedPrCheckout, Failure>>;
