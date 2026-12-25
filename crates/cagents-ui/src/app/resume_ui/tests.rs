@@ -2716,7 +2716,9 @@ fn recovering_an_inert_queue_checkpoints_the_exact_origin_across_reload() {
         drafts.insert(
             CardId::new(),
             crate::model::KeptChatDraft {
-                text: format!("independent draft {index}"),
+                text: "x".repeat(
+                    crate::model::KeptChatDraft::BYTES / crate::model::KeptChatDraft::LIMIT,
+                ),
                 closed_at_unix_ms: now + index as i64,
                 ..Default::default()
             },

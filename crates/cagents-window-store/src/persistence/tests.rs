@@ -2339,7 +2339,11 @@ fn kept_chat_drafts_survive_a_restart() {
     let mut lane = SaveLane::default();
     lane.save(&store, &workspace).unwrap();
     let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
-    assert_eq!(restored.kept_chat_drafts.len(), KeptChatDraft::LIMIT);
+    assert_eq!(
+        restored.kept_chat_drafts.len(),
+        KeptChatDraft::LIMIT + 1,
+        "closing more chats takes no draft away"
+    );
     assert_eq!(restored.kept_chat_drafts[&closed], returned);
     let saved = store.saved_conversations().unwrap();
     assert_eq!(saved[0].card, closed);
@@ -2348,13 +2352,6 @@ fn kept_chat_drafts_survive_a_restart() {
     assert!(
         !restored.kept_chat_drafts.contains_key(&expired),
         "a draft past its retention is not kept"
-    );
-    assert!(
-        !restored
-            .kept_chat_drafts
-            .values()
-            .any(|kept| kept.closed_at_unix_ms == now - KeptChatDraft::LIMIT as i64),
-        "the oldest gives way"
     );
 
     workspace.kept_chat_drafts.clear();

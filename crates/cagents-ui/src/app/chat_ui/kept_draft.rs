@@ -6,10 +6,9 @@
 //! conversation takes all of it back into its composer, less anything the
 //! conversation shows arrived.
 //!
-//! The window keeps this with its workspace, so it survives a restart, for
-//! the newest [`KeptChatDraft::LIMIT`] closed chats, for as long as
-//! [`KeptChatDraft::RETENTION_MS`]. Only what the reader confirmed a close
-//! discards is not kept.
+//! The window keeps this with its workspace, so it survives a restart, for as
+//! long as [`KeptChatDraft::RETENTION_MS`], however many chats close after
+//! it. Only what the reader confirmed a close discards is not kept.
 use super::*;
 use crate::model::{ConfirmedQueueSource, KeptChatDraft, SentAfter};
 
@@ -2462,22 +2461,72 @@ mod tests {
     }
 
     #[test]
-    fn a_window_keeps_drafts_for_its_newest_recently_closed_chats() {
+    fn closing_more_chats_takes_no_draft_away() {
         let now = KeptChatDraft::RETENTION_MS * 2;
-        let draft = |closed_at_unix_ms| KeptChatDraft {
-            text: "draft".into(),
+        let draft = |text: String, closed_at_unix_ms| KeptChatDraft {
+            text,
             closed_at_unix_ms,
             ..KeptChatDraft::default()
         };
-        let mut drafts = (0..KeptChatDraft::LIMIT + 3)
-            .map(|index| (CardId::new(), draft(now - index as i64)))
+        let many = KeptChatDraft::LIMIT * 10;
+        let mut drafts = (0..many)
+            .map(|index| (CardId::new(), draft("draft".into(), now - index as i64)))
             .collect::<HashMap<_, _>>();
+        let expired = CardId::new();
         drafts.insert(CardId::new(), KeptChatDraft::default());
-        drafts.insert(CardId::new(), draft(now - KeptChatDraft::RETENTION_MS - 1));
+        drafts.insert(
+            expired,
+            draft("draft".into(), now - KeptChatDraft::RETENTION_MS - 1),
+        );
+        KeptChatDraft::retain_recent(&mut drafts, now);
+        assert_eq!(drafts.len(), many);
+        assert!(!drafts.contains_key(&expired));
+
+        // Notes of queues already returned hold nothing the reader wrote.
+        // Only the newest stay, and they take no draft's place.
+        let source = TerminalId::new();
+        for index in 0..KeptChatDraft::LIMIT + 3 {
+            drafts.insert(
+                CardId::new(),
+                KeptChatDraft {
+                    restored_queue: Some(RestoredQueue {
+                        source,
+                        ids: vec![format!("returned-{index}")],
+                    }),
+                    closed_at_unix_ms: now + 1 + index as i64,
+                    ..KeptChatDraft::default()
+                },
+            );
+        }
+        KeptChatDraft::retain_recent(&mut drafts, now);
+        assert_eq!(drafts.len(), many + KeptChatDraft::LIMIT);
+        assert!(
+            !drafts
+                .values()
+                .any(|draft| { draft.is_empty() && draft.closed_at_unix_ms < now + 4 })
+        );
+    }
+
+    #[test]
+    fn drafts_give_way_oldest_first_only_once_together_they_are_huge() {
+        let now = KeptChatDraft::RETENTION_MS;
+        let huge = "x".repeat(KeptChatDraft::BYTES / KeptChatDraft::LIMIT);
+        let mut drafts = (0..KeptChatDraft::LIMIT + 3)
+            .map(|index| {
+                let draft = KeptChatDraft {
+                    text: huge.clone(),
+                    closed_at_unix_ms: now - index as i64,
+                    ..KeptChatDraft::default()
+                };
+                (CardId::new(), draft)
+            })
+            .collect::<HashMap<_, _>>();
         KeptChatDraft::retain_recent(&mut drafts, now);
         assert_eq!(drafts.len(), KeptChatDraft::LIMIT);
-        assert!(drafts.values().all(|draft| {
-            draft.closed_at_unix_ms > now - KeptChatDraft::LIMIT as i64 && !draft.is_empty()
-        }));
+        assert!(
+            drafts
+                .values()
+                .all(|draft| draft.closed_at_unix_ms > now - KeptChatDraft::LIMIT as i64)
+        );
     }
 }

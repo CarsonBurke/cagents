@@ -744,8 +744,13 @@ pub enum SentAfter {
 }
 
 impl KeptChatDraft {
-    /// Closed chats a window keeps drafts for; the oldest give way.
+    /// The newest closed chats a window keeps a draft for whatever its size,
+    /// and those it only remembers returning a queue for.
     pub const LIMIT: usize = 32;
+    /// What the drafts of all closed chats may hold together before the
+    /// oldest beyond [`Self::LIMIT`] give way. They are written with every
+    /// save of the window; nobody types this much, but pasted logs add up.
+    pub const BYTES: usize = 4 * 1024 * 1024;
     /// How long a draft waits for its chat to reopen. Pasted images it
     /// names are kept as long.
     pub const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -767,9 +772,33 @@ impl KeptChatDraft {
         self.confirmed_waiting.is_some() || (self.is_empty() && self.restored_queue.is_some())
     }
 
-    /// Keeps the newest [`Self::LIMIT`] entries closed within
-    /// [`Self::RETENTION_MS`] of `now_unix_ms`. Drafts take priority over
-    /// entries that only remember a returned queue.
+    /// Roughly what keeping this draft costs each save.
+    fn size(&self) -> usize {
+        let attached = |attachments: &[crate::chat::Attachment]| -> usize {
+            attachments
+                .iter()
+                .map(|attachment| attachment.path.as_os_str().len())
+                .sum()
+        };
+        let waiting = self
+            .waiting
+            .iter()
+            .map(|message| message.text.len() + attached(&message.attachments));
+        let unconfirmed = self
+            .unconfirmed
+            .iter()
+            .map(|message| message.text.len() + attached(&message.attachments));
+        size_of::<Self>()
+            + self.text.len()
+            + attached(&self.attachments)
+            + waiting.chain(unconfirmed).sum::<usize>()
+    }
+
+    /// Drops what closed longer than [`Self::RETENTION_MS`] before
+    /// `now_unix_ms`. A draft is something the reader wrote and was told would
+    /// come back, so closing more chats takes none away until together they
+    /// outgrow [`Self::BYTES`]. Entries that only remember a returned queue
+    /// hold nothing of the reader's: the newest [`Self::LIMIT`] stay.
     pub fn retain_recent(drafts: &mut HashMap<CardId, Self>, now_unix_ms: i64) {
         drafts.retain(|_, draft| {
             draft.has_saved_data()
@@ -780,11 +809,27 @@ impl KeptChatDraft {
         }
         let mut order = drafts
             .iter()
-            .map(|(card, draft)| (!draft.is_empty(), draft.closed_at_unix_ms, *card))
+            .map(|(card, draft)| (draft.closed_at_unix_ms, *card))
             .collect::<Vec<_>>();
         order.sort_unstable_by(|a, b| b.cmp(a));
-        for (_, _, card) in order.into_iter().skip(Self::LIMIT) {
-            drafts.remove(&card);
+        let (mut written, mut returned, mut bytes) = (0, 0, 0);
+        for (_, card) in order {
+            let draft = &drafts[&card];
+            let keep = if draft.is_empty() {
+                returned += 1;
+                returned <= Self::LIMIT
+            } else {
+                let size = draft.size();
+                let fits = written < Self::LIMIT || bytes + size <= Self::BYTES;
+                if fits {
+                    written += 1;
+                    bytes += size;
+                }
+                fits
+            };
+            if !keep {
+                drafts.remove(&card);
+            }
         }
     }
 }

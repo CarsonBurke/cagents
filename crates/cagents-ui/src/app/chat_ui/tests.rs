@@ -41219,7 +41219,9 @@ fn retained_exit_queue_replay_restores_only_unseen_messages_after_reopen() {
             drafts.insert(
                 CardId::new(),
                 crate::model::KeptChatDraft {
-                    text: format!("other draft {index}"),
+                    text: "x".repeat(
+                        crate::model::KeptChatDraft::BYTES / crate::model::KeptChatDraft::LIMIT,
+                    ),
                     closed_at_unix_ms: unix_millis() + index as i64,
                     ..Default::default()
                 },
@@ -41317,7 +41319,7 @@ fn refused_direct_queue_recovery_is_committed_before_an_immediate_close() {
 
     // No flush separates confirmation, close, and the final autosave. The
     // writer must keep the snapshot containing the composer out of that
-    // coalesced lane even after every ordinary draft displaced its kept copy.
+    // coalesced lane even after huge later drafts displaced its kept copy.
     drop(app.begin_chat_close(card));
     assert!(!app.card_state(card).unwrap().existence.is_open());
     // Recoveries return in delivery order: the later actor's queue follows
@@ -41331,7 +41333,9 @@ fn refused_direct_queue_recovery_is_committed_before_an_immediate_close() {
         drafts.insert(
             CardId::new(),
             crate::model::KeptChatDraft {
-                text: format!("other draft {index}"),
+                text: "x".repeat(
+                    crate::model::KeptChatDraft::BYTES / crate::model::KeptChatDraft::LIMIT,
+                ),
                 closed_at_unix_ms: unix_millis() + index as i64,
                 ..Default::default()
             },
