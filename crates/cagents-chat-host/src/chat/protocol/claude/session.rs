@@ -893,12 +893,12 @@ impl Claude {
     pub(super) fn start_turn(&mut self, step: &mut Step) {
         self.idle_result = None;
         self.ended_interrupted = false;
+        if self.between_turn_stop_generation.take() == Some(self.attention_generation) {
+            // A between-turn Stop may still answer for a courier
+            // message, but it cannot settle this turn.
+            self.clear_between_turn_interrupts();
+        }
         if self.turn_start.begin() {
-            if self.between_turn_stop_generation.take() == Some(self.attention_generation) {
-                // A between-turn Stop may still answer for a courier
-                // message, but it cannot settle this turn.
-                self.clear_between_turn_interrupts();
-            }
             // A stop's marker still held for an answer that never came
             // belongs to the turn before.
             self.publish_held_stop_notice(step, false);
@@ -995,8 +995,10 @@ impl Claude {
     }
     /// Whether the turn is being stopped: Claude Code accepted a Stop, or
     /// the person pressed one while the turn ran, and the turn has not ended.
+    /// One pressed between turns has none to stop.
     pub(super) fn stopping(&self) -> bool {
         self.activity.is_busy()
+            && self.between_turn_stop_generation != Some(self.attention_generation)
             && match self.interruption {
                 Some(StopProgress::Accepted { .. }) => true,
                 Some(StopProgress::Pending) => self.turn_start.is_started(),
@@ -1215,6 +1217,16 @@ impl Claude {
         if self.spares_background && by != (StopBy::Owner { subagents: true }) {
             request["spare_background_tasks"] = json!(true);
         }
+        // Only a question a background agent asked keeps the conversation
+        // busy: no turn runs, and none is about to. A message a stopped turn
+        // took in, or one being withdrawn for the reader, starts none.
+        let only_a_question = !self.pending.is_empty()
+            && !self.turn_start.needs_result()
+            && self.hand_over.is_none()
+            && self
+                .submissions
+                .values()
+                .all(|submission| submission.released || submission.hold == Some(Hold::ForReader));
         // Claude may have stopped answering, which is when a Stop matters
         // most. Each turn has at most two.
         let mut step = self.write_control(request)?;
@@ -1224,7 +1236,7 @@ impl Claude {
             step.writes.splice(0..0, withdrawn);
         }
         let in_courier_gap = self.awaiting_courier && !self.turn_start.is_started();
-        if in_courier_gap || !self.activity.is_busy() {
+        if in_courier_gap || !self.activity.is_busy() || only_a_question {
             self.between_turn_stop_generation = Some(generation);
         }
         let held_message = self

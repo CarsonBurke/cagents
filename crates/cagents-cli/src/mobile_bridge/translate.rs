@@ -412,7 +412,7 @@ fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
         .then(|| ClaudeLogin::parse(message))
         .flatten();
     let Some(login) = login else {
-        return Cow::Borrowed(message);
+        return Cow::Borrowed(chat::failure::reported_text(message));
     };
     let action = match login {
         ClaudeLogin::Expired | ClaudeLogin::SignedOut | ClaudeLogin::Refused => {
@@ -436,6 +436,36 @@ fn refused_login(provider: Provider, item: &chat::Item) -> Option<ClaudeLogin> {
         .then(|| chat::failure::provider_error_text(provider, item))
         .flatten()
         .and_then(ClaudeLogin::parse)
+}
+
+/// The login the standing `error` refuses, when `item` reports that same
+/// failure. The error carries a code the item's words lack, so it can know
+/// which login that was where they don't.
+fn login_of_error(
+    provider: Provider,
+    item: &chat::Item,
+    error: Option<&str>,
+) -> Option<ClaudeLogin> {
+    if provider != Provider::Claude {
+        return None;
+    }
+    let error = error?;
+    let words = chat::failure::provider_error_text(provider, item)?;
+    (words.trim() == chat::failure::reported_text(error).trim())
+        .then(|| ClaudeLogin::parse(error))
+        .flatten()
+}
+
+/// Has the notice `item` say that `login` was refused; whether it said
+/// otherwise.
+fn say_refused(item: &mut api::Item, login: ClaudeLogin) -> bool {
+    let api::ItemBody::Delivery { body, .. } = &mut item.body else {
+        return false;
+    };
+    let said = format!("{}.", login.summary());
+    let changed = *body != said;
+    *body = said;
+    changed
 }
 
 /// How a settled conversation's last turn ended, `outcome` as kept since
@@ -1091,7 +1121,8 @@ impl Mirror {
         reset: bool,
     ) -> Option<api::ConversationUpdate> {
         let mut state = conversation_state(snapshot);
-        if let Some(message) = snapshot.error.as_deref() {
+        let error = snapshot.error.as_deref();
+        if let Some(message) = error {
             state.error = Some(failure_text(self.provider, message).into_owned());
         }
         let held_end = self.ended;
@@ -1126,6 +1157,10 @@ impl Mirror {
                     changed = pictures != held.pictures;
                     show_pictures(&mut current, pictures);
                 }
+                // The error can arrive after the item that reports it.
+                if let Some(login) = login_of_error(self.provider, source, error) {
+                    changed |= say_refused(&mut current, login);
+                }
                 if reset || changed {
                     items.push(current.clone());
                 }
@@ -1139,10 +1174,10 @@ impl Mirror {
             };
             let pictures = self.pictures.with(source, &self.place.directory, known);
             show_pictures(&mut current, pictures);
-            if let (Some(login), api::ItemBody::Delivery { body, .. }) =
-                (refused_login(self.provider, source), &mut current.body)
+            if let Some(login) = login_of_error(self.provider, source, error)
+                .or_else(|| refused_login(self.provider, source))
             {
-                *body = format!("{}.", login.summary());
+                say_refused(&mut current, login);
             }
             if self.provider == Provider::Codex
                 && chat::failure::provider_error_text(Provider::Codex, source).is_some()

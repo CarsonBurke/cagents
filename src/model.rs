@@ -478,7 +478,8 @@ pub struct StoppingChat {
     #[serde(default)]
     pub title: String,
     /// Receipt to read when the daemon accepted or may have accepted the stop.
-    /// Legacy saves have no receipt and submit the outstanding close once.
+    /// Without one the stop was never sent; a later window offers it again
+    /// rather than send it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_receipt: Option<uuid::Uuid>,
     /// Why the daemon refused to stop it. `None` while its answer is still
@@ -676,6 +677,11 @@ pub struct KeptChatDraft {
     /// Messages the conversation may already have: see [`UnconfirmedMessage`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unconfirmed: Vec<UnconfirmedMessage>,
+    /// Whether the window that closed the chat still holds attachments its
+    /// device never received. They last no longer than that window, so
+    /// storage never says so.
+    #[serde(skip)]
+    pub unsent_attachments: bool,
     pub closed_at_unix_ms: i64,
 }
 
@@ -764,6 +770,7 @@ impl KeptChatDraft {
             && self.attachments.is_empty()
             && self.waiting.is_empty()
             && self.unconfirmed.is_empty()
+            && !self.unsent_attachments
     }
 
     pub fn has_saved_data(&self) -> bool {
@@ -891,6 +898,11 @@ pub struct SavedQueue {
     /// reopened card connects through.
     #[serde(default)]
     pub stopped: bool,
+    /// Which of `messages`, by ID, the reader had asked back when the answer
+    /// was lost. A queue that ends without one of them doesn't settle it: the
+    /// provider may have let go of it, and its text is nowhere else then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returning: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored: Option<RestoredQueue>,
 }
@@ -898,6 +910,14 @@ pub struct SavedQueue {
 impl SavedQueue {
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty() && self.restored.is_none()
+    }
+
+    /// Settles the messages against the queue their conversation ended with,
+    /// which names, by ID, all it still held. What is left was asked back and
+    /// isn't in it, so its text is nowhere else.
+    pub fn settle(&mut self, named: impl Fn(&str) -> bool) {
+        self.messages
+            .retain(|message| self.returning.contains(&message.id) && !named(&message.id));
     }
 }
 
@@ -2187,6 +2207,9 @@ pub struct UnsentText {
     /// Pull requests, one for each checkout and branch.
     #[serde(default)]
     pub pull_requests: Vec<UnsentPullRequest>,
+    /// Edited messages of merges, one for each pull request.
+    #[serde(default)]
+    pub merges: Vec<UnsentMerge>,
     /// Answers begun to the questions agents ask in chats.
     #[serde(default)]
     pub answers: Vec<UnsentAnswer>,
@@ -2212,6 +2235,7 @@ impl UnsentText {
             && self.commits.is_empty()
             && self.device_commits.is_empty()
             && self.pull_requests.is_empty()
+            && self.merges.is_empty()
             && self.answers.is_empty()
             && self.automations.is_empty()
             && self.commands.is_empty()
@@ -2273,6 +2297,26 @@ pub struct UnsentAnswer {
     /// Whether it was sent and nothing said that it didn't arrive.
     #[serde(default)]
     pub sent: bool,
+}
+
+/// How a person edited the message of a merge that has not been made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentMerge {
+    pub pull_request: crate::github_identity::PullRequestKey,
+    /// What GitHub would have had the commit say when it was edited. A part
+    /// GitHub has changed since is shown as GitHub has it.
+    pub suggested: cagents_repository::github::merging::MergeMessage,
+    pub message: cagents_repository::github::merging::MergeMessage,
+    /// Other edits of it, still offered, the next one last.
+    #[serde(default)]
+    pub earlier: Vec<MergeEdit>,
+}
+
+/// A merge's message as a person edited it from one GitHub suggested.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeEdit {
+    pub suggested: cagents_repository::github::merging::MergeMessage,
+    pub message: cagents_repository::github::merging::MergeMessage,
 }
 
 /// A pull request a person wrote and has not created.

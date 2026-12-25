@@ -215,7 +215,7 @@ pub(super) fn apply_projected_event(
     if let Some(agent) = heard.and_then(|id| retired.take(id)) {
         state.subagents.push(agent);
     }
-    let child_copy_update = child_text_copy::prepare(state, &event);
+    let mut child_copy_update = child_text_copy::prepare(state, &event);
     let latest_history = matches!(&event, Event::LatestHistory { .. });
     let child_changed = matches!(
         &event,
@@ -552,7 +552,7 @@ pub(super) fn apply_projected_event(
             } else {
                 agent.items.push(Arc::new(item));
             }
-            trim_subagent(agent);
+            trim_subagent(agent, &mut child_copy_update);
         }
         Event::ToolSettlement {
             parent,
@@ -569,7 +569,7 @@ pub(super) fn apply_projected_event(
                     && let Some(item) = agent.items.iter_mut().find(|item| item.id == id)
                 {
                     settle(item);
-                    trim_subagent(agent);
+                    trim_subagent(agent, &mut child_copy_update);
                 }
             } else if let Some(item) = indices
                 .get(&id)
@@ -608,7 +608,7 @@ pub(super) fn apply_projected_event(
                     at,
                 }));
             }
-            trim_subagent(agent);
+            trim_subagent(agent, &mut child_copy_update);
         }
         Event::SubagentOutputDelta {
             id,
@@ -622,14 +622,17 @@ pub(super) fn apply_projected_event(
                 let item = Arc::make_mut(item);
                 if let ItemContent::Command { output, .. } | ItemContent::Tool { output, .. } =
                     &mut item.content
-                    && output.len() == offset
+                    // An excerpt still ends where the output does, while the
+                    // provider counts all of it.
+                    && (output.len() == offset
+                        || (offset > output.len() && super::super::is_excerpt(output)))
                 {
                     output.push_str(&delta);
                     let at = observed_at();
                     item.started_at = item.started_at.or(item.at).or(at);
                     item.at = at;
                 }
-                trim_subagent(agent);
+                trim_subagent(agent, &mut child_copy_update);
             }
         }
         Event::SubagentItemsRemoved { id, ids } => {
@@ -952,26 +955,79 @@ pub(super) fn subagent<'a>(state: &'a mut Snapshot, id: &str) -> &'a mut Subagen
 
 pub(super) const MAX_SUBAGENT_HISTORY_BYTES: usize = 64 * 1024;
 
-pub(super) fn trim_subagent(agent: &mut Subagent) {
+pub(super) fn trim_subagent(agent: &mut Subagent, copies: &mut child_text_copy::Update) {
     const MAX_ITEMS: usize = 64;
-    if let Some(last) = agent.items.last_mut()
-        && last.content.byte_len() > MAX_SUBAGENT_HISTORY_BYTES
-        && child_diagnostics::marked(last)
-    {
-        child_diagnostics::project(Arc::make_mut(last));
+    // Not only the last: of several steps running at once, any can end with
+    // more than the transcript holds, and would take those before it along.
+    for item in &mut agent.items {
+        if item.content.byte_len() > MAX_SUBAGENT_HISTORY_BYTES
+            && child_diagnostics::marked(item)
+            && child_diagnostics::project(Arc::make_mut(item))
+        {
+            copies.revoke(&item.id);
+        }
+        if item.content.byte_len() > MAX_SUBAGENT_HISTORY_BYTES
+            && child_excerpt::shorten(Arc::make_mut(item), 1)
+        {
+            copies.revoke(&item.id);
+        }
     }
-    if let Some(last) = agent.items.last_mut()
-        && last.content.byte_len() > MAX_SUBAGENT_HISTORY_BYTES
-    {
-        child_excerpt::shorten(Arc::make_mut(last));
+    let size = |items: &[Arc<Item>]| {
+        let sizes = items.iter().map(|item| item.content.byte_len());
+        sizes.sum::<usize>()
+    };
+    // What still runs, and the newest, which may be being written.
+    let current = |items: &[Arc<Item>], at: usize| {
+        at + 1 == items.len() || items[at].content.status() == Some(ToolStatus::Running)
+    };
+    if size(&agent.items) > MAX_SUBAGENT_HISTORY_BYTES {
+        // Together they can be too much with none too long alone. The longest
+        // give up their middles before any row goes.
+        let all = (0..agent.items.len()).collect();
+        shorten_longest(&mut agent.items, all, 1, copies);
+        // The current ones stay, so they give up more until they fit.
+        for share in [2, 4, 8, 16, 32, 64] {
+            let kept = (0..agent.items.len())
+                .filter(|&at| current(&agent.items, at))
+                .collect();
+            shorten_longest(&mut agent.items, kept, share, copies);
+        }
     }
-    let mut bytes = agent
-        .items
+    while agent.items.len() > MAX_ITEMS || size(&agent.items) > MAX_SUBAGENT_HISTORY_BYTES {
+        let oldest = (0..agent.items.len()).find(|&at| !current(&agent.items, at));
+        agent.items.remove(oldest.unwrap_or(0));
+    }
+}
+
+/// Cuts the longest of `rows` until those together are no more than the
+/// transcript holds.
+fn shorten_longest(
+    items: &mut [Arc<Item>],
+    mut rows: Vec<usize>,
+    share: usize,
+    copies: &mut child_text_copy::Update,
+) {
+    let mut bytes = rows
         .iter()
-        .map(|item| item.content.byte_len())
+        .map(|&at| items[at].content.byte_len())
         .sum::<usize>();
-    while agent.items.len() > MAX_ITEMS || bytes > MAX_SUBAGENT_HISTORY_BYTES {
-        let removed = agent.items.remove(0);
-        bytes = bytes.saturating_sub(removed.content.byte_len());
+    rows.sort_by_key(|&at| std::cmp::Reverse(items[at].content.byte_len()));
+    for at in rows {
+        if bytes <= MAX_SUBAGENT_HISTORY_BYTES {
+            break;
+        }
+        bytes -= items[at].content.byte_len();
+        let item = Arc::make_mut(&mut items[at]);
+        // An error's whole text is kept apart from its row, which shows how
+        // it starts.
+        let cut = if child_diagnostics::marked(item) {
+            child_diagnostics::project(item)
+        } else {
+            child_excerpt::shorten(item, share)
+        };
+        if cut {
+            copies.revoke(&item.id);
+        }
+        bytes += item.content.byte_len();
     }
 }
