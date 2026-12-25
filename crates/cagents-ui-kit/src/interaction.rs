@@ -1264,10 +1264,17 @@ thread_local! {
     /// Whether the last key pressed has closed or answered something: see
     /// [`spend_answer_key`].
     static ANSWER_KEY_SPENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The key whose second press does nothing, and until when: see
-    /// [`rest_answer_key`].
-    static ANSWER_KEY_RESTS: std::cell::Cell<Option<(AnswerKey, Instant)>> =
+    /// What does nothing for now: see [`rest_answer_key`].
+    static ANSWER_KEY_RESTS: std::cell::Cell<Option<AnswerKeyRest>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// Which presses do nothing, and until when.
+#[derive(Clone, Copy)]
+struct AnswerKeyRest {
+    /// The key pressed again, or else Enter and Escape both.
+    key: Option<AnswerKey>,
+    until: Instant,
 }
 
 /// A key that answers or closes what has the keyboard. Pressed twice, it
@@ -1362,25 +1369,32 @@ pub fn age_answer_key_for_test(age: Duration) {
 }
 
 /// Has the Enter or Escape just pressed do nothing if it comes again within
-/// `second_press`, or for as long as it is held, where
-/// [`answer_key_rests`] is asked. Any other press ends that, so what is typed
-/// there loses nothing. A Space is typing.
+/// `second_press`, or for as long as it is held, where [`answer_key_rests`] is
+/// asked. Where no key was pressed for that long, something closed by itself,
+/// and either of them may have been on its way there: both do nothing. Any
+/// other press ends that, so what is typed there loses nothing. A Space is
+/// typing. After the pointer the next key is one of its own.
 pub fn rest_answer_key(second_press: Duration) {
-    ANSWER_KEY_RESTS.set(
-        ANSWER_KEY_LAST
-            .get()
-            .filter(|(key, _)| *key != AnswerKey::Space)
-            .map(|(key, _)| (key, Instant::now() + second_press)),
-    );
+    if ANSWER_KEY_LAST.get().is_none() && pointer_pressed_last() {
+        ANSWER_KEY_RESTS.set(None);
+        return;
+    }
+    ANSWER_KEY_RESTS.set(Some(AnswerKeyRest {
+        key: answer_key_pressed_within(second_press),
+        until: Instant::now() + second_press,
+    }));
 }
 
-/// Whether `event` is the same press as the one [`rest_answer_key`] was told
-/// of, come again.
+/// Whether `event` is a press that [`rest_answer_key`] has do nothing.
 pub fn answer_key_rests(event: &cosmic::iced::keyboard::Event) -> bool {
     use cosmic::iced::keyboard::Event;
-    ANSWER_KEY_RESTS.get().is_some_and(|(resting, until)| {
-        AnswerKey::pressed(event) == Some(resting)
-            && (matches!(event, Event::KeyPressed { repeat: true, .. }) || Instant::now() < until)
+    let Some(key) = AnswerKey::pressed(event).filter(|key| *key != AnswerKey::Space) else {
+        return false;
+    };
+    ANSWER_KEY_RESTS.get().is_some_and(|rest| {
+        rest.key.is_none_or(|resting| resting == key)
+            && (matches!(event, Event::KeyPressed { repeat: true, .. })
+                || Instant::now() < rest.until)
     })
 }
 

@@ -254,7 +254,8 @@ pub(super) fn build_terminal_content(
             )
             .on_shortcut(move |event| {
                 // A key that closed what covered the terminal, pressed twice,
-                // isn't for the program in it.
+                // isn't for the program in it, nor is one meant for a dialog
+                // that closed by itself.
                 if crate::interaction::answer_key_rests(&event) {
                     return Some(Message::ChatUi(chat_ui::Action::RequestKeyIgnored));
                 }

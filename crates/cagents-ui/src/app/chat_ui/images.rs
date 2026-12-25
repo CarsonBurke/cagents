@@ -2617,20 +2617,13 @@ impl Cagents {
                             .filter(|gallery| gallery.keyboard.is_some())
                             .and_then(|gallery| gallery.opener.clone())
                             .filter(|_| !crate::interaction::pointer_pressed_last());
-                        // The key that closed it, pressed twice, is no
-                        // message to send from the composer below.
-                        let on_viewer = runtime
-                            .image_viewer
-                            .as_ref()
-                            .is_some_and(|gallery| gallery.keyboard.is_some());
                         runtime.dismiss_image_viewer();
-                        if on_viewer {
-                            runtime.rest_composer_keys();
-                        }
                         // Its controls go with it, so the keyboard returns
                         // to what a key opened it from, or to the pane's own
                         // control: the composer, usually.
                         if self.card_holds_keyboard(target.card) {
+                            // The key that closed it, pressed twice, is no
+                            // message to send from the composer below.
                             self.rest_pane_keys(target.card);
                             let pane = self.card_keyboard_focus(target.card);
                             let focus = match opener {

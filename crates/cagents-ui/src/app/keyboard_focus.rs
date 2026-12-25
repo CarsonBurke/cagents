@@ -1064,7 +1064,11 @@ impl Cagents {
         let fallback = match self.workspace.focused() {
             Some(card) if self.card_holds_keyboard(card) => {
                 self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
-                self.rest_pane_keys(card);
+                // One that was ignored closed nothing, and tapped on and on
+                // would never count.
+                if !crate::interaction::answer_key_spent() {
+                    self.rest_pane_keys(card);
+                }
                 self.card_keyboard_focus(card)
             }
             Some(card) => self.card_header_widget_id(card),
@@ -1144,7 +1148,8 @@ impl Cagents {
     /// Has pane `card` ignore a second press of the key that closed a menu or
     /// dialog over it: the keyboard may be there by now, and an Enter meant for
     /// the menu must not send a draft, give a permission or answer the program
-    /// in a terminal. After the pointer the next key is one of its own.
+    /// in a terminal. Where it closed by itself, that goes for Enter and Escape
+    /// both. After the pointer the next key is one of its own.
     pub(super) fn rest_pane_keys(&self, card: CardId) {
         match self.cards.get(&card) {
             Some(CardRuntime::Chat(runtime)) => runtime.rest_returned_keys(),

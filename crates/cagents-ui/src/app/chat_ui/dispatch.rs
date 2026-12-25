@@ -4757,7 +4757,8 @@ impl Cagents {
                     runtime.rest_composer_keys();
                 }
             }
-            Action::RequestKeyIgnored => {}
+            // Held down, it goes on doing nothing once the rest is over.
+            Action::RequestKeyIgnored => crate::interaction::spend_answer_key(),
             // Being heard is enough: it starts the wait for the composer.
             Action::ComposerRests => {}
             Action::PromptAnswering(target, enabled) => {
