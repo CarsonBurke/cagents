@@ -512,6 +512,34 @@ fn a_file_written_again_with_the_same_text_is_no_change() {
     assert!(fixture.list().is_empty());
 }
 
+/// Git itself refuses only while nothing of the file is staged in the stash.
+#[test]
+fn what_a_filter_keeps_out_of_git_is_never_overwritten() {
+    let fixture = Fixture::new();
+    git(
+        &fixture.work,
+        &["config", "filter.strip.clean", "sed /^out/d"],
+    );
+    fixture.write(".gitattributes", "*.nb filter=strip\n");
+    fixture.write("book.nb", "code 1\n");
+    git(&fixture.work, &["add", "."]);
+    git(&fixture.work, &["commit", "-m", "book"]);
+    fixture.write("book.nb", "code 2\n");
+    git(&fixture.work, &["add", "book.nb"]);
+    assert!(applied(&fixture.push("code")));
+
+    let output = "code 1\nout mine\n";
+    fixture.write("book.nb", output);
+    let stash = fixture.list().remove(0);
+    let refusal = refused(fixture.restore(&stash));
+    assert!(
+        refusal.starts_with("You have changes to book.nb"),
+        "{refusal}"
+    );
+    assert_eq!(fixture.read("book.nb").as_deref(), Some(output));
+    assert_eq!(fixture.list().len(), 1);
+}
+
 #[test]
 fn a_tracked_file_beside_another_repository_comes_back() {
     let fixture = Fixture::new();
