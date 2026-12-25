@@ -2532,6 +2532,16 @@ pub(super) fn drain_fixture_within(runtime: &mut Runtime, limit: usize) {
     panic!("fixture preparation did not quiesce");
 }
 
+#[cfg(all(test, feature = "measurements"))]
+impl State {
+    /// How many messages are being prepared, and how many of them wait for a
+    /// parser.
+    pub(super) fn counts_for_test(&self) -> (usize, usize) {
+        let running = self.entries.values().filter(|entry| entry.running).count();
+        (self.entries.len(), running)
+    }
+}
+
 /// Parses the messages the application's parsers would take next among those
 /// `runtimes` wait for, one for each parser, for the caller to install.
 #[cfg(all(test, feature = "measurements"))]
