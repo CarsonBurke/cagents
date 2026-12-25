@@ -198,7 +198,8 @@ enum Phase {
     /// The microphone is opening.
     Starting,
     Listening,
-    /// Stopped listening; the last words are on their way.
+    /// Told to stop; the last words are on their way. The microphone is
+    /// still open for the first moment of it, to hear them out.
     Finishing,
 }
 

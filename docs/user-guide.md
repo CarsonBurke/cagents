@@ -2627,8 +2627,9 @@ operations and remaining provider-specific differences.
 
 Speak messages directly into a native chat composer without sending audio off
 your machine. Speech recognition runs locally in the companion `cagents-dictate`
-helper, which starts when you dictate. The microphone stops when you do. The
-helper stays ready for two minutes, using about 900 MB of memory, and then exits.
+helper, which starts when you dictate. The microphone closes a quarter of a second
+after you stop, so that your last word isn't cut off; **Discard** closes it at once.
+The helper stays ready for two minutes, using about 900 MB of memory, and then exits.
 
 - **Start and stop:** click the microphone button beside the chat composer,
   press `Ctrl+Shift+Space` (`Cmd+Shift+Space` on macOS), or run **Dictate** from

@@ -85,7 +85,10 @@ impl Microphone {
         let supported = device
             .default_input_config()
             .map_err(|error| unavailable(&error))?;
-        let config = supported.config();
+        let config = cpal::StreamConfig {
+            buffer_size: block(host.id(), supported.sample_rate()),
+            ..supported.config()
+        };
         let channels = usize::from(config.channels).max(1);
         let sample_rate = config.sample_rate;
         let (producer, samples) = rtrb::RingBuffer::new(sample_rate as usize * BUFFERED_SECONDS);
@@ -123,6 +126,28 @@ impl Microphone {
             name,
         })
     }
+}
+
+/// How much audio to ask the sound server for at a time. PulseAudio's
+/// protocol leaves that to the server unless asked, and servers gather about
+/// two seconds before they send any: the microphone would seem slow to open,
+/// and what was said last would still be on its way when dictation stops.
+/// 50 ms is a step of the level meter. Much shorter would lose audio: cpal
+/// has PulseAudio queue one block at most, and what doesn't fit is dropped.
+///
+/// ALSA and Core Audio send short blocks already, and may refuse the size.
+#[cfg(target_os = "linux")]
+fn block(host: cpal::HostId, sample_rate: cpal::SampleRate) -> cpal::BufferSize {
+    if host == cpal::HostId::PulseAudio {
+        cpal::BufferSize::Fixed(sample_rate / 20)
+    } else {
+        cpal::BufferSize::Default
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn block(_host: cpal::HostId, _sample_rate: cpal::SampleRate) -> cpal::BufferSize {
+    cpal::BufferSize::Default
 }
 
 fn build<T>(
@@ -336,6 +361,16 @@ mod tests {
             }
         }
         writer.finalize().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_sound_server_is_asked_for_short_blocks() {
+        assert_eq!(
+            block(cpal::HostId::PulseAudio, 48_000),
+            cpal::BufferSize::Fixed(2_400)
+        );
+        assert_eq!(block(cpal::HostId::Alsa, 48_000), cpal::BufferSize::Default);
     }
 
     #[test]
