@@ -354,8 +354,10 @@ Only a window whose surface takes its size from its content is still rebuilt
 with the update (`visibility::Visibility::defers_interface`), since it has to
 lay out before the surface can be resized. On Wayland, a compositor that
 withholds frame callbacks from a window it does not show now also spares it the
-rebuilds. The `window_visibility` contract covers the rules. Remove this
-backport when the pinned dependency builds interfaces per frame.
+rebuilds. The `window_visibility` contract covers the rules. The pinned
+shell's `build_user_interfaces`, which built every window's interface
+unconditionally, has no caller left and is removed. Remove this backport when
+the pinned dependency builds interfaces per frame.
 
 The warning about repeated layout invalidation names the code that asked for the
 last one; see "What invalidated a layout" in `vendor/iced-core/README.cagents.md`.

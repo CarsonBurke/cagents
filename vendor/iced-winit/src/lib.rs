@@ -3446,49 +3446,6 @@ where
     )
 }
 
-/// Build the user interface for every window unconditionally.
-pub fn build_user_interfaces<'a, P: Program, C>(
-    program: &'a program::Instance<P>,
-    window_manager: &mut WindowManager<P, C>,
-    mut cached_user_interfaces: FxHashMap<window::Id, user_interface::Cache>,
-    clipboard: &mut Clipboard,
-) -> FxHashMap<window::Id, UserInterface<'a, P::Message, P::Theme, P::Renderer>>
-where
-    C: Compositor<Renderer = P::Renderer>,
-    P::Theme: theme::Base,
-{
-    for (id, window) in window_manager.iter_mut() {
-        window.state.synchronize(program, id, window.raw.as_ref());
-    }
-
-    debug::theme_changed(|| {
-        window_manager
-            .first()
-            .and_then(|window| theme::Base::palette(window.state.theme()))
-    });
-
-    cached_user_interfaces
-        .drain()
-        .filter_map(|(id, cache)| {
-            let window = window_manager.get_mut(id)?;
-
-            Some((
-                id,
-                build_user_interface(
-                    program,
-                    cache,
-                    &mut window.renderer,
-                    window.state.logical_size(),
-                    id,
-                    window.raw.clone(),
-                    window.prev_dnd_destination_rectangles_count,
-                    clipboard,
-                ),
-            ))
-        })
-        .collect()
-}
-
 /// Returns true if the provided event should cause a [`Program`] to
 /// exit.
 pub fn user_force_quit(
