@@ -4942,6 +4942,7 @@ mod tests {
             let mut app = test_app();
             let card = live_chat_for_provider(&mut app, Provider::Codex, Some(THREAD));
             let target = chat_runtime(&app, card).target;
+            let _ = app.chat_runtime_mut(target).unwrap().set_visible(true);
             let handle = Arc::clone(chat_runtime(&app, card).handle().unwrap());
             let mut snapshot = (*handle.snapshot()).clone();
             snapshot.ready = true;
@@ -4950,9 +4951,7 @@ mod tests {
             snapshot.items = vec![user_prompt_item("u1", "First turn")];
             snapshot.generation += 1;
             handle.publish_snapshot_for_test(snapshot);
-            let runtime = app.chat_runtime_mut(target).unwrap();
-            let _ = runtime.set_visible(true);
-            runtime.refresh();
+            app.chat_runtime_mut(target).unwrap().refresh();
             lose_quietly(&mut app, card, Instant::now());
 
             drop(app.update(Message::ChatUi(Action::Interrupt(target))));
