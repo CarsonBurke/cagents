@@ -1983,7 +1983,7 @@ impl Line {
     /// Forgets the program that was to take this daemon's place. Whoever still
     /// wants it asks again.
     fn put_off(&self) {
-        self.lock().wanted = None;
+        self.change().wanted = None;
     }
 }
 
@@ -2393,6 +2393,9 @@ mod tests {
         assert_eq!(news(), 0);
         line.answer("it doesn't start".into());
         assert_eq!(news(), 1);
+        assert_eq!(line.replace(program("two")), Ok(()));
+        line.put_off();
+        assert_eq!(news(), 2);
         line.follow(&on_trial());
         line.healthy();
         assert_eq!(news(), 2);

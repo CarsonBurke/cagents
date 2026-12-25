@@ -247,6 +247,23 @@ fn a_press_is_kept_while_nobody_knows_whom_it_is_for() {
     assert_eq!(world.state().targets, [], "it reached everybody there is");
 }
 
+#[test]
+fn a_version_that_can_take_over_in_a_moment_is_not_kept_waiting() {
+    let mut world = World::new();
+    let again = |world: &mut World| world.network.step(&world.host, world.now).again;
+    assert_eq!(again(&mut world), TICK);
+    world.network.press("0.2.21", false, false).unwrap();
+    world.host.lifecycle().set_shutting_down(true);
+    assert_eq!(again(&mut world), HELD_UP_TICK);
+    assert_eq!(world.supervisor().wanted(), None);
+    assert!(world.network.trouble_cell().is_none(), "it is soon over");
+    world.host.lifecycle().set_shutting_down(false);
+    assert_eq!(again(&mut world), TICK);
+    let program = world.trees[1].program("cagentsd");
+    assert_eq!(world.supervisor().wanted(), Some(program));
+    assert_eq!(again(&mut world), TICK, "it is on its way");
+}
+
 /// The version is not at fault, and the next start may do better.
 #[test]
 fn a_press_is_kept_while_nobody_can_start_another_version() {
