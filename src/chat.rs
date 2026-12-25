@@ -1393,6 +1393,10 @@ pub struct Snapshot {
     #[serde(skip)]
     #[doc(hidden)]
     pub request_readings: std::collections::BTreeMap<String, RequestReading>,
+    /// Unix milliseconds when each pending request was first observed, by request ID.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub request_asked_at: std::collections::BTreeMap<String, u64>,
     pub capabilities: Capabilities,
     pub models: Vec<Model>,
     pub selected_model: Option<String>,

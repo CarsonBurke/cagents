@@ -290,6 +290,24 @@ impl ControlClient {
         }
     }
 
+    /// What an in-progress daemon shutdown is currently waiting on, if
+    /// anything. `Ok(None)` from a daemon that predates it.
+    pub fn daemon_shutdown_waiting(&mut self) -> Result<Option<Option<String>>, ControlError> {
+        Ok(self
+            .request_named(crate::terminal_ipc::named::DaemonShutdownWaiting)?
+            .map(|reply| reply.waiting))
+    }
+
+    /// Like [`Self::daemon_shutdown_waiting`], bounded by `deadline`.
+    pub fn daemon_shutdown_waiting_before(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Option<Option<String>>, ControlError> {
+        Ok(self
+            .request_named_until(crate::terminal_ipc::named::DaemonShutdownWaiting, deadline)?
+            .map(|reply| reply.waiting))
+    }
+
     /// The commands agents run in the background, which stopping the daemon
     /// would end; see [`crate::chat::running_commands`]. Empty from a daemon
     /// that predates it.
@@ -527,6 +545,29 @@ impl ControlClient {
             .0
             .into_iter()
             .filter_map(|agent| Some((agent.session, Standing::named(&agent.standing)?)))
+            .collect())
+    }
+
+    /// Unix milliseconds when each currently pending request was first
+    /// observed, keyed by `(chat_id, request_id)`; see
+    /// [`crate::terminal_ipc::named::ChatRequestTimes`]. Empty from a daemon
+    /// that predates it.
+    pub fn chat_request_times(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+    ) -> Result<std::collections::BTreeMap<(crate::model::TerminalId, String), u64>, ControlError>
+    {
+        use crate::terminal_ipc::named::ChatRequestTimes;
+        if !self.supports(ChatRequestTimes::CAPABILITY) {
+            return Ok(Default::default());
+        }
+        let authority = self.device_authority(authority)?;
+        let reply = self.request_named(ChatRequestTimes { authority })?;
+        Ok(reply
+            .unwrap_or_default()
+            .0
+            .into_iter()
+            .map(|entry| ((entry.chat_id, entry.request_id), entry.asked_at_ms))
             .collect())
     }
 

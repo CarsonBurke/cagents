@@ -15498,6 +15498,7 @@ fn a_codex_agent_s_launch_names_its_approval_and_sandbox() {
 /// Driving browser panes is a session's own work, which its provider gates:
 /// one the person moves to a mode that asks keeps its open CDP connection,
 /// and may still mint another (#7855).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_session_that_asks_keeps_driving_its_browser_panes() {
     if isolated("a_session_that_asks_keeps_driving_its_browser_panes").is_some() {

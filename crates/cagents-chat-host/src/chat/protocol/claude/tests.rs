@@ -9468,6 +9468,7 @@ fn history_subagent_sidecar_keeps_mid_turn_peer_queued_command() {
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().join("project");
     std::fs::create_dir(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
     let home = root.path().join("claude-home");
     let project: String = cwd
         .to_str()
@@ -15824,6 +15825,10 @@ fn deleted_working_directory_keeps_exact_history_readable_without_a_provider() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "tests/fixtures/chat-composer-claude.sh requires bash 5+, which macOS does not ship by default"
+)]
 fn composer_fixture_persists_the_provider_history_used_after_restart() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join(".cagents-fixture-root"), "").unwrap();

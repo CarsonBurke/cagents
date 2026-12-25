@@ -3059,7 +3059,11 @@ fn writer_loop(mut stream: UnixStream, delivery: Arc<DeliveryQueue>) {
     }
     panic_guard.armed = false;
     delivery.finish_writing();
-    let _ = stream.shutdown(Shutdown::Both);
+    // Shut down writing before reading: on Darwin, SHUT_RDWR returns ENOTCONN
+    // before shutting down the write half if the peer already closed its write
+    // side (SS_CANTRCVMORE).
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = stream.shutdown(Shutdown::Read);
 }
 
 #[cfg(test)]

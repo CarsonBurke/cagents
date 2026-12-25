@@ -715,6 +715,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn an_ordinary_saved_pane_parks_and_queued_work_can_reopen_it() {
         use crate::{
             model::{CardId, CardKind},
@@ -2033,6 +2037,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_resumed_provider_can_retire_without_receiving_a_turn() {
         if isolated_retained() {
             return;
@@ -2179,6 +2187,10 @@ mod tests {
     /// Text and items are not announced to the daemon, which then holds an
     /// older generation than the provider's helper.
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn output_after_the_turn_does_not_put_off_a_retirement() {
         if isolated_retained() {
             return;
@@ -2208,6 +2220,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_settled_turn_with_a_pending_permission_keeps_its_provider() {
         if isolated_retained() {
             return;
@@ -2248,6 +2264,10 @@ mod tests {
 
     /// Its provider couldn't start again before a newer version is back.
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn an_agent_that_needs_a_newer_version_keeps_its_idle_provider() {
         if isolated_retained() {
             return;
@@ -2402,6 +2422,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_visible_chat_parks_and_refuses_fresh_input_before_delivery() {
         if isolated_retained() {
             return;
@@ -2489,6 +2513,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_phone_keeps_following_a_parked_chat_and_resumes_it_by_name() {
         use crate::{
             control::{ControlClient, ControlError},
@@ -2589,6 +2617,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_prompt_racing_an_idle_close_reopens_the_same_conversation_once() {
         if isolated_retained() {
             return;
@@ -2667,6 +2699,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_parked_author_gets_exact_feedback_posted_during_and_after_retirement() {
         use crate::{
             agent::ActivityState,
@@ -2790,6 +2826,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_compaction_reopens_a_parked_provider() {
         use crate::agent_execution::{CompactionState, Operation, Reply};
 
@@ -2872,6 +2912,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_start_that_panicked_keeps_no_provider_from_making_room() {
         if isolated_retained() {
             return;
@@ -2898,6 +2942,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_start_that_panicked_keeps_no_provider_from_parking_or_reopening() {
         if isolated_retained() {
             return;
@@ -2929,6 +2977,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_parked_provider_restores_confirmed_settings_before_the_next_prompt() {
         if isolated_retained() {
             return;
@@ -3018,6 +3070,10 @@ mod tests {
     /// An Antigravity chat runs under its own copy of the account's tool
     /// rules, so it goes on under that copy whatever the account allows by then.
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_parked_antigravity_chat_keeps_its_settings_when_its_account_allows_more() {
         use agent_execution::tests::acp_mode;
 
@@ -3178,6 +3234,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn outdated_actor_stays_until_long_idle_then_rotates_and_resumes_on_current_helper() {
         if isolated_retained() {
             return;
@@ -3289,6 +3349,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn outdated_actor_stops_while_subscribed_and_reaps_helper_once_detached() {
         if isolated_retained() {
             return;
@@ -3345,6 +3409,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn outdated_actor_preserves_pending_permission_and_active_work() {
         if isolated_retained() {
             return;
@@ -3385,6 +3453,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn legacy_outdated_actor_uses_try_stop_if_idle_and_reaps_helper() {
         if isolated_retained() {
             return;
@@ -3437,6 +3509,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn outdated_actor_rejects_unconfirmed_session_and_returning_terminal() {
         if isolated_retained() {
             return;

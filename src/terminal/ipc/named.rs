@@ -59,6 +59,26 @@ impl Operation for WorkspaceSequence {
     }
 }
 
+/// Asks what an in-progress daemon shutdown is currently waiting on, if
+/// anything. Answered without taking the host lock so `daemon stop` and
+/// `daemon status` can report stalls while the daemon drains.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonShutdownWaiting;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonShutdownWaitingReply {
+    pub waiting: Option<String>,
+}
+
+impl Operation for DaemonShutdownWaiting {
+    const CAPABILITY: Capability = Capability::DaemonShutdownWaiting;
+    type Reply = DaemonShutdownWaitingReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
+}
+
 /// Refreshes the selected device's stale usage for one registered account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingUsage {
@@ -1794,6 +1814,36 @@ impl Operation for ChatPendingRequests {
     }
 }
 
+/// Reads when each currently pending request was first observed, by chat and
+/// request ID.
+///
+/// Admitted as the session listing it complements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRequestTimes {
+    pub authority: crate::agent_execution::Authority,
+}
+
+/// One entry per pending request with a known observation time. As JSON, so an
+/// entry can gain fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRequestTimesReply(#[serde(with = "automation_reply_json")] pub Vec<ChatRequestTime>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRequestTime {
+    pub chat_id: TerminalId,
+    pub request_id: String,
+    pub asked_at_ms: u64,
+}
+
+impl Operation for ChatRequestTimes {
+    const CAPABILITY: Capability = Capability::ChatRequestTimes;
+    type Reply = ChatRequestTimesReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
 /// A phone's session listing with answer tokens from the same read.
 #[derive(Serialize, Deserialize)]
 pub struct MobileSessions;
@@ -1947,6 +1997,7 @@ impl PendingRequestLine {
                     declines: quick.declines,
                 })
                 .collect(),
+            asked_at_ms: None,
         };
         (TerminalId::from_uuid(self.chat_id), summary)
     }
@@ -5118,6 +5169,37 @@ mod tests {
     }
 
     #[test]
+    fn chat_request_times_frames_match_the_recording() {
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = ChatRequestTimes::CAPABILITY;
+        let request = ChatRequestTimes {
+            authority: crate::agent_execution::Authority::session(
+                "00000000-0000-0000-0000-000000000000".into(),
+            ),
+        };
+        let framed = NamedEnvelope::new(332, 47, proof.clone(), feature, &request).unwrap();
+        assert_eq!(
+            framed.decode_payload::<ChatRequestTimes>().unwrap(),
+            request
+        );
+        let reply = ChatRequestTimesReply(vec![ChatRequestTime {
+            chat_id: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            request_id: "r0123456789abcdef0123456789abcdef".into(),
+            asked_at_ms: 1_700_000_000_000,
+        }]);
+        let response = NamedEnvelope::new(332, 47, proof, feature, &reply).unwrap();
+        assert_eq!(
+            response.decode_payload::<ChatRequestTimesReply>().unwrap(),
+            reply
+        );
+        check_recorded_frames(feature, &framed, &response);
+    }
+
+    #[test]
     fn session_listing_frames_match_the_recording() {
         use crate::agent_execution::{
             Authority,
@@ -6198,6 +6280,7 @@ mod tests {
                     answers: Vec::new(),
                     declines: false,
                 }],
+                asked_at_ms: None,
             }),
             background: None,
             standing: None,

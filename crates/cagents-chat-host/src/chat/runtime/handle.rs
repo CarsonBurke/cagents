@@ -185,6 +185,17 @@ impl Handle {
     pub fn fixture_asking_remote(requests: Vec<chat::Request>) -> Self {
         Self(Owner::Remote(RemoteActor::asking_fixture(requests)))
     }
+    /// [`Self::fixture_asking_remote`] with first-observed request timestamps.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_asking_remote_at(
+        requests: Vec<chat::Request>,
+        request_asked_at: BTreeMap<String, u64>,
+    ) -> Self {
+        Self(Owner::Remote(RemoteActor::asking_at_fixture(
+            requests,
+            request_asked_at,
+        )))
+    }
     /// Model the provider naming its conversation after it started, as a new
     /// one does.
     #[cfg(any(test, feature = "test-support"))]
@@ -1773,7 +1784,50 @@ impl Handle {
             Owner::Remote(remote) => {
                 let state = remote.state();
                 let request = chat::leading_request(&state.requests)?;
-                request.summary(directory, state.request_readings.get(&request.id))
+                let mut summary =
+                    request.summary(directory, state.request_readings.get(&request.id))?;
+                summary.asked_at_ms = state.request_asked_at.get(&request.id).copied();
+                Some(summary)
+            }
+        }
+    }
+    /// Unix milliseconds when the pending request `request_id` was first
+    /// observed, when known.
+    pub fn request_asked_at(&self, request_id: &str) -> Option<u64> {
+        match &self.0 {
+            Owner::Local(local) => local.request_asked_at(request_id),
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                (!state.completed
+                    && state
+                        .requests
+                        .iter()
+                        .any(|request| request.id == request_id))
+                .then(|| state.request_asked_at.get(request_id).copied())
+                .flatten()
+            }
+        }
+    }
+    /// Unix milliseconds when each currently open request was first observed.
+    pub fn request_asked_at_map(&self) -> BTreeMap<String, u64> {
+        match &self.0 {
+            Owner::Local(local) => local.request_asked_at_map(),
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                if state.completed {
+                    return BTreeMap::new();
+                }
+                state
+                    .requests
+                    .iter()
+                    .filter_map(|request| {
+                        state
+                            .request_asked_at
+                            .get(&request.id)
+                            .copied()
+                            .map(|at| (request.id.clone(), at))
+                    })
+                    .collect()
             }
         }
     }
