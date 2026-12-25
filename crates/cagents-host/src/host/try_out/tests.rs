@@ -665,7 +665,6 @@ fn a_row_the_installed_version_can_no_longer_read_is_a_reason() {
     }
 }
 
-/// Its database reads the terminals only once the copy is opened again.
 #[test]
 fn a_permission_mode_still_owed_to_a_chat_is_read_and_saved() {
     let (_root, data, copies) = tried();
@@ -693,6 +692,7 @@ fn a_permission_mode_still_owed_to_a_chat_is_read_and_saved() {
     assert!(!refused.passing);
 }
 
+/// Its database reads the terminals only once the copy is opened again.
 #[test]
 fn a_terminal_no_version_reads_is_no_reason_after_a_window_closed() {
     let (_root, data, copies) = saved();
