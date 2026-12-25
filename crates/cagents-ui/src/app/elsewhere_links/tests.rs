@@ -1,7 +1,8 @@
 use super::*;
 use crate::{
-    model::{ChannelId, RepositoryId},
+    model::ChannelId,
     project_catalog::{History, origin::FetchUrl},
+    repository::RepositoryId,
     sidebar::{ElsewhereChannel, ElsewhereComputer},
 };
 
