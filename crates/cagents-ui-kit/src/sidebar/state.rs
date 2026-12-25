@@ -1437,9 +1437,20 @@ impl SidebarState {
 
     pub(super) fn change_attention(&mut self, card: CardId, change: impl FnOnce(&mut Self)) {
         let before = (self.attention_owner(card), self.card_attention(card));
+        let before_provider = self
+            .agent_activity
+            .get(&card)
+            .map(|entry| entry.activity.provider);
         change(self);
         let after = (self.attention_owner(card), self.card_attention(card));
+        let after_provider = self
+            .agent_activity
+            .get(&card)
+            .map(|entry| entry.activity.provider);
         if before == after {
+            if before_provider != after_provider {
+                self.mark_attention_projection_dirty();
+            }
             return;
         }
         let next_owner = after.0.filter(|_| after.1 != AttentionSummary::default());

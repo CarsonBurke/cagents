@@ -13418,6 +13418,47 @@ fn in_progress_and_pane_rows_carry_provider_marks() {
         texts.iter().filter(|text| *text == "2").count() >= 2,
         "{texts:?}"
     );
+
+    // Changing a plain terminal's live agent provider without changing its
+    // attention summary still invalidates the cached attention projection.
+    state.set_agent_activity(
+        card,
+        project,
+        main.id,
+        Activity::new(Provider::Claude, ActivityState::Working),
+    );
+    refresh_attention(&mut state, &mut model, &durable);
+    assert_eq!(
+        model.projects[0]
+            .panes
+            .iter()
+            .find(|pane| pane.id == card)
+            .and_then(|pane| pane.provider),
+        Some(Provider::Claude)
+    );
+    state.set_card_activity(
+        card,
+        Activity::new(Provider::Antigravity, ActivityState::Idle),
+    );
+    refresh_attention(&mut state, &mut model, &durable);
+    assert_eq!(
+        model.projects[0]
+            .panes
+            .iter()
+            .find(|pane| pane.id == card)
+            .and_then(|pane| pane.provider),
+        Some(Provider::Antigravity)
+    );
+    state.clear_agent_activity(card);
+    refresh_attention(&mut state, &mut model, &durable);
+    assert_eq!(
+        model.projects[0]
+            .panes
+            .iter()
+            .find(|pane| pane.id == card)
+            .and_then(|pane| pane.provider),
+        None
+    );
 }
 
 /// A pane row matches a search for the checkout it runs in, as that

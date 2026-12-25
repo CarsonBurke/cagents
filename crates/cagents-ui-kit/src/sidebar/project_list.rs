@@ -4778,48 +4778,67 @@ fn in_progress_row(
 ) -> Element<'static, SidebarAction> {
     let grid = RowGrid::child(compact);
     let place = row.place();
-    let (kind, title, glyph, members_tip, attention, selected, id, action) = match row.item {
-        InProgressItem::Channel(channel) => {
-            let glyph = members::view(
-                &channel.members,
-                if compact {
-                    members::Ground::Rail
+    let (kind, title, glyph, tip_header, members_tip, tip_news, attention, selected, id, action) =
+        match row.item {
+            InProgressItem::Channel(channel) => {
+                let glyph = members::view(
+                    &channel.members,
+                    if compact {
+                        members::Ground::Rail
+                    } else {
+                        members::Ground::Row
+                    },
+                    RowInk::Full,
+                )
+                .unwrap_or_else(|| {
+                    child_glyph(Icon::Channel, GlyphTone::Ink(RowInk::Full), compact)
+                });
+                let (members_tip, tip_news) = if channel.members.is_empty() {
+                    (None, channel.attention.description())
                 } else {
-                    members::Ground::Row
-                },
-                RowInk::Full,
-            )
-            .unwrap_or_else(|| child_glyph(Icon::Channel, GlyphTone::Ink(RowInk::Full), compact));
-            let members_tip = (!channel.members.is_empty()).then(|| channel.members.description());
-            (
-                "channel",
-                &channel.title,
-                glyph,
-                members_tip,
-                channel.attention,
-                channel.selected,
-                channel.open_id.clone(),
-                row_open(navigation::Current::Channel(row.project, channel)),
-            )
-        }
-        InProgressItem::Card(card) => {
-            let provider_tip = card
-                .provider
-                .map(crate::agent::Provider::label)
-                .filter(|provider| !card.title.eq_ignore_ascii_case(provider))
-                .map(str::to_owned);
-            (
-                "pane",
-                &card.title,
-                pane_glyph(card, RowInk::Full, compact),
-                provider_tip,
-                card.attention,
-                drawn_followed_card == Some(card.id),
-                card.open_id.clone(),
-                row_open(navigation::Current::Card(row.project, card)),
-            )
-        }
-    };
+                    let described = channel.members.summary();
+                    (
+                        Some(channel.members.description()),
+                        channel.attention.without(described).description(),
+                    )
+                };
+                (
+                    "channel",
+                    &channel.title,
+                    glyph,
+                    format!("{} · {place}", channel.title),
+                    members_tip,
+                    tip_news,
+                    channel.attention,
+                    channel.selected,
+                    channel.open_id.clone(),
+                    row_open(navigation::Current::Channel(row.project, channel)),
+                )
+            }
+            InProgressItem::Card(card) => {
+                let mut tip_header = format!("{} · {place}", card.title);
+                if let Some(provider) = card
+                    .provider
+                    .map(crate::agent::Provider::label)
+                    .filter(|provider| !card.title.eq_ignore_ascii_case(provider))
+                {
+                    tip_header.push_str(" · ");
+                    tip_header.push_str(provider);
+                }
+                (
+                    "pane",
+                    &card.title,
+                    pane_glyph(card, RowInk::Full, compact),
+                    tip_header,
+                    None,
+                    card.attention.description(),
+                    card.attention,
+                    drawn_followed_card == Some(card.id),
+                    card.open_id.clone(),
+                    row_open(navigation::Current::Card(row.project, card)),
+                )
+            }
+        };
     let content = if compact {
         grid.rail(glyph, rail::Badges::attention(attention))
     } else {
@@ -4842,10 +4861,15 @@ fn in_progress_row(
         .id(id)
         .name(format!("Open {kind} {title} in {place}, {news}"))
         .on_press_maybe(gated(action, modal_open));
-    let tip = match members_tip {
-        Some(members) => format!("{title} · {place}\n{members}\n{news}"),
-        None => format!("{title} · {place}\n{news}"),
-    };
+    let mut tip = tip_header;
+    if let Some(members) = members_tip {
+        tip.push('\n');
+        tip.push_str(&members);
+    }
+    if !tip_news.is_empty() {
+        tip.push('\n');
+        tip.push_str(&tip_news);
+    }
     let tip = with_new_slot_hint(Cow::Owned(tip), nav.opens_in_new_slot(row.row())).into_owned();
     let control = grid.mount(crate::interaction::tooltip_described(control, tip, ""));
     let control = match row.item {
