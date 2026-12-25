@@ -96,6 +96,8 @@ fn title_text(value: &Value) -> Option<&str> {
 
 /// What one agent needs beyond the protocol itself.
 pub struct Profile {
+    /// Which cagents provider speaks this ACP profile.
+    pub provider: crate::agent::Provider,
     /// The agent's name in what cagents tells the reader.
     pub label: &'static str,
     /// Turns the conversation's launch, the terminal command it was started
@@ -529,9 +531,10 @@ struct Turn {
     /// A later steer may be refused. Hold the newest result from a prompt
     /// that did run until we know what happened to the later requests.
     latest_result: Option<PromptResult>,
-    /// The newest request that could not run without sign-in or allowance,
-    /// or that was a steer the agent refused, back in the queue.
-    queue_blocked_at: Option<u64>,
+    /// The newest request that could not run without sign-in, usage quota or
+    /// allowance, or that was a steer the agent refused, back in the queue,
+    /// together with why the queue is held.
+    queue_blocked_at: Option<(u64, QueueHold)>,
     key: String,
     phase: TurnPhase,
     /// The reader wrote another message since they stopped the turn, so the
@@ -557,6 +560,28 @@ enum TurnPhase {
     WaitingOnBackground,
     /// `session/cancel` has been sent; the reply decides how the turn ended.
     Cancelling,
+}
+
+/// Why the queue is held between turns rather than starting by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueHold {
+    /// Held because a turn failed for want of sign-in; verified sign-in
+    /// recovery on a provider that rereads its sign-in can release it.
+    SignIn,
+    /// Held by a reader Stop, a usage limit or lack of allowance, or a
+    /// returned unread steer. Only the reader's own action releases it.
+    Other,
+}
+
+impl QueueHold {
+    /// Combines two hold reasons; a non-sign-in hold (such as a person's Stop)
+    /// always outranks a sign-in hold.
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::SignIn, Self::SignIn) => Self::SignIn,
+            _ => Self::Other,
+        }
+    }
 }
 
 struct PromptResult {
@@ -839,7 +864,7 @@ struct Acp {
     queued_turn_reserved: bool,
     /// The last turn left the queue for the reader to start, which a new
     /// process for another permission mode does not change.
-    queue_held: bool,
+    queue_hold: Option<QueueHold>,
     /// A reply can arrive before its request is fully written. Keep transport
     /// custody separate from settlement, ordered by ACP request ID.
     staged_queue: BTreeMap<u64, StagedQueue>,
@@ -915,7 +940,7 @@ impl Acp {
             generating: false,
             courier_steer: None,
             queued_turn_reserved: false,
-            queue_held: false,
+            queue_hold: None,
             staged_queue: BTreeMap::new(),
             next_queued: 0,
             queue_tag: uuid::Uuid::new_v4().simple().to_string()[..8].to_owned(),
@@ -1037,6 +1062,27 @@ impl Acp {
         } else {
             rpc::error_message(error)
         }
+    }
+
+    fn provider_error_item(&self, request: u64, message: String) -> Item {
+        let mut item = Item {
+            started_at: None,
+            id: format!(
+                "acp-error:{}:{}:{request}",
+                self.session_id(),
+                self.process_tag
+            ),
+            role: Role::System,
+            content: ItemContent::Text {
+                text: message,
+                thinking: false,
+                phase: chat::Phase::Commentary,
+            },
+            at: None,
+        };
+        let marked = chat::failure::mark_provider_error(self.profile.provider, &mut item);
+        debug_assert!(marked);
+        item
     }
 
     fn fail(&mut self, message: String, step: &mut Step) {
@@ -1259,7 +1305,7 @@ impl Acp {
         fresh.commands = self.commands.clone();
         fresh.next_queued = self.next_queued;
         fresh.queue_tag = self.queue_tag.clone();
-        fresh.queue_held = self.queue_held;
+        fresh.queue_hold = self.queue_hold;
         let mut initial = fresh.initialize()?;
         // Nothing fallible follows: what moves cannot be lost to a failure.
         fresh.segment_ids = std::mem::take(&mut self.segment_ids);
@@ -1792,7 +1838,7 @@ impl Acp {
         step.events.push(Event::Ready(true));
         // What was queued behind the turn the restart waited on goes now,
         // unless that turn left it to the reader.
-        if self.resumed_in_place && !self.queued.is_empty() && !self.queue_held {
+        if self.resumed_in_place && !self.queued.is_empty() && self.queue_hold.is_none() {
             self.activity.set_reserved(true);
             self.queued_turn_reserved = true;
         }
@@ -1877,7 +1923,7 @@ impl Acp {
         let reserved = self.activity.reserve_turn();
         debug_assert!(reserved);
         self.activity.set_reserved(false);
-        self.queue_held = false;
+        self.queue_hold = None;
         self.turn = Some(Turn {
             requests: vec![id],
             first_request: id,
@@ -2283,15 +2329,28 @@ impl Acp {
             Self::confirm_turn_start(&mut self.activity, &mut step.events);
         }
         let cancelling = turn.phase == TurnPhase::Cancelling;
-        let blocks_queue = outcome
-            .is_err_and(|error| (self.profile.sign_in_required)(error) || no_allowance(error));
         let failed_steer = request != turn.first_request && outcome.is_err();
         // Work seen while a steer was the only prompt open makes its result
         // the turn's. It can be the end of the reply before it, so only what
         // the agent then says of the steer tells whether it was read.
         let refused_steer = failed_steer && turn.observed_steer != Some(request);
         let has_stop_reason = outcome.is_ok_and(|result| result["stopReason"].is_string());
-        let (outcome, notice) = self.turn_outcome(outcome, cancelling);
+        let (outcome_kind, notice) = self.turn_outcome(outcome, cancelling);
+        let failure_kind = notice
+            .as_deref()
+            .and_then(|message| chat::failure::Failure::parse(self.profile.provider, message))
+            .map(|failure| failure.kind);
+        let sign_in_block = outcome.is_err_and(self.profile.sign_in_required)
+            || failure_kind == Some(chat::failure::FailureKind::Authentication);
+        let blocks_queue = sign_in_block
+            || outcome.is_err_and(no_allowance)
+            || matches!(
+                failure_kind,
+                Some(
+                    chat::failure::FailureKind::AccountLimit
+                        | chat::failure::FailureKind::NoAllowance
+                )
+            );
         // The courier hears of a refusal of its own message, unless it says
         // what the reader must do.
         let courier = refused_steer
@@ -2304,6 +2363,12 @@ impl Acp {
                 .reduce(|all, courier| all && courier)
                 == Some(true);
         if let Some(message) = notice.filter(|_| !courier) {
+            if !refused_steer {
+                self.segment = None;
+                step.events.push(Event::Item(
+                    self.provider_error_item(request, message.clone()),
+                ));
+            }
             step.events.push(Event::Error {
                 message,
                 fatal: false,
@@ -2324,8 +2389,16 @@ impl Acp {
         // A steer refused while the turn is being stopped says nothing of what
         // the agent would take next.
         if blocks_queue || (returned && !cancelling) {
+            let reason = if sign_in_block {
+                QueueHold::SignIn
+            } else {
+                QueueHold::Other
+            };
             let went = turn.queue_goes_after_stop();
-            turn.queue_blocked_at = Some(turn.queue_blocked_at.unwrap_or(request).max(request));
+            turn.queue_blocked_at = Some(match turn.queue_blocked_at {
+                Some((blocked, existing)) => (blocked.max(request), existing.combine(reason)),
+                None => (request, reason),
+            });
             if went {
                 step.events.push(self.capabilities());
             }
@@ -2333,8 +2406,8 @@ impl Acp {
         let turn = self.turn.as_mut().expect("active prompt");
         // Antigravity may answer only one of several prompts after
         // session/cancel. The first exact cancellation confirms the Stop.
-        if cancelling && outcome == Kind::Cancelled {
-            return self.end_turn(request, outcome, step);
+        if cancelling && outcome_kind == Kind::Cancelled {
+            return self.end_turn(request, outcome_kind, step);
         }
         if !refused_steer
             && turn
@@ -2344,7 +2417,7 @@ impl Acp {
         {
             turn.latest_result = Some(PromptResult {
                 request,
-                outcome,
+                outcome: outcome_kind,
                 has_stop_reason,
             });
         }
@@ -2505,18 +2578,31 @@ impl Acp {
         // A refusal to work or a stop, however the turn then ended, leaves the
         // queue for the reader's next message or an explicit queue action. A
         // message they wrote since the Stop is that next message.
-        let held = if cancelling {
-            !goes_after_stop
+        let hold = if cancelling {
+            (!goes_after_stop).then_some(QueueHold::Other)
         } else {
+            let blocked = turn
+                .queue_blocked_at
+                .filter(|&(blocked, _)| request <= blocked || kind != Kind::Succeeded)
+                .map(|(_, reason)| reason);
             // Held through a command, which lets go of nothing.
-            self.queue_held
-                || returned
-                || kind == Kind::Cancelled
-                || turn
-                    .queue_blocked_at
-                    .is_some_and(|blocked| request <= blocked || kind != Kind::Succeeded)
+            let mut hold = self.queue_hold;
+            let combine = |current: Option<QueueHold>, next: QueueHold| {
+                Some(current.map_or(next, |existing| existing.combine(next)))
+            };
+            if kind == Kind::Cancelled {
+                hold = combine(hold, QueueHold::Other);
+            }
+            if let Some(reason) = blocked {
+                hold = combine(hold, reason);
+            }
+            if returned && blocked != Some(QueueHold::SignIn) {
+                hold = combine(hold, QueueHold::Other);
+            }
+            hold
         };
-        self.queue_held = held;
+        self.queue_hold = hold;
+        let held = hold.is_some();
         // A mode change waiting on this turn goes first: the new process
         // takes the queue and starts it once it is ready.
         let follows = !held && !self.queued.is_empty() && self.restart_to.is_none();
@@ -2662,6 +2748,7 @@ fn restart_mode_label(meaning: &str) -> &str {
 /// `--model`, `--reasoning` and `--mode`.
 #[cfg(test)]
 pub(crate) static TEST_PROFILE: Profile = Profile {
+    provider: crate::agent::Provider::Antigravity,
     label: "Fake ACP agent",
     launch: test_launch,
     max_image_bytes: 1024 * 1024,

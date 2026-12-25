@@ -1014,6 +1014,8 @@ class Agent:
             stop = self.background(session)
         elif "foreground" in words:
             stop = self.foreground(session)
+            if stop == "signed_out":
+                return signed_out(self.owed[session.id])
         elif "status" in words and SHAPE == "agy":
             stop = self.status(session)
         elif SHAPE == "agy" and {"subagent", "idle"} <= words:
@@ -1527,6 +1529,10 @@ class Agent:
                 return "cancelled"
         # A release ends this command only: the next one waits for another.
         unlink_fixture_file("FAKE_ACP_STATE", Path(MARKS) / "release-foreground")
+        if logged_out():
+            session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
+                            "status": "failed"})
+            return "signed_out"
         session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
                         "status": "completed",
                         "rawOutput": {"output": "test result: ok. 214 passed\n", "exit_code": 0}})

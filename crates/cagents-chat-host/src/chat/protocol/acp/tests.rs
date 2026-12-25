@@ -10712,3 +10712,369 @@ fn an_approval_says_how_many_answers_it_leaves_out() {
     assert!(subject.refuses.is_none());
     assert_eq!(some.main_answer().unwrap().id, "option-0");
 }
+
+fn ready_provider(provider: crate::agent::Provider) -> Acp {
+    let mut launch = launch(&[], None);
+    launch.provider = provider;
+    launch
+        .recipe
+        .environment
+        .insert("HOME".into(), "/nonexistent-home".into());
+    let (profile, init, opened_reply) = match provider {
+        crate::agent::Provider::Antigravity => (&antigravity::PROFILE, agy_initialize(), agy_new()),
+        crate::agent::Provider::Muse => (&muse::PROFILE, muse_initialize(), muse_new()),
+        _ => unreachable!(),
+    };
+    let mut acp = prepare(profile, &launch).unwrap().1;
+    let initialize = acp.initialize().unwrap();
+    let opened = acp.receive(reply(only_write(&initialize), init)).unwrap();
+    let mut step = acp
+        .receive(reply(only_write(&opened), opened_reply.clone()))
+        .unwrap();
+    while let Some(setting) = step.writes.first().cloned() {
+        let options = opened_reply["configOptions"].clone();
+        step = acp
+            .receive(reply(&setting, json!({"configOptions": options})))
+            .unwrap();
+    }
+    assert_eq!(acp.stage, Stage::Ready);
+    acp
+}
+
+fn provider_error_items(provider: crate::agent::Provider, step: &Step) -> Vec<String> {
+    items(step)
+        .into_iter()
+        .filter_map(|item| chat::failure::provider_error_text(provider, item).map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn usage_limit_holds_queue_and_records_provider_error_for_antigravity_and_muse() {
+    for provider in [
+        crate::agent::Provider::Antigravity,
+        crate::agent::Provider::Muse,
+    ] {
+        let mut acp = ready_provider(provider);
+        let mut snapshot = crate::chat::Snapshot::default();
+        let first_step = acp.command(send("first turn", PromptMode::Send)).unwrap();
+        let request = only_write(&first_step).clone();
+        crate::chat::runtime::project_events_for_test(&mut snapshot, first_step.events);
+        let q1 = acp.command(send("queued one", PromptMode::Queue)).unwrap();
+        let first_id = queue_listing(&q1).unwrap()[0].0.to_owned();
+        let q2 = acp.command(send("queued two", PromptMode::Queue)).unwrap();
+        let second_id = queue_listing(&q2).unwrap()[1].0.to_owned();
+
+        let limit = "You've hit your usage limit. Resets at 3:00 PM.";
+        let failed = acp.receive(refusal(&request, -32603, limit)).unwrap();
+        assert_eq!(finished(&failed), Some(Kind::Failed), "{provider:?}");
+        assert_eq!(statuses(&failed), [(false, "Ready")], "{provider:?}");
+        assert!(
+            !acp.queued_turn_pending(),
+            "{provider:?}: usage limit must hold the queue"
+        );
+        assert!(
+            failed
+                .writes
+                .iter()
+                .all(|frame| frame["method"] != "session/prompt"),
+            "{provider:?}: queued prompt must not fire in the same tick"
+        );
+        assert_eq!(queue_texts(&acp), ["queued one", "queued two"]);
+        assert_eq!(recovery_texts(&acp), ["queued one", "queued two"]);
+        assert_eq!(
+            provider_error_items(provider, &failed),
+            vec![limit.to_owned()],
+            "{provider:?}"
+        );
+        assert!(failed.events.iter().any(|event| matches!(
+            event,
+            Event::Error {
+                message,
+                fatal: false
+            } if message == limit
+        )));
+        let Event::Capabilities(caps) = acp.capabilities() else {
+            unreachable!();
+        };
+        assert!(caps.queue_holds && caps.queue_start && caps.queue_remove);
+        crate::chat::runtime::project_events_for_test(&mut snapshot, failed.events);
+
+        // Login recovery never releases a usage-limit hold.
+        acp.login_recovered();
+        assert!(!acp.queued_turn_pending(), "{provider:?}");
+
+        // Removing one queued prompt works while held.
+        let removed = acp
+            .command(Command::RemoveQueued { id: second_id })
+            .unwrap();
+        assert!(removed.writes.is_empty());
+        assert_eq!(queue_texts(&acp), ["queued one"]);
+
+        // Starting the remaining held prompt sends it once and keeps turn 1's
+        // failure item visible above turn 2's prompt.
+        let started = acp.command(Command::StartQueued { id: first_id }).unwrap();
+        let second_prompt = only_write(&started).clone();
+        assert_eq!(prompt_texts(&second_prompt), ["queued one"]);
+        assert_eq!(queue_listing(&started), Some(Vec::new()));
+        assert!(acp.queued.is_empty());
+        crate::chat::runtime::project_events_for_test(&mut snapshot, started.events);
+
+        let error_index = snapshot
+            .items
+            .iter()
+            .position(|item| chat::failure::provider_error_text(provider, item) == Some(limit))
+            .expect("prior-turn failure item remains in transcript");
+        let second_index = snapshot
+            .items
+            .iter()
+            .position(|item| {
+                item.role == Role::User
+                    && matches!(
+                        &item.content,
+                        ItemContent::Text { text, .. } if text == "queued one"
+                    )
+            })
+            .expect("queued prompt starts turn 2");
+        assert!(
+            error_index < second_index,
+            "{provider:?}: prior failure must stay above turn 2"
+        );
+    }
+}
+
+#[test]
+fn sign_in_failure_holds_queue_for_structured_code_and_auth_error_text() {
+    for provider in [
+        crate::agent::Provider::Antigravity,
+        crate::agent::Provider::Muse,
+    ] {
+        for (code, message) in [
+            (rpc::AUTH_REQUIRED, "Authentication required"),
+            (-32603, "Authentication failed: please sign in again"),
+        ] {
+            let mut acp = ready_provider(provider);
+            let request = prompt(&mut acp, "first");
+            acp.command(send("waiting", PromptMode::Queue)).unwrap();
+            let failed = acp.receive(refusal(&request, code, message)).unwrap();
+            assert_eq!(finished(&failed), Some(Kind::Failed), "{provider:?} {code}");
+            assert!(
+                !acp.queued_turn_pending(),
+                "{provider:?} {code}: sign-in failure must hold the queue"
+            );
+            assert_eq!(queue_texts(&acp), ["waiting"]);
+            let error = failed
+                .events
+                .iter()
+                .find_map(|event| match event {
+                    Event::Error {
+                        message,
+                        fatal: false,
+                    } => Some(message.clone()),
+                    _ => None,
+                })
+                .expect("turn reports sign-in failure");
+            assert_eq!(
+                provider_error_items(provider, &failed),
+                vec![error],
+                "{provider:?} {code}: transcript records marked provider error"
+            );
+        }
+    }
+}
+
+#[test]
+fn login_recovered_releases_antigravity_sign_in_hold_once_and_leaves_muse_held() {
+    // Antigravity rereads its sign-in: verified recovery releases the queue once
+    // and keeps turn 1's failure item above turn 2.
+    let mut agy = ready_provider(crate::agent::Provider::Antigravity);
+    let mut snapshot = crate::chat::Snapshot::default();
+    let first_step = agy.command(send("first", PromptMode::Send)).unwrap();
+    let first = only_write(&first_step).clone();
+    crate::chat::runtime::project_events_for_test(&mut snapshot, first_step.events);
+    agy.command(send("after login", PromptMode::Queue)).unwrap();
+    let failed = agy
+        .receive(refusal(
+            &first,
+            rpc::AUTH_REQUIRED,
+            "Authentication required",
+        ))
+        .unwrap();
+    assert!(!agy.queued_turn_pending());
+    let recorded_errors = provider_error_items(crate::agent::Provider::Antigravity, &failed);
+    assert_eq!(recorded_errors.len(), 1);
+    crate::chat::runtime::project_events_for_test(&mut snapshot, failed.events);
+
+    agy.login_recovered();
+    assert!(agy.queued_turn_pending());
+    // A second notification is a no-op; nothing is staged or sent twice.
+    agy.login_recovered();
+    let next = stage_queued_turn(&mut agy);
+    let prompt_writes: Vec<_> = next
+        .writes
+        .iter()
+        .filter(|frame| frame["method"] == "session/prompt")
+        .collect();
+    assert_eq!(prompt_writes.len(), 1);
+    assert_eq!(prompt_texts(prompt_writes[0]), ["after login"]);
+    assert!(!agy.queued_turn_pending());
+    assert!(agy.queued.is_empty());
+    crate::chat::runtime::project_events_for_test(&mut snapshot, next.events);
+    let error_index = snapshot
+        .items
+        .iter()
+        .position(|item| {
+            chat::failure::provider_error_text(crate::agent::Provider::Antigravity, item)
+                == Some(recorded_errors[0].as_str())
+        })
+        .expect("turn 1 sign-in failure remains recorded");
+    let second_index = snapshot
+        .items
+        .iter()
+        .position(|item| {
+            item.role == Role::User
+                && matches!(
+                    &item.content,
+                    ItemContent::Text { text, .. } if text == "after login"
+                )
+        })
+        .expect("turn 2 prompt appears after recovery");
+    assert!(error_index < second_index);
+
+    // Muse does not reread its sign-in: login_recovered leaves the queue held,
+    // and the reader can still send it explicitly with SendQueuedNow.
+    let mut muse = ready_provider(crate::agent::Provider::Muse);
+    let first = prompt(&mut muse, "first");
+    muse.command(send("after manual send", PromptMode::Queue))
+        .unwrap();
+    let failed = muse
+        .receive(refusal(
+            &first,
+            rpc::AUTH_REQUIRED,
+            "Authentication required",
+        ))
+        .unwrap();
+    let failure = failed
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Error { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        muse.command(Command::ResumeAfterLogin {
+            failure,
+            expected: None,
+        })
+        .is_err()
+    );
+    muse.login_recovered();
+    assert!(!muse.queued_turn_pending());
+    assert_eq!(queue_texts(&muse), ["after manual send"]);
+    let sent = muse.command(Command::SendQueuedNow).unwrap();
+    assert_eq!(prompt_texts(only_write(&sent)), ["after manual send"]);
+    assert!(muse.queued.is_empty());
+}
+
+#[test]
+fn login_recovered_never_overrides_a_person_stop_hold() {
+    // Directly after Stop.
+    let mut acp = ready_provider(crate::agent::Provider::Antigravity);
+    let request = prompt(&mut acp, "work");
+    acp.command(send("held by stop", PromptMode::Queue))
+        .unwrap();
+    acp.command(Command::Interrupt).unwrap();
+    let stopped = acp
+        .receive(reply(&request, json!({"stopReason": "cancelled"})))
+        .unwrap();
+    assert_eq!(finished(&stopped), Some(Kind::Cancelled));
+    assert!(
+        provider_error_items(crate::agent::Provider::Antigravity, &stopped).is_empty(),
+        "a user Stop must not emit a provider error item"
+    );
+    assert!(!acp.queued_turn_pending());
+    acp.login_recovered();
+    assert!(!acp.queued_turn_pending());
+    assert_eq!(queue_texts(&acp), ["held by stop"]);
+
+    // Even if a slash command runs while Stop holds the queue and fails on sign-in,
+    // login recovery must keep the Stop hold intact.
+    let compact = only_write(
+        &acp.command(Command::Slash {
+            command: "/compact".into(),
+        })
+        .unwrap(),
+    )
+    .clone();
+    let failed = acp
+        .receive(refusal(
+            &compact,
+            rpc::AUTH_REQUIRED,
+            "Authentication required",
+        ))
+        .unwrap();
+    assert_eq!(finished(&failed), Some(Kind::Failed));
+    assert!(!acp.queued_turn_pending());
+    acp.login_recovered();
+    assert!(
+        !acp.queued_turn_pending(),
+        "sign-in failure on /compact must not clear an earlier Stop hold"
+    );
+    assert_eq!(queue_texts(&acp), ["held by stop"]);
+}
+
+#[test]
+fn ordinary_failure_advances_queue_and_keeps_prior_error_above_turn_two() {
+    for provider in [
+        crate::agent::Provider::Antigravity,
+        crate::agent::Provider::Muse,
+    ] {
+        let mut acp = ready_provider(provider);
+        let mut snapshot = crate::chat::Snapshot::default();
+        let first_step = acp.command(send("first", PromptMode::Send)).unwrap();
+        let request = only_write(&first_step).clone();
+        crate::chat::runtime::project_events_for_test(&mut snapshot, first_step.events);
+        acp.command(send("second", PromptMode::Queue)).unwrap();
+
+        let reason = "Internal error: model overloaded";
+        let failed = acp.receive(refusal(&request, -32603, reason)).unwrap();
+        assert_eq!(finished(&failed), Some(Kind::Failed), "{provider:?}");
+        assert!(
+            acp.queued_turn_pending(),
+            "{provider:?}: ordinary failure still advances the queue"
+        );
+        assert_eq!(
+            provider_error_items(provider, &failed),
+            vec![reason.to_owned()],
+            "{provider:?}"
+        );
+        crate::chat::runtime::project_events_for_test(&mut snapshot, failed.events);
+
+        let next = stage_queued_turn(&mut acp);
+        let second_prompt = next
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "session/prompt")
+            .unwrap();
+        assert_eq!(prompt_texts(second_prompt), ["second"]);
+        crate::chat::runtime::project_events_for_test(&mut snapshot, next.events);
+
+        let error_index = snapshot
+            .items
+            .iter()
+            .position(|item| chat::failure::provider_error_text(provider, item) == Some(reason))
+            .expect("turn 1 error item stays in transcript");
+        let second_index = snapshot
+            .items
+            .iter()
+            .position(|item| {
+                item.role == Role::User
+                    && matches!(
+                        &item.content,
+                        ItemContent::Text { text, .. } if text == "second"
+                    )
+            })
+            .expect("turn 2 prompt follows turn 1 error");
+        assert!(error_index < second_index, "{provider:?}");
+    }
+}

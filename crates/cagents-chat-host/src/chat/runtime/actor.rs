@@ -505,9 +505,25 @@ impl Actor {
                     .as_mut()
                     .and_then(login_probe::Probe::completed)
             {
-                #[cfg(test)]
-                let recovered = matches!(event, Event::LoginRecovered { .. });
+                let recovered = matches!(
+                    &event,
+                    Event::LoginRecovered { failure }
+                        if self.login_recovery.as_ref() == Some(failure)
+                            && self
+                                .state
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .error
+                                .as_ref()
+                                == Some(failure)
+                );
                 self.apply(event);
+                if recovered && stdin_closed.is_none() {
+                    self.adapter.login_recovered();
+                    if self.adapter.queued_turn_pending() {
+                        self.stage_queued_turn()?;
+                    }
+                }
                 #[cfg(test)]
                 (self.notify)(Update::LoginVerificationFinished { recovered });
             }

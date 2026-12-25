@@ -1466,6 +1466,11 @@ pub trait Adapter: Send {
     }
     /// Releases an unprepared successor reservation while retaining its input.
     fn defer_queued_turn(&mut self) {}
+    /// The runtime verified that the conversation's sign-in failure recovered
+    /// while the conversation is idle. An adapter that held its queue for that
+    /// sign-in failure may release it here and reserve the queued turn for
+    /// [`Self::prepare_queued_turn`].
+    fn login_recovered(&mut self) {}
     /// A local send step with one `session/prompt` write. The events start
     /// with the new queue listing, followed by the transcript items and
     /// turn-start state. The actor commits them before releasing the writes.
