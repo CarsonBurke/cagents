@@ -4457,7 +4457,10 @@ fn upgrade_gate_requires_all_hundred_saved_panes_and_preserves_their_composers()
     runtime.disconnected = true;
     runtime.error = Some("Upgrade replacement changed configuration".into());
     let reason = app.startup_pane_check().unwrap_err();
-    let title = app.card_display_title(app.card_state(card).unwrap());
+    // As its tab does, which numbers panes titled alike.
+    let title = app
+        .repository_chrome(app.card_state(card).unwrap())
+        .into_owned();
     assert!(
         reason.starts_with(&format!(
             "1 saved pane could not reconnect: \u{201c}{title}\u{201d}."
@@ -6388,6 +6391,37 @@ fn a_new_seek_runs_after_an_earlier_seek_fails() {
     assert_eq!(runtime.scroll_memory.edge(None), Some(scroll::Edge::Start));
     assert_eq!(runtime.sought, Some(0));
     assert!(runtime.commands.in_flight().unwrap().seeks());
+}
+
+/// The newest window comes for one the chat went on without, unless they
+/// went to read elsewhere before it was asked for.
+#[test]
+fn the_newest_window_comes_only_for_one_who_still_catches_up() {
+    for stays in [true, false] {
+        let (mut app, card, target, handle) = history_app();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_later = true;
+            snapshot.history.before = 40;
+            snapshot.history.after = 20;
+        });
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.scroll_memory.request_edge(None, scroll::Edge::End);
+        runtime.scroll_memory.catch_up();
+        runtime.deferred_page = Some(HistoryNavigation::CatchUp);
+        if !stays {
+            runtime.scroll_memory.land(45, 0.0);
+        }
+        drop(app.resume_history_navigation(target));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.deferred_page, None);
+        assert_eq!(
+            runtime
+                .commands
+                .in_flight()
+                .and_then(|pending| pending.page),
+            stays.then_some(view::Page::Latest)
+        );
+    }
 }
 
 #[test]
@@ -15023,6 +15057,112 @@ fn native_composer_up_collapses_a_selection_before_starting_history() {
     assert_eq!(chat_runtime(&app, card).composer.text(), "sent prompt");
 }
 
+/// A word deletion takes what is selected, or the word beside the caret, and
+/// at either end of the draft nothing.
+#[test]
+fn word_deletions_in_the_composer_take_the_selection_or_one_word() {
+    use keyboard::key::Named;
+    const DRAFT: &str = "one two three";
+    const LESS_TWO: &str = "one  three";
+    let word = if cfg!(target_os = "macos") {
+        keyboard::Modifiers::ALT
+    } else {
+        keyboard::Modifiers::CTRL
+    };
+    let renderer = crate::app::tests::headless_renderer();
+    let at = |column| text_editor::Position { line: 0, column };
+    let both = [Named::Backspace, Named::Delete];
+    for (keys, caret, anchor, double_clicked, expected) in [
+        (&both[..], 13, Some(0), false, ""),
+        (&both[..], 7, Some(4), false, LESS_TWO),
+        (&both[..], 4, Some(7), false, LESS_TWO),
+        (&both[..], 5, None, true, LESS_TWO),
+        (&both[..1], 7, None, false, LESS_TWO),
+        (&both[1..], 4, None, false, LESS_TWO),
+        (&both[..1], 0, None, false, DRAFT),
+        (&both[1..], 13, None, false, DRAFT),
+    ] {
+        for key in keys {
+            let (mut app, card, target) = live_app(Some("word-deletion"));
+            write(&mut app, card, DRAFT);
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            runtime.composer.move_to(text_editor::Cursor {
+                position: at(caret),
+                selection: anchor.map(at),
+            });
+            if double_clicked {
+                runtime.composer_action(text_editor::Action::SelectWord);
+            }
+            for message in
+                composer_key_messages(&app, card, 420.0, permission_key(*key, word), &renderer)
+            {
+                drop(app.update(message));
+            }
+            assert_eq!(
+                chat_runtime(&app, card).composer.text(),
+                expected,
+                "{key:?} at {caret}, selected from {anchor:?}"
+            );
+        }
+    }
+}
+
+/// The first Ctrl+Shift+arrow after a double or triple click moves the edge
+/// that click showed, not the caret hidden inside it. An empty line's double
+/// click selects nothing, so a word deletion there still deletes.
+#[test]
+fn a_double_clicked_word_extends_from_its_edge_in_the_composer() {
+    use keyboard::key::Named;
+    const DRAFT: &str = "one two three\n";
+    let word = if cfg!(target_os = "macos") {
+        keyboard::Modifiers::ALT
+    } else {
+        keyboard::Modifiers::CTRL
+    };
+    let renderer = crate::app::tests::headless_renderer();
+    let pressed = |click, line, column, key, modifiers| {
+        let (mut app, card, target) = live_app(Some("double-click"));
+        write(&mut app, card, DRAFT);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.composer.move_to(text_editor::Cursor {
+            position: text_editor::Position { line, column },
+            selection: None,
+        });
+        runtime.composer_action(click);
+        for message in
+            composer_key_messages(&app, card, 420.0, permission_key(key, modifiers), &renderer)
+        {
+            drop(app.update(message));
+        }
+        let composer = &chat_runtime(&app, card).composer;
+        (composer.text(), composer.selection())
+    };
+    for (click, key, expected) in [
+        (
+            text_editor::Action::SelectWord,
+            Named::ArrowRight,
+            "two three",
+        ),
+        (text_editor::Action::SelectWord, Named::ArrowLeft, "one two"),
+        (
+            text_editor::Action::SelectLine,
+            Named::ArrowRight,
+            "one two three\n",
+        ),
+    ] {
+        let (_, selection) = pressed(click, 0, 5, key, word | keyboard::Modifiers::SHIFT);
+        assert_eq!(selection.as_deref(), Some(expected), "{key:?}");
+    }
+    let (text, _) = pressed(
+        text_editor::Action::SelectWord,
+        1,
+        0,
+        Named::Backspace,
+        word,
+    );
+    assert_eq!(text, "one two three");
+}
+
 #[test]
 fn native_composer_up_keeps_whitespace_drafts_out_of_queue_take_back() {
     let renderer = crate::app::tests::headless_renderer();
@@ -18814,20 +18954,26 @@ fn a_conversations_activity_projects_nothing() {
     let card = live_chat(&mut app, Some("session"));
     app.open_pane_inspector_now(card);
     let conversation = chat_runtime(&app, card).session.id;
-    let listing = Arc::new(crate::app::chat_activity::Listing {
-        children_truncated: true,
-        ..Default::default()
-    });
+    let read = |app: &mut Cagents, children_truncated| {
+        let listing = Arc::new(crate::app::chat_activity::Listing {
+            children_truncated,
+            ..Default::default()
+        });
+        let before = projections();
+        drop(
+            app.update(Message::ChatActivity(crate::app::chat_activity::Read {
+                conversation,
+                listing: listing.clone(),
+            })),
+        );
+        assert!(Arc::ptr_eq(&chat_runtime(app, card).activity, &listing));
+        projections() - before
+    };
 
-    let before = projections();
-    drop(
-        app.update(Message::ChatActivity(crate::app::chat_activity::Read {
-            conversation,
-            listing: listing.clone(),
-        })),
-    );
-    assert!(Arc::ptr_eq(&chat_runtime(&app, card).activity, &listing));
-    assert_eq!(projections(), before);
+    // Opening the inspector outside an update left its projection owed, which
+    // the first update of any kind pays.
+    assert_eq!(read(&mut app, false), 1);
+    assert_eq!(read(&mut app, true), 0);
 }
 
 #[test]
@@ -29326,8 +29472,19 @@ fn reasoning_action_draft_default_is_sent_when_startup_reports_an_override() {
 
 /// A draft with "hello" written on `model` of the Codex catalog, which
 /// lists `gpt-a` and `gpt-b`, sent and started on a conversation that
-/// lists `listed`; returns the card once the conversation is ready.
+/// lists `listed`; returns the card once the conversation is ready. The
+/// model is chosen for this draft.
 fn queued_on(app: &mut Cagents, model: &str, listed: Vec<chat::Model>) -> CardId {
+    queued_with(app, model, true, listed)
+}
+
+/// [`queued_on`], with `model` only remembered from an earlier chat.
+fn queued_on_remembered(app: &mut Cagents, model: &str, listed: Vec<chat::Model>) -> CardId {
+    drop(app.remember_chat_model(Provider::Codex, Some(model.into()), None));
+    queued_with(app, model, false, listed)
+}
+
+fn queued_with(app: &mut Cagents, model: &str, chosen: bool, listed: Vec<chat::Model>) -> CardId {
     let _ = app.observe_listed_models(
         Provider::Codex,
         vec![
@@ -29337,15 +29494,18 @@ fn queued_on(app: &mut Cagents, model: &str, listed: Vec<chat::Model>) -> CardId
         None,
     );
     let card = draft_chat(app);
-    let target = chat_runtime(app, card).target;
-    let _ = app.update(Message::ChatUi(Action::DraftModel(
-        target,
-        Provider::Codex,
-        Some(model.into()),
-    )));
+    if chosen {
+        let target = chat_runtime(app, card).target;
+        let _ = app.update(Message::ChatUi(Action::DraftModel(
+            target,
+            Provider::Codex,
+            Some(model.into()),
+        )));
+    }
     write(app, card, "hello");
     submit(app, card);
     let runtime = chat_runtime(app, card);
+    assert_eq!(runtime.draft_model_chosen, chosen);
     assert_eq!(
         runtime
             .queued
@@ -29658,17 +29818,68 @@ fn a_new_acp_draft_filters_remembered_effort_only_after_a_reasoning_report() {
     assert_eq!(new_draft_snapshot(&app, Provider::Muse).reasoning, None);
 }
 
-/// A model the conversation turns out not to offer is not waited for:
-/// the message goes to its default, and the transcript says so.
+/// The message is back in the composer of a draft that still has the model
+/// chosen for it, and nothing was sent; returns what the draft says.
+fn unsent_on_chosen_model(app: &mut Cagents, card: CardId, model: &str) -> String {
+    let runtime = chat_runtime(app, card);
+    assert!(runtime.choosing());
+    assert!(runtime.queued.is_none());
+    assert_eq!(pending_step(app, card), None);
+    assert_eq!(runtime.composer.text().trim(), "hello");
+    assert_eq!(runtime.snapshot.selected_model.as_deref(), Some(model));
+    assert!(runtime.draft_model_chosen);
+    let said = runtime.error.clone().expect("the draft says why");
+    retired(app, card);
+    said
+}
+
+/// A model chosen for the draft that the conversation turns out not to
+/// offer sends nothing: another one would answer unseen.
 #[test]
-fn a_first_message_on_a_model_the_conversation_lacks_goes_to_its_default() {
+fn a_first_message_on_a_chosen_model_the_conversation_lacks_is_not_sent() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let card = queued_on(&mut app, "gpt-b", vec![fixture_model("gpt-a", &[])]);
+    assert_eq!(
+        unsent_on_chosen_model(&mut app, card, "gpt-b"),
+        "This chat doesn't offer gpt-b, so your message wasn't sent. Choose another model."
+    );
+}
+
+/// An effort chosen with a model whose list here lacks it is dropped, and
+/// the transcript says so.
+#[test]
+fn a_chosen_effort_the_conversation_lacks_is_said() {
+    let (mut app, card, _) = reasoning_app(Provider::Codex);
+    write(&mut app, card, "hello");
+    submit(&mut app, card);
+    let target = chat_runtime_attempt(&app, card);
+    let handle = fixture_handle(&app, card, None);
+    handle.replace_snapshot_for_test(Snapshot {
+        models: vec![fixture_model("fixture-model", &["low"])],
+        ready: true,
+        ..Snapshot::default()
+    });
+    answer_start(&mut app, target, Ok(handle));
+    assert_eq!(pending_step(&app, card), Some(QueuedStep::Model));
+    let notes = &chat_runtime(&app, card).failures;
+    assert!(
+        notes.iter().any(|note| note.text
+            == "This chat doesn't offer high effort for fixture-model, so this message will use its default effort."),
+        "{notes:?}"
+    );
+}
+
+/// A remembered model the conversation turns out not to offer is not
+/// waited for: the message goes to its default, and the transcript says so.
+#[test]
+fn a_first_message_on_a_remembered_model_the_conversation_lacks_goes_to_its_default() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = queued_on_remembered(&mut app, "gpt-b", vec![fixture_model("gpt-a", &[])]);
     assert_eq!(pending_step(&app, card), Some(QueuedStep::Prompt));
     let runtime = chat_runtime(&app, card);
     assert!(
         runtime.failures.iter().any(|note| note.text
-            == "This chat does not offer gpt-b, so this message will use its default model."),
+            == "This chat doesn't offer gpt-b, so this message will use its default model."),
         "{:?}",
         runtime.failures
     );
@@ -29682,7 +29893,7 @@ fn a_first_message_on_a_model_the_conversation_lacks_goes_to_its_default() {
 /// A model switch that Claude did not take, or has not confirmed, says
 /// so, and the model stays remembered: delivery failed, not the model.
 #[test]
-fn an_undelivered_model_switch_is_reported_and_the_model_kept() {
+fn an_undelivered_switch_to_a_remembered_model_is_reported_and_the_model_kept() {
     for (outcome, said) in [
         (
             chat::failure::delivery::UNACKNOWLEDGED_INPUT,
@@ -29695,7 +29906,7 @@ fn an_undelivered_model_switch_is_reported_and_the_model_kept() {
     ] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let listed = vec![fixture_model("gpt-a", &[]), fixture_model("gpt-b", &[])];
-        let card = queued_on(&mut app, "gpt-b", listed);
+        let card = queued_on_remembered(&mut app, "gpt-b", listed);
         assert_eq!(pending_step(&app, card), Some(QueuedStep::Model));
         assert_eq!(
             app.settings.chat_model_preference(Provider::Codex),
@@ -29729,7 +29940,7 @@ fn an_undelivered_model_switch_is_reported_and_the_model_kept() {
     // log rather than the transcript.
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let listed = vec![fixture_model("gpt-a", &[]), fixture_model("gpt-b", &[])];
-    let card = queued_on(&mut app, "gpt-b", listed);
+    let card = queued_on_remembered(&mut app, "gpt-b", listed);
     assert_eq!(pending_step(&app, card), Some(QueuedStep::Model));
     settle(
         &mut app,
@@ -29765,6 +29976,43 @@ fn an_undelivered_model_switch_is_reported_and_the_model_kept() {
             .map(|queued| queued.chosen.clone()),
         Some((None, None))
     );
+}
+
+/// The message goes out only on the model chosen for it: a switch that wasn't
+/// confirmed, wasn't taken or was refused puts it back in the composer.
+#[test]
+fn a_failed_switch_to_the_chosen_model_sends_nothing() {
+    for (error, said, kept) in [
+        (
+            chat::failure::delivery::UNACKNOWLEDGED_INPUT,
+            "gpt-b isn't confirmed as this chat's model, so your message wasn't sent. Send it again, or choose another model.",
+            true,
+        ),
+        (
+            chat::failure::delivery::UNCONFIRMED_INPUT,
+            "The switch to gpt-b didn't go through, so your message wasn't sent. Send it again, or choose another model.",
+            true,
+        ),
+        (
+            "model gpt-b requires another plan",
+            "gpt-b couldn't be chosen, so your message wasn't sent. Choose another model.",
+            false,
+        ),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let listed = vec![fixture_model("gpt-a", &[]), fixture_model("gpt-b", &[])];
+        let card = queued_on(&mut app, "gpt-b", listed);
+        assert_eq!(pending_step(&app, card), Some(QueuedStep::Model));
+        settle(&mut app, card, Err(error.into()));
+        assert_eq!(unsent_on_chosen_model(&mut app, card, "gpt-b"), said);
+        // Only an outright refusal keeps the model from later drafts.
+        assert_eq!(
+            new_draft_snapshot(&app, Provider::Codex)
+                .selected_model
+                .is_some(),
+            kept
+        );
+    }
 }
 
 /// A conversation that has not listed its models yet is given time to,
@@ -30042,7 +30290,7 @@ fn a_provider_that_cannot_start_returns_the_card_to_its_draft() {
 #[test]
 fn a_card_back_to_its_draft_keeps_nothing_of_its_conversation() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = queued_on(&mut app, "gpt-b", vec![fixture_model("gpt-a", &[])]);
+    let card = queued_on_remembered(&mut app, "gpt-b", vec![fixture_model("gpt-a", &[])]);
     assert!(!chat_runtime(&app, card).failures.is_empty());
     settle(&mut app, card, Err("fixture: refused".into()));
     let runtime = chat_runtime(&app, card);
@@ -34108,7 +34356,7 @@ fn hidden_selected_child_resumes_actual_appended_body_after_scratch_release() {
         end: Some(end),
         anchor_prefix: catalog.fingerprint(anchor),
         end_prefix: catalog.fingerprint(end),
-        document: None,
+        ..Default::default()
     };
     drop(catalog);
     runtime.set_visible(false).unwrap();
@@ -39421,7 +39669,7 @@ fn hidden_chat_releases_all_transcript_owners_and_rehydrates_reader_state() {
         end: Some(end),
         anchor_prefix: document.fingerprint(anchor),
         end_prefix: document.fingerprint(end),
-        document: None,
+        ..Default::default()
     }));
     let key = runtime.selection_key();
     runtime.selection_document.get_mut().install(key, document);

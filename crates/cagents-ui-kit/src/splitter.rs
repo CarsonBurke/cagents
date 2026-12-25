@@ -210,8 +210,10 @@ impl<'a, Message: 'a> Splitter<'a, Message> {
     ) {
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if !self.modal_open => {
-                state.is_focused = cursor.is_over(bounds);
-                if let Some(position) = cursor.position().filter(|_| state.is_focused) {
+                // A press only drags. Taking the keyboard would leave the
+                // arrow keys here while letters still went to the composer.
+                state.is_focused = false;
+                if let Some(position) = cursor.position_over(bounds) {
                     let now = std::time::Instant::now();
                     if state.last_click.take().is_some_and(|previous| {
                         now.duration_since(previous) <= std::time::Duration::from_millis(400)
@@ -1114,6 +1116,33 @@ mod tests {
                 mouse::Cursor::Available(Point::new(50.0, 120.0)),
                 &mut tree,
                 &renderer,
+            )
+            .is_empty()
+        );
+    }
+
+    /// Pressed, it would otherwise hold the arrow keys while letters still
+    /// went to the composer beside it.
+    #[test]
+    fn dragging_leaves_the_arrow_keys_to_the_pane() {
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(&element(Edge::Trailing));
+        // Reached with Tab, a press lets go of it too.
+        tree.state.downcast_mut::<SplitterState>().is_focused = true;
+        let cursor = mouse::Cursor::Available(Point::new(2.0, 120.0));
+        for event in [
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ] {
+            dispatch_event(360.0, &Event::Mouse(event), cursor, &mut tree, &renderer);
+        }
+        assert!(
+            dispatch_event(
+                360.0,
+                &arrow_event(Some(false)),
+                cursor,
+                &mut tree,
+                &renderer
             )
             .is_empty()
         );

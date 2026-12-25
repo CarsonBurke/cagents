@@ -64,8 +64,12 @@ pub mod document_link;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod file_read;
 #[cfg(any(feature = "ui", feature = "host"))]
+pub mod file_search;
+#[cfg(any(feature = "ui", feature = "host"))]
 #[doc(hidden)]
 pub mod file_url;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub mod file_watch;
 #[doc(hidden)]
 pub use cagents_os::filesystem_recovery_context;
 #[cfg(all(
@@ -88,6 +92,7 @@ pub mod github;
 pub use cagents_repository::git_requirement;
 pub use cagents_repository::github_identity;
 pub use cagents_repository::github_status;
+pub mod hidden_text;
 #[doc(hidden)]
 pub mod install_guard;
 use cagents_os::instance_identity;

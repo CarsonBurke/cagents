@@ -131,7 +131,7 @@ impl Editor {
                     // Said only to the reader still looking at the tab.
                     Some(targets) if targets.is_empty() => {
                         if may_jump {
-                            self.notice = Some("No definition found".into());
+                            self.push_notice("No definition found".into());
                         }
                         Task::none()
                     }
@@ -352,11 +352,11 @@ impl Editor {
                 Task::batch([self.drain(card), focus])
             }
             editor_assistance::CompletionApplyOutcome::ListChanged => {
-                self.notice = Some("The completion list changed; nothing was applied".into());
+                self.push_notice("The completion list changed; nothing was applied".into());
                 Task::none()
             }
             editor_assistance::CompletionApplyOutcome::Rejected => {
-                self.notice = Some(format!(
+                self.push_notice(format!(
                     "`{}` couldn't be applied to this file",
                     target.item().label
                 ));
@@ -628,7 +628,7 @@ impl Editor {
         let path = match location.target {
             LspTarget::Workspace { path } | LspTarget::External { path } => path,
             LspTarget::Uri { uri } => {
-                self.notice = Some(format!("{uri} isn't a file, so it can't be opened"));
+                self.push_notice(format!("{uri} isn't a file, so it can't be opened"));
                 return Task::none();
             }
         };
@@ -681,7 +681,7 @@ impl Editor {
         let resolved = match resolved {
             Ok(resolved) => resolved,
             Err(error) => {
-                self.notice = Some(format!("Couldn't open the location: {error}"));
+                self.push_notice(format!("Couldn't open the location: {error}"));
                 return Task::none();
             }
         };

@@ -68,7 +68,7 @@ impl Store for StateStore {
         Ok(Some(snapshot))
     }
 
-    fn save(&self, snapshot: &Snapshot, order: &cache::WriteOrder) -> Result<(), String> {
+    fn save(&self, snapshot: &Snapshot, order: &cache::WriteOrder) -> Result<bool, String> {
         snapshot.validate()?;
         let repository = snapshot.key.repository.gh_selector().to_ascii_lowercase();
         let entries = snapshot
@@ -94,7 +94,7 @@ impl Store for StateStore {
             return if snapshot.drafts_changed {
                 Err("A newer local review save finished first. Your draft is not saved yet; retry saving it.".into())
             } else {
-                Ok(())
+                Ok(true)
             };
         }
         let mut metadata = snapshot.clone();
@@ -104,6 +104,7 @@ impl Store for StateStore {
             metadata.merge_drafts(&old)?;
         }
         metadata.drafts_basis = None;
+        let kept = metadata.drafts_changed == snapshot.drafts_changed;
         let record = serde_json::to_string(&metadata).map_err(|error| error.to_string())?;
         let byte_size =
             record.len() as u64 + entries.iter().map(|entry| entry.len() as u64).sum::<u64>();
@@ -196,7 +197,9 @@ impl Store for StateStore {
         if count > cache::MAX_CACHED_REVIEWS || bytes > cache::MAX_CACHE_BYTES {
             return Err("Local review storage is full of saved drafts. Saved text was kept; finish or cancel a saved draft before saving another.".into());
         }
-        tx.commit().map_err(|error| error.to_string())
+        tx.commit()
+            .map(|()| kept)
+            .map_err(|error| error.to_string())
     }
 }
 

@@ -1854,8 +1854,10 @@ impl Cagents {
     /// next snapshot to say so brings back here. A provider that cannot get
     /// that far says so by ending the conversation, which sends the card back
     /// to its draft with the reason. A model the conversation does not list is not
-    /// waited for past [`MODEL_PATIENCE`]; the message is sent on the default
-    /// instead, and the transcript says so.
+    /// waited for past [`MODEL_PATIENCE`]. One the person chose for this draft
+    /// sends the message back to the composer, since another would answer it
+    /// unseen; one only remembered gives way to the default, and the
+    /// transcript says so.
     pub(super) fn dispatch_queued(&mut self, target: Target) -> Task<Message> {
         let held = self.chat_ui.held_for_start.remove(&target.card);
         let prompts = self.chat_ui.held_for_update.remove(&target.card);
@@ -2142,13 +2144,22 @@ impl Cagents {
                 let reasoning = if provider.speaks_acp() {
                     reasoning
                 } else {
-                    let reasoning =
-                        reasoning.filter(|reasoning| listed.reasoning.contains(reasoning));
+                    let kept = reasoning
+                        .clone()
+                        .filter(|reasoning| listed.reasoning.contains(reasoning));
                     // A draft this message goes back to offers the effort it used.
                     if queued.chosen.0.as_ref() == Some(&model) {
-                        queued.chosen.1.clone_from(&reasoning);
+                        queued.chosen.1.clone_from(&kept);
                     }
-                    reasoning
+                    if let (Some(dropped), None) = (&reasoning, &kept)
+                        && runtime.draft_model_chosen
+                    {
+                        runtime.note(format!(
+                            "This chat doesn't offer {dropped} effort for {}, so this message will use its default effort.",
+                            listed.label
+                        ));
+                    }
+                    kept
                 };
                 return self.chat_send_step(
                     target,
@@ -2158,17 +2169,24 @@ impl Cagents {
                     LatestReader::Follow,
                 );
             } else if !snapshot.models.is_empty() || waited >= MODEL_PATIENCE {
-                if provider.speaks_acp() {
-                    return self.revert_chat_draft(
-                        target,
-                        Some(format!("This chat does not offer {model}.")),
-                    );
+                if provider.speaks_acp() || runtime.draft_model_chosen {
+                    let named = self.account_ui.model_label(provider, &model);
+                    let unsent = if snapshot.models.is_empty() {
+                        format!(
+                            "This chat hasn't listed its models, so {named} couldn't be chosen and your message wasn't sent. Send it again, or choose another model."
+                        )
+                    } else {
+                        format!(
+                            "This chat doesn't offer {named}, so your message wasn't sent. Choose another model."
+                        )
+                    };
+                    return self.revert_chat_draft(target, Some(unsent));
                 }
                 queued.model = None;
                 // A draft this message goes back to offers what it ran on.
                 queued.chosen = (None, None);
                 runtime.note(format!(
-                    "This chat does not offer {model}, so this message will use its default model."
+                    "This chat doesn't offer {model}, so this message will use its default model."
                 ));
                 self.reject_draft_model(provider, &model);
             } else {
@@ -2202,9 +2220,10 @@ impl Cagents {
 
     /// Carries on after a step of a queued first message was answered.
     ///
-    /// ACP requires the chosen model before sending. If dispatch fails,
-    /// return the message to its draft unless the transcript already shows
-    /// the provider took it.
+    /// ACP requires the chosen model before sending, and so does a model the
+    /// person chose for this draft: without it the message goes back to the
+    /// composer, unsent. If dispatch fails, return the message to its draft
+    /// unless the transcript already shows the provider took it.
     pub(super) fn queued_step_finished(
         &mut self,
         target: Target,
@@ -2226,6 +2245,31 @@ impl Cagents {
             }
             (QueuedStep::Model, Err(error)) if provider.speaks_acp() => {
                 return self.revert_chat_draft(target, Some(error));
+            }
+            (QueuedStep::Model, Err(error)) if runtime.draft_model_chosen => {
+                let model = queued.model.as_ref().map(|(model, _)| model.clone());
+                let named = model.as_deref().map_or("The model", |model| {
+                    self.account_ui.model_label(provider, model)
+                });
+                let outcome = chat::failure::DeliveryOutcome::parse(&error);
+                let unsent = match &outcome {
+                    Some(outcome) if outcome.unknown => format!(
+                        "{named} isn't confirmed as this chat's model, so your message wasn't sent. Send it again, or choose another model."
+                    ),
+                    Some(_) => format!(
+                        "The switch to {named} didn't go through, so your message wasn't sent. Send it again, or choose another model."
+                    ),
+                    None => format!(
+                        "{named} couldn't be chosen, so your message wasn't sent. Choose another model."
+                    ),
+                };
+                if outcome.is_none() {
+                    tracing::warn!(%error, "a queued model choice was refused");
+                    if let Some(model) = &model {
+                        self.reject_draft_model(provider, model);
+                    }
+                }
+                return self.revert_chat_draft(target, Some(unsent));
             }
             (QueuedStep::Model, Err(error)) => {
                 let model = queued.model.take().map(|(model, _)| model);
@@ -2625,6 +2669,12 @@ impl Cagents {
         {
             return Task::none();
         }
+        if runtime.goes_to_own_message() {
+            return self.go_on_to_own_message(target);
+        }
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
         let scroll = runtime.settled_history_scroll();
         let edge = runtime.scroll_memory.edge(None);
         // A hidden pane with follow-ups still receives updates. Otherwise
@@ -2670,7 +2720,11 @@ impl Cagents {
         {
             return Task::none();
         }
-        let page = match runtime.deferred_page.take() {
+        // One who has gone elsewhere reads on there, beside what is loaded.
+        let deferred = runtime.deferred_page.take().filter(|page| {
+            *page != HistoryNavigation::CatchUp || runtime.scroll_memory.catching_up()
+        });
+        let page = match deferred {
             Some(page) => page,
             // A reader held at the start while its history is fetched is
             // what asks for the next page. A refresh, a reconnect or a
@@ -2705,13 +2759,18 @@ impl Cagents {
                 self.handle_chat_action(Action::Latest(target))
             }
             // The fetch survives Home, Find, or a wheel; its original snap does not.
-            HistoryNavigation::Latest if runtime.needs_latest_history() => self.chat_send_step(
-                target,
-                Command::Refresh,
-                Carrying::Nothing,
-                None,
-                LatestReader::Preserve,
-            ),
+            HistoryNavigation::Latest | HistoryNavigation::CatchUp
+                if runtime.needs_latest_history() =>
+            {
+                self.chat_send_step(
+                    target,
+                    Command::Refresh,
+                    Carrying::Nothing,
+                    None,
+                    LatestReader::Preserve,
+                )
+            }
+            HistoryNavigation::CatchUp => Task::none(),
             // Home since: the reader waits at the start instead.
             HistoryNavigation::Latest if edge != Some(scroll::Edge::Start) => Task::none(),
             HistoryNavigation::NewerEdge
@@ -2808,41 +2867,6 @@ impl Cagents {
             // as End takes them there.
             view::Sought::Latest => self.handle_chat_action(Action::Latest(target)),
         }
-    }
-
-    /// Scrolls `session`'s open conversation to the transcript item `item`,
-    /// when its loaded window holds that item; whether it did.
-    pub(in crate::app) fn reveal_transcript_item(
-        &mut self,
-        session: TerminalId,
-        item: &str,
-    ) -> Option<Task<Message>> {
-        let (target, index, id) = self.cards.values().find_map(|runtime| {
-            let CardRuntime::Chat(runtime) = runtime else {
-                return None;
-            };
-            if runtime.session.id != session {
-                return None;
-            }
-            let (offset, id) = runtime
-                .window_items()
-                .enumerate()
-                .find_map(|(offset, row)| {
-                    let id = runtime.snapshot.items[row].id.as_str();
-                    (chat::TranscriptPart::parse(id).map_or(id, |part| part.item) == item)
-                        .then(|| (offset, id.to_owned()))
-                })?;
-            Some((
-                runtime.target,
-                runtime.snapshot.history.before + u64::try_from(offset).ok()?,
-                id,
-            ))
-        })?;
-        // It lands on the item, not on the line of a fold holding it.
-        if let Some(runtime) = self.chat_runtime_mut(target) {
-            runtime.open_fold_holding(&id);
-        }
-        Some(self.seek_history(target, index, Some(0.0)))
     }
 
     /// Moves the transcript window to the conversation's item at `index`,
