@@ -152,10 +152,10 @@ impl PageSession {
         let page = parsed
             .document
             .render(request.index, request.tone, request.zoom)?;
-        if !std::mem::replace(&mut parsed.rendered[request.index], true) {
+        if !std::mem::replace(&mut parsed.rendered[page.page.index], true) {
             // Hayro keeps the decoded stream with the page. Once rendering
             // has used it, reading its length needs no additional decoding.
-            let bytes = parsed.document.pdf.pages()[request.index]
+            let bytes = parsed.document.pdf.pages()[page.page.index]
                 .page_stream()
                 .map_or(0, <[u8]>::len);
             parsed.stream_bytes = parsed.stream_bytes.saturating_add(bytes);
