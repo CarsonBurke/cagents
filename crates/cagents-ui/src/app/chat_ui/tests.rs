@@ -14619,7 +14619,7 @@ fn default_pane_keeps_unsent_work_and_in_flight_starts() {
 }
 
 #[test]
-fn window_close_protects_attachments_and_request_answers() {
+fn window_close_protects_attachments_and_secret_answers() {
     for kind in 0..2 {
         let (mut app, card, _) = draft_app();
         let runtime = chat_runtime_mut(&mut app, card);
@@ -14630,9 +14630,28 @@ fn window_close_protects_attachments_and_request_answers() {
                 .attachments
                 .push(malformed_image("/workspace/draft.png")),
             _ => {
+                // An answer begun is saved, except to a secret.
+                Arc::make_mut(&mut runtime.snapshot).requests = vec![chat::Request {
+                    kind: chat::RequestKind::Question,
+                    id: "request".into(),
+                    title: "Sign in".into(),
+                    description: String::new(),
+                    fields: vec![chat::Field {
+                        id: "question".into(),
+                        label: "Token".into(),
+                        description: String::new(),
+                        choices: Vec::new(),
+                        multiple: false,
+                        secret: true,
+                        initial: String::new(),
+                        choices_only: false,
+                    }],
+                    actions: Vec::new(),
+                    subject: None,
+                }];
                 runtime.answers.insert(
                     ("request".into(), "question".into()),
-                    vec!["partial answer".into()],
+                    vec!["partial secret".into()],
                 );
             }
         }

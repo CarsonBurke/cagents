@@ -499,6 +499,40 @@ mod tests {
         });
     }
 
+    /// The question ends with the chat. What was typed for it is in the draft
+    /// to copy, the secret beside it is not, and an attachment the device
+    /// never received is named as one that stays behind.
+    #[test]
+    fn copying_a_closed_draft_brings_the_answer_begun_and_never_a_secret() {
+        use super::super::unsent_answers::tests::{assert_secret_is_nowhere, begin, type_secret};
+
+        let (mut app, target, channel, _) = fixture("");
+        begin(&mut app, target.card);
+        type_secret(&mut app, target.card);
+        let image =
+            clipboard_image::Image::try_from((b"image".to_vec(), "image/png".to_owned())).unwrap();
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .attachment_inserts
+            .leave_unsent_for_test(image, PathBuf::from("/fixture/notes.txt"));
+
+        retire(&mut app, channel, target.card);
+        let state = runtime(&app, target);
+        assert!(state.closed_elsewhere);
+        assert_eq!(state.unsent_text(), "It has the trace");
+        assert_eq!(state.transition_blocker(), None, "no field can be cleared");
+        let revision = state.revision;
+        let written = actions(app.handle_chat_ui(Action::CopyClosedDraft(target, revision)));
+        assert!(
+            matches!(&written[..], [iced::runtime::Action::Clipboard(iced::runtime::clipboard::Action::Write { contents, .. })] if contents == "It has the trace")
+        );
+        assert_eq!(
+            app.status.as_ref().unwrap().message,
+            "Copied draft without an image, notes.txt. Attach them again in the other chat."
+        );
+        assert_secret_is_nowhere(&app);
+    }
+
     #[test]
     fn discarding_closed_draft_text_during_recall_keeps_the_unsent_image() {
         chat::attachment_assets::with_test_image(|image| {

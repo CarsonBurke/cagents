@@ -292,9 +292,15 @@ impl Cagents {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use crate::app::chat_ui::tests::{chat_runtime, live_chat_for_provider, settle};
+    use crate::app::chat_ui::tests::{
+        chat_runtime, chat_runtime_mut, live_chat_for_provider, settle, visible_text,
+    };
+
+    /// A provider's name for a conversation, which a terminal can resume.
+    const THREAD: &str = "68f91b66-a707-41cc-8a69-d55bc9fc1d2e";
+    const SECRET: &str = "hunter2";
 
     fn field(id: &str, choices: &[&str], secret: bool) -> chat::Field {
         chat::Field {
@@ -417,22 +423,260 @@ mod tests {
         assert!(app.unsent_text().is_empty());
     }
 
-    /// Begins both answers to a question of a chat whose composer has a draft.
-    fn begun() -> (Cagents, CardId) {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("asks"));
-        let target = chat_runtime(&app, card).target;
-        ask(&mut app, card, "Before I start", "Two reports");
+    /// Asks `card` a question and begins both answers to it.
+    pub(in crate::app::chat_ui) fn begin(app: &mut Cagents, card: CardId) {
+        let target = chat_runtime(app, card).target;
+        ask(app, card, "Before I start", "Two reports");
         for message in [
             Action::Choice(target, "1".into(), "report".into(), "second".into()),
             Action::Field(target, "1".into(), "why".into(), "It has the trace".into()),
         ] {
             drop(app.update(Message::ChatUi(message)));
         }
-        app.chat_runtime_mut(target)
-            .unwrap()
+    }
+
+    /// Types `text` as the secret the question also asks for.
+    fn type_token(app: &mut Cagents, card: CardId, text: &str) {
+        let target = chat_runtime(app, card).target;
+        drop(app.update(Message::ChatUi(Action::Field(
+            target,
+            "1".into(),
+            "token".into(),
+            text.into(),
+        ))));
+    }
+
+    pub(in crate::app::chat_ui) fn type_secret(app: &mut Cagents, card: CardId) {
+        type_token(app, card, SECRET);
+        assert_eq!(answer(app, card, "token"), [SECRET]);
+    }
+
+    /// Nothing this window saves or says has the secret.
+    pub(in crate::app::chat_ui) fn assert_secret_is_nowhere(app: &Cagents) {
+        let saved = app.persistent_workspace();
+        assert!(!format!("{saved:?}").contains(SECRET));
+        assert!(!format!("{:?}", app.chat_ui.unsent_answers).contains(SECRET));
+        for entry in app.notices.recent() {
+            assert!(!format!("{:?}", entry.notice).contains(SECRET));
+        }
+    }
+
+    /// Begins both answers to a question of a chat whose composer has a draft.
+    fn begun() -> (Cagents, CardId) {
+        begun_with(Provider::Claude, "asks")
+    }
+
+    fn begun_with(provider: Provider, thread: &str) -> (Cagents, CardId) {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, provider, Some(thread));
+        begin(&mut app, card);
+        chat_runtime_mut(&mut app, card)
             .replace_draft(text_editor::Content::with_text("Then tidy up"));
         (app, card)
+    }
+
+    /// Switches `card`'s chat to its terminal, which the daemon confirms.
+    fn switch_to_terminal(app: &mut Cagents, card: CardId) -> TerminalId {
+        let mut session = app.chat_return_session(card).unwrap();
+        session.launch.session_id = Some(THREAD.into());
+        let proof = session.proof.clone().unwrap();
+        let mut terminal = return_terminal(&session).unwrap();
+        terminal.continuity = crate::model::TerminalContinuity::Live {
+            host_session_id: proof.host_session_id,
+            boot_id: proof.boot_id,
+            host_incarnation: proof.host_incarnation,
+        };
+        drop(app.update(Message::ChatUi(Action::Switch(card))));
+        let target = app.chat_ui.phases[&card].target();
+        let id = terminal.id;
+        drop(app.update(Message::ChatUi(Action::HandoffFinished(
+            target,
+            Ok(Box::new(terminal)),
+        ))));
+        assert!(app.chat_has_parked_runtime(card));
+        id
+    }
+
+    /// A Codex chat goes to its terminal with an answer begun. Ending it there
+    /// ends the question, so what was typed is kept with the draft.
+    #[test]
+    fn words_typed_for_a_question_outlive_a_chat_that_ends_as_its_terminal() {
+        let (mut app, card) = begun_with(Provider::Codex, THREAD);
+        type_secret(&mut app, card);
+        let terminal = switch_to_terminal(&mut app, card);
+
+        drop(app.begin_chat_close(card));
+        let target = app.chat_ui.phases[&card].target();
+        drop(app.update(Message::ChatUi(Action::CloseFinished(target, Ok(())))));
+
+        assert!(!app.chat_has_parked_runtime(card));
+        let origin = app.terminal_return_draft(terminal, None).unwrap();
+        assert_eq!(
+            app.durable.kept_chat_drafts[&origin].text.trim_end(),
+            "It has the trace\nThen tidy up"
+        );
+        assert_secret_is_nowhere(&app);
+    }
+
+    /// Switched back instead, the chat still has them as answers, once.
+    #[test]
+    fn answers_begun_wait_behind_the_terminal_of_their_chat() {
+        let (mut app, card) = begun_with(Provider::Codex, THREAD);
+        switch_to_terminal(&mut app, card);
+        assert!(
+            app.unsent_text().answers.is_empty(),
+            "saved with the draft of the terminal, and only there"
+        );
+        drop(app.update(Message::ChatUi(Action::Switch(card))));
+        assert_eq!(answer(&app, card, "report"), ["second"]);
+        assert_eq!(answer(&app, card, "why"), ["It has the trace"]);
+        assert_eq!(
+            chat_runtime(&app, card).unsent_text().trim_end(),
+            "Then tidy up"
+        );
+        assert!(app.durable.kept_chat_drafts.is_empty());
+        assert_eq!(app.unsent_text().answers.len(), 2);
+    }
+
+    /// What is saved doesn't hold the window open. A secret is never saved, so
+    /// it does, and the reason names no more than that.
+    #[test]
+    fn closing_the_window_waits_only_for_a_secret_answer() {
+        let (mut app, card) = begun();
+        assert_eq!(app.window_close_transient_blocker(), None);
+        assert_eq!(app.persistent_workspace().unsent_text.answers.len(), 2);
+        assert_eq!(
+            chat_runtime(&app, card).transition_blocker(),
+            Some("Submit or clear the answer you started first."),
+            "a terminal still can't show it"
+        );
+
+        type_secret(&mut app, card);
+        let window = cosmic::iced::window::Id::unique();
+        app.core.set_main_window_id(Some(window));
+        drop(app.update(Message::WindowCloseRequested(window)));
+        assert_eq!(app.dialogs.transient_work_close, Some(window));
+        assert_eq!(
+            app.window_close_transient_blocker(),
+            Some("Submit or clear the secret answer you started first. Secrets aren't saved.")
+        );
+        assert_secret_is_nowhere(&app);
+        drop(app.update(Message::CancelTransientWorkClose));
+
+        type_token(&mut app, card, "");
+        assert_eq!(app.window_close_transient_blocker(), None);
+    }
+
+    /// The terminal has no field to clear a secret in, so the reason says
+    /// where it is, until the question is answered there.
+    #[test]
+    fn a_secret_answer_behind_a_terminal_says_where_to_clear_it() {
+        let (mut app, card) = begun_with(Provider::Codex, THREAD);
+        type_secret(&mut app, card);
+        switch_to_terminal(&mut app, card);
+        assert_eq!(
+            app.window_close_transient_blocker(),
+            Some(
+                "Switch the chat back from its terminal, then submit or clear the secret answer you started. Secrets aren't saved."
+            )
+        );
+        assert_secret_is_nowhere(&app);
+
+        let handle = app.chat_ui.parked[&card].handle().unwrap().clone();
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        snapshot.requests.clear();
+        handle.replace_snapshot_for_test(snapshot);
+        assert_eq!(app.window_close_transient_blocker(), None);
+    }
+
+    /// The answer a question came with is not one the reader started.
+    #[test]
+    fn an_untouched_preset_is_no_answer_begun() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("asks"));
+        ask(&mut app, card, "Before I start", "Two reports");
+        let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.requests[0].id = "2".into();
+        snapshot.requests[0].fields[0].initial = "first".into();
+        show_chat_snapshot_for_test(&mut app, card, snapshot);
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.answers[&("2".to_owned(), "report".to_owned())],
+            ["first"]
+        );
+        assert_eq!(runtime.transition_blocker(), None);
+        assert_eq!(app.window_close_transient_blocker(), None);
+        assert!(!app.shared_chat_has_local_work(card));
+
+        let target = chat_runtime(&app, card).target;
+        drop(app.update(Message::ChatUi(Action::Choice(
+            target,
+            "2".into(),
+            "report".into(),
+            "second".into(),
+        ))));
+        assert!(chat_runtime(&app, card).transition_blocker().is_some());
+        assert!(app.shared_chat_has_local_work(card));
+    }
+
+    /// The question can go before the agent is idle. What was typed for it
+    /// still keeps the pane when another window deletes its channel.
+    #[test]
+    fn words_typed_for_a_question_that_is_gone_are_local_work() {
+        let (mut app, card) = begun();
+        chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::new());
+        let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.requests.clear();
+        show_chat_snapshot_for_test(&mut app, card, snapshot);
+        assert!(!chat_runtime(&app, card).has_unsent_words_or_attachments());
+        assert!(app.shared_chat_has_local_work(card));
+    }
+
+    /// Another window gives the pane a different conversation. The words go to
+    /// the copy kept beside it, which has no question to show them in, with
+    /// the attachments the device never received.
+    #[test]
+    fn words_typed_for_a_question_stay_with_the_conversation_a_pane_lost() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("asks"));
+        begin(&mut app, card);
+        type_secret(&mut app, card);
+        let runtime = chat_runtime_mut(&mut app, card);
+        assert!(!runtime.has_unsent_words_or_attachments());
+        runtime.connection = Connection::AwaitingAdmission;
+        let mut pane = crate::workspace_model::views::Pane::from_card(
+            app.card_state(card).unwrap(),
+            app.durable.card_scopes.get(&card).cloned(),
+        )
+        .unwrap();
+        let CardKind::Chat(session) = &mut pane.kind else {
+            unreachable!()
+        };
+        session.id = TerminalId::new();
+        session.launch.session_id = Some("another-thread".into());
+
+        let (task, copy) = app.admit_shared_chat(&pane);
+        drop(task);
+
+        let copy = copy.expect("the words have a pane of their own");
+        let runtime = chat_runtime(&app, copy);
+        assert_eq!(runtime.unsent_text().trim_end(), "It has the trace");
+        assert!(runtime.answers.is_empty());
+        assert_eq!(chat_composer_note_for_test(&app, copy), Some(QUESTION_GONE));
+        assert!(app.unsent_text().answers.is_empty());
+        assert_secret_is_nowhere(&app);
+
+        let image =
+            clipboard_image::Image::try_from((b"image".to_vec(), "image/png".to_owned())).unwrap();
+        chat_runtime_mut(&mut app, copy)
+            .attachment_inserts
+            .leave_unsent_for_test(image, PathBuf::from("/fixture/notes.txt"));
+        let said = visible_text(&app, copy).join("\n");
+        assert!(said.contains("It has the trace"), "{said}");
+        assert!(said.contains("notes.txt"), "{said}");
     }
 
     /// The agent moves on without an answer: what was typed goes to the

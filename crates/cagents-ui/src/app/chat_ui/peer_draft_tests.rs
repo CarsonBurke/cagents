@@ -575,6 +575,85 @@ fn a_send_that_changes_account_survives_its_pane_changing_before_the_answer() {
     }
 }
 
+/// The question a chat asked goes with it to the terminal, so what was typed
+/// for it here is kept with the draft, and the secret beside it is not.
+#[test]
+fn a_peers_switch_to_the_terminal_keeps_the_answer_begun_here() {
+    use super::unsent_answers::tests::{assert_secret_is_nowhere, begin, type_secret};
+
+    let mut peer = peer();
+    let mut open = started(&peer.draft);
+    open.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    let snapshot = Snapshot {
+        session_id: open.launch.session_id.clone(),
+        ready: true,
+        ..Snapshot::default()
+    };
+    let handle = ClientHandle::fixture(open.clone(), snapshot.clone());
+    open.proof = handle.proof();
+    drop(project(
+        &mut peer.app,
+        peer.channel,
+        peer.card,
+        CardKind::Chat(open.clone()),
+    ));
+    let attach = attempt_target(&peer);
+    drop(peer.app.handle_chat_ui(Action::Ready(
+        attach,
+        Ready(Arc::new(Mutex::new(Some(Ok(Arc::new(handle)))))),
+    )));
+    begin(&mut peer.app, peer.card);
+    type_secret(&mut peer.app, peer.card);
+
+    let CardKind::Terminal(mut terminal) = crate::app::tests::terminal_card_state().kind else {
+        unreachable!()
+    };
+    terminal.launch = open
+        .launch
+        .terminal_recipe()
+        .expect("the chat has a terminal");
+    let source = terminal.id;
+    drop(project(
+        &mut peer.app,
+        peer.channel,
+        peer.card,
+        CardKind::Terminal(terminal),
+    ));
+    let origin = peer
+        .app
+        .terminal_return_draft(source, Some(&open))
+        .expect("the words are kept with their conversation");
+    assert_eq!(
+        peer.app.durable.kept_chat_drafts[&origin].text,
+        "It has the trace"
+    );
+    assert!(peer.app.chat_ui.unsent_answers.is_empty());
+    assert_secret_is_nowhere(&peer.app);
+
+    // Once it is a chat again they are in its message box.
+    let mut back = open.clone();
+    back.id = TerminalId::new();
+    back.proof = None;
+    drop(project(
+        &mut peer.app,
+        peer.channel,
+        peer.card,
+        CardKind::Chat(back.clone()),
+    ));
+    let attach = attempt_target(&peer);
+    let handle = ClientHandle::fixture(back, snapshot);
+    drop(peer.app.handle_chat_ui(Action::Ready(
+        attach,
+        Ready(Arc::new(Mutex::new(Some(Ok(Arc::new(handle)))))),
+    )));
+    assert_eq!(
+        super::tests::chat_runtime(&peer.app, peer.card)
+            .composer
+            .text(),
+        "It has the trace"
+    );
+}
+
 /// Another window switches the chat to its terminal and back. What is typed
 /// here returns with its conversation, and never opens in another one that the
 /// terminal went on to.
