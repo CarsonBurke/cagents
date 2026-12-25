@@ -1115,7 +1115,7 @@ impl Registry {
         chat_source: Option<ChatSourceEdit<'_>>,
         guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
     ) -> Result<DeltaApplied, EditError> {
-        self.apply_chat_source_delta(edit, serving, None, |seen, sql| {
+        self.apply_chat_source_delta(edit, serving, None, false, |seen, sql| {
             guard(seen, sql).map(|guard| (guard, chat_source))
         })
     }
@@ -1125,6 +1125,7 @@ impl Registry {
         edit: &ModelEdit,
         serving: Option<&crate::model::HostSessionProof>,
         creator: Option<crate::agent_execution::Lineage>,
+        fire_before_commit: bool,
         guard: impl FnOnce(
             bool,
             &rusqlite::Connection,
@@ -1137,6 +1138,7 @@ impl Registry {
             creator,
             |seen, sql| guard(seen, sql).map(|(guard, source)| (guard, false, source)),
             true,
+            fire_before_commit,
         )
     }
 
@@ -1146,6 +1148,7 @@ impl Registry {
         &mut self,
         edit: &ModelEdit,
         observed: crate::workspace_model::ProjectCloseObservation,
+        fire_before_commit: bool,
         withdrawn: impl FnOnce() -> bool,
     ) -> Result<DeltaApplied, EditError> {
         debug_assert!(matches!(edit, ModelEdit::ReopenProject { .. }));
@@ -1156,6 +1159,7 @@ impl Registry {
             None,
             |_, _| unless_withdrawn(withdrawn),
             true,
+            fire_before_commit,
         )
     }
 
@@ -1165,6 +1169,7 @@ impl Registry {
     pub(super) fn apply_title_delta<G, E>(
         &mut self,
         edit: &ModelEdit,
+        fire_before_commit: bool,
         guard: impl FnOnce(&rusqlite::Connection) -> Result<(G, bool), E>,
     ) -> Result<DeltaApplied, E>
     where
@@ -1177,6 +1182,7 @@ impl Registry {
             None,
             |_, sql| guard(sql).map(|(guard, cleared)| (guard, cleared, None)),
             true,
+            fire_before_commit,
         )
     }
 
@@ -1203,6 +1209,7 @@ impl Registry {
             &rusqlite::Connection,
         ) -> Result<(G, bool, Option<ChatSourceEdit<'edit>>), E>,
         check_schema: bool,
+        fire_before_commit: bool,
     ) -> Result<DeltaApplied, E>
     where
         E: From<String> + From<EditError>,
@@ -1540,6 +1547,10 @@ impl Registry {
         execution_deltas::discard_execution_delta_in(&transaction)?;
         #[cfg(test)]
         pause(Pause::BeforeCommit);
+        crate::host::torture_fault::hit_if(
+            fire_before_commit && changed,
+            crate::host::torture_fault::WORKSPACE_EDIT_BEFORE_COMMIT,
+        );
         transaction.commit().map_err(|error| error.to_string())?;
         drop(resident_guard);
         if changed && !self.provisional_channels.is_empty() {
@@ -2974,7 +2985,7 @@ mod tests {
         );
         assert!(registry.apply(&fallback("")).is_err());
         let removed = registry
-            .apply_title_delta::<_, String>(&fallback(""), |_| Ok(((), true)))
+            .apply_title_delta::<_, String>(&fallback(""), false, |_| Ok(((), true)))
             .unwrap();
         assert!(removed.changed);
         let channel = &removed.receipt.effects.channels[0];
@@ -3217,7 +3228,7 @@ mod tests {
             through: first.sequence,
         };
         let checked = |registry: &mut Registry, observation| {
-            registry.apply_observed_project_reopen(&reopen, observation, || false)
+            registry.apply_observed_project_reopen(&reopen, observation, false, || false)
         };
         registry.apply(&open("/unrelated")).unwrap();
         assert!(!registry.apply(&close).unwrap().changed);
