@@ -45,10 +45,13 @@ pub fn reveal_line(text: &str) -> Option<String> {
     written_out(text, Kind::Line)
 }
 
-/// `text`, such as a name, as it shows on a line: as it is, or as
-/// [`reveal_line`] writes it out.
+/// `text`, such as a name, as it shows on a line wherever it is only read:
+/// with every hidden character written out, and every blank that could pass
+/// for a space. Spaces stay, however many stand together, and so does the wide
+/// one of Chinese and Japanese. Where a person decides on the text,
+/// [`reveal_line`] shows padding too.
 pub fn shown_line(text: &str) -> Cow<'_, str> {
-    reveal_line(text).map_or(Cow::Borrowed(text), Cow::Owned)
+    written_out(text, Kind::Name).map_or(Cow::Borrowed(text), Cow::Owned)
 }
 
 /// [`reveal`] for what a shell runs, where every character counts: nothing
@@ -62,6 +65,7 @@ pub fn reveal_command(text: &str) -> Option<String> {
 enum Kind {
     Prose,
     Line,
+    Name,
     Command,
 }
 
@@ -86,8 +90,9 @@ fn written_out(text: &str, kind: Kind) -> Option<String> {
                     && !is_hidden(character)
                     && !before.character.is_some_and(is_blank)
             }
+            Kind::Name if is_blank(character) => matches!(character, ' ' | '\u{3000}'),
             Kind::Prose if character == '\r' => after.starts_with('\n'),
-            Kind::Prose | Kind::Line => {
+            Kind::Prose | Kind::Line | Kind::Name => {
                 !is_hidden(character) || at < flag_ends || before.draws_with(character, after)
             }
         };
@@ -261,12 +266,25 @@ mod tests {
 
     #[test]
     fn a_name_shows_as_it_is_unless_it_hides_something() {
-        for name in ["Nightly triage", "👩🏽‍💻 Prüfung ❤️", "می\u{200c}خواهم"]
-        {
+        for name in [
+            "Nightly triage",
+            "Nightly  triage   twice",
+            "日報\u{3000}確認",
+            "👩🏽‍💻 Prüfung ❤️",
+            "می\u{200c}خواهم",
+        ] {
             assert!(matches!(shown_line(name), Cow::Borrowed(shown) if shown == name));
         }
-        assert_eq!(shown_line("Night\u{200b}ly"), r"Night\u{200b}ly");
-        assert_eq!(shown_line("\u{202e}ylthgiN"), r"\u{202e}ylthgiN");
+        for (name, shown) in [
+            ("Night\u{200b}ly", r"Night\u{200b}ly"),
+            ("\u{202e}ylthgiN", r"\u{202e}ylthgiN"),
+            ("Nightly\u{a0}triage", r"Nightly\u{a0}triage"),
+            ("Nightly \u{2003} triage", r"Nightly \u{2003} triage"),
+            ("Nightly\ttriage\u{7}", r"Nightly\u{9}triage\u{7}"),
+            ("Nightly\u{2800}triage", r"Nightly\u{2800}triage"),
+        ] {
+            assert_eq!(shown_line(name), shown);
+        }
     }
 
     #[test]
