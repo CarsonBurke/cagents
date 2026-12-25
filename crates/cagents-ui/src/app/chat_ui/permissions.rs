@@ -635,7 +635,6 @@ fn permissions_surface(
         440.0,
         space::XXS,
     ))
-    .id(card_control_id(card, "chat-permissions-surface"))
     .width(crate::ui_controls::scrolling_width(
         width.clamp(1.0, design::PERMISSIONS_POPOVER_WIDTH),
     ))

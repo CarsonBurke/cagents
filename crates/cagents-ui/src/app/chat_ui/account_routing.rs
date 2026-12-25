@@ -278,13 +278,23 @@ impl Cagents {
 
     /// What the keyboard walks through in `runtime`'s permission picker, as
     /// it is drawn now.
-    fn permission_picker_controls(&self, runtime: &Runtime) -> Vec<widget::Id> {
-        runtime.permission_controls(
-            !self.chat_start_pending(runtime.target.card)
+    pub(super) fn permission_picker_controls(&self, runtime: &Runtime) -> Vec<widget::Id> {
+        let card = runtime.target.card;
+        let mut controls = runtime.permission_controls(
+            !self.chat_start_pending(card)
                 && !runtime.disconnected
                 && (!runtime.snapshot.exited || runtime.can_send_after_idle_resume())
                 && runtime.queued.is_none(),
-        )
+        );
+        // The default stands below the modes, and is new chats' rather than
+        // this one's: it can be made whatever this chat is doing.
+        if !runtime.snapshot.capabilities.permission_modes.is_empty() {
+            controls.extend(
+                self.default_footer(runtime)
+                    .and_then(|footer| footer.control(card)),
+            );
+        }
+        controls
     }
 
     pub(in crate::app) fn chat_picker_owns_keyboard(&self) -> bool {
@@ -368,10 +378,12 @@ impl Cagents {
         self.chat_runtime_mut(target)?.picker_focus = next;
         let runtime = self.chat_runtime_mut(target)?;
         let task = if runtime.permission_picker {
-            iced::advanced::widget::operate(iced::advanced::widget::operation::scoped(
-                card_control_id(card, "chat-permissions-surface"),
-                iced::advanced::widget::operation::focusable::focus(ring[next].clone()),
-            ))
+            // Approvals and blocks can leave the modes and the default below
+            // the fold.
+            crate::ui_controls::focus_and_reveal(
+                ring[next].clone(),
+                card_control_id(card, "chat-permissions-scroll"),
+            )
         } else if runtime.scope_picker.is_some() {
             crate::ui_controls::focus_and_reveal(
                 ring[next].clone(),

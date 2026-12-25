@@ -13996,7 +13996,8 @@ fn permission_navigation_messages(
     let task = app.chat_picker_key(event).unwrap();
     let card = app.workspace.focused().unwrap();
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = chat_runtime(app, card).permissions_view(enabled, 520.0, None, None);
+    let runtime = chat_runtime(app, card);
+    let mut element = runtime.permissions_view(enabled, 520.0, None, app.default_footer(runtime));
     let mut tree = Tree::new(element.as_widget());
     let viewport = Rectangle::with_size(Size::new(520.0, 1600.0));
     let node = element.as_widget_mut().layout(
@@ -14364,20 +14365,22 @@ fn permission_picker_keyboard_navigation_selects_a_mode_on_enter() {
         keyboard::key::Code::ArrowDown,
     );
     let original = chat_runtime(&app, card).snapshot.permission_mode.clone();
-    let count = chat_runtime(&app, card).permission_controls(true).len();
+    let ring = app.permission_picker_controls(chat_runtime(&app, card));
+    let count = ring.len();
     assert!(count > 1);
     let initial = chat_runtime(&app, card).picker_focus;
     assert!(app.chat_picker_key(&down).is_some());
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.picker_focus, (initial + 1) % count);
     assert_eq!(runtime.snapshot.permission_mode, original);
-    // The close control now participates in traversal too. Continue to
-    // the next mode when the current mode was the last visible control.
-    if runtime.picker_focus == 0 {
+    // Make default and Close take part in the traversal too. Continue to the
+    // next mode when the current one was the last.
+    let modes = runtime.permission_controls(true).split_off(1);
+    while !modes.contains(&ring[chat_runtime(&app, card).picker_focus]) {
         drop(app.chat_picker_key(&down));
     }
     let runtime = chat_runtime(&app, card);
-    let chosen_id = runtime.permission_controls(true)[runtime.picker_focus].clone();
+    let chosen_id = ring[runtime.picker_focus].clone();
     let chosen = runtime
         .snapshot
         .capabilities

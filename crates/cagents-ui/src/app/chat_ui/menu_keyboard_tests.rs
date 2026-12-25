@@ -50,6 +50,53 @@ fn a_footer_picker_opened_with_enter_takes_the_keyboard_and_gives_it_back() {
     }
 }
 
+/// The permission menu keeps the arrows and Tab to itself, so they reach its
+/// Make default too, between the last mode and Close, and Enter presses it.
+/// During a turn, which no mode can be chosen in, it is there all the same.
+#[test]
+fn the_arrows_reach_make_default_in_the_permission_menu() {
+    for busy in [false, true] {
+        let mut app = context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Codex, Some("session"));
+        drop(app.workspace.resize_viewport(1600.0));
+        let snapshot = Arc::make_mut(&mut super::tests::chat_runtime_mut(&mut app, card).snapshot);
+        snapshot.ready = true;
+        snapshot.busy = busy;
+        snapshot.capabilities.permission_modes = vec!["readOnly".into(), "workspaceWrite".into()];
+        snapshot.permission_mode = Some("workspaceWrite".into());
+        let make_default = card_control_id(card, "chat-make-default");
+        let close = card_control_id(card, "chat-permission-close");
+
+        let mut keyboard = Keyboard::new(&mut app);
+        keyboard.focus(&card_control_id(card, PERMISSION_PICKER_CONTROL));
+        keyboard.press(Named::Enter);
+        let entered = if busy {
+            close.clone()
+        } else {
+            card_control_id(card, "chat-permission-mode-workspaceWrite")
+        };
+        assert_eq!(keyboard.focused(), Some(entered), "busy: {busy}");
+        keyboard.press(Named::ArrowDown);
+        assert_eq!(keyboard.focused(), Some(make_default.clone()));
+        let (pressed, _) = keyboard.deliver(Named::Enter);
+        assert!(
+            matches!(
+                pressed.as_slice(),
+                [Message::ChatUi(Action::MakeDefault(
+                    _,
+                    DefaultPart::PermissionMode
+                ))]
+            ),
+            "{} messages",
+            pressed.len()
+        );
+        keyboard.press(Named::ArrowDown);
+        assert_eq!(keyboard.focused(), Some(close));
+        keyboard.press(Named::ArrowUp);
+        assert_eq!(keyboard.focused(), Some(make_default));
+    }
+}
+
 /// A click opens them without moving the keyboard to a choice.
 #[test]
 fn a_footer_picker_opened_with_a_click_leaves_the_keyboard_alone() {
