@@ -4237,6 +4237,13 @@ pub(in crate::host) fn standings(
     directory::standings(host)
 }
 
+/// What [`standings`] judges each agent by.
+pub(in crate::host) fn evidence(
+    host: &SharedHost,
+) -> Vec<(TerminalId, crate::agent::standing::Evidence)> {
+    directory::evidence(host)
+}
+
 /// What the conversation of each session asked to save or schedule that waits
 /// for the person, in a line.
 pub(in crate::host) fn undecided_requests(
