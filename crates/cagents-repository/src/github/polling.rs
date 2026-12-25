@@ -263,17 +263,6 @@ fn record_transient_failure(budget: &mut Budget, host: &str) {
     }
 }
 
-/// Whether gh could ask nothing until it is installed, updated or signed in.
-fn awaits_setup(error: &GitHubError) -> bool {
-    match error {
-        GitHubError::Process(failure) => failure.kind == ProcessFailureKind::Spawn,
-        GitHubError::UnsupportedAuthStatus { .. }
-        | GitHubError::AuthenticationRequired { .. }
-        | GitHubError::NoActiveAccount(_) => true,
-        _ => false,
-    }
-}
-
 pub fn failed(host: &str, error: &GitHubError) {
     let rate_limit = error
         .rate_limit()
@@ -292,7 +281,7 @@ pub fn failed(host: &str, error: &GitHubError) {
     let budget = budgets.entry(budget_key(host)).or_default();
     // A missing or signed-out gh never reached the host, and the person may
     // set it up at any moment: look again soon however often it was missing.
-    if !awaits_setup(error) {
+    if !GitHubAvailability::from_error(error.clone()).needs_setup() {
         budget.failures = budget.failures.saturating_add(1);
     }
     if let Some(limit) = rate_limit {
@@ -404,9 +393,13 @@ mod tests {
         };
         let missing = GitHubError::Process(failure(ProcessFailureKind::Spawn));
         assert!(waits("missing-gh.invalid", missing) <= 40);
+        // As the first read, `gh repo view`, leaves it, and as later ones do.
+        let mut signed_out = failure(ProcessFailureKind::Exit);
+        signed_out.exit_code = Some(4);
+        assert!(waits("signed-out.invalid", signed_out.clone().into()) <= 40);
         let signed_out = GitHubError::AuthenticationRequired {
             host: "signed-out.invalid".into(),
-            failure: Box::new(failure(ProcessFailureKind::Exit)),
+            failure: Box::new(signed_out),
         };
         assert!(waits("signed-out.invalid", signed_out) <= 40);
         // A host that doesn't answer is still asked less and less often.
