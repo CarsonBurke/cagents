@@ -2229,6 +2229,16 @@ impl DiffModel {
             .is_none_or(|ignored| !ignored.other_hunks)
     }
 
+    /// Whether every line ends otherwise than before.
+    pub(crate) fn converts_endings(&self) -> bool {
+        let lines = |text| {
+            str::split_inclusive(text, '\n')
+                .map(display_line)
+                .collect::<Vec<_>>()
+        };
+        converts_endings(&lines(&*self.before), &lines(&*self.after))
+    }
+
     /// Whether `row` reads as unchanged although its sides show different text.
     pub(crate) fn hides_whitespace_in(&self, row: &SplitDiffRow) -> bool {
         row.kind == DiffRowKind::Context
@@ -2800,11 +2810,8 @@ fn build_diff_rows(
     let mut new_cursor = 0usize;
     let mut before_endings = HashMap::<&str, u8>::new();
     let mut after_endings = HashMap::<&str, u8>::new();
-    // Whether every line's ending changed. Ignoring whitespace ignores that.
-    let converted = !ignore_whitespace
-        && common_ending(&before_lines)
-            .zip(common_ending(&after_lines))
-            .is_some_and(|(before, after)| before != after);
+    // Ignoring whitespace ignores changed endings.
+    let converted = !ignore_whitespace && converts_endings(&before_lines, &after_lines);
     let mut intraline_budget = 4_000_000usize;
     let mut pairing_budget = 1_000_000usize;
     let mut hunks = Vec::new();
@@ -3835,6 +3842,14 @@ impl DisplayLine<'_> {
         };
         format!("{} {ending}", self.text)
     }
+}
+
+/// Whether every line's ending changed, as in a file that Git checks out with
+/// other line endings than it stores.
+fn converts_endings(before: &[DisplayLine<'_>], after: &[DisplayLine<'_>]) -> bool {
+    common_ending(before)
+        .zip(common_ending(after))
+        .is_some_and(|(before, after)| before != after)
 }
 
 /// The ending all `lines` have that have one, unless they differ.

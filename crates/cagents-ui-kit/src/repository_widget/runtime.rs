@@ -4249,13 +4249,26 @@ impl RepositoryRuntime {
         span: Range<usize>,
         restored: &str,
     ) -> Task<RepositoryAction> {
+        // Git may store a file with other line endings than it checks it out
+        // with, so where all of them differ, a revert keeps the buffer's. It
+        // takes the old ones where they are all there is to revert.
+        let replaced = self
+            .current_diff_model()
+            .filter(|model| model.converts_endings())
+            .and_then(|model| model.after.get(span.clone()))
+            .map(str::to_owned);
         let DocumentState::Editable(document) = &mut self.document else {
             return Task::none();
         };
         let start = caret_for_offset(&document.content, span.start);
         let end = caret_for_offset(&document.content, span.end);
+        let kept = replaced.and_then(|replaced| {
+            Some(document.with_buffer_endings(start.line, restored))
+                .filter(|kept| **kept != *replaced)
+        });
         self.language
             .retire_completions(&mut self.completion_intent);
+        let restored = kept.as_deref().unwrap_or(restored);
         if let Applied::Changed(protocol) = document.restore(start, end, restored) {
             self.push_lsp_change(protocol);
         }
