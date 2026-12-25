@@ -8909,6 +8909,36 @@ fn a_message_read_to_amend_never_reaches_another_commit() {
 }
 
 #[test]
+fn parked_amend_draft_receives_read_when_no_worktree_is_active() {
+    let key = main_key();
+    let model = panel_model();
+    let mut source = SourceControlModel::ready(key.clone(), &snapshot());
+    let head = "1111111111111111111111111111111111111111";
+    source.head_oid = Some(head.into());
+
+    let mut state = panel_state(&model);
+    state.apply(&SidebarAction::AmendChanged {
+        key: key.clone(),
+        amend: true,
+    });
+    assert_eq!(state.wants_amended_message(&source).as_deref(), Some(head));
+
+    // Unbind the active worktree (parking main's amend draft) before the
+    // commit message read completes.
+    assert!(state.sync_active_worktree(&model, &SidebarFocus::Removed));
+    assert_eq!(state.active_worktree(), None);
+
+    state.apply(&SidebarAction::AmendedMessageRead {
+        key: key.clone(),
+        head: head.into(),
+        message: Some("Parked amend message".into()),
+    });
+
+    assert!(state.sync_active_worktree(&model, &focus_on(&key)));
+    assert_eq!(state.commit_message(), "Parked amend message");
+}
+
+#[test]
 fn a_group_command_leaves_out_the_rows_already_clicked() {
     let mut snapshot = snapshot();
     snapshot.status.entries = ["a.rs", "b.rs"]
