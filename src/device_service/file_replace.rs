@@ -273,7 +273,12 @@ pub enum Failure {
 
 #[cfg(feature = "ui")]
 fn client() -> Result<crate::control::ControlClient, Failure> {
-    let client = super::editor_client().map_err(Failure::Failed)?;
+    able(super::editor_client().map_err(Failure::Failed)?)
+}
+
+/// `client`, whose daemon must know these saves.
+#[cfg(feature = "ui")]
+fn able(client: crate::control::ControlClient) -> Result<crate::control::ControlClient, Failure> {
     if client.supports(Capability::DeviceFileReplace) {
         Ok(client)
     } else {
@@ -297,10 +302,17 @@ fn unexpected() -> Failure {
     Failure::Failed("Unexpected device file reply".into())
 }
 
-/// Which version of `path` in `root` the selected device holds.
+/// Which version of `path` in `root` the selected device holds. It reads the
+/// whole file to say, which `cancel` ends the wait for.
 #[cfg(feature = "ui")]
-pub fn request_look(root: PathBuf, path: PathBuf) -> Result<Looked, Failure> {
-    match request(&mut client()?, Request::Look { root, path })? {
+pub fn request_look(
+    root: PathBuf,
+    path: PathBuf,
+    cancel: &crate::process::CancellationToken,
+) -> Result<Looked, Failure> {
+    let (client, _hang_up) =
+        super::connect_unless(cancel, super::reader_message).map_err(Failure::Failed)?;
+    match request(&mut able(client)?, Request::Look { root, path })? {
         Reply::Looked(looked) => Ok(looked),
         Reply::Replaced(_) => Err(unexpected()),
     }
