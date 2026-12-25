@@ -1139,6 +1139,11 @@ pub trait Adapter: Send {
     /// Provider-specific launch and live-session metadata needed by the runtime
     /// or daemon (for example bootstrap identity, idle-resume policy, or pinned
     /// account metadata).
+    /// Which provider this adapter speaks for, when it represents one.
+    fn provider(&self) -> Option<crate::agent::Provider> {
+        None
+    }
+
     fn provider_metadata(&self) -> ProviderMetadata {
         ProviderMetadata::None
     }
