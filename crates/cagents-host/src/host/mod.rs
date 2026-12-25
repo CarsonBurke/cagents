@@ -1470,19 +1470,32 @@ fn workspace_reopening(_host: &SharedHost) -> bool {
     false
 }
 
+/// What a start does about a saved workspace that it can't open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnopenedWorkspace {
+    /// It repairs a damaged one, and otherwise serves without it.
+    Repaired,
+    /// It serves without it, and leaves it to the version that comes back.
+    Left,
+    /// It fails.
+    Refused,
+}
+
 /// Prepare the registry and its independent writers before publishing any of
 /// them. Linux updates need usable writers. Darwin also validates the effects
 /// of the strict workspace initialization used by its cutover.
 fn open_workspace(
     require_durable_workspace: bool,
     managed_candidate: bool,
+    unopened: UnopenedWorkspace,
 ) -> io::Result<(state::WorkspaceConnections, bool)> {
     // An update or its way back needs the registry as it was left.
-    let opened = if require_durable_workspace || managed_candidate {
-        model::Registry::open()
-    } else {
-        model::Registry::open_or_repair()
-    };
+    let opened =
+        if require_durable_workspace || managed_candidate || unopened == UnopenedWorkspace::Left {
+            model::Registry::open()
+        } else {
+            model::Registry::open_or_repair()
+        };
     let mut registry = opened.map_err(|error| {
         io::Error::other(format!("Cannot reopen the shared workspace model: {error}"))
     })?;
@@ -1602,7 +1615,7 @@ fn initialize_serving_host(
     first_this_boot: bool,
     require_durable_workspace: bool,
     managed_candidate: bool,
-    require_workspace: bool,
+    unopened: UnopenedWorkspace,
     notification_application: crate::notifications::Application,
 ) -> Result<
     (
@@ -1658,7 +1671,8 @@ fn initialize_serving_host(
     // and donating its state over and over.
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("opening workspace model", None);
-    let durable_model = match open_workspace(require_durable_workspace, managed_candidate) {
+    let opened = open_workspace(require_durable_workspace, managed_candidate, unopened);
+    let durable_model = match opened {
         Ok((workspace, durable)) => {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             state.install_workspace(workspace);
@@ -1668,7 +1682,9 @@ fn initialize_serving_host(
             }
             durable
         }
-        Err(error) if require_durable_workspace || require_workspace => return Err(error.into()),
+        Err(error) if require_durable_workspace || unopened == UnopenedWorkspace::Refused => {
+            return Err(error.into());
+        }
         Err(error) => {
             tracing::error!(%error, "the shared workspace is unavailable; the daemon can still host sessions");
             false
@@ -1995,20 +2011,32 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg(not(target_os = "macos"))]
     let require_durable_workspace = false;
     // The version this one replaces comes back if this one can't open the
-    // saved workspace, which is better than running without it.
+    // saved workspace, which is better than running without it. On trial it
+    // says so once it serves, since the other may not be able to either.
+    let unopened = if supervision
+        .successor()
+        .is_some_and(supervisor::Successor::on_trial)
+    {
+        UnopenedWorkspace::Left
+    } else {
+        UnopenedWorkspace::Repaired
+    };
     #[cfg(target_os = "linux")]
-    let require_workspace = standby
+    let unopened = if standby
         .as_ref()
-        .is_some_and(|standby| standby.ended().is_some());
-    #[cfg(not(target_os = "linux"))]
-    let require_workspace = false;
+        .is_some_and(|standby| standby.ended().is_some())
+    {
+        UnopenedWorkspace::Refused
+    } else {
+        unopened
+    };
     let initialized = initialize_serving_host(
         &host,
         &paths,
         first_this_boot,
         require_durable_workspace,
         managed_candidate,
-        require_workspace,
+        unopened,
         notification_application,
     );
     #[cfg(target_os = "linux")]

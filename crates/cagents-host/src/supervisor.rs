@@ -211,6 +211,9 @@ pub struct Note {
     /// ([`Retained`](crate::terminal_ipc::StartupState::Retained)).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unrestored: bool,
+    /// What is saved here that it couldn't open, such as "projects".
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub without: Vec<String>,
 }
 
 impl Note {
@@ -572,10 +575,10 @@ fn supervise() -> io::Result<()> {
             }
             Outcome::Died(status) => {
                 let lived = service.started.elapsed();
-                if service.served && lived >= SOON {
+                if service.served.is_some_and(|since| since.elapsed() >= SOON) {
                     place.back = None;
                 }
-                (lived, service.served, status)
+                (lived, service.served.is_some(), status)
             }
             // The other version's end says nothing about this one.
             Outcome::Back => (SOON, true, None),
@@ -724,7 +727,8 @@ struct Service {
     /// When a process that can't be heard counts as running on.
     silent_from: Option<Instant>,
     started: Instant,
-    served: bool,
+    /// Since when it has served.
+    served: Option<Instant>,
 }
 
 /// What reaches the supervisor from a daemon.
@@ -831,7 +835,7 @@ impl Service {
             child: None,
             silent_from: None,
             started: Instant::now(),
-            served: true,
+            served: Some(Instant::now()),
         })
     }
 
@@ -854,7 +858,7 @@ impl Service {
             child: Some(child),
             silent_from: None,
             started,
-            served: false,
+            served: None,
         })
     }
 
@@ -900,11 +904,16 @@ impl Service {
     /// Follows the daemon until it ends or needs this supervisor no more.
     fn follow(&mut self, place: &mut Place) -> io::Result<Outcome> {
         loop {
-            let chosen = (self.served && place.chosen()).then(|| self.started + trial());
+            let chosen = self
+                .served
+                .filter(|_| place.chosen())
+                .map(|since| since + trial());
             match hear(&mut [&mut *self], chosen)? {
                 Some((_, Heard::Said(word, _))) if word.leaving => return Ok(Outcome::Settled),
                 Some((_, Heard::Said(word, changed))) => {
-                    self.served |= place.hears(word.serving, changed);
+                    if place.hears(word.serving, changed) {
+                        self.served.get_or_insert_with(Instant::now);
+                    }
                     if let Some(replace) = word.replace
                         && let Some(outcome) = self.replace(replace, place)?
                     {
@@ -1075,7 +1084,11 @@ impl Service {
 
     /// Follows a daemon of another version through its trial.
     fn prove(&mut self, place: &mut Place) -> io::Result<Proved> {
-        let patience = if self.served { trial() } else { STARTING };
+        let patience = if self.served.is_some() {
+            trial()
+        } else {
+            STARTING
+        };
         let mut deadline = Instant::now() + patience;
         let mut healthy = false;
         loop {
@@ -1090,8 +1103,8 @@ impl Service {
                         return Ok(Proved::Failed(unwell));
                     }
                     healthy |= word.healthy;
-                    if place.hears(word.serving, changed) && !self.served {
-                        self.served = true;
+                    if place.hears(word.serving, changed) && self.served.is_none() {
+                        self.served = Some(Instant::now());
                         deadline = Instant::now() + trial();
                     }
                     if word.replace.is_some() {
@@ -1112,7 +1125,7 @@ impl Service {
                     return Ok(Proved::Failed("it can't be heard".into()));
                 }
                 None if healthy => break,
-                None if self.served => {
+                None if self.served.is_some() => {
                     return Ok(Proved::Failed(
                         "it didn't say that everything goes on".into(),
                     ));
@@ -1299,6 +1312,11 @@ pub(crate) enum Expected {
 }
 
 impl Successor {
+    /// Whether the one before it comes back if this one doesn't do.
+    pub(crate) fn on_trial(&self) -> bool {
+        self.go.trial.is_some()
+    }
+
     pub(crate) fn expects(&self) -> Option<Expected> {
         if self.go.trial.is_some() {
             return Some(Expected::ByTrial(self.go.replaces.clone()));
@@ -1326,6 +1344,8 @@ impl Successor {
             tracing::warn!(
                 program = %program.display(),
                 %reason,
+                deaths = self.go.deaths,
+                ended = self.go.ended.as_deref().unwrap_or("unknown"),
                 "another version didn't do; this one is back"
             );
         } else if let Some(Instead { reason, .. }) = &self.go.instead {
@@ -1666,11 +1686,22 @@ impl Line {
         });
     }
 
-    /// This version stays. Returns whether it was on trial and is healthy.
-    fn kept(&self) -> bool {
+    /// This version stays, and is one like any other.
+    fn kept(&self) {
         let mut state = self.lock();
         state.instead = None;
-        state.trial.take().is_some_and(|trial| trial.is_healthy())
+        state.trial = None;
+    }
+
+    /// Whether this version stays once it has served for as long as a trial
+    /// takes.
+    fn stays(&self) -> bool {
+        let state = self.lock();
+        state.trial.as_ref().is_some_and(Trial::is_healthy)
+            || state
+                .instead
+                .as_ref()
+                .is_some_and(|instead| instead.for_good)
     }
 
     /// Whether it isn't clear yet how this daemon's trial goes.
@@ -1753,6 +1784,7 @@ impl Drop for Supervised {
 fn keep_supervised(duties: &Duties, kept: &Kept, mut channel: Option<Channel>) {
     let mut ended_soon = 0;
     let mut stays = false;
+    let served = Instant::now();
     loop {
         let started = Instant::now();
         let ended = stay_supervised(duties, kept, channel.take(), &mut stays);
@@ -1780,13 +1812,17 @@ fn keep_supervised(duties: &Duties, kept: &Kept, mut channel: Option<Channel>) {
                 "{SUPERVISOR_LIMIT} supervisors in a row ended; if this daemon ends unasked, it won't come back by itself"
             );
             // Nobody is left to go back, or to say that the trial is over.
-            while duties.line.is_proving() {
+            while duties.line.is_proving() || (duties.line.stays() && served.elapsed() < trial()) {
                 if SERVICE.leaving() {
                     return;
                 }
                 thread::sleep(PROVING);
             }
-            if duties.line.kept() || stays {
+            if duties.line.stays() {
+                duties.line.kept();
+                stays = true;
+            }
+            if stays {
                 (duties.kept)();
             }
             return;
@@ -1960,7 +1996,8 @@ mod tests {
         line.healthy();
         assert!(heard_first(&line).unwrap().healthy);
         assert!(heard_first(&line).unwrap().healthy);
-        assert!(line.kept());
+        assert!(line.stays());
+        line.kept();
         assert!(heard_first(&line).is_none());
         assert_eq!(line.serving(&[]).trial, None);
 
@@ -1974,7 +2011,7 @@ mod tests {
             heard_first(&line).unwrap().unwell,
             Some("a window is missing".into())
         );
-        assert!(!line.kept());
+        assert!(!line.stays());
     }
 
     #[test]
@@ -2138,9 +2175,10 @@ mod tests {
         assert_eq!(line.replace(program), Err(CantReplace::Unsupervised));
         // It still finds out by itself whether it stays.
         assert!(line.is_proving());
+        assert!(!line.stays());
         line.healthy();
         assert!(!line.is_proving());
-        assert!(line.kept());
+        assert!(line.stays());
 
         let line = back(false);
         line.stay_alone();
@@ -2167,7 +2205,8 @@ mod tests {
         );
         assert_eq!(line.serving(&[]).instead, instead);
         // Once it is selected, it is a version like any other.
-        assert!(!line.kept());
+        assert!(line.stays());
+        line.kept();
         assert_eq!(line.serving(&[]).instead, None);
         assert_eq!(line.trouble(), None);
     }

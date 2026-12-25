@@ -2,6 +2,8 @@
 //! turned away meanwhile, what runs goes on, and a version that doesn't do
 //! leaves the one from before in its place.
 
+#[cfg(target_os = "linux")]
+use crate::comes_back_contract::send;
 use crate::comes_back_contract::{SOON, Service, identity, kill_and_see_it_gone};
 use cagents::{
     control::ControlClient,
@@ -74,13 +76,18 @@ impl Version {
 
     /// It starts only while there is no file `hold`.
     fn that_waits_for(hold: &Path) -> Self {
+        Self::by_script(&format!(
+            "while [ -e '{}' ]; do sleep 0.05; done\n",
+            hold.display()
+        ))
+    }
+
+    /// It does what `script` says and then works.
+    fn by_script(script: &str) -> Self {
         Self::new(|program| {
             place_built(&program.with_file_name("cagentsd-itself"));
             let text = program.with_extension("text");
-            let script = format!(
-                "#!/bin/sh\nwhile [ -e '{}' ]; do sleep 0.05; done\nexec \"${{0%/*}}/cagentsd-itself\" \"$@\"\n",
-                hold.display()
-            );
+            let script = format!("#!/bin/sh\n{script}exec \"${{0%/*}}/cagentsd-itself\" \"$@\"\n");
             fs::write(&text, script).unwrap();
             fs::set_permissions(&text, fs::Permissions::from_mode(0o755)).unwrap();
             // Written by another process, or a test beside this one that starts
@@ -88,6 +95,14 @@ impl Version {
             let copied = Command::new("cp").arg(&text).arg(program).status().unwrap();
             assert!(copied.success());
         })
+    }
+
+    /// Nobody can read `file` from when it starts until it has ended.
+    fn that_cannot_read(file: &Path) -> Self {
+        Self::by_script(&format!(
+            "chmod 000 '{0}'\n(while kill -0 $$; do sleep 0.02; done; chmod 600 '{0}') 2>/dev/null &\n",
+            file.display()
+        ))
     }
 
     fn that_ends_at_once() -> Self {
@@ -147,17 +162,23 @@ impl Service {
         );
     }
 
-    /// Has the saved projects and chats say that they are of layout `number`,
-    /// and returns what they said before.
-    fn change_layout(&self, number: u32) -> u32 {
-        let store = self
-            .fixture
+    fn data(&self) -> PathBuf {
+        self.fixture
             .root
             .path()
             .join("data")
             .join(cagents::instance::STORAGE_NAME)
-            .join("workspace-model.sqlite3");
-        let store = rusqlite::Connection::open(store).unwrap();
+    }
+
+    /// Where the projects and chats are saved.
+    fn projects(&self) -> PathBuf {
+        self.data().join("workspace-model.sqlite3")
+    }
+
+    /// Has the saved projects and chats say that they are of layout `number`,
+    /// and returns what they said before.
+    fn change_layout(&self, number: u32) -> u32 {
+        let store = rusqlite::Connection::open(self.projects()).unwrap();
         store.busy_timeout(SOON).unwrap();
         let before = store
             .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -364,7 +385,7 @@ fn goes_on_without_the_one_before<T>(
     mend: impl FnOnce(&Service, T),
 ) -> (Service, Version) {
     let service = Service::start_with(|daemon| {
-        daemon.env(TRIAL_ENV, "5");
+        daemon.env(TRIAL_ENV, "10");
     });
     let hold = service.fixture.root.path().join("hold");
     let version = Version::that_waits_for(&hold);
@@ -419,20 +440,12 @@ fn a_version_stays_when_the_one_before_it_cannot_use_what_is_saved() {
 
 #[test]
 fn a_version_goes_on_but_is_not_selected_when_the_one_before_it_does_not_start() {
-    let data = |service: &Service| {
-        service
-            .fixture
-            .root
-            .path()
-            .join("data")
-            .join(cagents::instance::STORAGE_NAME)
-    };
     let allow = |folder: &Path, mode| {
         fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
     };
     let (service, version) = goes_on_without_the_one_before(
-        |service| allow(&data(service), 0o000),
-        |service, ()| allow(&data(service), 0o700),
+        |service| allow(&service.data(), 0o000),
+        |service, ()| allow(&service.data(), 0o700),
     );
     // What was in the way may pass, so the next ordinary start tries the one
     // from before. Until then this one comes back as itself.
@@ -440,8 +453,74 @@ fn a_version_goes_on_but_is_not_selected_when_the_one_before_it_does_not_start()
     kill_and_see_it_gone(third);
     service.served_by_another_than(third);
     assert_eq!(service.hello().tree.as_deref(), Some(version.tree()));
-    thread::sleep(Duration::from_secs(6));
+    thread::sleep(Duration::from_secs(11));
     assert_eq!(version.linked("current"), Some("versions/one".into()));
+}
+
+#[test]
+fn a_version_that_cannot_open_the_saved_projects_leaves_the_one_before() {
+    let service = Service::start();
+    let version = Version::that_cannot_read(&service.projects());
+    service.update(version.tree());
+
+    let why = service.failure(version.tree());
+    assert_eq!(why, "it can't open the saved projects");
+    assert_eq!(service.hello().tree, None);
+    assert_ne!(service.hello().pid, service.first.id());
+    assert_eq!(version.linked("current"), Some("versions/one".into()));
+}
+
+#[test]
+fn a_version_is_not_at_fault_for_projects_that_the_one_before_cannot_open_either() {
+    let service = Service::start_with(|daemon| {
+        daemon.env(TRIAL_ENV, "5");
+    });
+    let hold = service.fixture.root.path().join("hold");
+    fs::write(&hold, "").unwrap();
+    let version = Version::that_waits_for(&hold);
+    service.update(version.tree());
+    fs::set_permissions(service.projects(), fs::Permissions::from_mode(0o000)).unwrap();
+    fs::remove_file(&hold).unwrap();
+
+    service.eventually("selected version", || {
+        (version.linked("current") == Some("versions/two".into())).then_some(())
+    });
+    assert_eq!(service.hello().tree.as_deref(), Some(version.tree()));
+    assert_eq!(service.status().update_failed, None);
+    let log = service.log();
+    assert!(log.contains("the other version wasn't at fault"), "{log}");
+}
+
+/// Only on Linux does a service that is ready show it by its name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_service_comes_back_when_its_supervisor_is_killed_while_it_lets_go() {
+    let service = Service::start();
+    let first = service.first.id();
+    let supervisor = service.supervisor();
+    let hold = service.fixture.root.path().join("hold");
+    fs::write(&hold, "").unwrap();
+    let version = Version::that_waits_for(&hold);
+    service.update(version.tree());
+
+    // It is asked to let go, and hears it only once the supervisor is gone.
+    send(first, libc::SIGSTOP);
+    fs::remove_file(&hold).unwrap();
+    service.eventually("version that is ready", || {
+        service
+            .processes()
+            .iter()
+            .any(|(pid, name)| name == "cagentsd" && *pid != first)
+            .then_some(())
+    });
+    thread::sleep(Duration::from_secs(1));
+    kill_and_see_it_gone(supervisor);
+    send(first, libc::SIGCONT);
+
+    service.served_by_another_than(first);
+    assert_eq!(service.hello().tree, None);
+    let log = service.log();
+    assert!(log.contains("starting this one again"), "{log}");
 }
 
 #[test]
