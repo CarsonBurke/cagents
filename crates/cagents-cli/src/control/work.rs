@@ -1525,20 +1525,21 @@ fn remove(
     let Response::RemovalPlan(plan) = daemon.send(request, timeout)? else {
         return Err(AppError::new("work", "Unexpected Work board response"));
     };
-    // Something to know, not to stop for, so a daemon that can't say leaves
-    // it out.
-    let open_candidates = daemon
-        .client
-        .open_candidates()
-        .ok()
-        .flatten()
-        .map(|open| filed_from(open, &plan.inspection.path));
     let program = super::format::program();
     let blockers = if arguments.dry_run || !arguments.yes {
         plan_blockers(&mut daemon, context, &plan, &program)
     } else {
         PlanBlockers::default()
     };
+    // Something to know, not to stop for, so a daemon that can't say leaves
+    // it out. Run after blocker reads so a transport failure here cannot
+    // disturb them on the shared connection.
+    let open_candidates = daemon
+        .client
+        .open_candidates()
+        .ok()
+        .flatten()
+        .map(|open| filed_from(open, &plan.inspection.path));
     // The removal, which reads the worktree again, asks on a connection of its own.
     drop(daemon);
     let (keep, token) = match decide_removal_for(

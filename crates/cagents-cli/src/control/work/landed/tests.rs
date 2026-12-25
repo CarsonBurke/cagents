@@ -54,7 +54,7 @@ fn a_refused_removal_gives_its_reason_once() {
     let mut plan = plan("/repo/.worktrees/blocked");
     let mut refused = |verdict| {
         plan.inspection.verdict = verdict;
-        let described = plan_human(&plan);
+        let described = plan_human(&plan, &[]);
         refused_plan(&plan, &described, Keep::Nothing, false)
     };
     let blocked = refused(Verdict::Blocked(Blocker::Locked)).unwrap();

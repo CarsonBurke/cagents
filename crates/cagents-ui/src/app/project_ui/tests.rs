@@ -6307,7 +6307,11 @@ fn deleting_a_worktree_retires_empty_and_unused_default_chat_worktree_channels()
 
     let target = app.project_target(project, Some(linked.id)).unwrap();
     let capture = app.capture_worktree_removal(&target);
-    drop(app.start_worktree_deletion(target.clone(), Answer::clean().consent(false).unwrap()));
+    drop(app.start_worktree_deletion(
+        target.clone(),
+        Answer::clean().consent(false).unwrap(),
+        Cause::Chosen,
+    ));
     assert_eq!(app.durable.active_channel, Some(main_channel));
     assert_eq!(
         app.active_workspace.as_deref(),
@@ -6385,7 +6389,11 @@ fn deleting_active_worktree_lands_in_main_checkout_channel_not_unchanneled_strip
         assert_eq!(app.active_workspace.as_deref(), Some(linked.path.as_path()));
 
         let target = app.project_target(project, Some(linked.id)).unwrap();
-        drop(app.start_worktree_deletion(target.clone(), Answer::clean().consent(false).unwrap()));
+        drop(app.start_worktree_deletion(
+            target.clone(),
+            Answer::clean().consent(false).unwrap(),
+            Cause::Chosen,
+        ));
         let landed = app
             .durable
             .active_channel
@@ -6458,7 +6466,11 @@ fn deleting_active_worktree_lands_in_main_checkout_channel_not_unchanneled_strip
         drop(app.select_channel(feature_channel));
 
         let target = app.project_target(project, Some(linked.id)).unwrap();
-        drop(app.start_worktree_deletion(target.clone(), Answer::clean().consent(false).unwrap()));
+        drop(app.start_worktree_deletion(
+            target.clone(),
+            Answer::clean().consent(false).unwrap(),
+            Cause::Chosen,
+        ));
         assert_eq!(app.durable.active_channel, Some(main_channel));
         assert_eq!(
             app.active_workspace.as_deref(),
@@ -6512,7 +6524,11 @@ fn deleting_active_worktree_lands_in_main_checkout_channel_not_unchanneled_strip
         drop(app.select_channel(feature_channel));
 
         let target = app.project_target(project, Some(linked.id)).unwrap();
-        drop(app.start_worktree_deletion(target.clone(), Answer::clean().consent(false).unwrap()));
+        drop(app.start_worktree_deletion(
+            target.clone(),
+            Answer::clean().consent(false).unwrap(),
+            Cause::Chosen,
+        ));
         let landed = app
             .durable
             .active_channel
