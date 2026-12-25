@@ -54,6 +54,9 @@ pub(super) struct Request {
     /// A stop came while the model was being set, so the goal stays unsent.
     stopped: bool,
     call: Call,
+    /// Sent by cagents to go on with a goal that a usage limit stopped, rather
+    /// than typed: what the model is told where Codex won't take the goal up.
+    instead: Option<String>,
     /// The goal as it was. Codex reports nothing when a call leaves it so.
     before: Option<Goal>,
 }
@@ -76,7 +79,8 @@ fn goal(value: &Value) -> Option<Goal> {
 /// How the latest turn began.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Began {
-    /// Nothing says yet.
+    /// Nothing says yet. A turn refused before it did anything was Codex's
+    /// own, since one with a message is known by that.
     #[default]
     Unknown,
     /// With a message.
@@ -112,6 +116,9 @@ pub(super) struct Goals {
     /// The turn to end once its first item shows that it is the goal's, as a
     /// stop asked before it was known.
     unwanted: Option<String>,
+    /// When Codex answered a stop while none of the goal's turns ran. It can
+    /// have begun one just before, and announce it only after.
+    stopped_at: Option<std::time::Instant>,
     /// Rows that arrived before the answer to the `/goal` that caused them.
     held: Vec<Event>,
 }
@@ -134,6 +141,7 @@ impl Goals {
     /// A message was sent that begins a turn.
     pub(super) fn turn_prompted(&mut self) {
         self.latest_turn = Began::Prompted;
+        self.stopped_at = None;
     }
 
     /// A turn began that no message sent from here is known to have begun. One
@@ -142,9 +150,10 @@ impl Goals {
         self.latest_turn = Began::Unknown;
     }
 
-    /// An item of the latest turn, in the order they came.
+    /// An item of the latest turn, in the order they came. Codex can compact the
+    /// conversation before it takes up the turn's message, so that says nothing.
     pub(super) fn turn_item(&mut self, item: &Value) {
-        if self.latest_turn == Began::Unknown {
+        if self.latest_turn == Began::Unknown && item["type"] != "contextCompaction" {
             self.latest_turn = if item["type"] == "userMessage" {
                 Began::Prompted
             } else {
@@ -297,11 +306,13 @@ impl Codex {
             model_first: self.selection_dirty && call.starts(),
             stopped: false,
             call,
+            instead: None,
             before: self.goals.current.clone(),
         };
         let id = self.goal_call(request, step)?;
         if starts {
             self.goals.keep_turn();
+            self.goals.stopped_at = None;
             for pending in self.pending.values_mut() {
                 if let Pending::GoalStop { next_turn, .. } = pending {
                     *next_turn = NextTurn::Wanted;
@@ -312,9 +323,91 @@ impl Codex {
         Ok(())
     }
 
+    /// Whether `text`, which cagents sends by itself after a usage limit, is to
+    /// have the goal go on that the limit stopped in a turn of its own. Only
+    /// Codex gives a goal that status, so one that was paused, cleared or
+    /// finished since stays as it is.
+    pub(super) fn goes_on_with_goal(&self, text: &str) -> bool {
+        text == chat::CONTINUE_PAST_LIMIT
+            && self.goals.is("usageLimited")
+            && self.goals.latest_turn != Began::Prompted
+            && self.direct_input
+            && !self.activity.is_busy()
+            && !self.goal_unanswered()
+            // Given up or not, the goal is one the reader stopped.
+            && !self
+                .pending
+                .values()
+                .any(|pending| matches!(pending, Pending::GoalStop { .. }))
+    }
+
+    /// Sets the goal active again, for Codex to begin its next turn. `text`
+    /// would only begin one ordinary turn, with the goal still stopped.
+    pub(super) fn go_on_with_goal(&mut self, text: String, step: &mut Step) -> Result<(), String> {
+        let request = Request {
+            typed: String::new(),
+            asked: None,
+            model_first: self.selection_dirty,
+            stopped: false,
+            call: Call::Status("active"),
+            instead: Some(text),
+            before: self.goals.current.clone(),
+        };
+        self.goal_call(request, step).map(drop)
+    }
+
+    /// Stops what [`Self::go_on_with_goal`] asked for from becoming a turn with
+    /// its text. False where nothing is asked.
+    pub(super) fn withhold_text_for_goal(&mut self) -> bool {
+        let asked = self.pending.values_mut().find_map(|pending| match pending {
+            Pending::Goal(request) if request.instead.is_some() => Some(request),
+            _ => None,
+        });
+        asked.map(|request| request.stopped = true).is_some()
+    }
+
+    /// Codex's answer to [`Self::go_on_with_goal`]. The row comes with its
+    /// notification.
+    fn went_on_with_goal(
+        &mut self,
+        text: String,
+        stopped: bool,
+        result: Result<(), String>,
+        answer: &Value,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        // One over its token budget is not taken up either.
+        let taken = result.is_ok() && answer["goal"]["status"] == "active";
+        step.events.append(&mut self.goals.held);
+        if !taken {
+            self.goals.starting = false;
+            if !stopped && !self.activity.is_busy() {
+                if let Err(error) = &result {
+                    tracing::debug!(%error, "Codex did not take the goal up again");
+                }
+                match self.send_prompt(text, Vec::new(), PromptMode::Send, step) {
+                    Ok(()) => return Ok(()),
+                    Err(message) => step.events.push(Event::Error {
+                        message,
+                        fatal: false,
+                    }),
+                }
+            }
+        }
+        // The actor took this for the start of a turn, which Codex announces.
+        step.events
+            .push(self.activity.status(self.subagent_detail.clone()));
+        Ok(())
+    }
+
     fn goal_call(&mut self, request: Request, step: &mut Step) -> Result<String, String> {
         let thread = &self.thread;
         let mut asked = self.goals.asked.clone();
+        let origin = if request.instead.is_some() {
+            "automatic"
+        } else {
+            "user"
+        };
         let starts = !request.model_first && request.call.starts();
         let (method, params) = if request.model_first {
             (
@@ -339,7 +432,7 @@ impl Codex {
                 }
                 Call::Status(status) => (
                     "thread/goal/set",
-                    json!({"threadId":thread,"status":status,"origin":"user"}),
+                    json!({"threadId":thread,"status":status,"origin":origin}),
                 ),
             }
         };
@@ -375,6 +468,9 @@ impl Codex {
         } else {
             Ok(())
         };
+        if let Some(text) = request.instead {
+            return self.went_on_with_goal(text, request.stopped, result, &frame["result"], step);
+        }
         if let Err(message) = &result {
             self.goals.asked = None;
             self.goals.starting = false;
@@ -532,7 +628,14 @@ impl Codex {
             // The goal can have begun another turn before cagents heard of it.
             // It is the same stop, so a message queued since still goes after
             // it.
-            None => self.end_next_turn(interrupted, next_turn, step)?,
+            None => {
+                if next_turn == NextTurn::End
+                    && self.turn().is_none_or(|turn| Some(turn) == interrupted)
+                {
+                    self.goals.stopped_at = Some(std::time::Instant::now());
+                }
+                self.end_next_turn(interrupted, next_turn, step)?;
+            }
             // It ended before the stop reached it, so nothing goes on.
             Some(error) if has_no_goal(error) => {}
             Some(_) if next_turn == NextTurn::Wanted => {}
@@ -553,14 +656,26 @@ impl Codex {
         let Some(turn) = self.turn().filter(|turn| Some(*turn) != interrupted) else {
             return Ok(());
         };
-        let compacts = self
-            .tracked_compaction
-            .as_ref()
-            .is_some_and(|compaction| compaction.turn.as_deref() == Some(turn));
-        if next_turn == NextTurn::End && !compacts {
+        if next_turn == NextTurn::End && !self.compacts(turn) {
             self.goals.unwanted = Some(turn.to_owned());
         }
         self.end_unwanted_turn(step)
+    }
+
+    /// Whether `turn` is the one a `/compact` began.
+    fn compacts(&self, turn: &str) -> bool {
+        self.tracked_compaction
+            .as_ref()
+            .is_some_and(|compaction| compaction.turn.as_deref() == Some(turn))
+    }
+
+    /// `turn` began, and no message sent from here is known to have begun it.
+    pub(super) fn turn_began_by_itself(&mut self, turn: &str) {
+        self.goals.turn_began();
+        let stopped = self.goals.stopped_at.take();
+        if stopped.is_some_and(|at| at.elapsed() < STOP_WAIT) && !self.compacts(turn) {
+            self.goals.unwanted = Some(turn.to_owned());
+        }
     }
 
     /// Whether the turn under way is one a stop may still end.
