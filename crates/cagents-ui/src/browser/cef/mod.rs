@@ -2209,7 +2209,7 @@ impl Client {
             },
             // The page is there now, so its address always replaces the last.
             Event::Address { url, .. } => {
-                let url = navigation::reported(&url, [&card.restore.url])
+                let url = navigation::reported(&url, card.history.held(&card.restore))
                     .unwrap_or_else(navigation::unavailable);
                 card.history.address(&mut card.restore, url.clone());
                 card.events.semantic(BrowserEvent::UrlChanged(url));
@@ -3395,6 +3395,33 @@ mod tests {
             page.host_sends(HostedPage::address(&opened));
             page.host_sends(HostedPage::history(&[&opened, next], 0));
             assert_eq!(page.shown(), opened);
+        }
+    }
+
+    #[test]
+    fn a_long_typed_address_stays_whole_when_the_page_left_renames_itself() {
+        let typed = long("https://other.example/?q=");
+        let renamed = "https://example.test/#renamed";
+        let address = || HostedPage::address(&typed);
+        let history = || HostedPage::history(&[renamed, &typed], 1);
+        for events in [
+            [address(), HostedPage::document(), history()],
+            [HostedPage::document(), history(), address()],
+        ] {
+            let mut page = HostedPage::open(FIRST);
+            page.host_sends(HostedPage::address(FIRST));
+            page.host_sends(HostedPage::history(&[FIRST], 0));
+            let card = &mut page.client.cards[0];
+            let load = Url::parse(&typed).unwrap();
+            assert!(card.history.navigate(&mut card.restore, load));
+            // The page still shown takes another address before the load ends.
+            page.host_sends(HostedPage::address(renamed));
+            page.host_sends(HostedPage::history(&[renamed], 0));
+            for event in events {
+                page.host_sends(event);
+            }
+            page.host_sends(history());
+            assert_eq!(page.shown(), typed);
         }
     }
 

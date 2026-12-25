@@ -72,9 +72,6 @@ pub(super) struct PaneHistory {
     /// Where the page still shown was scrolled when the pane asked for
     /// another, until a new document replaces it.
     departed: Option<Scroll>,
-    /// The address the document last reported, until a report of the history
-    /// follows it.
-    address: Option<Url>,
 }
 
 impl PaneHistory {
@@ -94,7 +91,6 @@ impl PaneHistory {
         store(self.live.take().as_ref(), restore);
         self.keep_scroll = false;
         self.departed = None;
-        self.address = None;
     }
 
     /// Records `url` as a new entry after the current one, returning
@@ -174,15 +170,15 @@ impl PaneHistory {
             return;
         };
         let current = first.saturating_add(current);
-        let address = self.address.take();
-        // An entry cut short may be the one the browser had there before or,
-        // for the current one, the address the pane shows. Its start tells,
-        // since the pane shows a typed address before its page replaces this.
+        // An entry cut short may be the one the browser had there before, the
+        // address the pane shows, or that of a load under way.
         let entry = |index: usize, text: &str| {
-            let shown = (index == current).then(|| live.url());
-            reported(text, live.engine_entry(index).into_iter().chain(shown))
-                .or_else(|| address.clone().filter(|_| index == current))
-                .unwrap_or_else(unavailable)
+            let held = live
+                .engine_entry(index)
+                .into_iter()
+                .chain([live.url()])
+                .chain(live.loads());
+            reported(text, held).unwrap_or_else(unavailable)
         };
         let list = (0..first)
             .map(|index| {
@@ -201,13 +197,23 @@ impl PaneHistory {
         store(Some(&*live), restore);
     }
 
+    /// The addresses the pane has whole that the page's may be: the one it
+    /// shows, and those of a load under way, which it doesn't show once the
+    /// page being left reports another of its own.
+    pub(super) fn held<'a>(
+        &'a self,
+        restore: &'a BrowserRestoreState,
+    ) -> impl Iterator<Item = &'a Url> {
+        let loads = self.live.iter().flat_map(|live| live.loads());
+        std::iter::once(&restore.url).chain(loads)
+    }
+
     /// The page's address changed, as by a redirect or the page's own
     /// script.
     pub(super) fn address(&mut self, restore: &mut BrowserRestoreState, url: Url) {
         if let Some(live) = &mut self.live {
             live.set_url(url.clone());
         }
-        self.address = Some(url.clone());
         restore.url = url;
     }
 
@@ -215,7 +221,6 @@ impl PaneHistory {
     /// it is the page the pane reopened on, which the browser scrolls back.
     pub(super) fn document_started(&mut self, restore: &mut BrowserRestoreState) {
         self.departed = None;
-        self.address = None;
         if !std::mem::take(&mut self.keep_scroll) {
             set_scroll(restore, Scroll::default());
         }
@@ -294,6 +299,13 @@ mod tests {
         current: usize,
     ) {
         history.engine_history(restore, strings(paths), current, 0);
+    }
+
+    /// `url` as the host passes it.
+    fn cut(url: &Url) -> String {
+        let mut text = url.to_string();
+        wire::clip(&mut text, wire::MAX_URL);
+        text
     }
 
     fn shown(restore: &BrowserRestoreState) -> (Vec<Url>, usize, Url) {
@@ -402,10 +414,7 @@ mod tests {
         ))
         .unwrap();
         history.address(&mut restore, long.clone());
-        let entries = vec![
-            url("a").to_string(),
-            format!("{}…", "x".repeat(wire::MAX_URL)),
-        ];
+        let entries = vec![url("a").to_string(), cut(&long)];
         history.engine_history(&mut restore, entries, 1, 0);
         assert_eq!(shown(&restore), (vec![url("a"), long.clone()], 1, long));
     }
@@ -426,10 +435,7 @@ mod tests {
         .unwrap();
         assert!(history.navigate(&mut restore, long.clone()));
         history.address(&mut restore, long.clone());
-        let entries = vec![
-            url("a").to_string(),
-            format!("{}…", "x".repeat(wire::MAX_URL)),
-        ];
+        let entries = vec![url("a").to_string(), cut(&long)];
         history.engine_history(&mut restore, entries, 1, 0);
         assert_eq!(shown(&restore), (vec![url("a"), long.clone()], 1, long));
     }

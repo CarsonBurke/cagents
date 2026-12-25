@@ -459,6 +459,15 @@ fn supersedable_kind(event: &BrowserEvent) -> Option<EventKind> {
     }
 }
 
+/// Whether it says which page the pane shows, of which the window always gets
+/// the latest: each kind has one slot, beyond the queue's capacity.
+fn names_page(event: &BrowserEvent) -> bool {
+    matches!(
+        event,
+        BrowserEvent::UrlChanged(_) | BrowserEvent::HistoryChanged { .. }
+    )
+}
+
 fn is_critical(event: &BrowserEvent) -> bool {
     matches!(
         event,
@@ -514,26 +523,26 @@ impl EventBus {
             return true;
         }
 
-        // A PDF fetch's terminal edges are never dropped: its viewer would
+        // Nor is a PDF fetch's terminal edge ever dropped: its viewer would
         // otherwise stay loading forever.
-        if matches!(&event, BrowserEvent::PdfFetch { update, .. } if update.is_edge()) {
+        if names_page(&event)
+            || matches!(&event, BrowserEvent::PdfFetch { update, .. } if update.is_edge())
+        {
             queue.push_back(event);
             drop(queue);
             let _ = self.wake_tx.try_send(());
             return true;
         }
 
-        let regular_count = queue.iter().filter(|queued| !is_critical(queued)).count();
-        let has_capacity = if critical {
-            queue.len() < EVENT_CAPACITY
-        } else {
-            regular_count < EVENT_CAPACITY - CRITICAL_EVENT_RESERVE && queue.len() < EVENT_CAPACITY
-        };
+        let bounded = || queue.iter().filter(|queued| !names_page(queued));
+        let count = bounded().count();
+        let regular_count = bounded().filter(|queued| !is_critical(queued)).count();
+        let has_capacity = count < EVENT_CAPACITY
+            && (critical || regular_count < EVENT_CAPACITY - CRITICAL_EVENT_RESERVE);
         if !has_capacity {
-            if let Some(index) = queue
-                .iter()
-                .position(|queued| !is_critical(queued) && supersedable_kind(queued).is_some())
-            {
+            if let Some(index) = queue.iter().position(|queued| {
+                !is_critical(queued) && !names_page(queued) && supersedable_kind(queued).is_some()
+            }) {
                 queue.remove(index);
             } else {
                 return false;
@@ -1803,6 +1812,60 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn a_full_queue_keeps_the_latest_address_and_history() {
+        let url = |path: &str| url::Url::parse(&format!("https://example.test/{path}")).unwrap();
+        let address = |path: &str| BrowserEvent::UrlChanged(url(path));
+        let history = |path: &str| BrowserEvent::HistoryChanged {
+            entries: vec![url(path)],
+            current: 0,
+        };
+        let fill = |events: &EventBus| {
+            for sequence in 0..EVENT_CAPACITY {
+                events.semantic(BrowserEvent::Delegate(
+                    super::super::DelegateRequest::ClipboardRead {
+                        id: DelegateRequestId(sequence as u64),
+                        primary: false,
+                    },
+                ));
+            }
+        };
+        for address_first in [true, false] {
+            let send = |events: &EventBus, path: &str| {
+                let mut pair = [address(path), history(path)];
+                if !address_first {
+                    pair.reverse();
+                }
+                for event in pair {
+                    assert!(events.semantic(event));
+                }
+            };
+            let kept = |events: &EventBus| {
+                let (mut addresses, mut histories) = (Vec::new(), Vec::new());
+                while let Ok(event) = events.try_recv() {
+                    match event {
+                        BrowserEvent::UrlChanged(url) => addresses.push(url),
+                        BrowserEvent::HistoryChanged { entries, .. } => histories.push(entries),
+                        _ => {}
+                    }
+                }
+                (addresses, histories)
+            };
+            // Sent to a queue already full, and then again.
+            let events = EventBus::new();
+            fill(&events);
+            send(&events, "old");
+            send(&events, "new");
+            assert_eq!(kept(&events), (vec![url("new")], vec![vec![url("new")]]));
+
+            // Waiting while the queue fills.
+            let events = EventBus::new();
+            send(&events, "new");
+            fill(&events);
+            assert_eq!(kept(&events), (vec![url("new")], vec![vec![url("new")]]));
+        }
     }
 
     #[test]
