@@ -571,7 +571,7 @@ mod tests {
         let after = store(root.path());
         let file = Path::new("/project/notes.txt");
         let now = SystemTime::now();
-        let minutes = |count| Duration::from_secs(count * 60);
+        let minutes = |count: u64| Duration::from_secs(count * 60);
         leave_for_test(&after.directory, file, "base", "never saved");
         let older = after.find(file, None).unwrap();
         File::options()
