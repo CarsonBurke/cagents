@@ -17416,6 +17416,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         operation_recovery: Default::default(),
         device_ui: device_ui::State::default(),
         device_update_ui: device_update_ui::State::default(),
+        device_programs_ui: device_programs_ui::State::default(),
         device_github: device_github::State::default(),
         phone_ui: phone_ui::State::default(),
         start_ui: start_ui::State::seen(),

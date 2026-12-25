@@ -6,6 +6,7 @@
 //! that was asleep or off the network can be reached. It never opens a window
 //! on this computer unless asked to.
 
+use super::device_programs_ui::{Programs, reason_rows};
 use super::device_ui::{OpenFailure, cli_json, diagnose};
 use super::device_update_ui::{
     Event, Failure, Need, RunStatus, Success, error_message, run_update, strip,
@@ -24,8 +25,6 @@ const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
 const WAKING_TRIES: u8 = 3;
 
 const MIN_SIZE: iced::Size = iced::Size::new(480.0, 300.0);
-
-const KEEP_PROGRAMS_ID: &str = "device-reconnect.keep-programs";
 
 /// What a look found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,21 +95,6 @@ enum Phase {
         blocked: Option<String>,
         status: Option<RunStatus>,
     },
-}
-
-/// What the device does with this account's programs, the terminals and chats
-/// it runs included, once the last connection to it ends.
-#[derive(Debug, Default, PartialEq, Eq)]
-enum Programs {
-    /// It hasn't said, or can't.
-    #[default]
-    Unknown,
-    Kept,
-    Stopped,
-    /// It stops them, and was asked not to.
-    Asking,
-    /// It stops them, and why it couldn't be told not to.
-    Refused(String),
 }
 
 struct Reconnect {
@@ -549,7 +533,11 @@ impl cosmic::Application for Reconnect {
             Phase::Failed(reason) => {
                 retry = true;
                 rows.push(design::title(self.failed_title()).into());
-                rows.extend(reason_rows(reason));
+                rows.extend(reason_rows(
+                    reason,
+                    &ReconnectMessage::CopyCommand,
+                    design::base,
+                ));
                 if self.away {
                     rows.push(
                         design::body(if self.woken == 0 {
@@ -582,7 +570,7 @@ impl cosmic::Application for Reconnect {
             }
         }
         if hosts_work {
-            rows.extend(programs_rows(device, &self.programs));
+            rows.push(programs_row(device, &self.programs));
         }
         if matches!(self.phase, Phase::Failed(_) | Phase::Needs { .. })
             && let Some(tried) = self.tried_again()
@@ -645,87 +633,27 @@ impl cosmic::Application for Reconnect {
     }
 }
 
-/// `reason`, with a command it ends by naming on a line of its own.
-fn reason_rows(reason: &str) -> Vec<Element<'_, ReconnectMessage>> {
-    let Some(trailing) = super::command_text::trailing_command(reason) else {
-        return vec![design::body(reason).into()];
-    };
-    let mut rows = Vec::new();
-    if let Some(prose) = trailing.prose {
-        rows.push(design::body(prose).into());
-    }
-    rows.push(command_line(trailing.command));
-    rows
-}
-
-/// `command`, with a button that copies it.
-fn command_line(command: &str) -> Element<'_, ReconnectMessage> {
-    super::command_text::command_row(
-        command,
-        crate::interaction::tooltip(
-            crate::ui_controls::icon_button(Icon::Copy, format!("Copy the command {command}"))
-                .compact()
-                .on_press(ReconnectMessage::CopyCommand(command.to_owned())),
-            "Copy command",
-        ),
-        design::base,
-    )
-}
-
 /// What becomes of the terminals and chats `device` runs while nothing here is
 /// connected to it, and, where it stops them, the press that has it not.
-fn programs_rows<'a>(
-    device: &'a str,
-    programs: &'a Programs,
-) -> Vec<Element<'a, ReconnectMessage>> {
-    let beneath = match programs {
-        Programs::Unknown => {
-            return vec![
-                design::caption(format!(
-                    "Terminals and chats running on {device} keep going, unless that computer stops your programs once you're disconnected."
-                ))
-                .into(),
-            ];
-        }
-        Programs::Kept => {
-            return vec![
-                design::caption(format!(
-                    "Terminals and chats running on {device} keep going while you're disconnected."
-                ))
-                .into(),
-            ];
-        }
-        Programs::Stopped | Programs::Asking => vec![
-            design::caption(format!(
-                "Now {device} stops them, your terminals and chats included, soon after your last connection to it ends. Letting them keep running also starts those set to start with your account when {device} starts. The button runs this there:"
-            ))
-            .into(),
-            command_line(crate::device::lingering::COMMAND),
-        ],
-        Programs::Refused(reason) => reason_rows(reason),
-    };
-    // Whatever kept it from being done may have passed, so it can be pressed
-    // again after a refusal.
-    let asking = *programs == Programs::Asking;
-    let question = widget::row::with_children(vec![
-        widget::container(design::heading(format!(
-            "Let your programs keep running on {device} after you disconnect?"
-        )))
-        .width(Length::Fill)
+fn programs_row<'a>(device: &str, programs: &'a Programs) -> Element<'a, ReconnectMessage> {
+    match programs {
+        Programs::Unknown => design::caption(format!(
+            "Terminals and chats running on {device} keep going, unless that computer stops your programs once you're disconnected."
+        ))
         .into(),
-        crate::ui_controls::button::secondary("Let them keep running")
-            .id(widget::Id::new(KEEP_PROGRAMS_ID))
-            .name(format!(
-                "Let your programs keep running on {device} after you disconnect"
-            ))
-            .on_press_maybe((!asking).then_some(ReconnectMessage::KeepPrograms))
-            .into(),
-    ])
-    .spacing(space::S)
-    .align_y(Alignment::Center);
-    let mut rows: Vec<Element<'a, ReconnectMessage>> = vec![question.into()];
-    rows.extend(beneath);
-    vec![widget::column::with_children(rows).spacing(space::S).into()]
+        Programs::Kept => design::caption(format!(
+            "Terminals and chats running on {device} keep going while you're disconnected."
+        ))
+        .into(),
+        _ => device_programs_ui::offer(
+            device,
+            programs,
+            Some(ReconnectMessage::KeepPrograms),
+            &ReconnectMessage::CopyCommand,
+            None,
+            design::base,
+        ),
+    }
 }
 
 /// Runs the screen until it reopens the window, opens this computer's
@@ -1129,7 +1057,7 @@ mod tests {
                 _: &mut dyn Focusable,
             ) {
                 self.all.push(bounds);
-                if id == Some(&widget::Id::new(KEEP_PROGRAMS_ID)) {
+                if id == Some(&widget::Id::new(device_programs_ui::KEEP_ID)) {
                     self.keep_programs = Some(bounds);
                 }
             }

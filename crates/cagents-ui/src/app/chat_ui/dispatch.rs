@@ -1181,8 +1181,15 @@ impl Cagents {
                 });
             }
             Action::Ready(target, ready) => {
+                let runs = matches!(
+                    &*ready.0.lock().unwrap_or_else(|p| p.into_inner()),
+                    Some(Ok(_))
+                );
                 let task = self.handle_chat_ready(target, ready);
                 self.end_unstarted_idle_resume(target);
+                if runs {
+                    return Task::batch([task, self.work_runs(target.card)]);
+                }
                 return task;
             }
             Action::ChatCloseAccepted(target, handoff) => {

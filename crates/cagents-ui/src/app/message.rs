@@ -7,6 +7,7 @@ pub enum Message {
     MarkdownFencesReady,
     Device(device_ui::Action),
     DeviceUpdate(device_update_ui::Action),
+    DevicePrograms(device_programs_ui::Action),
     Phone(phone_ui::Action),
     Start(start_ui::Action),
     QuickChat(chat_ui::composer_box::BoxAction),

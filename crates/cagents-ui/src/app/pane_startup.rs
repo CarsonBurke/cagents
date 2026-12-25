@@ -446,16 +446,22 @@ impl Cagents {
         terminal: TerminalId,
         result: Result<Box<StartedTerminal>, String>,
     ) -> Task<Message> {
+        let runs = result.is_ok();
         let started = self.terminal_started_for_operation(
             card,
             terminal,
             result.map(|started| *started),
             Some(intent),
         );
+        let kept = if runs {
+            self.work_runs(card)
+        } else {
+            Task::none()
+        };
         // A refill writes the same WAL. Wait until attachment has settled so
         // the open that crosses the low watermark cannot queue behind it.
         let device = self.card_device(card);
-        Task::batch([started, self.refill_terminal_ids(device)])
+        Task::batch([started, self.refill_terminal_ids(device), kept])
     }
 
     pub(super) fn terminal_started_for_operation(

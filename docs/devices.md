@@ -433,6 +433,11 @@ device that wants an administrator for that refuses, and the screen gives the
 command for one to run. This doesn't start the background service with the
 computer; for that, see [starting at boot](daemon.md#starting-at-boot).
 
+A device's window makes the same offer above the status bar once a terminal or
+agent runs there and would end with your connection: the device doesn't linger,
+and nobody is signed in to your account at the device itself. Dismiss it and
+this computer doesn't offer it for that device again.
+
 Clients on the same device and repository view (channel or worktree) share ordered pane IDs, titles, widths,
 and exact terminal/chat sessions. Creating, moving or closing a pane updates the
 other clients live. Focus, scrolling and unsent drafts belong to each window.

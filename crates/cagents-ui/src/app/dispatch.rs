@@ -364,6 +364,7 @@ impl Cagents {
                 }
             }
             Message::DeviceUpdate(action) => self.update_device_update(action),
+            Message::DevicePrograms(action) => self.update_device_programs(action),
             Message::Phone(action) => self.update_phone(action),
             Message::Start(action) => self.update_start(action),
             Message::QuickChat(action) => {
@@ -3449,6 +3450,9 @@ impl Cagents {
                     Task::none()
                 };
                 let release = self.check_device_release();
+                if self.daemon_health_ui.health.unavailable() {
+                    self.device_programs_connection_lost();
+                }
                 Task::batch([inspection, confirmation, reattach, rejoin, panes, release])
             }
             Message::AcknowledgeSessionRecovery => {

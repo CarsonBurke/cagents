@@ -49,6 +49,7 @@ mod device_health;
 mod device_keys;
 mod device_load_ui;
 mod device_mirrors;
+mod device_programs_ui;
 mod device_reconnect;
 mod device_refusals;
 mod device_source_watch;
@@ -421,6 +422,7 @@ pub struct Cagents {
     startup_gate: startup_gate::State,
     device_ui: device_ui::State,
     device_update_ui: device_update_ui::State,
+    device_programs_ui: device_programs_ui::State,
     device_github: device_github::State,
     phone_ui: phone_ui::State,
     /// What the workspace shows while no pane is open.
@@ -1744,6 +1746,7 @@ impl Application for Cagents {
             operation_recovery: Default::default(),
             device_ui: device_ui::State::default(),
             device_update_ui: device_update_ui::State::default(),
+            device_programs_ui: device_programs_ui::State::default(),
             device_github: device_github::State::default(),
             phone_ui: phone_ui::State::default(),
             start_ui: start_ui::State::default(),

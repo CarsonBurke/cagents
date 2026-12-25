@@ -32,6 +32,88 @@ fn reported(printed: &[u8]) -> Option<bool> {
     serde_json::from_str::<serde_json::Value>(answer).ok()?["data"]["linger"].as_bool()
 }
 
+/// Asks logind, in a form that doesn't change with the language, whether the
+/// account lingers and how it is signed in. The marker sets the answer apart
+/// from what the account's shell printed.
+const SIGN_INS: &str = r#"export LC_ALL=C
+uid=$(id -u) || exit
+user=$(loginctl show-user "$uid" -p Linger -p Sessions) || exit
+echo cagents-sign-ins
+printf '%s\n' "$user"
+for session in $(printf '%s\n' "$user" | sed -n 's/^Sessions=//p'); do
+    echo
+    loginctl show-session "$session" -p Remote -p Class -p State
+done
+"#;
+
+/// Whether what runs on saved device `name` would end with this computer's
+/// connection to it: lingering is off, and no one is signed in as the account
+/// at the device itself. `false` also where that isn't known.
+pub fn would_stop_programs(name: &str) -> bool {
+    saved(name)
+        .ok()
+        .flatten()
+        .and_then(|device| run_command(&device, "sh -s".into(), SIGN_INS.into()).ok())
+        .is_some_and(|output| {
+            output.success && ends_with_connection(&String::from_utf8_lossy(&output.stdout))
+        })
+}
+
+fn ends_with_connection(printed: &str) -> bool {
+    let Some((_, answer)) = printed.rsplit_once("cagents-sign-ins\n") else {
+        return false;
+    };
+    let mut parts = answer.split("\n\n");
+    let user = parts.next().unwrap_or_default();
+    // systemd lists its own user manager as a session too. Without a sign-in
+    // of ours, SSH there doesn't tell logind of one, nor of its end.
+    let sign_ins: Vec<&str> = parts
+        .filter(|session| {
+            session.lines().any(|line| line.starts_with("Class=user"))
+                && !session.lines().any(|line| line == "State=closing")
+        })
+        .collect();
+    user.lines().any(|line| line == "Linger=no")
+        && !sign_ins.is_empty()
+        && sign_ins
+            .iter()
+            .all(|session| session.lines().any(|line| line == "Remote=yes"))
+}
+
+/// Holds an empty file, named by its ID, for each device whose offer to keep
+/// programs running was dismissed on this computer.
+fn left_directory() -> io::Result<PathBuf> {
+    crate::instance::project_dirs()
+        .map(|dirs| dirs.data_dir().join("devices-left-stopping"))
+        .ok_or_else(|| io::Error::other("data directory unavailable"))
+}
+
+/// Whether the person dismissed the offer to have this device keep programs.
+pub fn left_as_is(id: DeviceId) -> bool {
+    left_directory().is_ok_and(|directory| left_in(&directory, id))
+}
+
+/// Remembers that they did.
+pub fn leave_as_is(id: DeviceId) -> io::Result<()> {
+    leave_in(&left_directory()?, id)
+}
+
+fn left_in(directory: &Path, id: DeviceId) -> bool {
+    fs::symlink_metadata(directory.join(id.to_string())).is_ok()
+}
+
+fn leave_in(directory: &Path, id: DeviceId) -> io::Result<()> {
+    crate::secure_file::prepare_private_directory(directory)?;
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(directory.join(id.to_string()))
+    {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
+        _ => Ok(()),
+    }
+}
+
 /// Has saved device `name` keep this account's programs running while it is
 /// signed out, or says why not and what to do.
 pub fn keep_programs(name: &str) -> Result<(), String> {
@@ -112,6 +194,47 @@ mod tests {
         assert_eq!(status("null"), None);
         assert_eq!(reported(b"{\"ok\":true,\"data\":{}}"), None);
         assert_eq!(reported(b""), None);
+    }
+
+    #[test]
+    fn work_ends_with_the_connection_only_when_nothing_else_keeps_it() {
+        let answer = |linger: &str, sessions: &[&str]| {
+            let mut printed =
+                format!("Welcome back\ncagents-sign-ins\nLinger={linger}\nSessions=1 2\n");
+            for session in sessions {
+                printed += &format!("\n{session}\n");
+            }
+            ends_with_connection(&printed)
+        };
+        let ours = "Remote=yes\nClass=user\nState=active";
+        let manager = "Remote=no\nClass=manager\nState=active";
+        assert!(answer("no", &[ours]));
+        assert!(answer("no", &[manager, ours]));
+        assert!(!answer("yes", &[ours]));
+        // Someone sits at the device, signed in as the account.
+        let screen = "Remote=no\nClass=user\nState=online";
+        assert!(!answer("no", &[ours, screen]));
+        assert!(answer(
+            "no",
+            &[ours, "Remote=no\nClass=user\nState=closing"]
+        ));
+        // SSH there doesn't tell logind who signs in.
+        assert!(!answer("no", &[manager]));
+        assert!(!ends_with_connection("Linger=no\n"));
+        assert!(!ends_with_connection(""));
+    }
+
+    #[test]
+    fn a_dismissed_offer_is_remembered_for_its_device_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("left");
+        let id = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
+        let other = "6affbec6-604a-4dab-a8fe-ec78ba8ab341".parse().unwrap();
+        assert!(!left_in(&directory, id));
+        leave_in(&directory, id).unwrap();
+        leave_in(&directory, id).unwrap();
+        assert!(left_in(&directory, id));
+        assert!(!left_in(&directory, other));
     }
 
     #[test]

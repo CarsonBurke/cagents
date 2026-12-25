@@ -330,7 +330,11 @@ impl Cagents {
                 .spacing(space::XS)
                 .into(),
             (Some(banner), None) | (None, Some(banner)) => banner,
-            (None, None) => iced::widget::Space::new().height(Length::Shrink).into(),
+            // What would end with the connection can wait for what is wrong
+            // with it.
+            (None, None) => self
+                .device_programs_banner()
+                .unwrap_or_else(|| iced::widget::Space::new().height(Length::Shrink).into()),
         }
     }
 
