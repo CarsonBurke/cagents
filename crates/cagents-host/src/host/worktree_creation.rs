@@ -9,6 +9,8 @@
 //! Lock order: `journal`, then `creations`, then `unheard`. The journal lock is held while a
 //! creation is admitted and while leftovers are settled, never while one
 //! runs, so settling can't touch a journal entry whose creation is under way.
+//! Letting go of an interrupted pull request checkout only borrows the store:
+//! it takes each creation's own lease first.
 
 use crate::{
     model::OperationId,
@@ -192,8 +194,9 @@ impl Creations {
         target: &crate::pull_request_checkout::CheckoutTarget,
         cancel: &CancellationToken,
     ) -> Result<(), String> {
-        let mut journal = lock(&self.journal);
-        let store = self.opened(&mut journal)?;
+        // Git may take long over it, and nobody else has to wait: a creation's
+        // own lease and its unchanged journal entry guard each one.
+        let store = self.opened(&mut lock(&self.journal))?;
         crate::pull_request_checkout::release_interrupted(store.as_ref(), target, cancel)
     }
 
