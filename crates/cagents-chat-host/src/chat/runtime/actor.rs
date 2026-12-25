@@ -1977,8 +1977,24 @@ impl Actor {
         {
             return Ok(false);
         }
-        match self.adapter.command(Command::LoadEarlier) {
-            Ok(step) => {
+        // A search, or someone paging back, waits for these pages, whatever
+        // they take to read.
+        let waited_for = (self.store.lock().unwrap_or_else(|p| p.into_inner())).reading_on();
+        let page = if waited_for {
+            self.adapter.command(Command::LoadEarlier).map(Some)
+        } else {
+            self.adapter.fill_earlier()
+        };
+        match page {
+            // It waits until someone pages back.
+            Ok(None) => {
+                self.store
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .history_failed();
+                Ok(false)
+            }
+            Ok(Some(step)) => {
                 let arrived = step
                     .events
                     .iter()

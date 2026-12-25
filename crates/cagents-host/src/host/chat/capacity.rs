@@ -1194,6 +1194,24 @@ fn load_history_for_start(session: &Session) -> Result<LoadedHistory, chat::prot
     load_history_adapter(chat::protocol::create_history_for_start(&session.launch)?)
 }
 
+/// Opens a saved conversation to read. A long Claude one opens from its end,
+/// and is read whole once an earlier page is asked for.
+fn load_saved_page(session: &Session) -> Result<LoadedHistory, chat::protocol::SetupError> {
+    require_history_owner_stopped(session)?;
+    if session.launch.provider == Provider::Claude {
+        let length = chat::protocol::claude_transcript_length(&session.launch);
+        for bytes in chat::protocol::claude_history_endings(length) {
+            match chat::protocol::create_claude_history_page(&session.launch, bytes)
+                .and_then(load_history_adapter)
+            {
+                Ok(page) => return Ok(page),
+                Err(error) => tracing::debug!(bytes, %error, "Reading more of a transcript"),
+            }
+        }
+    }
+    load_history_adapter(chat::protocol::create_history_for_start(&session.launch)?)
+}
+
 fn load_automation_history(
     registry: &super::super::agent_execution::SharedRegistry,
     session: &Session,
@@ -1410,7 +1428,7 @@ fn install_saved_history(
         load_automation_history(registry, source)
     } else {
         require_unmanaged_for_start(host, session.id).map_err(setup_error)?;
-        load_history_for_start(&session)
+        load_saved_page(&session)
     }
     .map_err(setup_error)?;
     spec.messages = crate::host::agent_execution::mailbox::recognizer(host, session.id);
