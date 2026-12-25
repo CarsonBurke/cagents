@@ -23277,6 +23277,32 @@ fn what_waited_when_an_agent_stopped_by_itself_waits_for_the_reader() {
     assert_eq!(sent(&app, card).as_deref(), Some("Then ship it"));
 }
 
+/// What Codex still had queued comes back to the composer once it runs again,
+/// ahead of what was typed since, and nothing sends it.
+#[test]
+fn what_codex_had_queued_returns_to_the_draft_once_it_runs_again() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.queued_messages = vec![provider_message("queued-1", "Then run the tests")];
+    });
+    write(&mut app, card, "typed after");
+    stop_resumably(&mut app, target, &handle);
+
+    resume_after_stop(&mut app, card);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer.text().trim(),
+        "Then run the tests\ntyped after"
+    );
+    assert!(runtime.restored_waiting.is_some());
+    assert!(
+        !app.persistent_workspace()
+            .chat_waiting_messages
+            .contains_key(&card)
+    );
+    assert_eq!(sent(&app, card), None);
+}
+
 /// Work an update stopped never presses Resume for an agent that stopped by
 /// itself.
 #[test]
@@ -23312,7 +23338,7 @@ fn an_agent_that_stops_again_says_so_until_it_finishes_a_turn() {
     let offer = chat_runtime(&app, card).stopped(false, false);
     assert_eq!(
         offer.guidance,
-        "Codex did not start again. The chat and your draft are kept."
+        "Codex did not start again. The chat is kept."
     );
     assert_eq!(
         offer.primary,
@@ -23323,17 +23349,14 @@ fn an_agent_that_stops_again_says_so_until_it_finishes_a_turn() {
     stop_resumably(&mut app, target, &handle);
     assert_eq!(
         guidance(&app, card),
-        "Codex stopped again. The chat and your draft are kept."
+        "Codex stopped again. The chat is kept."
     );
 
     let (target, handle) = resume_after_stop(&mut app, card);
     publish(&mut app, target, &handle, |snapshot| snapshot.busy = true);
     publish(&mut app, target, &handle, |snapshot| snapshot.busy = false);
     stop_resumably(&mut app, target, &handle);
-    assert_eq!(
-        guidance(&app, card),
-        "Codex stopped. The chat and your draft are kept."
-    );
+    assert_eq!(guidance(&app, card), "Codex stopped. The chat is kept.");
 }
 
 fn daemon_proof(daemon: &str) -> crate::model::HostSessionProof {
