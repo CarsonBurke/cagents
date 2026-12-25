@@ -140,9 +140,15 @@ fn a_key_hands_over_what_it_types_without_ctrl() {
         ("\t", keyboard::key::Named::Tab),
         ("\u{1b}", keyboard::key::Named::Escape),
         ("\u{8}", keyboard::key::Named::Backspace),
+        // As macOS types it, and Linux types Delete.
+        ("\u{7f}", keyboard::key::Named::Backspace),
+        ("\u{7f}", keyboard::key::Named::Delete),
     ] {
         assert_eq!(key_text(Some(text), &named(key)), None, "{key:?}");
     }
+    // Ctrl+8 on Linux, and a C1 control, which no key types.
+    assert_eq!(key_text(Some("\u{7f}"), &key("8")).as_deref(), Some("8"));
+    assert_eq!(key_text(Some("\u{9b}"), &key("a")).as_deref(), Some("a"));
     // Text without a control character is the key's own.
     assert_eq!(key_text(Some("a"), &key("a")).as_deref(), Some("a"));
     assert_eq!(key_text(Some("é"), &key("é")).as_deref(), Some("é"));
@@ -162,6 +168,31 @@ fn a_key_hands_over_what_it_types_without_ctrl() {
     assert!(press.modifiers.control);
     assert_eq!(press.text.as_deref(), Some("c"));
     assert_eq!(press.unshifted_codepoint, Some('c'));
+}
+
+/// macOS types U+007F for Backspace. Handed over as text, it would be what
+/// Option typed, and the program would delete a character instead of a word.
+#[test]
+fn backspace_is_a_key_and_never_text() {
+    use keyboard::key::{Code, Named, Physical};
+    let backspace = keyboard::Key::Named(Named::Backspace);
+    for modifiers in [
+        keyboard::Modifiers::empty(),
+        keyboard::Modifiers::ALT,
+        keyboard::Modifiers::SHIFT,
+    ] {
+        let press = key_press(
+            &backspace,
+            &backspace,
+            Physical::Code(Code::Backspace),
+            modifiers,
+            Some("\u{7f}"),
+            false,
+        );
+        assert_eq!(press.key, TerminalKey::Backspace);
+        assert_eq!(press.text, None, "{modifiers:?}");
+        assert_eq!(press.modifiers, map_iced_modifiers(modifiers));
+    }
 }
 
 /// Num Lock is a modifier to the toolkit, so a keypad key's unmodified name is

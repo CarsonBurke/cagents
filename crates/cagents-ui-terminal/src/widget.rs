@@ -4500,13 +4500,16 @@ fn key_release(
 /// the key's own text, as Ghostty's GTK and macOS front ends do. Enter, Tab,
 /// Escape and Backspace type control characters even without Ctrl; they hand
 /// over no text, and the encoder names them from the key alone.
+///
+/// U+007F is one of them: macOS types it for Backspace and Linux for Ctrl+8.
+/// As text it would make Option+Backspace delete a character, not a word, in a
+/// program with the kitty protocol. The C1 controls, U+0080 to U+009F, are no
+/// key's text either, and a program could read one as the start of a sequence.
 fn key_text(text: Option<&str>, modified_key: &keyboard::Key) -> Option<String> {
     let text = text?;
     let mut characters = text.chars();
-    let lone_control = characters
-        .next()
-        .is_some_and(|character| u32::from(character) < 0x20)
-        && characters.next().is_none();
+    let lone_control =
+        characters.next().is_some_and(char::is_control) && characters.next().is_none();
     if !lone_control {
         return Some(text.to_owned());
     }

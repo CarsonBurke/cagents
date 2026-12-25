@@ -5748,6 +5748,47 @@ fn control_backspace_kills_words_only_in_legacy_encoding() {
     );
 }
 
+/// Shells and agents delete a word on Alt+Backspace, a Mac's Option too. The
+/// widget hands Backspace over without the U+007F macOS types for it.
+#[test]
+fn backspace_keeps_its_modifiers_in_every_protocol() {
+    let mut terminal = Terminal::new(TerminalOptions {
+        cols: 80,
+        rows: 24,
+        max_scrollback: 100,
+    })
+    .unwrap();
+    let mut encoder = KeyEncoder::new().unwrap();
+    let alt = KeyModifiers {
+        alt: true,
+        ..KeyModifiers::default()
+    };
+    let shift = KeyModifiers {
+        shift: true,
+        ..KeyModifiers::default()
+    };
+    for (protocol, with_alt, with_shift) in [
+        (&b""[..], &b"\x1b\x7f"[..], &b"\x7f"[..]),
+        (b"\x1b[=1u", b"\x1b[127;3u", b"\x1b[127;2u"),
+        (b"\x1b[=5u", b"\x1b[127;3u", b"\x1b[127;2u"),
+    ] {
+        terminal.vt_write(protocol);
+        for (modifiers, expected) in [
+            (KeyModifiers::default(), &b"\x7f"[..]),
+            (alt, with_alt),
+            (shift, with_shift),
+        ] {
+            let mut input = key_input(KeyAction::Press, TerminalKey::Backspace, None, None);
+            input.modifiers = modifiers;
+            assert_eq!(
+                encode_key_input(&terminal, &mut encoder, input).unwrap(),
+                expected,
+                "{protocol:?} {modifiers:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn legacy_repeats_encode_once_as_ordinary_key_presses() {
     let terminal = Terminal::new(TerminalOptions {
