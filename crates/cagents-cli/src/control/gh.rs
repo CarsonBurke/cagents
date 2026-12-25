@@ -107,9 +107,15 @@ fn next_read(due: u64) -> String {
     if due < now.saturating_add(1000) {
         "\nRun this again to ask GitHub again".into()
     } else {
+        // Rounded up to a whole minute, since sooner reads nothing.
+        let shown = if due - now < 60_000 {
+            due
+        } else {
+            due + 59_999
+        };
         format!(
             "\nThis can ask GitHub again {}",
-            format::relative_time(due, now)
+            format::relative_time(shown, now)
         )
     }
 }
@@ -453,6 +459,15 @@ mod tests {
                 .contains("one repository at a time")
         );
         assert!(read(Some("repo"), &["4"]).unwrap_err().starts_with("repo "));
+        assert_eq!(
+            named(&[&format!("{link}/files#diff"), &format!("{link}?tab=checks")]),
+            named(&[link, link])
+        );
+        for arguments in [["pr-status", link], ["issue-status", link]] {
+            assert!(
+                Cli::try_parse_from(["cagents", "gh"].iter().chain(&arguments).copied()).is_ok()
+            );
+        }
         for unread in [
             "0",
             "-1",
@@ -705,7 +720,8 @@ mod tests {
 
     #[test]
     fn human_status_counts_passing_checks_and_links_finished_failures() {
-        let key = target("Owner/Repo", "github.com", 7).unwrap();
+        let key =
+            PullRequestKey::new(repository_key("Owner/Repo", "github.com").unwrap(), 7).unwrap();
         let link = "https://github.com/Owner/Repo/actions/runs/1/job/2";
         let pull_request = serde_json::from_value(serde_json::json!({
             "number":7,"title":"Fix it","url":"https://github.com/Owner/Repo/pull/7","state":"OPEN",
