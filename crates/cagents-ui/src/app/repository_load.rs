@@ -294,15 +294,21 @@ fn unread_repository(shown: &str) -> String {
     )
 }
 
-/// Why `repository`, the path a project is registered by, is not there.
-/// `None` while it is, and when that cannot be told, as for a folder nobody
-/// may look into or a disk that fails. Asks the filesystem, so never on the
-/// interface's thread.
-pub(super) fn missing_root(repository: &Path) -> Option<std::io::Error> {
-    repository
-        .metadata()
-        .err()
-        .filter(|error| error.kind() == std::io::ErrorKind::NotFound)
+/// Which of `repository`, the path a project is registered by, and
+/// `checkout`, its main checkout where that is kept apart, is not there.
+/// `None` while both are, and when that cannot be told, as for a folder
+/// nobody may look into or a disk that fails. Asks the filesystem, so never
+/// on the interface's thread.
+pub(super) fn missing_root<'a>(
+    repository: &'a Path,
+    checkout: Option<&'a Path>,
+) -> Option<(&'a Path, std::io::Error)> {
+    std::iter::once(repository)
+        .chain(checkout)
+        .find_map(|path| {
+            let error = path.metadata().err()?;
+            (error.kind() == std::io::ErrorKind::NotFound).then_some((path, error))
+        })
 }
 
 pub(super) fn project_path_error(

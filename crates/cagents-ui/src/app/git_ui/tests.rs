@@ -906,11 +906,66 @@ fn a_failed_read_of_a_folder_still_there_leaves_its_row_alone() {
     let entry = &app.refresh_ui.git.entries[&project.id];
     assert!(entry.read_failure.is_some() && entry.read_retry_at.is_some());
 
-    let missing = |path: PathBuf| repository_load::missing_root(&path).is_some();
+    let missing = |path: PathBuf| repository_load::missing_root(&path, None).is_some();
     assert!(missing(directory.path().join("nothing")));
     assert!(!missing(root.join(".git")));
     // Not a folder to look in, which is no answer to whether it is there.
     assert!(!missing(root.join("tracked.txt").join("repo")));
+}
+
+/// A main checkout kept apart from its Git directory can go while that stays.
+/// The project says so, unless it has linked worktrees, which still work.
+#[test]
+fn a_moved_checkout_kept_apart_from_its_git_directory_is_gone() {
+    for has_linked in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().canonicalize().unwrap();
+        let [root, metadata, linked] = ["repo", "metadata", "linked"].map(|name| parent.join(name));
+        let mut snapshot = fixture(&root);
+        git(
+            &root,
+            &["init", "--separate-git-dir", metadata.to_str().unwrap()],
+        );
+        if has_linked {
+            git(
+                &root,
+                &["worktree", "add", "--detach", linked.to_str().unwrap()],
+            );
+        }
+        snapshot.repository = RepositoryService::system("git")
+            .discover(&root, &CancellationToken::default())
+            .unwrap();
+        assert_eq!(snapshot.repository.common_dir, metadata);
+        snapshot.primary = Some(root.clone());
+        let (mut app, project) = catalog_app(&snapshot);
+        app.sidebar_model.projects[0].primary = Some(root.clone());
+        fs::rename(&root, parent.join("moved")).unwrap();
+
+        let action = finished_read(&mut app, project.id);
+        assert_eq!(
+            matches!(action, Action::Gone { .. }),
+            !has_linked,
+            "{action:?}"
+        );
+        drop(app.update_git(action));
+        let row = app.sidebar_model.project(project.id).unwrap();
+        assert_eq!(row.unreachable.is_some(), !has_linked);
+        if let Some(reason) = &row.unreachable {
+            assert!(reason.contains("repo isn't there. "), "{reason}");
+            // Nor does the look for its folder take the Git directory for it.
+            let look = app.look_for_unread_project(project.id);
+            let Message::RefreshUi(action) = super::super::tests::task_app_message(look) else {
+                panic!("expected a look for the folder");
+            };
+            assert!(
+                matches!(
+                    action,
+                    refresh_ui::Action::RootChecked { present: false, .. }
+                ),
+                "{action:?}"
+            );
+        }
+    }
 }
 
 /// A read that began before the project was read anew says nothing about it.

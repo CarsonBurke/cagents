@@ -560,11 +560,19 @@ pub enum Action {
     },
 }
 
-/// Looks for the folder a project is registered by.
-fn root_check_task(project: ProjectId, repository: PathBuf) -> Task<Message> {
+/// Looks for the folder `row` is registered by, and for its main checkout
+/// where that is kept apart. Linked worktrees outlive such a checkout, so a
+/// project that has them is still there without it.
+fn root_check_task(row: &SidebarProject) -> Task<Message> {
+    let (project, repository) = (row.id, row.repository.clone());
+    let checkout = row.primary.clone().filter(|primary| {
+        row.worktrees
+            .iter()
+            .all(|worktree| worktree.path == *primary)
+    });
     cosmic::task::future(async move {
         let present = tokio::task::spawn_blocking(move || {
-            repository_load::missing_root(&repository).is_none()
+            repository_load::missing_root(&repository, checkout.as_deref()).is_none()
         })
         .await
         .unwrap_or(true);
@@ -905,9 +913,7 @@ impl Cagents {
         }
         self.sidebar_model
             .project(project)
-            .map_or_else(Task::none, |row| {
-                root_check_task(project, row.repository.clone())
-            })
+            .map_or_else(Task::none, root_check_task)
     }
 
     /// Looks for the folder of every project known to have lost its own,
@@ -925,7 +931,7 @@ impl Cagents {
             };
             if !row.reloading && !gone.looking && !gone.waits(now) {
                 gone.looking = true;
-                looks.push(root_check_task(id, row.repository.clone()));
+                looks.push(root_check_task(row));
             }
             true
         });
@@ -950,19 +956,13 @@ impl Cagents {
         }
         // The next is due an interval after this update.
         self.refresh_ui.folder_look_due = None;
-        let looks = self
+        let (projects, looks): (Vec<_>, Vec<_>) = self
             .readable_folders()
             .filter(|project| !self.refresh_ui.folder_looks.contains(&project.id))
-            .map(|project| (project.id, project.repository.clone()))
-            .collect::<Vec<_>>();
-        self.refresh_ui
-            .folder_looks
-            .extend(looks.iter().map(|(project, _)| *project));
-        Task::batch(
-            looks
-                .into_iter()
-                .map(|(project, repository)| root_check_task(project, repository)),
-        )
+            .map(|project| (project.id, root_check_task(project)))
+            .unzip();
+        self.refresh_ui.folder_looks.extend(projects);
+        Task::batch(looks)
     }
 
     fn project_root_checked(&mut self, project: ProjectId, present: bool) -> Task<Message> {

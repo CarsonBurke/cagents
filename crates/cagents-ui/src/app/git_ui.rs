@@ -75,6 +75,16 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// The main checkout kept apart from its Git directory, where the project
+    /// has no other. Linked worktrees outlive it.
+    fn sole_checkout(&self) -> Option<&Path> {
+        self.primary.as_deref().filter(|primary| {
+            self.worktrees
+                .iter()
+                .all(|(record, _)| record.path == *primary)
+        })
+    }
+
     fn read_at(&self, worktree: WorktreeId) -> Option<Instant> {
         self.status_reads
             .get(&worktree)
@@ -1467,6 +1477,7 @@ impl Cagents {
             running += 1;
             tasks.push(cosmic::task::future(async move {
                 let root = snapshot.repository.common_dir.clone();
+                let known = snapshot.sole_checkout().map(Path::to_path_buf);
                 let (result, gone) = tokio::task::spawn_blocking(move || {
                     let result = read_local_snapshot(
                         project,
@@ -1479,8 +1490,14 @@ impl Cagents {
                     );
                     // Asked whatever the read came to: one that found every
                     // checkout gone is no failure to it.
-                    let gone = repository_load::missing_root(&root)
-                        .map(|error| project_path_error(&root, Some(ProjectKind::Git), error));
+                    let checkout = match &result {
+                        Ok(read) => read.snapshot.sole_checkout(),
+                        Err(_) => known.as_deref(),
+                    };
+                    let gone =
+                        repository_load::missing_root(&root, checkout).map(|(path, error)| {
+                            project_path_error(path, Some(ProjectKind::Git), error)
+                        });
                     (result, gone)
                 })
                 .await
