@@ -565,15 +565,17 @@ impl Cagents {
                 self.decision_inbox
                     .note_disconnected(session.id, pending_before_disconnect);
                 self.commit_chat_session(target.card, session);
-                self.observe_agent_activity_for_card(target.card, None);
-                self.sync_decision_inbox_summary();
-                if lost {
+                let rejoin = if lost {
                     // Nobody has to find this pane's Reconnect: the window
                     // tries the connection again by itself.
                     self.chat_connection_lost(target.card, Instant::now())
                 } else {
                     Task::none()
+                };
+                if !self.chat_reconnects_quietly(target.card) {
+                    self.chat_loss_shows(target.card);
                 }
+                rejoin
             }
             Wake::SideAnswer(_) => Task::none(),
         }

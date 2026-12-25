@@ -29,8 +29,19 @@ use super::{
 
 impl ControlClient {
     /// Connect and complete a proof-pinning handshake with no expected proof.
+    /// In a window whose daemon went away a moment ago, this waits for the one
+    /// that takes its place.
     pub fn connect(socket_path: &Path) -> Result<Self, ControlError> {
-        Self::connect_observing_socket(socket_path, |_| Ok(()))
+        let connected = Self::connect_observing_socket(socket_path, |_| Ok(()));
+        #[cfg(feature = "ui")]
+        if connected
+            .as_ref()
+            .is_err_and(ControlError::is_daemon_changing)
+            && crate::daemon_health::outwait_absence(socket_path)
+        {
+            return Self::connect_observing_socket(socket_path, |_| Ok(()));
+        }
+        connected
     }
 
     /// Connect and complete the handshake by `deadline`, for a caller that

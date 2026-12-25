@@ -531,7 +531,7 @@ impl Runtime {
                 .outgoing()
                 .any(|outgoing| outgoing.in_transcript())
             || self.choosing_attachments()
-            || self.disconnected
+            || (self.disconnected && !self.reconnects_quietly())
             || self.provider_stopped()
         {
             return None;
@@ -3244,7 +3244,8 @@ impl Runtime {
             content.push(self.missing_cli_controls(provider, transitioning, missing_cli_action));
         } else if !waiting_for_account_home
             && (self.start_blocked.is_some()
-                || ((self.disconnected || (self.provider_stopped() && !self.silently_parked()))
+                || (((self.disconnected && !self.reconnects_quietly())
+                    || (self.provider_stopped() && !self.silently_parked()))
                     && self.auth_error().is_none()))
         {
             content.push(self.stopped_controls(

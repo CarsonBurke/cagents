@@ -15,6 +15,7 @@ use std::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError};
 
+use cagents::control::TAKEOVER;
 use cagents::model::{DaemonTurn, HostSessionProof, TerminalId, TerminalSession};
 
 use cagents::terminal::{
@@ -48,7 +49,9 @@ const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 // input. Connected clients are wake-driven by `wait_for_client_work`.
 const HANDSHAKE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(50);
-const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(1);
+/// Short, as a daemon that takes over is back within a moment and the reader
+/// waits for their terminal.
+const MAX_RECONNECT_DELAY: Duration = Duration::from_millis(100);
 const ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 type WakeCallback = dyn Fn(TerminalWake) + Send + Sync + 'static;
@@ -2063,6 +2066,9 @@ fn client_loop(
     let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
     let mut carried = None;
     let mut reconnect_started = None;
+    // How long another connection is tried for: as long as a daemon may take
+    // to be replaced once this terminal has been on one.
+    let mut reconnect_for = ATTACHMENT_TIMEOUT;
     let mut pending = BTreeMap::new();
     let mut sent_view = SentView::default();
     // Something typed may not have arrived, and what followed it was held
@@ -2093,6 +2099,7 @@ fn client_loop(
             &mut verified_device_identity,
             || {
                 reconnect_started = None;
+                reconnect_for = TAKEOVER;
                 reconnect_delay = INITIAL_RECONNECT_DELAY;
             },
         );
@@ -2101,10 +2108,17 @@ fn client_loop(
             .values()
             .filter(|request| request.is_typed())
             .count();
-        published.invalidate_activity();
-        let _ = published.observe_agent_activity(&events, None);
+        // What its agent did last stands until the terminal is given up, as
+        // the next connection says a moment later what it does now.
+        let forget_activity = || {
+            published.invalidate_activity();
+            let _ = published.observe_agent_activity(&events, None);
+        };
         match end {
-            ConnectionEnd::Stop => break,
+            ConnectionEnd::Stop => {
+                forget_activity();
+                break;
+            }
             ConnectionEnd::Retry => {
                 published.lose_copies(&events);
                 if typing_unanswered > 0 {
@@ -2113,7 +2127,8 @@ fn client_loop(
                     typing_held = Some(Instant::now());
                 }
                 let started = reconnect_started.get_or_insert_with(Instant::now);
-                if started.elapsed() >= ATTACHMENT_TIMEOUT {
+                if started.elapsed() >= reconnect_for {
+                    forget_activity();
                     let reason = published.take_refusal().unwrap_or_else(|| {
                         "daemon connection was lost; rediscovery is required before this terminal can continue".to_owned()
                     });
