@@ -3285,6 +3285,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     // The project menu's New channel asks for `NewChannel`, which the
     // test delivers itself, since it doesn't run the returned task.
     let channels = app.durable.channels.len();
+    app.notices.clear();
     drop(app.update(Message::Sidebar(SidebarAction::ProjectCommand {
         project_id,
         worktree_id: None,
@@ -3294,7 +3295,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         !app.device_ui.open,
         "New channel must not open the device tools"
     );
-    assert!(app.status.is_none());
+    assert_eq!(last_notice(&app), None);
     drop(app.update(Message::Sidebar(SidebarAction::NewChannel { project_id })));
     assert!(
         !app.device_ui.open,
@@ -3579,9 +3580,9 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         command: sidebar::ProjectCommand::Delete,
     })));
     assert!(app.project_ui.modal_open());
-    app.status = None;
+    app.notices.clear();
     drop(app.update(Message::ProjectUi(project_ui::Action::ConfirmDelete)));
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     assert!(
         format!("{:?}", app.project_ui).contains("cagents can't save right now"),
         "{:?}",
@@ -3591,14 +3592,14 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
 
     // Remove project asks first, as locally, and says the files stay
     // on the device; nothing opens the device tools.
-    app.status = None;
+    app.notices.clear();
     drop(app.update(Message::Sidebar(SidebarAction::ProjectCommand {
         project_id,
         worktree_id: None,
         command: sidebar::ProjectCommand::Remove,
     })));
     assert!(!app.device_ui.open);
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     assert!(app.project_ui.modal_open());
     assert_eq!(
         project_ui::files_stay(),
@@ -3608,7 +3609,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     // Its buttons answer it here rather than being refused as local work.
     drop(app.update(Message::ProjectUi(project_ui::Action::Dismiss)));
     assert!(!app.project_ui.modal_open());
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     // So does Delete on a selected project row.
     drop(app.update(Message::Sidebar(SidebarAction::DeleteRow(
         sidebar::SelectionRow::Project(project_id),
@@ -3627,7 +3628,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     })));
     drop(app.update(Message::ProjectUi(project_ui::Action::ConfirmRemove)));
     assert!(!app.project_ui.modal_open());
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     assert!(app.project_ui.removing.contains_key(&main.join(".git")));
 
     // Removing it compares the device's paths as the device reported
