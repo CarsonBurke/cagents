@@ -12,9 +12,20 @@ pub(in crate::app::chat_ui) struct Bookmark {
     pub anchor_prefix: Option<[u8; 32]>,
     pub end_prefix: Option<[u8; 32]>,
     pub document: Option<find_navigation::DocumentEpoch>,
+    /// What is selected of a conversation that is still being read.
+    pub pending: Option<PendingSelection>,
 }
 
 impl Bookmark {
+    /// What a copy takes, where anything is selected.
+    pub(super) fn range(self) -> Option<CopyRange> {
+        match self.pending {
+            Some(PendingSelection::All) => Some(CopyRange::All),
+            Some(PendingSelection::FromStart) => Some(CopyRange::FromStart(self)),
+            None => (self.anchor != self.end).then_some(CopyRange::Between(self)),
+        }
+    }
+
     pub fn changed(&self, catalog: &Catalog) -> bool {
         [
             self.anchor.zip(self.anchor_prefix),

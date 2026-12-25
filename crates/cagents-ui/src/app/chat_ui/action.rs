@@ -644,6 +644,10 @@ pub enum Action {
     ),
     SelectionRequested(Target, Option<selection::CopyRequest>),
     SelectionPrepared(Target, selection::Prepared),
+    /// Copies what is selected in the transcript, or quotes it in the message.
+    TakeSelection(Target, selection::Purpose),
+    /// Puts words of the conversation in the message, to write about.
+    QuoteWords(Target, String),
     FindResume(Target, find_navigation::Intent),
     FindExpired(Target, find_navigation::Intent),
     FindIndexed(
@@ -1216,6 +1220,8 @@ impl Action {
             Self::FindHighlighted(..) => "FindHighlighted",
             Self::SelectionRequested(..) => "SelectionRequested",
             Self::SelectionPrepared(..) => "SelectionPrepared",
+            Self::TakeSelection(..) => "TakeSelection",
+            Self::QuoteWords(..) => "QuoteWords",
             Self::FindResume(..) => "FindResume",
             Self::FindExpired(..) => "FindExpired",
             Self::FindIndexed(..) => "FindIndexed",
@@ -1545,6 +1551,7 @@ impl Action {
             | Self::Dropped(target, _)
             | Self::RemoveAttachment(target, ..)
             | Self::Quote(target, _)
+            | Self::QuoteWords(target, _)
             | Self::RemoveQuote(target, ..)
             | Self::ComposerUndo(target, _)
             | Self::TakeBackQueued(target, _)
