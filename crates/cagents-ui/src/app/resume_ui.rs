@@ -46,6 +46,8 @@ pub(super) struct State {
     /// What was said of it, beyond what the rows keep.
     listening: heard::Listening,
     rows: Vec<Row>,
+    /// Whether the search was emptied by a key this has yet to be told of.
+    emptied: bool,
     /// Unsent work thrown away since the picker opened, the latest last.
     discarded: Vec<discard::Discarded>,
     /// What this window's terminals held when the listing began.
@@ -1201,6 +1203,8 @@ impl Cagents {
         else {
             return None;
         };
+        // The field answers a key first, so the search is already as it left it.
+        let emptied = std::mem::take(&mut self.resume_ui.emptied);
         if *modifiers == keyboard::Modifiers::COMMAND
             && key.to_latin(*physical_key) == Some('z')
             && !self.resume_ui.discarded.is_empty()
@@ -1211,8 +1215,14 @@ impl Cagents {
             return None;
         };
         use keyboard::key::Named;
-        // Held down, it doesn't go on to the chats after this one.
-        if *key == Named::Delete && modifiers.is_empty() && !repeat && self.delete_discards() {
+        // Held down, it doesn't go on to the chats after this one, nor from the
+        // last letter of the search to a chat.
+        if *key == Named::Delete
+            && modifiers.is_empty()
+            && !repeat
+            && !emptied
+            && self.delete_discards()
+        {
             let card = self.resume_ui.selected_row()?.card;
             return Some(self.discard_unsent(card));
         }
@@ -1476,6 +1486,7 @@ impl Cagents {
         }
         state.generation = state.generation.wrapping_add(1);
         state.query.clear();
+        state.emptied = false;
         state.listening.clear();
         state.rows.clear();
         state.discarded.clear();
@@ -1696,7 +1707,6 @@ impl Cagents {
                 self.open_resume(scope).unwrap_or_else(Task::none)
             }
             Action::Close => {
-                self.finish_discards();
                 self.close_resume();
                 // A reopen still waiting for its channel is abandoned with
                 // the picker, and so is where it was to open.
@@ -1709,6 +1719,7 @@ impl Cagents {
             // must not lose the chosen row.
             Action::Query(query) if query == self.resume_ui.query => Task::none(),
             Action::Query(query) => {
+                self.resume_ui.emptied = query.is_empty();
                 self.resume_ui.query = query;
                 let listening = self.listen();
                 self.refilter_resume();
@@ -1761,8 +1772,6 @@ impl Cagents {
                 if !self.resume_listed_somewhere() || self.refuse_busy_resume() {
                     return Task::none();
                 }
-                // Before the chat takes back what is kept for it.
-                self.finish_discards();
                 let Some(row) = self.resume_ui.rows.iter().find(|row| row.card == card) else {
                     return Task::none();
                 };
@@ -4324,6 +4333,8 @@ impl Cagents {
     /// Closes the picker and stops indexing. Focus is left to whatever the
     /// caller shows next.
     pub(super) fn close_resume(&mut self) {
+        // Before a chat opened from it takes back what is kept for it.
+        self.finish_discards();
         if let Some(restore) = self.resume_ui.restore_keyboard_nav.take() {
             self.core.set_keyboard_nav(restore);
         }
