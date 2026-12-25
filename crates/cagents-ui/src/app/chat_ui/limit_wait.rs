@@ -103,15 +103,6 @@ impl Waits {
         self.refused.as_deref()
     }
 
-    /// Whether the daemon has yet to answer what the person pressed.
-    pub(super) fn is_changing(&self) -> bool {
-        self.changing
-    }
-
-    pub(super) fn refused(&self) -> Option<&str> {
-        self.refused.as_deref()
-    }
-
     #[cfg(test)]
     pub(super) fn read_for_test(&mut self) {
         *self = Self {
