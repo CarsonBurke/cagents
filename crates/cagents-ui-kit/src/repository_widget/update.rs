@@ -1882,6 +1882,7 @@ impl RepositoryRuntime {
                 self.document_reading = false;
                 self.document_reload_pending = false;
                 self.diffs.clear();
+                self.review_line_anchor = None;
                 self.basis_resolution = None;
                 self.source_surface = SourceSurface::Editor;
                 self.initial_load(card)
@@ -2265,6 +2266,7 @@ impl RepositoryRuntime {
                 let follows = self.hand_over_rows(&basis);
                 self.diffs.retain(|(candidate, _)| *candidate != previous);
                 self.diff_basis = basis;
+                self.review_line_anchor = None;
                 if !follows {
                     self.reset_diff_viewports();
                 }
@@ -2282,6 +2284,7 @@ impl RepositoryRuntime {
                 self.departed = None;
                 self.set_source_surface(SourceSurface::Diff);
                 self.diff_basis = basis;
+                self.review_line_anchor = None;
                 self.reset_diff_viewports();
                 self.start_opened_comparison();
                 let load = self.ensure_current_diff(card);
@@ -2331,18 +2334,31 @@ impl RepositoryRuntime {
                 }
                 if let Some(anchor) = review_begin_anchor(&mut action) {
                     if extend
-                        && let Some((previous_identity, previous_basis, previous)) =
-                            &self.review_line_anchor
-                        && previous_identity == &identity
-                        && previous_basis == &basis
-                        && previous.path == anchor.path
-                        && previous.side == anchor.side
+                        && anchor.start_line == anchor.line
+                        && let Some(previous) = &mut self.review_line_anchor
+                        && previous.identity == identity
+                        && previous.basis == basis
+                        && previous.origin.path == anchor.path
+                        && previous.origin.side == anchor.side
                     {
-                        let origin = previous.start_line;
-                        anchor.start_line = origin.min(anchor.line);
-                        anchor.line = origin.max(anchor.line);
+                        let target = anchor.line;
+                        let origin_start = previous.origin.start_line.min(previous.origin.line);
+                        let origin_end = previous.origin.start_line.max(previous.origin.line);
+                        if target < origin_start {
+                            anchor.start_line = target;
+                            anchor.line = origin_end;
+                        } else {
+                            anchor.start_line = origin_start;
+                            anchor.line = target;
+                        }
+                        previous.active = anchor.clone();
                     } else {
-                        self.review_line_anchor = Some((identity.clone(), basis, anchor.clone()));
+                        self.review_line_anchor = Some(ReviewLineAnchor {
+                            identity: identity.clone(),
+                            basis,
+                            origin: anchor.clone(),
+                            active: anchor.clone(),
+                        });
                     }
                 }
                 Task::done(RepositoryAction::Review {

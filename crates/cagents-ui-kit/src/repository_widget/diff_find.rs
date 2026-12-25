@@ -293,6 +293,42 @@ impl RepositoryRuntime {
         self.discussed_files = files;
     }
 
+    /// Keeps the gutter Shift-click anchor aligned with the review's open line
+    /// composer so a posted, cancelled, or refused comment cannot later be
+    /// extended by Shift-click.
+    pub(crate) fn sync_review_line_anchor(
+        &mut self,
+        card: CardId,
+        composer: Option<&crate::pull_request_review::discussion::Anchor>,
+    ) {
+        let Some(composer) = composer else {
+            self.review_line_anchor = None;
+            return;
+        };
+        let Some(selected) = self
+            .selected_path()
+            .filter(|path| *path == Path::new(&composer.path))
+        else {
+            self.review_line_anchor = None;
+            return;
+        };
+        let identity = self.current_identity(card, selected.to_path_buf());
+        let basis = self.diff_basis.clone();
+        if let Some(current) = &self.review_line_anchor
+            && current.identity == identity
+            && current.basis == basis
+            && current.active == *composer
+        {
+            return;
+        }
+        self.review_line_anchor = Some(ReviewLineAnchor {
+            identity,
+            basis,
+            origin: composer.clone(),
+            active: composer.clone(),
+        });
+    }
+
     /// Whether a committed comparison is still being read. An open Find bar
     /// stays over it, so that the keyboard stays in its field.
     pub(super) fn committed_diff_loading(&self) -> bool {
