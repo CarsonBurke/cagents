@@ -216,6 +216,11 @@ pub enum Action {
     ProjectTrustListed(u64, Option<Vec<cagents_ui_settings::ProjectAnswer>>),
     /// The person chose whether to trust the project a draft asks about.
     AnswerProjectTrust(Target, bool),
+    /// The person has chats and automations in this project use this key or
+    /// gateway of its settings; see [`cagents::project_trust::payer`].
+    UseProjectPayer(String, String),
+    /// That answer was kept, or why not.
+    ProjectPayerKept(Result<(), String>),
     /// Explicitly continue a settled saved-history reader in this same pane.
     /// Restoring a pane never acquires this launch permission.
     ResumeSaved(Target),
@@ -1095,6 +1100,8 @@ impl Action {
             Self::ProjectTrustChecked(..) => "ProjectTrustChecked",
             Self::ProjectTrustListed(..) => "ProjectTrustListed",
             Self::AnswerProjectTrust(..) => "AnswerProjectTrust",
+            Self::UseProjectPayer(..) => "UseProjectPayer",
+            Self::ProjectPayerKept(..) => "ProjectPayerKept",
             Self::ResumeSaved(..) => "ResumeSaved",
             Self::HistoryResumeCheckpointed(..) => "HistoryResumeCheckpointed",
             Self::CopyClosedDraft(..) => "CopyClosedDraft",
@@ -1434,6 +1441,7 @@ impl Action {
             | Self::Switch(..)
             | Self::Reconnect(..)
             | Self::AnswerProjectTrust(..)
+            | Self::UseProjectPayer(..)
             | Self::ResumeSaved(..)
             | Self::CopyClosedDraft(..)
             | Self::DiscardClosedDraft(..)
@@ -1667,6 +1675,7 @@ impl Action {
             | Self::LocalDraftStartPermissionChecked(..)
             | Self::ProjectTrustChecked(..)
             | Self::ProjectTrustListed(..)
+            | Self::ProjectPayerKept(..)
             | Self::HistoryResumeCheckpointed(..)
             | Self::PastedImage(..)
             | Self::PastedText(..)

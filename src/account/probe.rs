@@ -52,7 +52,9 @@ mod reset_consume;
 #[cfg(test)]
 mod reset_contract_tests;
 mod reset_transport;
+pub mod shell_key;
 pub use reset_consume::consume;
+pub(super) use reset_transport::BASE as CLAUDE_ADDRESS;
 
 /// The standard deadline for one provider read or a bounded account operation.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
@@ -567,7 +569,7 @@ fn prepare(
     // An account whose home was never created was never set up. It is not a
     // login to prompt for - most people have one of the two CLIs, not both -
     // so it reports nothing rather than a "Sign in" chip.
-    let set_up = account.resolved_home().is_some_and(|home| home.is_dir());
+    let set_up = account.is_set_up();
     if !set_up && !account.provider.speaks_acp() {
         return unavailable(format!(
             "{} has not been set up",
@@ -632,7 +634,7 @@ fn prepare(
         && match reuse {
             Reuse::Routing => {
                 entry.inventory_observed_at == Some(entry.snapshot.observed_at)
-                    && super::routing::fresh(&entry.snapshot, now)
+                    && super::routing::needs_no_read(&entry.snapshot, now)
                     // An unidentified allowance cannot authorize a shared
                     // routing decision. Read the account directly instead.
                     && (!matches!(
@@ -814,9 +816,29 @@ async fn probe_cli(
     account_first: bool,
 ) -> Result<Probed, Failure> {
     match account.provider {
-        Provider::Claude => probe_claude_with_path(account, program, search_path, cache).await,
+        Provider::Claude => {
+            let probed = probe_claude_with_path(account, program, search_path, cache).await;
+            let own = key_setting(account).await;
+            let shell = prepared_command(account, program, search_path).1;
+            match own.filter(|own| !shell.outranks(own)) {
+                Some(setting) => {
+                    let mut probed = if super::redirects(setting) {
+                        name_redirect(probed, setting)
+                    } else {
+                        charge_to_setting(probed, Some(setting))
+                    }?;
+                    probed.snapshot.shell_key = shell.beside_own();
+                    Ok(probed)
+                }
+                None => note_shell_key(probed, &shell),
+            }
+        }
         Provider::Codex => {
-            probe_codex_with_path(account, program, search_path, account_first).await
+            let probed = probe_codex_with_path(account, program, search_path, account_first).await;
+            match key_setting(account).await {
+                Some(setting) => name_redirect(probed, setting),
+                None => probed,
+            }
         }
         Provider::Omp => Err("Omp does not report account usage".into()),
         Provider::Antigravity => {
@@ -1223,6 +1245,25 @@ fn command(account: &Account, program: &Path) -> Command {
 }
 
 fn command_with_path(account: &Account, program: &Path, search_path: Option<&OsStr>) -> Command {
+    prepared_command(account, program, search_path).0
+}
+
+/// Whether an added account's own key is for the address that the environment
+/// sets.
+fn follows_environment(account: &Account) -> bool {
+    account
+        .resolved_home()
+        .is_some_and(|home| super::shell_route::follows(&super::shell_route::inherited, &home))
+}
+
+/// A command of `account`'s CLI, and what became of the credentials that it
+/// would have taken from this process's environment. A check goes without the
+/// ones a chat does, or they would hide the plan that chats use.
+fn prepared_command(
+    account: &Account,
+    program: &Path,
+    search_path: Option<&OsStr>,
+) -> (Command, shell_key::Decision) {
     let mut command = Command::new(program);
     scrub(&mut command, &[]);
     match account.probe_environment() {
@@ -1244,6 +1285,32 @@ fn command_with_path(account: &Account, program: &Path, search_path: Option<&OsS
     for variable in account.credential_overrides() {
         command.env_remove(variable);
     }
+    let added = !account.credential_overrides().is_empty();
+    let shell = if account.provider != Provider::Claude {
+        shell_key::Decision::default()
+    } else if added && !follows_environment(account) {
+        let inherited = &super::shell_route::inherited;
+        for variable in super::shell_route::belonging(inherited) {
+            command.env_remove(variable);
+        }
+        super::shell_route::route(inherited)
+            .map(shell_key::Decision::of_added)
+            .unwrap_or_default()
+    } else {
+        shell_key::decide(&|name| {
+            let set = command
+                .as_std()
+                .get_envs()
+                .find(|(variable, _)| *variable == OsStr::new(name));
+            match set {
+                Some((_, value)) => value?.to_str().map(str::to_owned),
+                None => std::env::var(name).ok(),
+            }
+        })
+    };
+    for variable in shell.withheld() {
+        command.env_remove(variable);
+    }
     // The probe reads the sign-in from where the account's agents keep it.
     for (name, value) in super::credential_storage(account.provider) {
         command.env(name, value);
@@ -1257,7 +1324,7 @@ fn command_with_path(account: &Account, program: &Path, search_path: Option<&OsS
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .process_group(0);
-    command
+    (command, shell)
 }
 
 /// Check the installed CLI before linking an existing Antigravity home.
@@ -2128,6 +2195,113 @@ async fn probe_claude_with_path(
     Ok(probed)
 }
 
+/// The setting in the account's own settings file that its work goes to
+/// ahead of its login, or that sends its requests elsewhere. Claude's usage
+/// session leaves the settings out, and Codex doesn't say where one came from.
+async fn key_setting(account: &Account) -> Option<&'static str> {
+    let home = account.resolved_home()?;
+    let provider = account.provider;
+    tokio::task::spawn_blocking(move || match provider {
+        // Settings that can't be read say nothing either way.
+        Provider::Claude => super::claude_settings::deciding(&home).ok().flatten(),
+        Provider::Codex => super::codex_settings::deciding(&home).ok().flatten(),
+        Provider::Omp | Provider::Antigravity | Provider::Muse => None,
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Puts `setting` in place of the figures read for the login it outranks. An
+/// account whose usage couldn't be read says so too, since that usage would
+/// not apply. One Claude calls signed out even with its settings stays so.
+fn charge_to_setting(
+    probed: Result<Probed, Failure>,
+    setting: Option<&str>,
+) -> Result<Probed, Failure> {
+    let Some(setting) = setting else {
+        return probed;
+    };
+    let mut probed = match probed {
+        Ok(probed) => probed,
+        Err(failure) => match failure.learned {
+            Some(learned) if learned.identity.is_some() => Probed {
+                identity: learned.identity,
+                ..Probed::state(UsageStatus::Unavailable, "", now_ms(), learned.catalog)
+            },
+            learned => return Err(Failure { learned, ..failure }),
+        },
+    };
+    if probed.identity.is_some() || probed.snapshot.status != UsageStatus::NeedsLogin {
+        probed.snapshot.charge_to_setting(setting);
+        probed.unread_resets = None;
+    }
+    Ok(probed)
+}
+
+/// Names `setting`, which [sends the account's requests
+/// elsewhere](super::redirects) or other credentials with them. Whether its
+/// login still pays isn't known. A check may have failed for it.
+fn name_redirect(probed: Result<Probed, Failure>, setting: &str) -> Result<Probed, Failure> {
+    let file = if super::codex_settings::sends_elsewhere(setting) {
+        super::codex_settings::FILE
+    } else {
+        super::claude_settings::FILE
+    };
+    match probed {
+        Ok(mut probed) => {
+            probed.snapshot.key_setting = Some(setting.to_owned());
+            Ok(probed)
+        }
+        Err(failure) => Err(Failure {
+            message: format!(
+                "{}. Its {file} sets {setting}, which changes how its requests are sent",
+                failure.message
+            ),
+            ..failure
+        }),
+    }
+}
+
+/// Has the reading say what became of the credentials cagents was started
+/// with: that the account's work is charged to one, or goes without them.
+fn note_shell_key(
+    probed: Result<Probed, Failure>,
+    shell: &shell_key::Decision,
+) -> Result<Probed, Failure> {
+    // A plan's own token draws on a plan, whose figures the check has read.
+    let billed = shell
+        .charged()
+        .filter(|name| *name != super::claude_settings::PLAN_TOKEN);
+    let Some(name) = billed else {
+        let mut probed = probed?;
+        probed.snapshot.shell_key = shell.recorded();
+        return Ok(probed);
+    };
+    // Its login may still pay, so what that has left stays.
+    if super::redirects(name) {
+        let mut probed = probed.map_err(|failure| Failure {
+            message: format!(
+                "{}. {name} is set where cagents was started, which changes how its requests are sent",
+                failure.message
+            ),
+            ..failure
+        })?;
+        probed.snapshot.key_setting = Some(name.to_owned());
+        probed.snapshot.shell_key = shell.recorded();
+        return Ok(probed);
+    }
+    let mut probed = charge_to_setting(probed, Some(name))?;
+    let snapshot = &mut probed.snapshot;
+    if snapshot.key_setting.is_some() {
+        snapshot.detail = Some(format!(
+            "{name} is set where cagents was started. Claude uses that, so plan limits don't apply."
+        ));
+        snapshot.shell_key = shell.recorded();
+    }
+    Ok(probed)
+}
+
 // Compare by provider selection. Changes in availability or eligibility
 // alone (for example, moving off the limit) do not imply a reset was spent,
 // and neither does a reset this check could not read.
@@ -2636,15 +2810,15 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, Fa
             // Asked for a plan's limits, Codex answers a key with an error,
             // which would read as a check that failed.
             Ok(identity) if !super::codex::on_a_plan(&result) => {
-                return Ok(Probed {
-                    identity: Some(identity),
-                    ..Probed::state(
-                        UsageStatus::Unavailable,
-                        "Codex isn't using a ChatGPT plan here, so there are no plan limits to show",
-                        account_read.observed_at,
-                        catalog,
-                    )
-                });
+                let mut probed = Probed::state(
+                    UsageStatus::Unavailable,
+                    "Codex isn't using a ChatGPT plan here, so there are no plan limits to show",
+                    account_read.observed_at,
+                    catalog,
+                );
+                probed.identity = Some(identity);
+                probed.snapshot.off_plan = true;
+                return Ok(probed);
             }
             Ok(identity) => Some(identity),
             Err(state) => {
@@ -2652,12 +2826,10 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, Fa
                     UsageStatus::NeedsLogin => "Signed out of Codex",
                     _ => "Codex is not signed in to a ChatGPT plan",
                 };
-                return Ok(Probed::state(
-                    state,
-                    detail,
-                    account_read.observed_at,
-                    catalog,
-                ));
+                let mut probed = Probed::state(state, detail, account_read.observed_at, catalog);
+                // It asks for no login, so another provider takes the work.
+                probed.snapshot.off_plan = state == UsageStatus::Unavailable;
+                return Ok(probed);
             }
         },
         Err(error) if limits_read.is_none() => {

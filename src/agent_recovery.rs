@@ -1869,7 +1869,12 @@ fn native_environment_parts(
 
 #[cfg(feature = "host")]
 fn check_environment_removals(bytes: &[u8], recipe: &LaunchRecipe) -> Result<(), String> {
-    for name in crate::account::launch_credential_overrides(recipe) {
+    // A chat on an added account from before those went without an address goes
+    // on without it from its own start.
+    for name in crate::account::launch_credential_overrides(recipe)
+        .into_iter()
+        .filter(|name| !crate::account::shell_route::is_companion(name))
+    {
         if bytes.split(|byte| *byte == 0).any(|entry| {
             entry
                 .strip_prefix(name.as_bytes())

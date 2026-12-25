@@ -500,6 +500,16 @@ fn require_movable(
             "This conversation stays on the account chosen for it or its project",
         ));
     }
+    // What pays for it can have changed since it was chosen.
+    let accounts = AccountSelection::installation().map_err(unavailable)?;
+    if accounts
+        .bound(&replacement.launch)
+        .is_some_and(|account| accounts.takes_only_chosen_work(&account))
+    {
+        return Err(error(
+            "The other account may bill each use now, so nothing moves there unless you choose it",
+        ));
+    }
     Ok(())
 }
 

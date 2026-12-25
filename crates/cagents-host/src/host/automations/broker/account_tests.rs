@@ -2,7 +2,10 @@
 //! once in the end, or says what it waits for, and no prompt is sent twice.
 use super::{slot_tests::by_hand, *};
 use crate::{
-    account::{Account, UsageStatus},
+    account::{
+        Account, Identity, UsageSnapshot, UsageStatus,
+        cache::{Cache, Entry},
+    },
     agent::Provider,
     agent_execution::{Destination, HostedSession, Run, State},
     automations::{
@@ -37,6 +40,12 @@ impl Drop for Fixture {
         self.courier = None;
         let _ = crate::host::finish_chat_shutdown(&self.host);
     }
+}
+
+/// Nobody ever set `own` up, for which the fixture makes an empty home. Fails
+/// rather than remove anything in it.
+fn never_set_up(own: &Account) {
+    std::fs::remove_dir(own.resolved_home().unwrap()).unwrap();
 }
 
 fn out_of_usage(account: &Account) -> LeftAccount {
@@ -130,7 +139,7 @@ impl Fixture {
     }
 
     fn fire_of(&self, automation: &Automation) -> Firing {
-        let routed = self.handle.route(&self.host, automation.id, None);
+        let routed = self.handle.route(&self.host, automation.id, None, None);
         let (claim, _) = self
             .handle
             .claim_manual(
@@ -255,6 +264,20 @@ impl Fixture {
             0.0,
             service::now().unwrap() + 1,
         );
+    }
+
+    /// `account` was read just now, and its settings set a key.
+    fn is_on_a_key(&self, account: &Account) {
+        let now = service::now().unwrap();
+        let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
+        snapshot.charge_to_setting("ANTHROPIC_API_KEY");
+        let entry = Entry {
+            identity: Some(Identity::default()),
+            snapshot,
+            inventory_observed_at: None,
+        };
+        let cache = Cache::installation().unwrap();
+        cache.store_account(account, entry).unwrap();
     }
 
     /// The account the reader is still to be told to sign in to.
@@ -503,6 +526,7 @@ fn a_new_run_starts_on_an_account_with_room() {
             account: default.id(),
             reason: AccountReason::Default,
             instead_of: None,
+            billed: Some(false),
         })
     );
     assert_eq!(fixture.ended(&firing).state, State::Succeeded);
@@ -529,7 +553,7 @@ fn a_run_in_another_project_starts_on_the_account_chosen_for_that() {
     let on = |project: Option<&Path>| {
         let routed = fixture
             .handle
-            .route(&fixture.host, fixture.automation.id, project);
+            .route(&fixture.host, fixture.automation.id, project, None);
         match &routed.route {
             AccountRoute::On(on) => on.account.clone(),
             _ => panic!("an account with room takes the run"),
@@ -554,7 +578,7 @@ fn a_waiting_run_advises_only_what_its_automation_offers() {
         definition.agent.account = Some(default.id());
         definition.account_chosen = true;
         definition.when = when;
-        match agent_execution::continuation::route(&fixture.host, &definition)
+        match agent_execution::continuation::route(&fixture.host, &definition, None)
             .unwrap()
             .route
         {
@@ -924,6 +948,129 @@ fn a_signed_out_account_makes_one_notice() {
     assert_ne!(again.evidence_key(), told.evidence_key());
 }
 
+/// A run waits for the plans to be read before it is billed, unless a prompt
+/// waits for its answer.
+#[test]
+fn a_new_run_has_the_plans_read_before_it_is_billed() {
+    if isolated("host::automations::broker::account_tests::a_new_run_has_the_plans_read_before_it_is_billed").is_some() {
+        return;
+    }
+    let fixture = Fixture::new("Read the owned fixture");
+    let Accounts { default, other, .. } = &fixture.accounts;
+    let cache = Cache::installation().unwrap();
+    std::fs::remove_file(cache.path()).unwrap();
+    fixture.is_on_a_key(default);
+    let old = service::now().unwrap() - 25 * 60_000;
+    let accounts = &fixture.accounts;
+    accounts.reported(other, UsageStatus::Ok, 0.1, 0.0, old);
+    accounts.edit(|registry| registry.set_automatic(Provider::Claude));
+    let mut definition = fixture.automation.definition.clone();
+    let route = |definition: &Definition, firing| {
+        agent_execution::continuation::route(&fixture.host, definition, firing)
+            .unwrap()
+            .route
+    };
+    let AccountRoute::Wait { wait, .. } = route(&definition, None) else {
+        panic!("the plans are read first");
+    };
+    assert!(wait.why.starts_with(AWAITING_USAGE), "{}", wait.why);
+    assert!(wait.why.contains("checking which"), "{}", wait.why);
+    definition.when = When::PermissionPrompt {
+        scope: crate::automations::PromptScope::Project,
+    };
+    assert!(matches!(route(&definition, None), AccountRoute::On(_)));
+}
+
+/// Claude's own login was never set up, so the run starts, at once, on the
+/// account that works.
+#[test]
+fn a_run_leaves_a_login_that_was_never_set_up_for_a_gateway() {
+    if isolated("host::automations::broker::account_tests::a_run_leaves_a_login_that_was_never_set_up_for_a_gateway").is_some() {
+        return;
+    }
+    let fixture = Fixture::new("Read the owned fixture");
+    let Accounts { default, other, .. } = &fixture.accounts;
+    let own = Account::system(Provider::Claude);
+    never_set_up(&own);
+    let accounts = &fixture.accounts;
+    accounts.edit(|registry| registry.set_automatic(Provider::Claude));
+    let cache = Cache::installation().unwrap();
+    std::fs::remove_file(cache.path()).unwrap();
+    accounts.through_a_gateway(default);
+    accounts.keep(other, UsageStatus::NeedsLogin, 0.0);
+    let firing = fixture.fire();
+    assert_eq!(fixture.ended(&firing).state, State::Succeeded);
+    let on = fixture.saved(&firing).account.unwrap();
+    assert_eq!((on.account, on.billed), (default.id(), Some(true)));
+}
+
+/// The same where the account that works runs on a key of its own, also if the
+/// reader made that login the default.
+#[test]
+fn a_run_leaves_a_login_that_was_never_set_up_for_an_added_key() {
+    if isolated("host::automations::broker::account_tests::a_run_leaves_a_login_that_was_never_set_up_for_an_added_key").is_some() {
+        return;
+    }
+    let fixture = Fixture::new("Read the owned fixture");
+    let Accounts { default, other, .. } = &fixture.accounts;
+    let own = Account::system(Provider::Claude);
+    never_set_up(&own);
+    let accounts = &fixture.accounts;
+    accounts.edit(|registry| registry.set_automatic(Provider::Claude));
+    let cache = Cache::installation().unwrap();
+    std::fs::remove_file(cache.path()).unwrap();
+    fixture.is_on_a_key(default);
+    accounts.keep(other, UsageStatus::NeedsLogin, 0.0);
+    for chosen in [false, true] {
+        if chosen {
+            fixture.let_go(&fixture.automation);
+            accounts.edit(|registry| registry.set_default(&own));
+        }
+        let firing = fixture.fire();
+        assert_eq!(fixture.ended(&firing).state, State::Succeeded);
+        let on = fixture.saved(&firing).account.unwrap();
+        assert_eq!((on.account, on.billed), (default.id(), Some(true)));
+    }
+}
+
+/// A run waits for one round of reads, and starts by what is known where they
+/// told nothing, also when it next asks later than they could be repeated.
+#[test]
+fn a_run_starts_after_one_round_of_reads_that_fail() {
+    if isolated(
+        "host::automations::broker::account_tests::a_run_starts_after_one_round_of_reads_that_fail",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = Fixture::new("Read the owned fixture");
+    let Accounts { default, other, .. } = &fixture.accounts;
+    fixture
+        .accounts
+        .edit(|registry| registry.set_automatic(Provider::Claude));
+    let cache = Cache::installation().unwrap();
+    let firing = Some(Uuid::new_v4());
+    let ask = || {
+        // Whatever a read said is lost.
+        std::fs::remove_file(cache.path()).unwrap();
+        fixture.is_on_a_key(default);
+        let old = service::now().unwrap() - 25 * 60_000;
+        let accounts = &fixture.accounts;
+        accounts.reported(other, UsageStatus::Limited, 1.0, 0.0, old);
+        let definition = &fixture.automation.definition;
+        agent_execution::continuation::route(&fixture.host, definition, firing)
+            .unwrap()
+            .route
+    };
+    assert!(matches!(ask(), AccountRoute::Wait { .. }));
+    let courier = fixture.host.services().mailbox().unwrap();
+    for _ in 0..3 {
+        courier.continuations().began_reads(Duration::from_secs(61));
+        assert!(matches!(ask(), AccountRoute::On(_)));
+    }
+}
+
 /// Two automations wait for one account, and the notice is filed under the
 /// first. Renaming that one withdraws it, though neither can go on yet.
 #[test]
@@ -979,6 +1126,12 @@ fn a_run_its_sign_in_stopped_goes_on_once_signed_in() {
     assert!(said.contains("Personal is signed out"), "{said}");
     fixture.due();
     assert_eq!(fixture.prompts().len(), 1, "it is still signed out");
+
+    // The account was on its plan when the run began, whatever was read of it
+    // by the time the run stopped.
+    fixture.is_on_a_key(default);
+    fixture.due();
+    assert_eq!(fixture.prompts().len(), 1, "nobody chose the key");
 
     fixture.has_room(default);
     fixture.due();
@@ -1121,6 +1274,42 @@ fn a_run_paused_as_it_goes_on_leaves_no_chat_behind() {
     }
     fixture.look();
     fixture.assert_ended_with_its_pause(&firing, State::Cancelled);
+}
+
+/// A run in the agent the last one left says of its account what is known when
+/// it is accepted, whatever that one said.
+#[test]
+fn a_run_in_the_same_agent_says_whether_it_is_billed_now() {
+    if isolated("host::automations::broker::account_tests::a_run_in_the_same_agent_says_whether_it_is_billed_now").is_some() {
+        return;
+    }
+    let fixture = Fixture::new("Read the owned fixture");
+    let default = &fixture.accounts.default;
+    let mut definition = fixture.automation.definition.clone();
+    definition.name = "Same agent".into();
+    definition.session_mode = SessionMode::Reuse;
+    let id = service::create(&fixture.host, definition).unwrap().id;
+    let run = || {
+        let automation = {
+            let registry = fixture.handle.0.registry.lock().unwrap();
+            registry.automation(id).unwrap()
+        };
+        let firing = fixture.fire_of(&automation);
+        fixture.ended(&firing);
+        fixture.let_go(&automation);
+        let firing = fixture.saved(&firing);
+        (firing.agent, firing.account.unwrap())
+    };
+    let (agent, began) = run();
+    assert_eq!(began.billed, Some(false));
+    // The person sets a key, and takes it away again.
+    fixture.is_on_a_key(default);
+    let (same, on) = run();
+    assert_eq!((same, on.reason), (agent, AccountReason::SameAgent));
+    assert_eq!((on.account, on.billed), (default.id(), Some(true)));
+    fixture.has_room(default);
+    let (same, on) = run();
+    assert_eq!((same, on.billed), (agent, Some(false)));
 }
 
 #[test]

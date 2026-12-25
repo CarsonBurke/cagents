@@ -1149,6 +1149,8 @@ impl Attempt<'_> {
                 *automation = AutomationWait {
                     cause: Cause::Usage,
                     again_ms: None,
+                    // Work moves only to a plan by itself.
+                    billed: Some(false),
                 };
             }
         }

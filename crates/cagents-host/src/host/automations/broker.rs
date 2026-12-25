@@ -390,7 +390,7 @@ impl Handle {
         service::validate_target(&host, &automation.definition, &identity)?;
         agent_execution::selected_account(&automation.definition.agent)?;
         self.retire_expired_reuse(&host, Some(id));
-        let routed = self.route(&host, id, None);
+        let routed = self.route(&host, id, None, None);
         let (claim, launching) = self.claim_manual(
             id,
             revision,
@@ -488,7 +488,7 @@ impl Handle {
         // The scheduler closes an agent that outlived its reuse time when it
         // wakes; an event can arrive first, as after the computer sleeps.
         self.retire_expired_reuse(&host, Some(id));
-        let routed = self.route(&host, id, project);
+        let routed = self.route(&host, id, project, None);
         let (claim, launching) =
             self.claim_on_event(id, execution_revision, trigger, input, &routed.route)?;
         routed.accepted(claim.accepted.as_ref());
@@ -572,7 +572,14 @@ impl Handle {
     /// so no registry lock is held. What else can't be read is left to the
     /// launch, which says what is wrong with it. A run that works in another
     /// `project` than the automation's own takes the account chosen for that.
-    fn route(&self, host: &SharedHost, id: Uuid, project: Option<&Path>) -> Routed {
+    /// `firing` is the run's, once claimed.
+    fn route(
+        &self,
+        host: &SharedHost,
+        id: Uuid,
+        project: Option<&Path>,
+        firing: Option<&Firing>,
+    ) -> Routed {
         let automation = self
             .0
             .registry
@@ -590,10 +597,34 @@ impl Handle {
                 {
                     return Ok(Routed::to(AccountRoute::Refused(why, problem)));
                 }
+                // One that was accepted, and is to be sent again, may go to
+                // another account.
+                let kept = automation
+                    .reuse_agent
+                    .filter(|_| definition.session_mode == SessionMode::Reuse)
+                    .filter(|_| firing.is_none_or(|firing| firing.run.is_none()));
+                if let Some(kept) = kept {
+                    let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+                    let agent = registry.agent(kept)?;
+                    drop(registry);
+                    if !agent.closed
+                        && let Some(account) = agent.spec.account
+                    {
+                        let provider = agent.spec.provider;
+                        let billed =
+                            agent_execution::continuation::may_bill(host, provider, &account)
+                                .unwrap_or_else(|error| {
+                                    tracing::warn!(%id, %error, "cannot read whether an automation's account is billed");
+                                    None
+                                });
+                        return Ok(Routed::to(AccountRoute::Kept(account, billed)));
+                    }
+                }
                 if let Some(project) = project {
                     definition.agent.target.repository = project.to_owned();
                 }
-                agent_execution::continuation::route(host, definition)
+                let firing = firing.map(|firing| firing.id);
+                agent_execution::continuation::route(host, definition, firing)
             })
             .unwrap_or_else(|error| {
                 tracing::debug!(%id, %error, "cannot tell whether an automation's account can take its work");
@@ -610,7 +641,7 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner())
             .steward_project(firing);
         match project {
-            Ok(project) => self.route(host, firing.automation, project.as_deref()),
+            Ok(project) => self.route(host, firing.automation, project.as_deref(), Some(firing)),
             Err(error) => {
                 tracing::debug!(firing = %firing.id, %error, "cannot tell which project's account a run takes");
                 Routed::to(AccountRoute::Saved)
@@ -913,7 +944,7 @@ impl Handle {
             } else {
                 previous
             };
-            let routed = self.route(host, automation.id, None);
+            let routed = self.route(host, automation.id, None, None);
             let claim = {
                 let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
                 // One started just before it may have taken the last slot.

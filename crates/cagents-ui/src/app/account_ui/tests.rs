@@ -904,6 +904,16 @@ fn an_account_that_works_without_usage_is_not_called_unavailable() {
         preview_chips(&state, "Codex", NOW, None, AccountUsageDisplay::Left)[0].text,
         "No usage reported"
     );
+    state
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .charge_to_setting("ANTHROPIC_API_KEY");
+    assert_eq!(
+        preview_chips(&state, "Claude", NOW, None, AccountUsageDisplay::Left)[0].text,
+        "Uses an API key"
+    );
 }
 
 #[test]

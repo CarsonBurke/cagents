@@ -79,7 +79,7 @@ use std::{
 mod automation;
 pub(in crate::host) mod network;
 mod waits;
-pub(in crate::host) use automation::{Routed, route};
+pub(in crate::host) use automation::{Routed, may_bill, route};
 use waits::{After, Begin, Followed};
 pub(in crate::host) use waits::{
     choosing_mode, folders_waited_in, plan, saved_limit, settings_chosen, waits_for_usage,
@@ -217,6 +217,8 @@ struct State {
     accounts: Option<Choosable>,
     /// When the accounts that automations wait for were last read.
     read: BTreeMap<AccountId, u64>,
+    /// When the reads began that each firing waited for before it started.
+    rounds: BTreeMap<uuid::Uuid, u64>,
     /// When each conversation was last asked to go on.
     asked: BTreeMap<Lineage, Asked>,
     /// When the next conversation that waited may start, so that those one
@@ -2715,6 +2717,20 @@ impl<'a> Attempt<'a> {
         }
     }
 
+    /// Whether the conversation may still go to `account` though nobody chose
+    /// that one. What pays for it can have changed since it was found, and
+    /// nothing moves by itself to where each use may be billed.
+    fn may_pay(&self, account: &Account) -> Result<(), Box<Outcome>> {
+        match AccountSelection::installation() {
+            Ok(accounts) if !accounts.takes_only_chosen_work(account) => Ok(()),
+            Ok(_) => Err(Outcome::after(After::Look).into()),
+            Err(error) => {
+                tracing::warn!(chat = %self.chat, %error, "cannot tell what pays for the account a limited conversation goes on under");
+                Err(Outcome::refused().into())
+            }
+        }
+    }
+
     /// As [`Self::recover`], where the account of `source` was removed. Its
     /// last process ended before that.
     fn recover_removed(
@@ -2736,6 +2752,7 @@ impl<'a> Attempt<'a> {
             return Err(Outcome::after(After::Over).into());
         }
         self.may_reach(source, account)?;
+        self.may_pay(account)?;
         let owing = match self.owe(&conversation, kept, Some(&replacement)) {
             Ok(owing) => owing,
             Err(error) => {
@@ -2815,6 +2832,10 @@ impl<'a> Attempt<'a> {
         }
         if !chosen {
             self.may_reach(source, &choice.account)?;
+        }
+        // The entry kept for a duplicate can have begun to bill as well.
+        if self.begin.pick.is_none() {
+            self.may_pay(&choice.account)?;
         }
         // Called under the control gate's own lock, where the registry can't be
         // read. A held run that ended without its conversation is left alone

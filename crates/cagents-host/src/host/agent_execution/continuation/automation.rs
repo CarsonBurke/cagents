@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     account::{
-        Account, AccountId,
+        Account, AccountId, probe,
         routing::{CapacityScore, Selected},
     },
     agent::Provider,
@@ -36,6 +36,7 @@ use crate::{
     update::in_flight::ResumePoint,
 };
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use uuid::Uuid;
 
 /// How long a run that lost its connection waits for this computer to have a
 /// network before its provider is asked without one.
@@ -55,6 +56,9 @@ fn left_because(cause: Cause) -> Option<LeftBecause> {
 
 /// How soon the accounts a firing waits for may be read again.
 const READ_AGAIN: Duration = Duration::from_secs(60);
+
+/// How long it is remembered that a firing waited for its round of reads.
+const ROUND_HOLDS: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What waits for an account: a run that has yet to start, or one that was
 /// stopped.
@@ -177,6 +181,46 @@ fn read_aside(
     }
 }
 
+/// Whether `firing`, `None` before it is claimed, still waits for `plans` to
+/// be read before it starts on `account`. It does so for one round of reads,
+/// and then goes by what is known, however those went.
+fn waits_for_plans(
+    host: &SharedHost,
+    firing: Option<Uuid>,
+    account: &AccountId,
+    plans: account_selection::RoutingRefresh,
+) -> bool {
+    let Some(courier) = host.services().mailbox() else {
+        return false;
+    };
+    let continuations = courier.continuations();
+    let began = firing.and_then(|firing| continuations.state().rounds.get(&firing).copied());
+    let began = began.or_else(|| {
+        read_aside(host, account, vec![plans]);
+        let mut state = continuations.state();
+        let began = state.read.get(account).copied()?;
+        if let Some(firing) = firing {
+            state.rounds.retain(|_, at| now() < after(*at, ROUND_HOLDS));
+            state.rounds.insert(firing, began);
+        }
+        Some(began)
+    });
+    began.is_some_and(|began| now() < after(began, probe::ROUTING_TIMEOUT))
+}
+
+/// Whether each use of `account`, which an automation's kept agent is on, may
+/// be billed, by its last reading.
+pub(in crate::host) fn may_bill(
+    host: &SharedHost,
+    provider: Provider,
+    account: &AccountId,
+) -> Result<Option<bool>, String> {
+    let accounts = AccountSelection::current(host)?;
+    Ok(accounts
+        .account(provider, account)
+        .and_then(|account| accounts.may_bill(&account)))
+}
+
 /// The account a new run of an automation starts on, reserved for it until
 /// it does.
 pub(in crate::host) struct Routed {
@@ -209,8 +253,13 @@ impl Routed {
 /// the accounts now, as a command is routed. An account known to be out or
 /// signed out gets no work: one that nobody chose is left for another with
 /// room, and otherwise the firing waits. It stays so while nothing newer is
-/// known, since no agent may be running whose usage would tell.
-pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Result<Routed, String> {
+/// known, since no agent may be running whose usage would tell. `firing` is
+/// the one it is for, once claimed.
+pub(in crate::host) fn route(
+    host: &SharedHost,
+    definition: &Definition,
+    firing: Option<Uuid>,
+) -> Result<Routed, String> {
     let spec = &definition.agent;
     let reservations = Arc::clone(host.account_reservations());
     let mut routing = account_selection::Routing::lock(&reservations);
@@ -227,6 +276,7 @@ pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Resu
                 None => AccountReason::Default,
             },
             instead_of,
+            billed: accounts.may_bill(&selected.account),
         });
         let reservation = routing.reserve(
             &selected.account,
@@ -245,6 +295,24 @@ pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Resu
             .or_else(|| accounts.stopped_when_read(account, model, effort))
     };
     let Some(cause) = stopped(&account) else {
+        // A prompt can't wait, and goes by what was last read.
+        let plans = (spec.account.is_none()
+            && accounts.may_route(Some(&spec.target.repository), spec.provider)
+            && !definition.when.answers_prompts())
+        .then(|| accounts.prepare_refresh_of_plans(host, &account))
+        .flatten();
+        if plans.is_some_and(|plans| waits_for_plans(host, firing, &account.id(), plans)) {
+            let provider = spec.provider.label();
+            return Ok(Routed::to(AccountRoute::Wait {
+                wait: AccountWait {
+                    why: format!(
+                        "{AWAITING_USAGE}: cagents is checking which {provider} plan has room. The run starts by itself then."
+                    ),
+                    sign_in: None,
+                },
+                refusal: format!("Could not start: no {provider} plan is known to have room."),
+            }));
+        }
         let left = accounts
             .preferred(spec)
             .filter(|preferred| preferred.id() != account.id())
@@ -437,7 +505,10 @@ impl LimitWait {
             // It may have been signed in and out of again since, or have run
             // out before that.
             Cause::SignIn => Some(
-                !stopped && own.is_some_and(|own| accounts.signed_in_since(own, self.stopped_ms)),
+                !stopped
+                    && own.is_some_and(|own| {
+                        accounts.signed_in_since(own, self.stopped_ms, automation.billed)
+                    }),
             ),
             Cause::Capacity => Some(!stopped && asked_again()),
             // Without a network it would only be stopped again, once more in
@@ -506,8 +577,15 @@ impl Continuations {
         let accounts = AccountSelection::installation()?;
         let on = accounts
             .running(host, &session)
-            .or_else(|| accounts.bound(&session.launch))
-            .map(|account| account.id());
+            .or_else(|| accounts.bound(&session.launch));
+        let billed = on.as_ref().and_then(|on| accounts.may_bill(on));
+        let on = on.map(|account| account.id());
+        // Its account may have changed since the run went there.
+        let recorded = with_registry(host, |registry| registry.automation_run_account(held.run))?;
+        let billed = recorded
+            .filter(|recorded| Some(&recorded.account) == on.as_ref())
+            .and_then(|recorded| recorded.billed)
+            .or(billed);
         let point = snapshot
             .as_ref()
             .and_then(|snapshot| ResumePoint::last_sent(session.launch.provider, snapshot))
@@ -536,6 +614,7 @@ impl Continuations {
         wait.automation = Some(AutomationWait {
             cause: held.cause,
             again_ms: held.again_ms,
+            billed,
         });
         let turn = Turn::of(host, chat).filter(|_| runs);
         with_registry(host, |registry| {
@@ -544,6 +623,17 @@ impl Continuations {
             Ok(())
         })?;
         Ok(None)
+    }
+
+    /// Has the reads that firings wait for have begun `earlier`.
+    #[cfg(test)]
+    pub(in crate::host) fn began_reads(&self, earlier: Duration) {
+        let earlier = earlier.as_millis() as u64;
+        let mut state = self.state();
+        let super::State { read, rounds, .. } = &mut *state;
+        for at in read.values_mut().chain(rounds.values_mut()) {
+            *at -= earlier;
+        }
     }
 
     /// Whether `account` may be read again for the firings that wait for it.
@@ -594,6 +684,7 @@ impl Attempt<'_> {
             self.wait.automation = Some(AutomationWait {
                 cause,
                 again_ms: None,
+                ..automation
             });
         }
         Ok(())
@@ -651,6 +742,8 @@ impl Attempt<'_> {
                 account: left,
                 because: left_because(automation.cause),
             }),
+            // Work moves only to a plan by itself.
+            billed: Some(false),
         };
         if let Err(error) = with_registry(self.host, |registry| {
             registry.automation_run_went_on(run, on)

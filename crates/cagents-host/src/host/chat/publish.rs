@@ -980,7 +980,7 @@ fn start_publishing_inner(
             .err()
             .unwrap_or_else(|| setup_error(message))
     })?;
-    let untrusted = trust::apply(
+    let mut opening = trust::apply(
         host,
         &session,
         execution.is_some(),
@@ -1101,10 +1101,7 @@ fn start_publishing_inner(
             .map(|(_, opened)| opened.directory.as_ref()),
     )?;
     let mut initial = adapter.initialize_for_start().map_err(setup_error)?;
-    let opening = untrusted
-        .into_iter()
-        .chain(assumes_sandbox.then(super::super::agent_execution::sandbox::notice))
-        .collect::<Vec<_>>();
+    opening.extend(assumes_sandbox.then(super::super::agent_execution::sandbox::notice));
     initial
         .events
         .extend(opening.iter().cloned().map(chat::Event::Item));

@@ -87,6 +87,48 @@ fn not_copied(settings: &Table) -> Vec<&'static str> {
         .collect()
 }
 
+/// Whether `setting` is one of Codex's that move work or requests elsewhere,
+/// as [`deciding`] names them. `chatgpt_base_url` isn't: only the sign-in and
+/// what is read of the account go there, and the work goes where it went.
+pub fn sends_elsewhere(setting: &str) -> bool {
+    ["model_provider", "openai_base_url"].contains(&setting)
+}
+
+/// What an account whose settings set `setting` says of itself.
+pub fn label(setting: &str) -> &'static str {
+    if setting == "model_provider" {
+        "Uses another provider"
+    } else {
+        "Uses another address"
+    }
+}
+
+/// The setting by which `home`'s own settings, which it may link, have its
+/// work or requests go elsewhere, at the top or in the profile they select.
+/// An error when they can't be read, which says nothing either way. Reads the
+/// file, so never on the interface thread.
+#[cfg(any(test, feature = "ui", feature = "host"))]
+pub(super) fn deciding(home: &Path) -> io::Result<Option<&'static str>> {
+    let Some(bytes) = read_configuration(&home.join(FILE))? else {
+        return Ok(None);
+    };
+    // Nothing of the file goes into the message: it may hold a token.
+    let settings = parse(&bytes).ok_or(io::ErrorKind::InvalidData)?;
+    let profile = settings
+        .get("profile")
+        .and_then(Value::as_str)
+        .and_then(|name| settings.get("profiles")?.get(name)?.as_table());
+    Ok(DECIDING
+        .into_iter()
+        .filter(|name| sends_elsewhere(name))
+        // The profile outranks the rest.
+        .find(|name| {
+            profile
+                .filter(|profile| profile.contains_key(*name))
+                .map_or_else(|| sets(&settings, name), |profile| sets(profile, name))
+        }))
+}
+
 /// Whether a home that links these settings has its work go somewhere other
 /// than to its own login.
 pub(super) fn redirects(bytes: &[u8]) -> io::Result<bool> {
@@ -249,6 +291,47 @@ command = "example-mcp"
             assert_eq!(copy, "model = \"kept\"\n");
             assert_eq!(left_out, [LOGIN_METHOD]);
         }
+    }
+
+    /// An account from before new ones went without these keeps its link, and
+    /// is told apart by it.
+    #[test]
+    fn settings_that_send_work_elsewhere_are_named() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path();
+        let named = |settings: &str| {
+            fs::write(home.join(FILE), settings).unwrap();
+            deciding(home).unwrap()
+        };
+        assert_eq!(deciding(home).unwrap(), None, "no settings at all");
+        for (settings, setting) in [
+            ("model_provider = \"fake\"\n", Some("model_provider")),
+            (
+                "openai_base_url = \"https://gateway.invalid\"\n",
+                Some("openai_base_url"),
+            ),
+            (
+                "profile = \"work\"\n[profiles.work]\nmodel_provider = \"fake\"\n",
+                Some("model_provider"),
+            ),
+            (
+                "profile = \"work\"\nmodel_provider = \"fake\"\n[profiles.work]\nmodel_provider = \"openai\"\n",
+                None,
+            ),
+            // Selected by nothing.
+            ("[profiles.work]\nmodel_provider = \"fake\"\n", None),
+            ("model_provider = \"openai\"\n", None),
+            ("forced_login_method = \"api\"\n", None),
+            // Takes the sign-in, and none of the work.
+            ("chatgpt_base_url = \"https://chat.invalid\"\n", None),
+        ] {
+            assert_eq!(named(settings), setting, "{settings}");
+            assert!(setting.is_none_or(sends_elsewhere));
+        }
+        // What can't be read doesn't say that nothing is set.
+        fs::write(home.join(FILE), "model_provider = \"fake-token").unwrap();
+        let error = deciding(home).unwrap_err().to_string();
+        assert!(!error.contains("fake-token"), "{error}");
     }
 
     #[test]

@@ -128,6 +128,13 @@ impl Registered {
     pub fn conflicts_with(&self, reported: &Identity) -> bool {
         self.email.is_some() && reported.email.is_some() && !self.identity().same_login(reported)
     }
+
+    /// Whether the home reports what this account wasn't added as: another
+    /// login or, for Codex, an API key, where each use is billed.
+    pub fn replaced_by(&self, reported: &Identity) -> bool {
+        self.conflicts_with(reported)
+            || self.provider == Provider::Codex && self.email.is_some() && reported.email.is_none()
+    }
 }
 
 /// How an account's reported login compares with the one it was added with.

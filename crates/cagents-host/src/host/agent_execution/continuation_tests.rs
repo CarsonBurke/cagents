@@ -557,6 +557,13 @@ impl Limited {
         (chat, rollout)
     }
 
+    /// Nobody ever set up the login of the CLI's own home, for which the
+    /// fixture makes an empty one. Fails rather than remove anything in it.
+    fn without_own_login(accounts: &Accounts) {
+        let own = Account::system(accounts.default.provider);
+        std::fs::remove_dir(own.resolved_home().unwrap()).unwrap();
+    }
+
     /// Its history can't go to the other account, so it waits for its own
     /// alone, and no attempt counts as failed.
     fn assert_waits_for_its_own(&self) {
@@ -1593,6 +1600,7 @@ fn a_codex_conversation_that_can_not_move_waits_for_its_own_account() {
         return;
     }
     let (mut chat, rollout) = Limited::stopped_codex();
+    Limited::without_own_login(&chat.accounts);
     let has_room = || {
         let accounts = AccountSelection::current(&chat.host).unwrap();
         others_have_room(
@@ -1644,7 +1652,7 @@ fn a_conversation_that_differs_on_the_other_account_waits_for_its_own() {
     if isolated("host::agent_execution::continuation::tests::a_conversation_that_differs_on_the_other_account_waits_for_its_own").is_some() {
         return;
     }
-    let chat = Limited::new();
+    let chat = Limited::held("1", |accounts, _| Limited::without_own_login(accounts));
     let handle = chat.handle(chat.chat.id);
     eventually("the provider becoming ready", || handle.is_ready());
     let copy = chat.history(&chat.accounts.other);
@@ -2304,18 +2312,24 @@ fn a_paused_wait_on_a_removed_account_moves_to_one_with_room() {
     assert_eq!(chat.starts(&chat.accounts.default), starts);
 }
 
-/// A process with a helper of its own leaves that when it is paused, which
-/// doesn't count as the conversation still running.
-#[test]
-fn a_paused_agent_whose_account_was_removed_opens_under_another() {
-    if isolated_retained() {
-        return;
-    }
+/// What a daemon has while it runs, which must outlast its conversations.
+type Daemon = (crate::host::notifications::Broker, crate::daemon::HostLease);
+
+/// A paused agent whose account was removed, and its daemon.
+fn paused_on_a_removed_account() -> (Daemon, Limited, Begin, AgentId) {
     let (host, request, root, accounts) = Limited::installation();
     accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
     let proof = host.lock().unwrap().proof().clone();
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
-    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    // How a helper's turn ended reaches its run through this.
+    let notifications = crate::host::notifications::Broker::start(
+        &host,
+        crate::notifications::Application::Cagents,
+    )
+    .unwrap();
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let run = submitted(&host, request);
     assert_eq!(run_ended(&host, run.id).state, RunState::Succeeded);
     let id = session(&host, run.agent);
@@ -2355,30 +2369,62 @@ fn a_paused_agent_whose_account_was_removed_opens_under_another() {
         pick: None,
         saved: true,
     };
+    ((notifications, lease), chat, begin, run.agent)
+}
+
+/// A process with a helper of its own leaves that when it is paused, which
+/// doesn't count as the conversation still running.
+#[test]
+fn a_paused_agent_whose_account_was_removed_opens_under_another() {
+    if isolated_retained() {
+        return;
+    }
+    let (_daemon, chat, begin, agent) = paused_on_a_removed_account();
     let courier = chat.continuations();
-    let attempt = Attempt {
-        host: &chat.host,
-        continuations: courier.continuations(),
-        chat: id,
-        turn: None,
-        wait: begin.wait.clone(),
-        begin: &begin,
-        first: None,
-        reopened: None,
-        mode: None,
-    };
-    let mut replacement = source.account_successor();
+    let source = &begin.wait.session;
+    let replacement = replacement(&chat, source);
     let successor = replacement.id;
-    chat.accounts
-        .other
-        .bind_launch(&mut replacement.launch.recipe)
-        .unwrap();
-    let opened = attempt.open_elsewhere(&source, replacement).unwrap();
+    let attempt = attempt(&chat, &courier, &begin);
+    let opened = attempt.open_elsewhere(source, replacement).unwrap();
     assert_eq!(opened.map(|session| session.id), Some(successor));
-    assert_eq!(session(&chat.host, run.agent), successor);
+    assert_eq!(session(&chat.host, agent), successor);
     assert_eq!(chat.assert_moved(), successor);
     let Accounts { default, other, .. } = &chat.accounts;
     assert_eq!((chat.starts(default), chat.starts(other)), (1, 1));
+}
+
+/// The account found for a conversation whose own was removed can begin to bill
+/// each use after that. Nothing opens it there until it doesn't any more.
+#[test]
+fn a_conversation_is_not_opened_under_an_account_that_has_begun_to_bill() {
+    if isolated_retained() {
+        return;
+    }
+    let (_daemon, chat, mut begin, agent) = paused_on_a_removed_account();
+    // Whether what stopped it was carried on isn't what this is about.
+    begin.pressed = true;
+    begin.saved = false;
+    let courier = chat.continuations();
+    let source = &begin.wait.session;
+    let replacement = replacement(&chat, source);
+    let successor = replacement.id;
+    let other = &chat.accounts.other;
+    let mut attempt = attempt(&chat, &courier, &begin);
+    let mut open = || {
+        attempt
+            .recover_removed(source, replacement.clone(), other, &Kept::default())
+            .map(|session| session.id)
+            .map_err(|outcome| outcome.after)
+    };
+    chat.accounts.bills_each_use(other, now());
+    assert_eq!(open(), Err(After::Look));
+    assert_eq!(session(&chat.host, agent), source.id);
+    assert_eq!(chat.starts(other), 0);
+    // Nothing else kept it.
+    chat.accounts
+        .reported(other, UsageStatus::Ok, 0.1, 0.0, now() + 1);
+    assert_eq!(open(), Ok(successor));
+    assert_eq!(chat.assert_moved(), successor);
 }
 
 /// What the person sent just before its process ended came instead of what the
@@ -3651,15 +3697,8 @@ fn a_released_hold_lets_the_conversation_go_on_at_once() {
     chat.assert_moved();
 }
 
-/// The person's own switch can end the original while a move that was not yet
-/// admitted waits. What runs next is theirs, so that move opens nothing.
-#[test]
-fn a_move_never_admitted_reopens_nothing() {
-    if isolated("host::agent_execution::continuation::tests::a_move_never_admitted_reopens_nothing")
-        .is_some()
-    {
-        return;
-    }
+/// A conversation whose account ran out, as a move of it begins.
+fn about_to_move() -> (Limited, Begin) {
     let chat = Limited::new();
     chat.hold(true);
     chat.run_out();
@@ -3703,8 +3742,8 @@ fn a_move_never_admitted_reopens_nothing() {
     // An attempt goes on only while its wait is the one that is saved.
     let wait = with_registry(&chat.host, |registry| registry.follow_limit_stop(wait)).unwrap();
     let begin = Begin {
-        wait: wait.clone(),
-        live: Some((id, turn, original.clone())),
+        wait,
+        live: Some((id, turn, original)),
         original: true,
         limit: None,
         pressed: false,
@@ -3713,38 +3752,28 @@ fn a_move_never_admitted_reopens_nothing() {
         pick: None,
         saved: true,
     };
-    let mut attempt = Attempt {
+    (chat, begin)
+}
+
+/// The next attempt to carry on what `begin` says.
+fn attempt<'a>(chat: &'a Limited, courier: &'a mailbox::Handle, begin: &'a Begin) -> Attempt<'a> {
+    Attempt {
         host: &chat.host,
         continuations: courier.continuations(),
-        chat: id,
-        turn: Some(turn),
-        wait,
-        begin: &begin,
+        chat: begin.wait.session.id,
+        turn: begin.live.as_ref().map(|(_, turn, _)| *turn),
+        wait: begin.wait.clone(),
+        begin,
         first: None,
         reopened: None,
         mode: None,
-    };
-    let mut replacement = source.account_successor();
-    chat.accounts
-        .other
-        .bind_launch(&mut replacement.launch.recipe)
-        .unwrap();
-    let host = Arc::clone(&chat.host);
-    let closing = original.clone();
-    let generation = snapshot.generation;
-    let staged = std::rc::Rc::new(std::cell::Cell::new(false));
-    let staging = std::rc::Rc::clone(&staged);
-    REACHED.set(Some(Box::new(move |step| {
-        assert_eq!(step, Reached::Staging, "it goes no further");
-        staging.set(true);
-        assert!(wrote(&host, id));
-        closing
-            .close_if_idle_for_resume(generation, Default::default())
-            .unwrap();
-        eventually("the original ending", || closing.is_completed());
-    })));
+    }
+}
+
+/// The other account, found for a conversation that `leaves` the default one.
+fn onto_other(chat: &Limited, leaves: Leaves) -> Choice {
     let reservations = Arc::clone(chat.host.account_reservations());
-    let choice = Choice {
+    Choice {
         account: chat.accounts.other.clone(),
         left: chat.accounts.default.id(),
         moved: Box::new(Moved {
@@ -3761,8 +3790,51 @@ fn a_move_never_admitted_reopens_nothing() {
             now(),
             None,
         ),
-        leaves: Leaves::Listed,
-    };
+        leaves,
+    }
+}
+
+/// The next process of `source`, under the other account.
+fn replacement(chat: &Limited, source: &chat::Session) -> chat::Session {
+    let mut replacement = source.account_successor();
+    chat.accounts
+        .other
+        .bind_launch(&mut replacement.launch.recipe)
+        .unwrap();
+    replacement
+}
+
+/// The person's own switch can end the original while a move that was not yet
+/// admitted waits. What runs next is theirs, so that move opens nothing.
+#[test]
+fn a_move_never_admitted_reopens_nothing() {
+    if isolated("host::agent_execution::continuation::tests::a_move_never_admitted_reopens_nothing")
+        .is_some()
+    {
+        return;
+    }
+    let (chat, begin) = about_to_move();
+    let (id, _, original) = begin.live.clone().unwrap();
+    let courier = chat.continuations();
+    let source = chat.session(id);
+    let snapshot = original.snapshot(None).unwrap();
+    let mut attempt = attempt(&chat, &courier, &begin);
+    let replacement = replacement(&chat, &source);
+    let host = Arc::clone(&chat.host);
+    let closing = original.clone();
+    let generation = snapshot.generation;
+    let staged = std::rc::Rc::new(std::cell::Cell::new(false));
+    let staging = std::rc::Rc::clone(&staged);
+    REACHED.set(Some(Box::new(move |step| {
+        assert_eq!(step, Reached::Staging, "it goes no further");
+        staging.set(true);
+        assert!(wrote(&host, id));
+        closing
+            .close_if_idle_for_resume(generation, Default::default())
+            .unwrap();
+        eventually("the original ending", || closing.is_completed());
+    })));
+    let choice = onto_other(&chat, Leaves::Listed);
     let kept = Kept::of(&snapshot);
     let outcome = attempt
         .recover(&source, &original, replacement, &choice, &kept, &kept)
@@ -3775,6 +3847,52 @@ fn a_move_never_admitted_reopens_nothing() {
     );
     assert!(outcome.successor.is_none());
     assert_eq!(chat.running(), []);
+    courier.continuations().state().moving = None;
+}
+
+/// The entry kept for a duplicate can begin to bill each use after it was
+/// found. The conversation goes there only once it doesn't any more.
+#[test]
+fn a_move_to_the_kept_entry_ends_where_that_has_begun_to_bill() {
+    if isolated("host::agent_execution::continuation::tests::a_move_to_the_kept_entry_ends_where_that_has_begun_to_bill").is_some() {
+        return;
+    }
+    let (chat, begin) = about_to_move();
+    let (id, _, original) = begin.live.clone().unwrap();
+    let courier = chat.continuations();
+    let source = chat.session(id);
+    let kept = Kept::of(&original.snapshot(None).unwrap());
+    let mut attempt = attempt(&chat, &courier, &begin);
+    let choice = onto_other(&chat, Leaves::Duplicate);
+    let staged = std::rc::Rc::new(std::cell::Cell::new(false));
+    let staging = std::rc::Rc::clone(&staged);
+    let host = Arc::clone(&chat.host);
+    REACHED.set(Some(Box::new(move |step| {
+        assert_eq!(step, Reached::Staging, "it goes no further");
+        staging.set(true);
+        // This takes it back.
+        assert!(wrote(&host, id));
+    })));
+    let mut go = || {
+        let replacement = replacement(&chat, &source);
+        attempt
+            .recover(&source, &original, replacement, &choice, &kept, &kept)
+            .expect_err("it stays")
+            .after
+    };
+    let other = &chat.accounts.other;
+    chat.accounts.bills_each_use(other, now());
+    assert_eq!(go(), After::Look);
+    assert!(!staged.get(), "it began to move");
+    // Nothing else kept it.
+    chat.accounts
+        .reported(other, UsageStatus::Ok, 0.1, 0.0, now() + 1);
+    assert_eq!(go(), After::Over);
+    assert!(staged.get());
+    REACHED.set(None);
+    let home = chat.accounts.default.resolved_home().unwrap();
+    assert_eq!(chat.running(), [(id, home.to_str().unwrap().to_owned())]);
+    assert_eq!(chat.starts(other), 0);
     courier.continuations().state().moving = None;
 }
 
@@ -4756,7 +4874,13 @@ fn a_press_before_an_answer_of_their_own_is_not_acted_on_but_one_after_is() {
         chat.scan();
         chat.prompts().len() == 3
     });
-    assert!(chat.prompts()[2].contains(chat::CONTINUE_PAST_LIMIT));
+    // The account that refused the moves has room, and runs it now.
+    let prompts = chat.prompts();
+    assert!(
+        prompts[2].contains("Continued on Work. Personal is out until "),
+        "{prompts:?}"
+    );
+    chat.assert_moved();
 }
 
 /// The person was told when it goes on. An account that has room before then,
@@ -5237,6 +5361,7 @@ impl LimitedAgent {
             wait.automation = Some(AutomationWait {
                 cause: Cause::Connection,
                 again_ms: Some(due),
+                billed: None,
             });
             let waits = wait.waits_for.as_mut().unwrap();
             (waits.own, waits.account, waits.until_ms) = (true, wait.on.clone(), Some(due));
@@ -7532,6 +7657,7 @@ fn an_agents_run_leaves_an_account_removed_while_it_waited() {
         wait.automation = Some(AutomationWait {
             cause: Cause::SignIn,
             again_ms: None,
+            billed: None,
         });
     });
     let starts = agent.chat.starts(&agent.chat.accounts.default);
@@ -7668,6 +7794,7 @@ fn an_agents_run_ends_where_nobody_can_sign_in_to_its_duplicate() {
         wait.automation = Some(AutomationWait {
             cause: Cause::SignIn,
             again_ms: None,
+            billed: None,
         });
     });
     let accounts = &agent.chat.accounts;
@@ -7775,6 +7902,7 @@ fn a_run_whose_account_was_removed_waits_for_the_others() {
         wait.automation = Some(AutomationWait {
             cause: Cause::SignIn,
             again_ms: None,
+            billed: None,
         });
         // As where nothing said when anything is back.
         let waits = wait.waits_for.as_mut().unwrap();
@@ -7804,6 +7932,7 @@ fn an_agents_run_waits_for_its_own_account_where_the_others_history_stays_unread
         return;
     }
     let agent = LimitedAgent::new(|accounts, _| {
+        Limited::without_own_login(accounts);
         let home = accounts.other.resolved_home().unwrap();
         std::fs::write(home.join("projects"), "").unwrap();
     });
