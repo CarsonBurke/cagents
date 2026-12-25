@@ -2259,6 +2259,7 @@ fn unreachable_project<'a>(
     let waiting = matches!(stand_in, StandIn::Waiting(_));
     stand_in_row(
         StandInRow {
+            repository: &project.repository,
             name: &project.name,
             avatar: project.avatar.as_ref(),
             icon: if waiting {
@@ -2306,6 +2307,7 @@ fn unavailable_project(
 ) -> Element<'static, SidebarAction> {
     stand_in_row(
         StandInRow {
+            repository: &project.repository,
             name: &project.name,
             avatar: None,
             icon: toned_icon(Icon::Warning, BadgeTone::Warning),
@@ -2331,6 +2333,8 @@ fn unavailable_project(
 /// What an unavailable project's row says and offers, whichever list it
 /// comes from.
 struct StandInRow<'a> {
+    /// The folder that tells the project from any other.
+    repository: &'a Path,
     name: &'a str,
     avatar: Option<&'a cosmic::iced::advanced::image::Handle>,
     /// The expanded row's leading icon.
@@ -2403,7 +2407,7 @@ fn stand_in_row(
         control = control.id(id);
     }
     let control = grid.mount(crate::interaction::tooltip(control, description.clone()));
-    let control = stand_in_menu(control, retry.clone(), remove.clone());
+    let control = stand_in_menu(row.repository, control, retry.clone(), remove.clone());
     let header = match row.selection {
         Some(selection) => RowInteraction::selectable(control, selection, nav, !modal_open),
         None => control,
@@ -2541,8 +2545,10 @@ fn remove_project(project: &SidebarProject) -> SidebarAction {
     }
 }
 
-/// The header's context menu: Try again, while it can run, and Remove.
+/// The context menu of the header of the project at `repository`: Try again,
+/// while it can run, and Remove.
 fn stand_in_menu(
+    repository: &Path,
     content: Element<'static, SidebarAction>,
     retry: Option<SidebarAction>,
     remove: Option<SidebarAction>,
@@ -2551,7 +2557,7 @@ fn stand_in_menu(
     if retry.is_none() && remove.is_none() {
         return content;
     }
-    crate::interaction::context_menu_lazy(content, move || {
+    crate::interaction::context_menu_lazy(repository, content, move || {
         let mut entries = Vec::with_capacity(2);
         if let Some(retry) = &retry {
             entries.push(Item::Button(
@@ -3088,6 +3094,7 @@ fn project_menu(
     let (entity, nav) = (project.project, project.nav);
     if entity.read_failure().is_some() {
         return stand_in_menu(
+            &entity.repository,
             header,
             retry_project(entity).and_then(|action| gated(action, modal_open)),
             gated(remove_project(entity), modal_open),
@@ -4911,7 +4918,7 @@ fn channel_context_controls(
     }) else {
         return content.into();
     };
-    crate::interaction::context_menu(content, menu)
+    crate::interaction::context_menu(channel_id, content, menu)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4975,7 +4982,7 @@ fn card_context_controls(
         ));
     }
     let menu = widget::menu::items(&std::collections::HashMap::new(), entries);
-    crate::interaction::context_menu(content, menu)
+    crate::interaction::context_menu(card, content, menu)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

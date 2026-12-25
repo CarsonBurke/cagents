@@ -16,8 +16,10 @@ use iced_accessibility::{
     A11yId, A11yNode, A11yTree, IdEq,
     accesskit::{Action, HasPopup, Node, Rect, Role},
 };
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 pub(super) fn surface<'a, Message: Clone + 'static>(
+    subject: impl Hash,
     menu: Vec<widget::menu::Tree<Message>>,
 ) -> Element<'a, Message> {
     let shape = MenuShape::of(&menu);
@@ -29,18 +31,21 @@ pub(super) fn surface<'a, Message: Clone + 'static>(
             Some(menu),
         ),
         shape,
+        subject: subject_key(subject),
         builder: None,
         footprint: layout::Node::new(Size::ZERO),
     })
 }
 
 pub(super) fn lazy_surface<'a, Message: Clone + 'static>(
+    subject: impl Hash,
     builder: impl Fn() -> Vec<widget::menu::Tree<Message>> + 'a,
 ) -> Element<'a, Message> {
-    Element::new(built_on_opening(builder))
+    Element::new(built_on_opening(subject, builder))
 }
 
 pub(super) fn built_on_opening<'a, Message: Clone + 'static>(
+    subject: impl Hash,
     builder: impl Fn() -> Vec<widget::menu::Tree<Message>> + 'a,
 ) -> MenuSurface<'a, Message> {
     MenuSurface {
@@ -51,9 +56,16 @@ pub(super) fn built_on_opening<'a, Message: Clone + 'static>(
             Some(Vec::new()),
         ),
         shape: MenuShape::of::<Message>(&[]),
+        subject: subject_key(subject),
         builder: Some(Box::new(builder)),
         footprint: layout::Node::new(Size::ZERO),
     }
+}
+
+fn subject_key(subject: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    subject.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// What the geometry of a menu depends on.
@@ -92,6 +104,8 @@ impl MenuShape {
 /// Keep the click in window space as well, to size the popup's anchor.
 struct MenuItems {
     shape: MenuShape,
+    /// What the menu is about, as [`super::context_menu`] was told.
+    subject: u64,
     anchor: Point,
     open: bool,
     /// What the runtime last moved this surface's overlay by: minus every
@@ -102,6 +116,7 @@ struct MenuItems {
 pub(super) struct MenuSurface<'a, Message> {
     native: widget::ContextMenu<'a, Message>,
     shape: MenuShape,
+    subject: u64,
     builder: Option<Box<dyn Fn() -> Vec<widget::menu::Tree<Message>> + 'a>>,
     footprint: layout::Node,
 }
@@ -174,6 +189,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
     fn state(&self) -> tree::State {
         tree::State::new(MenuItems {
             shape: self.shape.clone(),
+            subject: self.subject,
             anchor: Point::ORIGIN,
             open: false,
             translation: Vector::ZERO,
@@ -185,8 +201,13 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
     }
 
     fn diff(&mut self, tree: &mut Tree) {
+        // A list matched by position can hand this state to another row. A menu
+        // open on the first would then act on the second, so it closes.
+        let measured = tree.state.downcast_mut::<MenuItems>();
+        let moved = measured.subject != self.subject;
+        measured.subject = self.subject;
         // A closed menu is built as it opens, so it costs a rebuild nothing.
-        if tree.state.downcast_ref::<MenuItems>().open {
+        if measured.open && !moved {
             self.build_menu();
         }
         // An open menu measures its items once, at the click that opens it, and
@@ -210,7 +231,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
         if remeasured {
             measured.shape = self.shape.clone();
         }
-        if remeasured || tree.children.is_empty() {
+        if remeasured || moved || tree.children.is_empty() {
             measured.open = false;
             tree.children = vec![self.native_tree()];
         }
@@ -722,6 +743,12 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
 mod tests {
     use super::*;
     use cosmic::iced::advanced::{clipboard, renderer::Headless};
+
+    fn surface<'a, Message: Clone + 'static>(
+        menu: Vec<widget::menu::Tree<Message>>,
+    ) -> Element<'a, Message> {
+        super::surface((), menu)
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct Action;

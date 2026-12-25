@@ -1508,7 +1508,7 @@ impl PatchModel {
                 .padding([space::XXS, space::XS]),
             )
         });
-        let body = crate::interaction::context_menu_lazy(body, move || {
+        let body = crate::interaction::context_menu_lazy(&self.path, body, move || {
             self.menu(state, &options, &on_event)
         });
         let mut parts = vec![body];

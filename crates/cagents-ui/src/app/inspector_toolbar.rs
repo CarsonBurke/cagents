@@ -98,7 +98,7 @@ impl Cagents {
                 // A dialog refuses the menu's choice as it does the button's.
                 if entry.editors.len() > 1 {
                     let editors = entry.editors;
-                    crate::interaction::context_menu_lazy(button, move || {
+                    crate::interaction::context_menu_lazy(card, button, move || {
                         widget::menu::items(
                             &HashMap::new(),
                             editors

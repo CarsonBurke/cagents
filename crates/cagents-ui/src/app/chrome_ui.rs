@@ -3408,7 +3408,7 @@ impl Cagents {
         let tab = iced::widget::mouse_area(tab)
             .on_enter(Message::ChromeUi(Action::HoverTab(Some(id))))
             .on_exit(Message::ChromeUi(Action::UnhoverTab(id)));
-        crate::interaction::context_menu_lazy(tab, move || {
+        crate::interaction::context_menu_lazy(id, tab, move || {
             widget::menu::items(
                 &pane_menu_bindings(
                     id,

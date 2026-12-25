@@ -1313,6 +1313,7 @@ impl Shared {
                     .name(name.clone())
                     .on_press(action(Action::Figure(target, id, Command::Open)));
                 let preview = crate::interaction::context_menu_lazy(
+                    (target, id),
                     crate::interaction::tooltip(preview, name.clone()),
                     move || {
                         menu(
@@ -1469,7 +1470,7 @@ fn line(
     let row = widget::row::with_children(row)
         .spacing(step::GAP_S)
         .align_y(iced::Alignment::Center);
-    crate::interaction::context_menu_lazy(row, move || {
+    crate::interaction::context_menu_lazy((target, id), row, move || {
         menu(
             target,
             id,

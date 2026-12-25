@@ -467,6 +467,7 @@ fn a_menu_a_key_opened_belongs_to_the_control_it_is_of() {
         let mut ui = UserInterface::build(
             super::window_input(
                 super::context_menu(
+                    (),
                     cosmic::widget::button::custom(
                         cosmic::iced::widget::Space::new().width(100).height(40),
                     )
@@ -2609,6 +2610,7 @@ fn escape_closes_a_menu_open_in_a_panel_before_the_panel() {
         let id = Id::from("panel.control");
         let panel = focused_escape(
             context_menu(
+                (),
                 widget::button::custom(cosmic::iced::widget::Space::new().width(100).height(40))
                     .id(id.clone())
                     .on_press(0_u8),
@@ -3380,7 +3382,7 @@ mod context_menus {
     }
 
     fn row(items: usize) -> Element<'static, Act> {
-        context_menu(bare_row(), menu(items))
+        context_menu((), bare_row(), menu(items))
     }
 
     fn bare_row() -> Element<'static, Act> {
@@ -3630,7 +3632,7 @@ mod context_menus {
         let builds = std::rc::Rc::new(std::cell::Cell::new(0));
         let row = || -> Element<'static, Act> {
             let builds = builds.clone();
-            context_menu_lazy(bare_row(), move || {
+            context_menu_lazy((), bare_row(), move || {
                 builds.set(builds.get() + 1);
                 menu(3)
             })
@@ -3679,14 +3681,14 @@ mod context_menus {
         let view = |own_menu: bool, items: usize| -> Element<'static, Act> {
             let (inner, outer) = (inner.clone(), outer.clone());
             let content = if own_menu {
-                context_menu_lazy(bare_row(), move || {
+                context_menu_lazy((), bare_row(), move || {
                     inner.set(inner.get() + 1);
                     menu(3)
                 })
             } else {
                 bare_row()
             };
-            context_menu_beneath(content, move || {
+            context_menu_beneath((), content, move || {
                 outer.set(outer.get() + 1);
                 menu(items)
             })
@@ -3846,6 +3848,7 @@ mod context_menus {
                 widget::menu::Item::Folder("More".to_owned(), (1..=inner).map(button).collect()),
             ];
             context_menu(
+                (),
                 bare_row(),
                 widget::menu::items(&std::collections::HashMap::new(), entries),
             )
@@ -3857,6 +3860,72 @@ mod context_menus {
             frames.frame(row(5), &[redraw()], ANCHOR);
             assert!(frames.menu_is_open(row(5)));
             assert!(!frames.menu_is_open(row(changed)));
+        }
+    }
+
+    /// Rows of a list that matches them by position: `files`, each with a menu
+    /// that opens it, whose label says `status` too.
+    fn files(files: &[usize], status: &str, lazy: bool) -> Element<'static, Act> {
+        widget::column::with_children(files.iter().map(|&file| {
+            let status = status.to_owned();
+            let menu = move || {
+                widget::menu::items(
+                    &std::collections::HashMap::new(),
+                    vec![widget::menu::Item::Button(
+                        format!("Open {status}"),
+                        None,
+                        Act::Item(file),
+                    )],
+                )
+            };
+            if lazy {
+                context_menu_lazy(file, bare_row(), menu)
+            } else {
+                context_menu(file, bare_row(), menu())
+            }
+        }))
+        .into()
+    }
+
+    #[test]
+    fn an_open_menu_does_not_pass_to_the_row_that_takes_its_place() {
+        for lazy in [false, true] {
+            let mut frames = Frames::new();
+            let before = || files(&[1, 2], "", lazy);
+            // The other row's menu holds as many items under the same names.
+            let after = || files(&[7, 1, 2], "", lazy);
+            frames.frame(before(), &[], ANCHOR);
+            frames.frame(before(), &right_click(), ANCHOR);
+            frames.frame(before(), &[redraw()], ANCHOR);
+            let item = Point::new(220.0, 32.0);
+            frames.frame(before(), &[moved(item)], item);
+            for event in [
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ] {
+                frames.frame(after(), &[Event::Mouse(event)], item);
+            }
+            assert!(frames.messages.is_empty(), "lazy: {lazy}");
+        }
+    }
+
+    #[test]
+    fn an_open_menu_outlives_changes_to_its_own_row() {
+        for lazy in [false, true] {
+            let mut frames = Frames::new();
+            let view = |status| files(&[1, 2], status, lazy);
+            frames.frame(view("new"), &[], ANCHOR);
+            frames.frame(view("new"), &right_click(), ANCHOR);
+            frames.frame(view("new"), &[redraw()], ANCHOR);
+            let item = Point::new(220.0, 32.0);
+            frames.frame(view("old"), &[moved(item)], item);
+            for event in [
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ] {
+                frames.frame(view("old"), &[Event::Mouse(event)], item);
+            }
+            assert_eq!(frames.messages, [Act::Item(1)], "lazy: {lazy}");
         }
     }
 

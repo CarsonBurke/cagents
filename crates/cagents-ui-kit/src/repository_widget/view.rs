@@ -719,6 +719,7 @@ fn file_chrome<'a, M: Clone + 'a>(
                 })
                 .collect();
             secondary.push(crate::interaction::context_menu(
+                card,
                 button,
                 widget::menu::items(&HashMap::new(), entries),
             ));
@@ -1702,9 +1703,11 @@ fn image_document_view<'a>(
         .align_y(Alignment::Center)
         .width(Length::Fill)
         .into(),
-        crate::interaction::context_menu_lazy(image_surface_view(image.clone(), zoom), move || {
-            image_context_menu(card)
-        }),
+        crate::interaction::context_menu_lazy(
+            card,
+            image_surface_view(image.clone(), zoom),
+            move || image_context_menu(card),
+        ),
     ])
     .width(Length::Fill)
     .height(Length::Fill)
@@ -2906,6 +2909,7 @@ pub(super) fn editable_document_view<'a>(
         let editor =
             editor.on_action(move |action| RepositoryAction::EditorAction { card, action });
         crate::interaction::context_menu(
+            card,
             editor,
             editor_context_menu(
                 card,
@@ -3742,7 +3746,7 @@ pub(super) fn diff_model_view<'a>(
                 ),
                 move |key| runtime.diff_text_key(card, key),
             );
-            crate::interaction::context_menu_lazy(body, move || runtime.diff_text_menu(card))
+            crate::interaction::context_menu_lazy(card, body, move || runtime.diff_text_menu(card))
         })
         .into()
     };

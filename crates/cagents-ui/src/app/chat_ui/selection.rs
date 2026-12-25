@@ -155,7 +155,7 @@ pub(super) fn with_menu<'a>(
     target: Target,
     bookmark: Rc<RefCell<Bookmark>>,
 ) -> Element<'a, Message> {
-    crate::interaction::context_menu_beneath(transcript, move || {
+    crate::interaction::context_menu_beneath(target, transcript, move || {
         use widget::menu::Item;
         if bookmark.borrow().range().is_none() {
             return Vec::new();

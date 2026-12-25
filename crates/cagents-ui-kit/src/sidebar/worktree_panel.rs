@@ -3143,7 +3143,7 @@ fn change_row_view<'a>(
     let identity = if modal_open {
         identity
     } else {
-        change_context_controls(identity, move || {
+        change_context_controls((&source.key, area, &row.entry.path), identity, move || {
             change_menu(source, area, row, is_picked, picked, menus)
         })
     };
