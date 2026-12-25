@@ -27,6 +27,12 @@ const PROJECTS: usize = 5;
 const NAME_WIDTH: f32 = 128.0;
 const OPEN_FOLDER_ID: &str = "start.open-folder";
 const NEW_CHAT_ID: &str = "empty.new-chat";
+/// What [`Message::NewBrowser`] is called: only Linux has browser panes.
+pub(super) const NEW_BROWSER: &str = if cfg!(target_os = "linux") {
+    "New browser"
+} else {
+    "Open in system browser"
+};
 /// How long an agent's button rests once a check the person asked for gives
 /// it something else to do, so a second press of "Check again" starts nothing.
 #[cfg(not(test))]
@@ -729,12 +735,7 @@ impl Cagents {
         actions.extend([
             quick(
                 Icon::Browser,
-                if cfg!(target_os = "linux") {
-                    "New browser"
-                } else {
-                    "Open in system browser"
-                }
-                .into(),
+                NEW_BROWSER.into(),
                 "empty.new-browser",
                 Message::NewBrowser,
             ),

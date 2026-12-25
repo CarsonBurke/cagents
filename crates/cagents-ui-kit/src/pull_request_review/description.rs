@@ -30,6 +30,10 @@ impl Description {
         self.scroll = widget::Id::unique();
     }
 
+    pub(super) fn name_after(&mut self, pull_request: &str) {
+        self.scroll = widget::Id::new(format!("{pull_request}.description"));
+    }
+
     pub(super) fn restyle(&mut self, theme: crate::settings::SyntaxTheme) {
         self.article.restyle(theme);
     }

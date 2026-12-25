@@ -1606,6 +1606,7 @@ impl State {
                         // draws around a card, at either end of the lane.
                         .padding(design::with_vertical_rail(Padding::new(CARD_LIST_INSET))),
                     )
+                    .id(widget::Id::new(lane_id(column)))
                     .direction(iced::widget::scrollable::Direction::Vertical(
                         design::scrollbar(),
                     ))
@@ -1653,6 +1654,7 @@ impl State {
                         space::L,
                     ]))),
                 )
+                .id(widget::Id::new("work.list"))
                 .direction(iced::widget::scrollable::Direction::Vertical(
                     design::scrollbar(),
                 ))
@@ -2437,6 +2439,16 @@ fn lane_meaning(column: Column) -> &'static str {
         Column::InReview => "An open pull request that isn't a draft",
         Column::Landed => "Merged, with nothing left here beyond it",
         Column::Stale => "Nothing has happened here for days",
+    }
+}
+
+fn lane_id(column: Column) -> &'static str {
+    match column {
+        Column::Active => "work.lane.active",
+        Column::InProgress => "work.lane.in-progress",
+        Column::InReview => "work.lane.in-review",
+        Column::Landed => "work.lane.landed",
+        Column::Stale => "work.lane.stale",
     }
 }
 

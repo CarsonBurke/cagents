@@ -30,6 +30,8 @@ const TO_SETTLE: Duration = Duration::from_secs(10);
 /// up as well, `TO_RETURN` each time.
 const RESTARTS: usize = 2;
 const RESTARTS_IN: Duration = Duration::from_secs(120);
+/// A reason longer than this isn't one clause.
+const MOST_LETTERS: usize = 300;
 
 pub(crate) type Id = u32;
 
@@ -40,14 +42,36 @@ pub(crate) struct Start {
     /// The service whose program has just failed here, so that this one doesn't ask for it
     /// again.
     pub tried: Option<String>,
+    /// How the program before it crashed, if that's why it's started: one clause it can tell
+    /// its service.
+    pub crashed: Option<String>,
+}
+
+impl Start {
+    /// The same program once more after its own crash, and what it can tell of that: with a
+    /// service it has tried, it would take the crash for that service's program's.
+    fn again(self, crash: Option<String>) -> (Self, Option<String>) {
+        let own = crash.filter(|_| self.tried.is_none());
+        (self, own)
+    }
 }
 
 /// How a program ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Ended {
     pub status: i32,
+    pub signal: Option<i32>,
     /// By itself without an error, or because someone asked it to.
     pub meant: bool,
+}
+
+impl Ended {
+    fn crash(self) -> Option<String> {
+        (!self.meant).then(|| match self.signal {
+            Some(signal) => format!("its window crashed (signal {signal})"),
+            None => format!("its window crashed (status {})", self.status),
+        })
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -90,6 +114,10 @@ struct Side {
     gone: bool,
     /// The service it follows, as it calls it.
     follows: Option<String>,
+    /// How the last program that was to follow it crashed.
+    lost_to: Option<String>,
+    /// What it let go for that one was changed, so it has to be started anew.
+    anew: bool,
 }
 
 impl Side {
@@ -152,6 +180,20 @@ struct Next {
     until: Instant,
     /// Started again after a crash, not to replace a program.
     again: bool,
+    /// What it was told of that crash.
+    told: Option<String>,
+    /// Why it can't, in its own words.
+    cant: Option<String>,
+    /// It was killed for being too late, or because nobody wants it any more. How it ends
+    /// says nothing about it then.
+    killed: bool,
+}
+
+impl Next {
+    fn crash(&self, how: Ended) -> Option<String> {
+        let own = !self.killed && !self.side.closing;
+        self.cant.clone().or_else(|| how.crash().filter(|_| own))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -194,13 +236,19 @@ impl Course {
         let Some(Wish { start, why, ask }) = self.asked.take() else {
             return vec![Do::Kill(id)];
         };
+        let told = start.crashed.clone();
         let side = Side {
             id,
-            again: start,
+            again: Start {
+                crashed: None,
+                ..start
+            },
             closing: false,
             asked: false,
             gone: false,
             follows: None,
+            lost_to: None,
+            anew: false,
         };
         // A program that was told to wait for this word has nobody else to say it.
         let todo = match why {
@@ -227,6 +275,9 @@ impl Course {
             stage,
             until,
             again,
+            told,
+            cant: None,
+            killed: false,
         });
         todo
     }
@@ -239,7 +290,7 @@ impl Course {
     /// What was to be started can't be.
     pub fn not_started(&mut self) -> Vec<Do> {
         match self.asked.take() {
-            Some(wish) if self.has.is_some() => self.keep_the_old(wish.ask),
+            Some(wish) if self.has.is_some() => self.keep_the_old(wish.ask, None),
             // Without a keeper it may do.
             Some(wish) => vec![Do::StepAside(wish.start)],
             None => Vec::new(),
@@ -257,16 +308,14 @@ impl Course {
                     side.again.arguments = arguments;
                 }
                 if let Some(follows) = window.get("follows") {
-                    side.follows = Some(match follows {
-                        Value::String(name) => name.clone(),
-                        other => other.to_string(),
-                    });
+                    side.follows = Some(clause(follows));
                 }
             }
             side.closing |= is("closing");
         }
         let mut todo = Vec::new();
-        if self.has.as_ref().is_some_and(|side| side.id == id) {
+        if let Some(side) = self.has.as_mut().filter(|side| side.id == id) {
+            side.anew |= is("again");
             if is("closing") || is("withdraw") {
                 self.later = None;
                 todo.extend(self.stop_next(now));
@@ -305,11 +354,14 @@ impl Course {
         let Some(next) = self.next.as_mut().filter(|next| next.side.id == id) else {
             return todo;
         };
-        if word.contains_key("cant") {
-            let ask = next.ask.clone();
+        if let Some(why) = word.get("cant") {
+            if !next.killed {
+                next.cant = Some(clause(why));
+            }
+            let (ask, cant) = (next.ask.clone(), next.cant.clone());
             todo.extend(self.stop_next(now));
             if self.next.is_none() {
-                todo.extend(self.keep_the_old(ask));
+                todo.extend(self.keep_the_old(ask, cant));
             }
         } else if is("ready") && next.stage == Stage::Coming {
             next.stage = Stage::Waiting;
@@ -327,19 +379,28 @@ impl Course {
 
     pub fn ended(&mut self, id: Id, how: Ended, sight: &impl Sight, now: Instant) -> Vec<Do> {
         if self.has.as_ref().is_some_and(|side| side.id == id) {
-            let side = self.has.take().expect("just seen");
+            let mut side = self.has.take().expect("just seen");
             // It was its wish; the one that comes instead has its own.
             self.later = None;
-            if side.closing || how.meant && !side.gone {
+            if side.closing || how.meant && !side.gone && !side.anew {
                 let mut todo = self.drop_next();
                 todo.push(Do::End(how.status));
                 return todo;
             }
             return match self.next.as_ref().map(|next| next.stage) {
+                None if side.anew => {
+                    // It has come back from any later one, so none before it counts.
+                    self.before = None;
+                    let crashed = side.lost_to.take();
+                    self.start_again(side.come_back(), how, crashed, sight, now)
+                }
                 None => {
                     let unproven = self.unproven.take().is_some_and(|until| now < until);
-                    let before = self.before.take().filter(|_| unproven);
-                    self.start_again(before.unwrap_or(side.again), how, sight, now)
+                    let (start, crashed) = match self.before.take().filter(|_| unproven) {
+                        Some(before) => (before, how.crash()),
+                        None => side.again.again(how.crash()),
+                    };
+                    self.start_again(start, how, crashed, sight, now)
                 }
                 Some(stage) => {
                     self.before = Some(side.come_back());
@@ -355,16 +416,21 @@ impl Course {
         let Some(next) = self.next.take_if(|next| next.side.id == id) else {
             return Vec::new();
         };
+        let crashed = next.crash(how);
         match &self.has {
-            Some(_) => self.keep_the_old(next.ask),
+            Some(_) => self.keep_the_old(next.ask, crashed),
             None if next.again
                 && (next.side.closing || how.meant && next.stage != Stage::Ending) =>
             {
                 vec![Do::End(how.status)]
             }
             None => {
-                let start = self.before.take().unwrap_or(next.side.again);
-                self.start_again(start, how, sight, now)
+                let (start, crashed) = match self.before.take() {
+                    Some(before) => (before, crashed),
+                    None => next.side.again.again(crashed),
+                };
+                // One that was only too slow has told nobody of the crash before it.
+                self.start_again(start, how, crashed.or(next.told), sight, now)
             }
         }
     }
@@ -509,6 +575,7 @@ impl Course {
         // Its end is what decides; see `ended`.
         if let Some(next) = &mut self.next {
             next.until += TO_READY;
+            next.killed = true;
         }
         vec![Do::Kill(id)]
     }
@@ -525,6 +592,7 @@ impl Course {
         };
         next.stage = Stage::Ending;
         next.until = now + TO_GONE;
+        next.killed = true;
         vec![Do::Kill(next.side.id)]
     }
 
@@ -535,13 +603,19 @@ impl Course {
     }
 
     /// The program that has the window hears that nothing came of what it asked for, and goes
-    /// on if it was to let go. Then it gets what it has asked for since.
-    fn keep_the_old(&mut self, ask: Option<Value>) -> Vec<Do> {
+    /// on if it was to let go. If the new program crashed, it hears that too. Then it gets
+    /// what it has asked for since.
+    fn keep_the_old(&mut self, ask: Option<Value>, crashed: Option<String>) -> Vec<Do> {
         self.left = None;
         let Some(old) = &mut self.has else {
             return Vec::new();
         };
-        let mut todo = vec![Do::Say(old.id, about("stay", ask))];
+        let mut stay = about("stay", ask);
+        if let Some(crashed) = &crashed {
+            stay["crashed"] = crashed.as_str().into();
+        }
+        old.lost_to = crashed;
+        let mut todo = vec![Do::Say(old.id, stay)];
         if old.asked {
             todo.push(Do::LetThrough);
         }
@@ -556,13 +630,14 @@ impl Course {
         &mut self,
         start: Start,
         how: Ended,
+        crashed: Option<String>,
         sight: &impl Sight,
         now: Instant,
     ) -> Vec<Do> {
         if !sight.stands() || !self.may_start_again(now) {
             return vec![Do::End(how.status)];
         }
-        self.start(start, Why::Crashed)
+        self.start(Start { crashed, ..start }, Why::Crashed)
     }
 
     fn may_start_again(&mut self, now: Instant) -> bool {
@@ -587,11 +662,22 @@ fn about(name: &str, ask: Option<Value>) -> Value {
     word
 }
 
+/// What a program said, fit for the environment of the next one.
+fn clause(said: &Value) -> String {
+    let text = match said {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    let plain = |letter: char| if letter.is_control() { ' ' } else { letter };
+    text.chars().take(MOST_LETTERS).map(plain).collect()
+}
+
 fn start_of(word: &Value) -> Option<Start> {
     Some(Start {
         program: word.get("program")?.as_str()?.into(),
         arguments: strings(word.get("arguments")).unwrap_or_default(),
         tried: None,
+        crashed: None,
     })
 }
 

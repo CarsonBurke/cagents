@@ -1089,6 +1089,7 @@ impl<'a> View<'a> {
                         space::L,
                     ]))),
                 )
+                .id(widget::Id::new("worktrees.list"))
                 .direction(iced::widget::scrollable::Direction::Vertical(
                     design::scrollbar(),
                 ))

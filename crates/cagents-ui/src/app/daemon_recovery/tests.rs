@@ -3043,3 +3043,295 @@ fn a_session_scoped_close_is_refused_before_anything_is_proven_or_asked() {
         "{refusal:?}"
     );
 }
+
+fn publish_closed_receipt(runtime: &Path, source: &TerminalSession) {
+    let holders = runtime.join("holders");
+    crate::secure_file::prepare_private_directory(&holders).unwrap();
+    let current = crate::terminal::holder::Process::read(std::process::id() as i32).unwrap();
+    let dead = crate::terminal::holder::Process {
+        pid: current.pid,
+        start: current.start.wrapping_add(1),
+    };
+    let boot = source
+        .continuity
+        .live_proof()
+        .expect("closed receipt fixture requires live proof")
+        .boot_id;
+    let record = crate::terminal::holder::Record {
+        version: 5,
+        build: None,
+        kind: crate::daemon::holder_registry::Kind::Terminal,
+        application: crate::instance::APPLICATION_ID.into(),
+        boot,
+        terminal: source.id,
+        holder: dead.clone(),
+        root: dead,
+    };
+    let recovery = crate::terminal::holder::Recovery {
+        source: source.clone(),
+        previous_sources: Vec::new(),
+        relaunches: Vec::new(),
+        options: crate::terminal::TerminalSpawnOptions::default(),
+        execution_environment: None,
+        execution_recipe: None,
+        archived_history: None,
+    };
+    crate::terminal::holder::cleanup::publish_in(&holders, &record, &recovery).unwrap();
+}
+
+#[test]
+fn verified_closed_receipt_prevents_automatic_relaunch_while_allowing_explicit_retry() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let original = session(directory.path(), &proof("old"));
+    let replacement_proof = proof("replacement");
+    let _lease = lease(directory.path(), &replacement_proof);
+    publish_closed_receipt(directory.path(), &original);
+
+    // Automatic recovery must not resurrect a terminal whose same-boot holder
+    // already published a verified `.closed` receipt.
+    let server = discovery(&socket, replacement_proof.clone(), Vec::new(), 2);
+    let refusal = reconcile_at(original.clone(), false, &socket, directory.path())
+        .err()
+        .expect("verified closed receipt must suppress automatic relaunch");
+    server.join().unwrap();
+    assert_eq!(refusal, crate::terminal::recovery::TERMINAL_ALREADY_CLOSED);
+
+    // Read-only batched inspection still classifies the closed terminal as
+    // absent/relaunch-available rather than unavailable.
+    fs::remove_file(&socket).unwrap();
+    let server = discovery(&socket, replacement_proof.clone(), Vec::new(), 2);
+    let batched_inventory = RecoveryInventory::default();
+    let inspected = reconcile_batched_on(
+        original.clone(),
+        &socket,
+        false,
+        false,
+        &batched_inventory,
+        std::slice::from_ref(&original),
+        || ready_at(&socket),
+        directory.path(),
+        |_, _| Ok(None),
+    )
+    .expect("read-only inspection should settle as absent rather than unavailable");
+    drop(batched_inventory);
+    server.join().unwrap();
+    assert!(!inspected.attach_completed);
+    assert_eq!(inspected.expected_host, Some(replacement_proof.clone()));
+    assert!(matches!(
+        inspected.session.continuity,
+        TerminalContinuity::RelaunchAvailable {
+            last_exit: None,
+            ..
+        }
+    ));
+    drop(inspected);
+
+    // Explicit Retry still launches cleanly even when a `.closed` receipt exists.
+    fs::remove_file(&socket).unwrap();
+    let server = discovery(&socket, replacement_proof.clone(), Vec::new(), 2);
+    let retried = reconcile_at(original.clone(), true, &socket, directory.path()).unwrap();
+    server.join().unwrap();
+    assert_ne!(retried.session.id, original.id);
+    assert_eq!(retried.expected_host, Some(replacement_proof.clone()));
+    drop(retried);
+
+    // A prior-boot receipt must not suppress recovery after reboot.
+    let reboot_dir = tempfile::tempdir().unwrap();
+    let reboot_socket = reboot_dir.path().join("daemon.sock");
+    let prior_boot = session(reboot_dir.path(), &other_boot("old"));
+    let _reboot_lease = lease(reboot_dir.path(), &replacement_proof);
+    publish_closed_receipt(reboot_dir.path(), &prior_boot);
+    let server = discovery(&reboot_socket, replacement_proof, Vec::new(), 2);
+    let recovered = reconcile_at(prior_boot.clone(), false, &reboot_socket, reboot_dir.path())
+        .expect("prior-boot receipt must not suppress recovery");
+    server.join().unwrap();
+    assert_ne!(recovered.session.id, prior_boot.id);
+}
+
+#[test]
+fn closed_receipt_allows_close_past_lineage_unit_unreadable_but_keeps_conversation() {
+    use std::os::unix::fs::symlink;
+
+    let current = proof("after-restart");
+    let prove_in = |runtime: &Path, saved: &TerminalSession, proc_root: &Path, probes: usize| {
+        let socket = runtime.join("daemon.sock");
+        let _ = fs::remove_file(&socket);
+        let server = inventory(
+            &socket,
+            current.clone(),
+            Inventory {
+                owner_probes: probes,
+                ..Default::default()
+            },
+        );
+        let result = prove_not_hosted_at(saved, &socket, proc_root, no_holder, &[])
+            .map_err(|kept| kept.reason);
+        server.join().unwrap();
+        result
+    };
+
+    // 1. Lingering lineage process on both live-proof and Exited sources.
+    let runtime = tempfile::tempdir().unwrap();
+    let _lease = lease(runtime.path(), &current);
+    let proc_root = tempfile::tempdir().unwrap();
+    let saved = session(runtime.path(), &proof("before-restart"));
+    process_with(
+        proc_root.path(),
+        format!("CAGENTS_TERMINAL_ID={}", saved.id),
+    );
+    assert!(prove_in(runtime.path(), &saved, proc_root.path(), 1).is_err());
+    publish_closed_receipt(runtime.path(), &saved);
+    assert_eq!(
+        prove_in(runtime.path(), &saved, proc_root.path(), 2),
+        Ok(())
+    );
+
+    let mut ended = saved;
+    ended.continuity = TerminalContinuity::Exited {
+        last_exit: crate::model::TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    assert_eq!(
+        prove_in(runtime.path(), &ended, proc_root.path(), 2),
+        Ok(())
+    );
+
+    // 2. Lingering process in the saved systemd unit.
+    let unit_runtime = tempfile::tempdir().unwrap();
+    let _unit_lease = lease(unit_runtime.path(), &current);
+    let unit_proc = tempfile::tempdir().unwrap();
+    let mut scoped = session(unit_runtime.path(), &proof("before-restart"));
+    in_named_scope(&mut scoped);
+    process_with(unit_proc.path(), "PATH=/usr/bin".into());
+    fs::write(
+        unit_proc.path().join("4242/cgroup"),
+        "0::/user.slice/app.slice/recovered-1.scope\n",
+    )
+    .unwrap();
+    assert!(prove_in(unit_runtime.path(), &scoped, unit_proc.path(), 1).is_err());
+    publish_closed_receipt(unit_runtime.path(), &scoped);
+    assert_eq!(
+        prove_in(unit_runtime.path(), &scoped, unit_proc.path(), 2),
+        Ok(())
+    );
+
+    // 3. Unreadable process.
+    let unreadable_runtime = tempfile::tempdir().unwrap();
+    let _unreadable_lease = lease(unreadable_runtime.path(), &current);
+    let unreadable_proc = tempfile::tempdir().unwrap();
+    let unreadable_saved = session(unreadable_runtime.path(), &proof("before-restart"));
+    let _ = unreadable_process(unreadable_proc.path());
+    assert!(
+        prove_in(
+            unreadable_runtime.path(),
+            &unreadable_saved,
+            unreadable_proc.path(),
+            1
+        )
+        .is_err()
+    );
+    publish_closed_receipt(unreadable_runtime.path(), &unreadable_saved);
+    assert_eq!(
+        prove_in(
+            unreadable_runtime.path(),
+            &unreadable_saved,
+            unreadable_proc.path(),
+            2
+        ),
+        Ok(())
+    );
+
+    // 4. Live conversation writer is STILL protected even with a verified
+    // `.closed` receipt and even when a lower-PID lineage process appears first.
+    let conv_runtime = tempfile::tempdir().unwrap();
+    let _conv_lease = lease(conv_runtime.path(), &current);
+    let conv_proc = tempfile::tempdir().unwrap();
+    let conversation = "12345678-1234-4234-8234-123456789abc";
+    let mut agent = session(conv_runtime.path(), &proof("before-restart"));
+    agent.launch.program = "claude".into();
+    agent.launch.arguments = vec!["--resume".into(), conversation.into()];
+    publish_closed_receipt(conv_runtime.path(), &agent);
+
+    let lineage_pid = u32::MAX - 3;
+    let lineage_dir = conv_proc.path().join(lineage_pid.to_string());
+    fs::create_dir(&lineage_dir).unwrap();
+    fs::write(
+        lineage_dir.join("stat"),
+        format!("{lineage_pid} (sleep) S 1 {lineage_pid} {lineage_pid} 0"),
+    )
+    .unwrap();
+    fs::write(lineage_dir.join("cmdline"), "sleep\0").unwrap();
+    fs::write(
+        lineage_dir.join("environ"),
+        format!("CAGENTS_TERMINAL_ID={}\0", agent.id),
+    )
+    .unwrap();
+
+    let conv_pid = u32::MAX - 2;
+    let conv_dir = conv_proc.path().join(conv_pid.to_string());
+    fs::create_dir(&conv_dir).unwrap();
+    fs::write(
+        conv_dir.join("stat"),
+        format!("{conv_pid} (claude) S 1 {conv_pid} {conv_pid} 0"),
+    )
+    .unwrap();
+    symlink("/usr/bin/claude", conv_dir.join("exe")).unwrap();
+    fs::write(
+        conv_dir.join("cmdline"),
+        format!("claude\0--resume\0{conversation}\0"),
+    )
+    .unwrap();
+    fs::write(conv_dir.join("environ"), "PATH=/bin\0").unwrap();
+
+    let refusal = prove_in(conv_runtime.path(), &agent, conv_proc.path(), 1).unwrap_err();
+    assert!(
+        refusal.contains("still running this terminal's conversation"),
+        "{refusal}"
+    );
+    assert!(refusal.contains(&conv_pid.to_string()), "{refusal}");
+
+    // Even when another live terminal is listed and the conversation writer
+    // carries both that terminal's ID and this session's recovery origin,
+    // the conversation check must still fail closed and refuse Close.
+    let other_hosted = session(conv_runtime.path(), &current);
+    fs::write(
+        conv_dir.join("environ"),
+        format!(
+            "CAGENTS_TERMINAL_ID={}\0CAGENTS_RECOVERY_ORIGIN={}\0",
+            other_hosted.id, agent.id
+        ),
+    )
+    .unwrap();
+    let socket = conv_runtime.path().join("daemon.sock");
+    let _ = fs::remove_file(&socket);
+    let server = inventory(
+        &socket,
+        current.clone(),
+        Inventory {
+            terminals: vec![descriptor(&other_hosted)],
+            owner_probes: 1,
+            ..Default::default()
+        },
+    );
+    let refusal = prove_not_hosted_at(&agent, &socket, conv_proc.path(), no_holder, &[])
+        .unwrap_err()
+        .reason;
+    server.join().unwrap();
+    assert!(
+        refusal.contains("still running this terminal's conversation"),
+        "{refusal}"
+    );
+    assert!(refusal.contains(&conv_pid.to_string()), "{refusal}");
+
+    // Once the conversation writer exits, only the lingering lineage process
+    // remains, which the verified `.closed` receipt allows Close to pass over.
+    fs::remove_dir_all(&conv_dir).unwrap();
+    assert_eq!(
+        prove_in(conv_runtime.path(), &agent, conv_proc.path(), 2),
+        Ok(())
+    );
+}

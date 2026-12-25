@@ -105,7 +105,8 @@ pub(crate) use session_launch::{
 };
 #[cfg(feature = "host")]
 pub use session_launch::{
-    antigravity_account_settings, claude_own_default_mode, managed_claude_attribution,
+    antigravity_account_settings, claude_environment_names_mode, claude_own_default_mode,
+    managed_claude_attribution,
 };
 #[cfg(any(feature = "host", feature = "ui"))]
 pub use session_launch::{
@@ -158,6 +159,20 @@ pub fn is_sandbox_request_id(request_id: &str) -> bool {
 /// authorizing it.
 pub fn declines(action: &str) -> bool {
     matches!(action, "deny" | "decline" | "reject" | "cancel" | "abort")
+}
+
+/// Whether `text` is Codex's `/goal` command and leaves no goal to work on:
+/// one that pauses, clears or only shows it.
+pub fn rests_codex_goal(text: &str) -> bool {
+    text.trim().strip_prefix('/').is_some_and(|command| {
+        let (name, rest) = command
+            .split_once(char::is_whitespace)
+            .unwrap_or((command, ""));
+        name.eq_ignore_ascii_case("goal")
+            && ["", "pause", "clear"]
+                .iter()
+                .any(|rests| rest.trim().eq_ignore_ascii_case(rests))
+    })
 }
 
 /// Whether a provider-level failure requires the reader to renew the login.
@@ -370,7 +385,7 @@ use launch::*;
 pub use launch::{
     ANTIGRAVITY_BYPASS, Launch, acp_permission_mode, apply_acp_permission_mode,
     apply_claude_permission_mode, apply_native_permission_mode, apply_terminal_permission_mode,
-    clear_claude_permission_mode,
+    clear_claude_mode_options, clear_claude_permission_mode,
 };
 
 /// What a card is asking the daemon to do with a conversation.
@@ -552,10 +567,14 @@ pub const OWNERSHIP_CHANGING: &str =
 
 impl StartFailure {
     /// Whether the daemon refused this only for the moment, because it is
-    /// still bringing the chat up ([`OWNERSHIP_CHANGING`]). An attach-only
-    /// attempt adds its own words after the daemon's.
+    /// still bringing the chat up ([`OWNERSHIP_CHANGING`]) or taking it over
+    /// from the daemon before it. An attach-only attempt adds its own words
+    /// after the daemon's.
     pub fn is_ownership_changing(&self) -> bool {
-        self.recovery == Recovery::Retry && self.message.starts_with(OWNERSHIP_CHANGING)
+        self.recovery == Recovery::Retry
+            && [OWNERSHIP_CHANGING, crate::terminal_ipc::DAEMON_TAKING_OVER]
+                .iter()
+                .any(|refusal| self.message.starts_with(refusal))
     }
 
     pub fn retry(message: impl Into<String>) -> Self {
@@ -1554,6 +1573,48 @@ pub struct Snapshot {
         skip_serializing_if = "crate::terminal_ipc::before_returned_drafts"
     )]
     pub returned_draft: Option<String>,
+    /// The permission mode chosen for what comes next, while a turn runs or
+    /// could still begin in `permission_mode`, which the provider can't change
+    /// under it. `None` once it is in force.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_next_permission_mode"
+    )]
+    pub next_permission_mode: Option<String>,
+    /// The permission mode asked for last, where the provider answered that it
+    /// doesn't take it. `None` once one is asked for again, or shows. An
+    /// answer that only holds for now isn't told here.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_next_permission_mode"
+    )]
+    pub refused_permission_mode: Option<String>,
+    /// What the conversation's next process has to finish if this one ends now,
+    /// in the words of the provider's own adapter, which reads it back. Empty
+    /// once nothing is left, and `None` where this process never spoke of it.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_next_permission_mode"
+    )]
+    pub left_to_do: Option<String>,
+    /// The fork the provider made last of this conversation, told before
+    /// `forked` names it and again with that. `None` as well where this process
+    /// doesn't tell.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_next_permission_mode"
+    )]
+    pub fork_made: Option<ForkMade>,
+}
+
+impl Snapshot {
+    /// The permission mode the conversation goes on in: the one chosen for its
+    /// next turn, or the one in force.
+    pub fn permission_mode_ahead(&self) -> Option<&str> {
+        self.next_permission_mode
+            .as_deref()
+            .or(self.permission_mode.as_deref())
+    }
 }
 
 impl Serialize for Snapshot {
@@ -1566,39 +1627,42 @@ impl<'de> Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use crate::terminal_ipc::{
             ACP_REASONING_OBSERVATIONS, BACKGROUND_WORK, COMPACTION_STATUS, HISTORY_EXTENTS,
-            PLAN_TURN, PROVIDER_PARKING, READER_STOP_ATTRIBUTION, RETURNED_DRAFTS, SCHEDULES,
-            SEND_QUEUED_NOW, WithoutTrailing, decoding_before,
+            NEXT_PERMISSION_MODE, PLAN_TURN, PROVIDER_PARKING, READER_STOP_ATTRIBUTION,
+            RETURNED_DRAFTS, SCHEDULES, SEND_QUEUED_NOW, WithoutTrailing, decoding_before,
         };
 
         if decoding_before(SEND_QUEUED_NOW) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 10));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 14));
         }
         if decoding_before(ACP_REASONING_OBSERVATIONS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 9));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 13));
         }
         if decoding_before(HISTORY_EXTENTS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 8));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 12));
         }
         if decoding_before(SCHEDULES) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 11));
         }
         if decoding_before(PROVIDER_PARKING) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 10));
         }
         if decoding_before(READER_STOP_ATTRIBUTION) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 9));
         }
         if decoding_before(COMPACTION_STATUS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 8));
         }
         if decoding_before(PLAN_TURN) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
         }
         if decoding_before(BACKGROUND_WORK) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
         }
         if decoding_before(RETURNED_DRAFTS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 1));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
+        }
+        if decoding_before(NEXT_PERMISSION_MODE) {
+            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
         }
         Self::deserialize(deserializer)
     }
@@ -1760,6 +1824,21 @@ pub fn exited_queue_fingerprint<'a>(ids: impl IntoIterator<Item = &'a str>) -> [
         hash.update(id.as_bytes());
     }
     hash.finalize().into()
+}
+
+/// A fork, and what its own process has to put right before anything begins
+/// there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkMade {
+    /// Its conversation's ID.
+    pub id: String,
+    /// The permission mode it is to have, which is the one chosen last in the
+    /// chat it was made from. `None` where that has none with a name.
+    pub permission_mode: Option<String>,
+    /// Whether the provider has taken that mode for it.
+    pub confirmed: bool,
+    /// What its process has to finish, as [`Snapshot::left_to_do`] tells it.
+    pub left_to_do: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3495,6 +3574,39 @@ pub fn continue_after_cut(at: &str, cut: &crate::agent_execution::CutOff) -> Str
     text
 }
 
+/// How [`ask_again`] ends.
+const ASKED_AGAIN: &str = "This conversation may have lost its end when the computer went down, so what you were working on stands above once more. Some or all of it may be done even if nothing here says so. Look at the files and everything else it is about to find out.";
+
+/// `prompt` for a conversation that may have lost it with what it did about
+/// it, then `notice`, the prompt of cagents' own that has the agent go on. The
+/// prompt comes first, as a command is one only where it opens the message.
+#[cfg(feature = "host")]
+pub fn ask_again(prompt: &str, notice: &str) -> String {
+    let gap = if prompt.is_empty() { "" } else { "\n\n" };
+    format!("{prompt}{gap}{notice}\n\n{ASKED_AGAIN}")
+}
+
+/// What a message that another agent or cagents sent says of itself, before
+/// the end of its first line, where [`ask_again`] would say it of a person's.
+#[cfg(feature = "host")]
+pub const GIVEN_AGAIN: &str = "; given to you again, because you were cut off while working on it when the computer went down, and this conversation may have lost it: some or all of it may be done already, so find out before you do any of it again, and don't run again in the same way what may have brought the computer down";
+
+/// The prompt in what [`ask_again`] made of it, if `text` is that and the
+/// prompt has any words.
+fn asked_again(text: &str) -> Option<&str> {
+    let text = text.trim_end();
+    if !text.ends_with(ASKED_AGAIN) || internal_notice(text).is_some() {
+        return None;
+    }
+    // The notice is a few paragraphs, of which a later one can read as a
+    // notice by itself.
+    text.rmatch_indices("\n\n")
+        .take(6)
+        .filter(|(gap, _)| internal_notice(&text[gap + 2..]).is_some())
+        .last()
+        .map(|(gap, _)| &text[..gap])
+}
+
 /// What the daemon asks an automation's agent whose turn a sign-in that had
 /// ended stopped, once its account is signed in again.
 pub const CONTINUE_SIGNED_IN: &str = "Your account was signed out, and that stopped your turn before it finished. It is signed in again. Check what you had already done, then carry on with the task from where you left off.";
@@ -3592,6 +3704,15 @@ fn prompt_end(text: &str) -> Option<usize> {
 /// the first line of `text` ends. Every one of these is fixed text or ends in
 /// it, so where it ends is certain.
 fn leading_prompt(text: &str, line: usize) -> Option<(usize, Option<&'static str>)> {
+    let (length, notice) = leading_notice(text, line)?;
+    let again = text[length..]
+        .strip_prefix("\n\n")
+        .and_then(|added| added.strip_prefix(ASKED_AGAIN));
+    Some((again.map_or(length, |rest| text.len() - rest.len()), notice))
+}
+
+/// As [`leading_prompt`], without what [`ask_again`] adds.
+fn leading_notice(text: &str, line: usize) -> Option<(usize, Option<&'static str>)> {
     for (prompt, notice) in [
         (CONTINUE_AFTER_UPDATE, CONTINUED_AFTER_UPDATE_NOTICE),
         (CONTINUE_PAST_LIMIT, CONTINUED_PAST_LIMIT_NOTICE),
@@ -3648,6 +3769,9 @@ fn after_ended_commands(text: &str) -> Option<&str> {
 /// in its place: the person did not write it, so it must not read as their
 /// message. Its words stay in the notice's body for whoever opens it.
 ///
+/// A person's prompt that cagents gave the conversation again is their message
+/// as it was, without the words that are not theirs.
+///
 /// Messages between agents are the courier's, which seals them, so this
 /// recognizes only prompts that name no sender. A person who types one of
 /// these prompts word for word sees it as cagents' own, which claims
@@ -3656,13 +3780,20 @@ pub fn internal_prompt(item: &Item) -> Option<ItemContent> {
     let ItemContent::Text {
         text,
         thinking: false,
-        ..
+        phase,
     } = &item.content
     else {
         return None;
     };
     if item.role != Role::User {
         return None;
+    }
+    if let Some(prompt) = asked_again(text) {
+        return Some(ItemContent::Text {
+            text: prompt.into(),
+            thinking: false,
+            phase: *phase,
+        });
     }
     let (summary, body) = internal_notice(text)?;
     Some(ItemContent::Delivery {
@@ -3674,7 +3805,7 @@ pub fn internal_prompt(item: &Item) -> Option<ItemContent> {
     })
 }
 
-/// As [`internal_prompt`], in place. Whether `item` was one.
+/// As [`internal_prompt`], in place. Whether cagents worded any of `item`.
 pub fn recognize_internal_prompt(item: &mut Item) -> bool {
     match internal_prompt(item) {
         Some(content) => {
@@ -4794,6 +4925,14 @@ pub enum Event {
     },
     Capabilities(Capabilities),
     PermissionMode(Option<String>),
+    /// The permission mode that follows the one in force; see
+    /// [`Snapshot::next_permission_mode`].
+    NextPermissionMode(Option<String>),
+    /// The provider doesn't take the permission mode it was asked for last; see
+    /// [`Snapshot::refused_permission_mode`].
+    PermissionModeRefused(String),
+    /// What the next process has to finish; see [`Snapshot::left_to_do`].
+    LeftToDo(String),
     PermissionSettings(PermissionSettings),
     PermissionDenied(PermissionDenial),
     PermissionDenialDismissed {
@@ -4977,6 +5116,8 @@ pub enum Event {
     HistoryRecovered,
     InterruptMode(String),
     BranchPoints(Vec<BranchPoint>),
+    /// What is known of a fork before it opens; see [`Snapshot::fork_made`].
+    ForkMade(ForkMade),
     Forked(String),
     /// How the provider addresses a subagent, which it says only once the
     /// agent has started.
@@ -5139,7 +5280,7 @@ impl OpeningTitle {
     }
 
     pub fn from_text_with_images(text: &str, has_image: bool) -> Option<Self> {
-        let text = text.trim();
+        let text = asked_again(text).unwrap_or(text).trim();
         // What cagents or another agent sent names nothing the person asked,
         // nor does what stands in for a goal whose words were lost.
         if text.is_empty()

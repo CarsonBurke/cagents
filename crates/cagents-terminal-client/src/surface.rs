@@ -4,7 +4,7 @@ pub use input::PendingInput;
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use crossbeam_channel::Receiver;
@@ -12,7 +12,7 @@ use crossbeam_channel::Receiver;
 use cagents::model::HostSessionProof;
 
 use cagents::terminal::{
-    KeyInput, MouseInput, PasteOrigin, RenderSnapshot, TerminalEvent, TerminalSendError,
+    KeyAction, KeyInput, MouseInput, PasteOrigin, RenderSnapshot, TerminalEvent, TerminalSendError,
     TerminalSize,
 };
 
@@ -29,6 +29,10 @@ pub struct TerminalSurface {
     /// Set while a terminal this client just started still has the size it
     /// was spawned with, which nobody chose.
     unsized_spawn: Arc<AtomicBool>,
+    /// Counts reader-initiated viewport scrolls, typing/paste, and clear
+    /// requests on this surface so carried-state restoration yields as soon as
+    /// the reader acts.
+    reader_moves: Arc<AtomicU64>,
 }
 
 impl TerminalSurface {
@@ -45,6 +49,15 @@ impl TerminalSurface {
         self.handle.same_handle(&other.handle)
             && Arc::ptr_eq(&self.inputs, &other.inputs)
             && Arc::ptr_eq(&self.unsized_spawn, &other.unsized_spawn)
+            && Arc::ptr_eq(&self.reader_moves, &other.reader_moves)
+    }
+
+    pub fn reader_moves(&self) -> u64 {
+        self.reader_moves.load(Ordering::Acquire)
+    }
+
+    pub(super) fn note_reader_move(&self) {
+        self.reader_moves.fetch_add(1, Ordering::Release);
     }
 
     pub fn is_unsized_spawn(&self) -> bool {
@@ -139,7 +152,7 @@ impl TerminalSurface {
     /// paste still being read counts too, once the terminal runs another
     /// program than the one it was for.
     pub fn take_typing_lost(&self) -> bool {
-        let replaced = self.forget_replaced_input();
+        let replaced = self.take_replaced_input();
         self.handle.take_typing_lost() || replaced
     }
 
@@ -172,7 +185,20 @@ impl TerminalSurface {
         self.handle.set_worker_receipt_for_test(owner, worker);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn publish_snapshot_for_test(&self, snapshot: RenderSnapshot) {
+        self.handle.publish_snapshot_for_test(snapshot);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_proof_for_test(&self, proof: HostSessionProof) {
+        self.handle.set_proof_for_test(proof);
+    }
+
     pub fn input(&self, bytes: impl Into<Vec<u8>>) -> Result<(), TerminalSendError> {
+        self.note_reader_move();
         self.ordered_input(input::Input::Bytes(bytes.into()))
     }
 
@@ -184,10 +210,14 @@ impl TerminalSurface {
         text: impl Into<String>,
         origin: PasteOrigin,
     ) -> Result<(), TerminalSendError> {
+        self.note_reader_move();
         self.ordered_input(input::Input::Paste(text.into(), origin))
     }
 
     pub fn key(&self, key: KeyInput) -> Result<(), TerminalSendError> {
+        if !matches!(key.action, KeyAction::Release) {
+            self.note_reader_move();
+        }
         self.ordered_input(input::Input::Key(key))
     }
 
@@ -206,27 +236,43 @@ impl TerminalSurface {
     }
 
     pub fn scroll_lines(&self, delta: isize) -> Result<(), TerminalSendError> {
+        self.note_reader_move();
         self.handle.scroll_lines(delta)
     }
 
     pub fn scroll_to_top(&self) -> Result<(), TerminalSendError> {
+        self.note_reader_move();
         self.handle.scroll_to_top()
     }
 
     pub fn scroll_to_bottom(&self) -> Result<(), TerminalSendError> {
+        self.note_reader_move();
         self.handle.scroll_to_bottom()
     }
 
     /// Moves to the previous or next shell prompt, or that many of them.
     pub fn scroll_prompts(&self, delta: isize) -> Result<(), TerminalSendError> {
+        self.note_reader_move();
         self.handle.scroll_prompts(delta)
     }
 
     pub fn scroll_to_row(&self, row: u64) -> Result<(), TerminalSendError> {
+        self.note_reader_move();
         self.handle.scroll_to_row(row)
     }
+
+    /// Scrolls to `row` on behalf of carried-state restoration without
+    /// counting as a live gesture by the reader.
+    pub fn restore_scroll_to_row(&self, row: u64) -> Result<(), TerminalSendError> {
+        self.handle.scroll_to_row(row)
+    }
+
     pub fn clear_scrollback(&self) -> Result<(), TerminalCommandRefusal> {
-        self.handle.clear_scrollback()
+        let result = self.handle.clear_scrollback();
+        if result.is_ok() {
+            self.note_reader_move();
+        }
+        result
     }
 
     pub fn take_scrollback_clear_updates(&self) -> ScrollbackClearUpdates {
@@ -294,6 +340,7 @@ impl From<HostedTerminalHandle> for TerminalSurface {
             handle,
             unsized_spawn: Arc::default(),
             inputs: Arc::default(),
+            reader_moves: Arc::default(),
         }
     }
 }

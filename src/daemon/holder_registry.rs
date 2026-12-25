@@ -17,7 +17,7 @@ mod connection;
 #[cfg(feature = "host")]
 pub use connection::connect_until;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Kind {
     #[default]
     Terminal,
@@ -67,12 +67,12 @@ impl Process {
     /// a later process does. [`Self::is_current`] also denies a process it
     /// failed to read, as when this one is out of descriptors, so nothing may
     /// discard a process's evidence on that answer.
-    #[cfg(feature = "host")]
+    #[cfg(any(feature = "host", feature = "ui"))]
     pub fn is_gone(&self) -> bool {
         self.absent_from(Self::read(self.pid))
     }
 
-    #[cfg(feature = "host")]
+    #[cfg(any(feature = "host", feature = "ui"))]
     fn absent_from(&self, read: io::Result<Self>) -> bool {
         match read {
             Ok(actual) => actual != *self,
@@ -354,6 +354,17 @@ pub fn exit_note(directory: &Path, terminal: TerminalId) -> PathBuf {
 #[cfg(feature = "host")]
 const EXIT_NOTE: &str = "exit";
 
+/// Where the daemon that owns a terminal records what was typed into it, for
+/// the daemon that takes it up next. Private like the record beside it, and
+/// removed with it.
+#[cfg(feature = "host")]
+pub fn typed(directory: &Path, terminal: TerminalId) -> PathBuf {
+    directory.join(format!("{terminal}.{TYPED}"))
+}
+
+#[cfg(feature = "host")]
+const TYPED: &str = "typed";
+
 /// Suffix for terminal close-freeze recovery journals written beside holder
 /// records while processes are held in `SIGSTOP`.
 pub const FROZEN_NOTE: &str = "frozen";
@@ -503,6 +514,30 @@ impl Record {
         Ok(zombies)
     }
 
+    /// Names this holder and what it runs, alike for every daemon that reads
+    /// the record.
+    #[cfg(feature = "host")]
+    pub fn execution(&self) -> uuid::Uuid {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new()
+            .chain_update(self.boot.to_string())
+            .chain_update([0])
+            .chain_update(self.terminal.to_string());
+        for process in [&self.holder, &self.root] {
+            digest.update(process.pid.to_le_bytes());
+            digest.update(process.start.to_le_bytes());
+        }
+        let digest = digest.finalize();
+        let (name, _) = digest.split_first_chunk().expect("a digest holds a name");
+        uuid::Builder::from_random_bytes(*name).into_uuid()
+    }
+
+    #[cfg(feature = "host")]
+    fn remove_notes(&self, directory: &Path) {
+        let _ = fs::remove_file(exit_note(directory, self.terminal));
+        let _ = fs::remove_file(typed(directory, self.terminal));
+    }
+
     fn supported_version(&self) -> bool {
         match self.kind {
             Kind::Terminal => matches!(self.version, 3..=5),
@@ -564,7 +599,7 @@ impl Record {
     pub fn remove(&self, directory: &Path) {
         // A stale cleanup can never erase the evidence of a replacement.
         if read(&self.path(directory)).is_ok_and(|record| record == *self) {
-            let _ = fs::remove_file(exit_note(directory, self.terminal));
+            self.remove_notes(directory);
             let _ = fs::remove_file(self.path(directory));
             let _ = fs::remove_file(socket(directory, self.terminal));
         }
@@ -577,8 +612,8 @@ impl Record {
         let path = self.path(directory);
         match read(&path) {
             Ok(record) if record == *self => {
-                // First, while the record still says the note is this holder's.
-                let _ = fs::remove_file(exit_note(directory, self.terminal));
+                // First, while the record still says they are this holder's.
+                self.remove_notes(directory);
                 match fs::remove_file(path) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                     result => result,
@@ -778,6 +813,17 @@ fn retire_previous_boot_entries(directory: &crate::fs_safety::Root) -> io::Resul
     Ok(())
 }
 
+/// Whether the daemon can have made a file of this name for a terminal.
+#[cfg(feature = "host")]
+fn is_named_for_terminal(name: &Path) -> bool {
+    name.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            stem.parse::<TerminalId>()
+                .is_ok_and(|id| id.to_string() == stem)
+        })
+}
+
 #[cfg(all(feature = "host", any(test, target_os = "macos")))]
 fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Option<fs::Metadata> {
     let staging = name
@@ -790,18 +836,15 @@ fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Optio
                     .iter()
                     .all(|&byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         });
-    let named_for_terminal = name
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| {
-            stem.parse::<TerminalId>()
-                .is_ok_and(|id| id.to_string() == stem)
-        });
+    let named_for_terminal = is_named_for_terminal(name);
     let discovery = is_discovery_record(name.as_os_str()) && named_for_terminal;
     // Its holder ended with that boot, and only a daemon of that boot read it.
-    let exit_note = name.extension() == Some(std::ffi::OsStr::new(EXIT_NOTE)) && named_for_terminal;
+    let note = named_for_terminal
+        && name
+            .extension()
+            .is_some_and(|extension| extension == EXIT_NOTE || extension == TYPED);
     let frozen_journal = is_frozen_journal_name(name.as_os_str());
-    if !staging && !discovery && !exit_note && !frozen_journal {
+    if !staging && !discovery && !note && !frozen_journal {
         return None;
     }
 
@@ -810,7 +853,7 @@ fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Optio
     if !private_regular_file(&metadata) || metadata.nlink() != 1 {
         return None;
     }
-    if staging || exit_note || frozen_journal {
+    if staging || note || frozen_journal {
         return Some(metadata);
     }
     // Decodable records can still describe historical execution. I/O errors
@@ -899,7 +942,7 @@ fn evidence_inner(socket: &Path, kind: Kind, recovery: bool) -> Result<Option<Re
 
 /// Read-only runtime evidence for diagnostics. Unlike recovery discovery this
 /// never creates directories, removes stale files, or contacts a helper.
-pub(crate) fn observed(kind: Kind) -> io::Result<Vec<Record>> {
+pub fn observed(kind: Kind) -> io::Result<Vec<Record>> {
     let directory = directory(kind).map_err(io::Error::other)?;
     let Some(entries) = observed_directory(&directory)? else {
         return Ok(Vec::new());
@@ -1064,9 +1107,10 @@ pub(super) fn holders(runtime: &Path) -> io::Result<Registered> {
 /// The running process that holds a record for this terminal, for a caller
 /// that holds no authority over the registry. Unlike discovery this creates and
 /// removes nothing. Holders don't carry the terminal's environment markers, so
-/// this record is the only evidence of one. Any live record counts: a holder of
-/// another version, application or kind can't be adopted, but it is still alive.
-/// A record that can't be read is an error, not an absence.
+/// this record is the only evidence of one. Any same-boot live record counts: a
+/// holder of another version, application or kind can't be adopted, but it is
+/// still alive. Records from another boot cannot name a live process in this
+/// boot. A record that can't be read is an error, not an absence.
 #[cfg(any(feature = "ui", feature = "host"))]
 pub fn holding_process(terminal: TerminalId, kind: Kind) -> io::Result<Option<i32>> {
     let directory = directory(kind).map_err(io::Error::other)?;
@@ -1076,11 +1120,25 @@ pub fn holding_process(terminal: TerminalId, kind: Kind) -> io::Result<Option<i3
 
 #[cfg(any(feature = "ui", feature = "host"))]
 fn holding_process_in(directory: &Path, terminal: TerminalId) -> io::Result<Option<i32>> {
+    holding_process_in_boot(directory, terminal, crate::daemon::read_boot_id)
+}
+
+#[cfg(any(feature = "ui", feature = "host"))]
+fn holding_process_in_boot(
+    directory: &Path,
+    terminal: TerminalId,
+    read_boot_id: impl FnOnce() -> io::Result<BootId>,
+) -> io::Result<Option<i32>> {
     match read(&socket(directory, terminal).with_extension("json")) {
-        Ok(record) => Ok([record.holder, record.root]
-            .into_iter()
-            .find(Process::is_current)
-            .map(|process| process.pid)),
+        Ok(record) => {
+            if record.boot != read_boot_id()? {
+                return Ok(None);
+            }
+            Ok([record.holder, record.root]
+                .into_iter()
+                .find(Process::is_current)
+                .map(|process| process.pid))
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
@@ -1166,7 +1224,31 @@ fn discover_inner(
             return Err("holder inventory exceeds session limit".into());
         }
     }
+    if kind == Kind::Terminal && !recovery {
+        remove_orphaned_ledgers(directory);
+    }
     Ok(records)
+}
+
+/// A holder of an older version removes its record and doesn't know of the
+/// ledger beside it. One is only ever begun beside a record.
+#[cfg(feature = "host")]
+fn remove_orphaned_ledgers(directory: &Path) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|extension| extension == TYPED)
+            && is_named_for_terminal(&path)
+            && path
+                .with_extension("json")
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1273,6 +1355,8 @@ mod tests {
             let staging = staged_record(&directory);
             let note = exit_note(&directory, TerminalId::new());
             write_private(&note, b"note");
+            let ledger = typed(&directory, TerminalId::new());
+            write_private(&ledger, b"typed");
             let frozen = directory.join(format!(
                 "{}.0123456789abcdef.{FROZEN_NOTE}",
                 TerminalId::new()
@@ -1307,6 +1391,7 @@ mod tests {
             assert!(!torn.exists());
             assert!(!staging.exists());
             assert!(!note.exists());
+            assert!(!ledger.exists());
             assert!(!frozen.exists());
             assert!(!anon_frozen.exists());
             assert_eq!(read(&old).unwrap().boot, previous.boot_id);
@@ -1847,18 +1932,19 @@ mod tests {
         assert!(holding_process_in(&directory, unreadable).is_err());
     }
 
-    /// Adoption can turn these down; none of them makes the holder less alive.
-    #[cfg(feature = "ui")]
+    /// Adoption can turn these down; none of them makes a same-boot holder less
+    /// alive. A record from a previous boot cannot match a process in this boot
+    /// even if its `(pid, start)` collides after reboot.
+    #[cfg(any(feature = "ui", feature = "host"))]
     #[test]
     fn a_live_holder_counts_whatever_its_record_says_about_itself() {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("holders");
         crate::secure_file::prepare_private_directory(&directory).unwrap();
-        let foreign: [fn(&mut Record); 4] = [
+        let foreign: [fn(&mut Record); 3] = [
             |record| record.version = u32::MAX,
             |record| record.application = "another.application".into(),
             |record| record.kind = Kind::Native,
-            |record| record.boot = BootId::new("another-boot"),
         ];
         for change in foreign {
             let mut record = record();
@@ -1882,6 +1968,35 @@ mod tests {
                     .is_none()
             );
         }
+
+        // A pre-reboot record whose `(pid, start)` collides with a live process
+        // in the current boot is ignored as dead.
+        let mut prior_boot = record();
+        prior_boot.boot = BootId::new("another-boot");
+        prior_boot.create(&directory).unwrap();
+        assert!(
+            holding_process_in(&directory, prior_boot.terminal)
+                .unwrap()
+                .is_none()
+        );
+
+        // Failing to read the current boot ID fails closed on an existing
+        // record, while a missing record takes the fast path without reading it.
+        let existing = record();
+        existing.create(&directory).unwrap();
+        assert!(
+            holding_process_in_boot(&directory, existing.terminal, || {
+                Err(io::Error::other("boot id unavailable"))
+            })
+            .is_err()
+        );
+        assert!(
+            holding_process_in_boot(&directory, TerminalId::new(), || {
+                panic!("missing record should not query boot id")
+            })
+            .unwrap()
+            .is_none()
+        );
 
         // Its terminal's root process outlived the holder.
         let mut orphaned = record();

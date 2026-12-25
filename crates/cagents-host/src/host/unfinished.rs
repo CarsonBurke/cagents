@@ -37,6 +37,7 @@
 //! SQLite is the writer thread's alone.
 
 mod latest;
+mod picked;
 mod store;
 
 use std::{
@@ -44,6 +45,7 @@ use std::{
     path::Path,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -57,6 +59,7 @@ use crate::{
             still_running,
         },
     },
+    daemon::holder_registry::Kind,
     model::TerminalId,
 };
 
@@ -64,6 +67,7 @@ use super::{
     model::CutRun,
     state::{HostLock, HostState, SharedHost},
 };
+pub(super) use picked::Pick;
 
 /// Who told a chat to stop, or gave it something to do. What the person says
 /// counts for more than what the agent that started the chat's does.
@@ -657,6 +661,7 @@ struct Shared {
 struct Inner {
     record: Record,
     latest: latest::Exchanges,
+    modes: picked::Modes,
     /// Something changed since the writer last looked.
     pending: bool,
     /// How many batches of changes the writer took, and how many of them it
@@ -689,15 +694,15 @@ pub(super) struct Handle(Arc<Shared>);
 /// How long after a write that failed, such as on a full disk, the record is
 /// written again when nothing changes: chats at rest may change nothing for
 /// hours, and what they were doing would be lost with the daemon.
-const WRITE_AGAIN: std::time::Duration = if cfg!(test) {
-    std::time::Duration::from_millis(20)
+const WRITE_AGAIN: Duration = if cfg!(test) {
+    Duration::from_millis(20)
 } else {
-    std::time::Duration::from_secs(10)
+    Duration::from_secs(10)
 };
 
 /// How long someone's word waits to be on disk before it is acted on anyway: a
 /// Stop has to work on a disk that hangs, too.
-const KEEP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+const KEEP_WAIT: Duration = Duration::from_secs(2);
 
 /// Writes the record until dropped, which waits for the last change.
 pub(super) struct Writer {
@@ -732,6 +737,7 @@ pub(super) fn try_out(path: &Path) -> Result<(), String> {
     store.load(now())?;
     store.load_halted()?;
     store.load_latest(now())?;
+    store.load_picks()?;
     Ok(())
 }
 
@@ -757,18 +763,22 @@ pub(super) fn try_writing(path: &Path) -> Result<(), String> {
             finished_at: (!working).then_some(now),
             ..Default::default()
         };
+        let pick = Pick::saved(Some("plan".into()), working.then(|| "default".into()));
         store.write(
             &sessions.map(|session| (session, Some(entry.clone()))),
             &sessions.map(|session| (session, Some(who))),
             &sessions.map(|session| (session, Some(latest.clone()))),
+            &sessions.map(|session| (session.to_string(), Some(pick.clone()))),
             now,
         )?;
         let (entries, halted) = (store.load(now)?, store.load_halted()?);
         let latests: BTreeMap<_, _> = store.load_latest(now)?.into_iter().collect();
+        let picks = store.load_picks()?;
         if sessions.iter().any(|session| {
             entries.get(session) != Some(&entry)
                 || halted.get(session) != Some(&who)
                 || latests.get(session) != Some(&latest)
+                || picks.get(&session.to_string()).map(Pick::to_save) != Some(pick.to_save())
         }) {
             return Err("a chat isn't kept as it was saved".into());
         }
@@ -777,6 +787,7 @@ pub(super) fn try_writing(path: &Path) -> Result<(), String> {
         &sessions.map(|session| (session, None)),
         &sessions.map(|session| (session, None)),
         &sessions.map(|session| (session, None)),
+        &sessions.map(|session| (session.to_string(), None)),
         now,
     )
 }
@@ -788,7 +799,7 @@ impl Handle {
     }
 
     pub(super) fn at(path: &Path) -> Result<(Self, Writer), String> {
-        let (store, entries, halted, latest) = super::damaged::open_or_repair(
+        let (store, entries, halted, latest, picks) = super::damaged::open_or_repair(
             path,
             |_, _| Ok(()),
             |path| {
@@ -796,7 +807,8 @@ impl Handle {
                 let entries = store.load(now())?;
                 let halted = store.load_halted()?;
                 let latest = store.load_latest(now())?;
-                Ok::<_, String>((store, entries, halted, latest))
+                let picks = store.load_picks()?;
+                Ok::<_, String>((store, entries, halted, latest, picks))
             },
         )?;
         let halted = halted
@@ -807,6 +819,7 @@ impl Handle {
             })
             .collect();
         let latest = latest::Exchanges::restored(latest);
+        let modes = picked::Modes::restored(picks);
         let handle = Self(Arc::new(Shared {
             inner: Mutex::new(Inner {
                 record: Record {
@@ -816,6 +829,7 @@ impl Handle {
                     ..Record::default()
                 },
                 latest,
+                modes,
                 ..Inner::default()
             }),
             changed: Condvar::new(),
@@ -863,7 +877,7 @@ impl Handle {
         // The last write failed, and what it held is still to be written.
         let mut failing = false;
         loop {
-            let (changes, halts, latest, closed) = {
+            let (changes, halts, latest, picks, closed) = {
                 let idle = |inner: &mut Inner| !inner.pending && !inner.closed;
                 let changed = &self.0.changed;
                 let mut inner = if failing {
@@ -888,12 +902,17 @@ impl Handle {
                     .map(|id| (id, record.halted.get(&id).map(|halt| halt.who)))
                     .collect();
                 let latest = inner.latest.take_unwritten();
-                (changes, halts, latest, inner.closed)
+                let picks = inner.modes.take_unwritten();
+                (changes, halts, latest, picks, inner.closed)
             };
-            let written = if changes.is_empty() && halts.is_empty() && latest.is_empty() {
+            let written = if changes.is_empty()
+                && halts.is_empty()
+                && latest.is_empty()
+                && picks.is_empty()
+            {
                 Ok(())
             } else {
-                store.write(&changes, &halts, &latest, now())
+                store.write(&changes, &halts, &latest, &picks, now())
             };
             let failed_before = std::mem::replace(&mut failing, written.is_err());
             let mut inner = self.lock();
@@ -914,6 +933,8 @@ impl Handle {
                 inner
                     .latest
                     .write_again(latest.into_iter().map(|(id, _)| id));
+                let picks = picks.into_iter().map(|(conversation, _)| conversation);
+                inner.modes.write_again(picks);
             }
             drop(inner);
             self.0.written.notify_all();
@@ -927,19 +948,26 @@ impl Handle {
     /// writer takes all there is at once, so however many wait, each waits for
     /// two writes at most. The caller doesn't hold the host.
     pub(super) fn keep(&self) {
-        let inner = self.lock();
-        let batch = inner.taken + u64::from(inner.pending);
-        let waited = self
-            .0
-            .written
-            .wait_timeout_while(inner, KEEP_WAIT, |inner| {
-                inner.tried < batch && !inner.closed
-            })
-            .unwrap_or_else(PoisonError::into_inner)
-            .1;
-        if waited.timed_out() {
+        if !self.written_by(Instant::now() + KEEP_WAIT) {
             tracing::warn!("what someone said of a chat is not on disk yet");
         }
+    }
+
+    /// [`Self::keep`], but only until `deadline`. Whether it was in time.
+    pub(super) fn written_by(&self, deadline: Instant) -> bool {
+        let inner = self.lock();
+        let batch = inner.taken + u64::from(inner.pending);
+        !self
+            .0
+            .written
+            .wait_timeout_while(
+                inner,
+                deadline.saturating_duration_since(Instant::now()),
+                |inner| inner.tried < batch && !inner.closed,
+            )
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+            .timed_out()
     }
 
     fn change<T>(&self, change: impl FnOnce(&mut Record) -> T) -> T {
@@ -1111,6 +1139,35 @@ impl Handle {
 
     fn restored(&self, hosted: impl Fn(TerminalId) -> bool) {
         self.change(|record| record.restored(hosted));
+    }
+
+    /// The chat was at work when a daemon ended that kept no record of it.
+    /// [`Self::restored`] settles whether it survived.
+    #[cfg(target_os = "linux")]
+    pub(super) fn was_at_work(
+        &self,
+        id: TerminalId,
+        provider: Provider,
+        conversation: Option<String>,
+    ) {
+        let entry = Entry {
+            provider,
+            conversation,
+            state: State::Underway {
+                working: true,
+                stopping: false,
+            },
+            failed: false,
+            settled: false,
+            commands: Vec::new(),
+            changed_at: now(),
+        };
+        self.change(|record| {
+            // One that did knows better.
+            if !record.entries.contains_key(&id) {
+                record.put(id, entry);
+            }
+        });
     }
 
     /// The chat's provider is gone, and `asked` says whether that was meant.
@@ -1640,6 +1697,7 @@ pub(super) fn restored(host: &SharedHost) {
     let Some(unfinished) = host.services().unfinished() else {
         return;
     };
+    let returning = host.lifecycle().taking_up().still_returning(host);
     let state = host.lock().unwrap_or_else(PoisonError::into_inner);
     // A provider that ended while no daemon ran says itself what it lost,
     // and may have finished its work first.
@@ -1649,8 +1707,10 @@ pub(super) fn restored(host: &SharedHost) {
         }
     }
     unfinished.restored(|id| {
-        // A held agent only lacks its console: its provider still works.
+        // A held agent only lacks its console: its provider still works. So
+        // may one whose helper hasn't answered yet.
         state.held_agent(id).is_some()
+            || returning.contains(&(Kind::Native, id))
             || state.chats.get(&id).is_some_and(|record| {
                 let handle = record.handle();
                 !handle.is_ending() && !handle.is_read_only_history() && !handle.lost_helper()

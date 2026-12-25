@@ -121,13 +121,48 @@ pub struct Startup {
     pub(super) bootstrap: Bootstrap,
     pub(super) window_view: Option<WindowView>,
     pub(super) pull_request_memory: pull_request_ui::PullRequestMemory,
+    /// Nothing for a window that keeps nothing, and so goes to no other
+    /// program.
+    pub succession: Option<crate::take_over::Succession>,
     pub(super) carried: super::carried_state::State,
 }
 
 impl Startup {
-    /// `settings` for this window, which opens as it was last.
+    /// `settings` for this window, which opens as it was last. A program that
+    /// is replaced saves that right before.
     pub fn placed(&self, settings: iced::window::Settings) -> iced::window::Settings {
         WindowFrame::of(self.window_view.as_ref()).placed(settings)
+    }
+}
+
+impl Startup {
+    /// Says why window `slot` of this computer opened here, when it may have
+    /// been on a device but that couldn't be read. A device removed since is
+    /// no failure, and one who asked for this computer by name got it.
+    pub fn note_lost_placement(&mut self, slot: &str) {
+        use crate::device::placement;
+        if crate::device::local_chosen() {
+            return;
+        }
+        let (headline, error) = match placement::device(slot) {
+            Err(error) => (
+                "Couldn't read whether this window was on another device, so it opened on this computer.",
+                error,
+            ),
+            Ok(Some(device)) => match crate::device::saved(&device) {
+                Err(error) => (
+                    "Couldn't use the device this window was on, so it opened on this computer.",
+                    error,
+                ),
+                Ok(_) => return,
+            },
+            Ok(None) => return,
+        };
+        self.bootstrap.status.push(StartupFailure {
+            headline,
+            cause: error.to_string(),
+            key: None,
+        });
     }
 }
 
@@ -373,6 +408,7 @@ pub(super) struct WindowSidebarBinding {
 pub(super) struct WindowViewSave {
     pub(super) store: Arc<crate::persistence::StateStore>,
     pub(super) view: WindowView,
+    pub(super) carried: Option<u64>,
     pub(super) revision: u64,
     pub(super) committed: Arc<std::sync::Mutex<u64>>,
 }
@@ -388,7 +424,7 @@ impl WindowViewSave {
         }
         let value = serde_json::to_string(&Whole(&self.view)).map_err(|error| error.to_string())?;
         self.store
-            .save_window_view(&value)
+            .save_window_view_carried(&value, self.carried)
             .map_err(|error| error.to_string())?;
         *committed = self.revision;
         Ok(())
@@ -500,23 +536,23 @@ pub(super) struct WorkspaceSave {
     pub(super) flush: std::sync::mpsc::Receiver<Result<(), String>>,
 }
 
-/// Saves the settings and the workspace, and says of each on its own whether
-/// it was: a settings file that can't be written holds back nothing else.
-pub(super) async fn flush_workspace(
-    save: Result<WorkspaceSave, String>,
-) -> (Result<SettingsSaved, String>, Result<(), String>) {
-    let outcome = tokio::task::spawn_blocking(move || {
-        let save = match save {
-            Ok(save) => save,
-            Err(error) => return (Err(error.clone()), Err(error)),
-        };
-        let saved = save.settings.and_then(SettingsSave::run);
-        let result = save
+impl WorkspaceSave {
+    /// Saves the settings and the workspace, and says of each on its own
+    /// whether it was: a settings file that can't be written holds back
+    /// nothing else. The workspace has to be saved `within`, counted from
+    /// here.
+    pub(super) fn run(
+        self,
+        within: Duration,
+    ) -> (Result<SettingsSaved, String>, Result<(), String>) {
+        let until = Instant::now() + within;
+        let saved = self.settings.and_then(SettingsSave::run);
+        let result = self
             .view
             .map_or(Ok(()), |view| view.write())
             .and_then(|()| {
-                save.flush
-                    .recv_timeout(Duration::from_secs(20))
+                self.flush
+                    .recv_timeout(until.saturating_duration_since(Instant::now()))
                     .map_err(|error| format!("this window did not finish saving: {error}"))?
             })
             .and_then(|()| {
@@ -526,6 +562,16 @@ pub(super) async fn flush_workspace(
                 })
             });
         (saved, result)
+    }
+}
+
+/// [`WorkspaceSave::run`] off the event loop.
+pub(super) async fn flush_workspace(
+    save: Result<WorkspaceSave, String>,
+) -> (Result<SettingsSaved, String>, Result<(), String>) {
+    let outcome = tokio::task::spawn_blocking(move || match save {
+        Ok(save) => save.run(Duration::from_secs(20)),
+        Err(error) => (Err(error.clone()), Err(error)),
     })
     .await;
     outcome.unwrap_or_else(|error| {

@@ -182,7 +182,7 @@ impl Cagents {
         }
     }
 
-    fn refresh_command_choices(&mut self) {
+    pub(super) fn refresh_command_choices(&mut self) {
         self.commands.pane.set_choices(
             self.automation_account_choices(),
             self.automation_models(),

@@ -270,6 +270,10 @@ impl Adapter for GatedAdapter {
         self.steerable && !self.steer_pending
     }
 
+    fn takes_courier_steers(&self) -> bool {
+        self.steerable
+    }
+
     fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
         let Some(_) = self.defers_steer else {
             return self.command(command);
@@ -1167,22 +1171,29 @@ fn a_steer_the_provider_refuses_is_the_couriers_to_retry_not_the_conversations_e
 }
 
 #[test]
-fn courier_steers_no_turn_that_answers_a_correlated_run() {
+fn courier_steers_a_turn_that_answers_a_correlated_run() {
     let mut fixture = RequestRaceFixture::new();
     fixture.set_state("busy");
-    fixture.set_state("steerable");
-    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    // The run starts with no way in, as before its provider confirms it.
     fixture.set_state("correlated");
-    // Only the actor knows of the run, so the courier is refused there.
-    refused(
-        fixture
-            .handle
-            .try_courier_prompt("into the run".into(), CourierEntry::Steer),
-    );
-    // Nor is the courier woken to try again: the turn is not steerable.
+    assert!(!fixture.handle.takes_courier_steers());
+    let announced = fixture.prompt_available_count();
+    fixture.set_state("steerable");
+    assert_eq!(fixture.prompt_available_count(), announced + 1);
+    assert!(fixture.handle.takes_courier_steers());
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    fixture
+        .handle
+        .try_courier_prompt("into the run".into(), CourierEntry::Steer)
+        .unwrap();
+    fixture.wait_for_provider_writes(1);
+    assert_eq!(fixture.steered_texts(), ["into the run"]);
+    assert!(fixture.prompt_texts().is_empty());
+    // A question the run waits on goes first. The conversation still says
+    // its turns take messages, so one waits for the answer and not the end.
+    fixture.set_state("waiting");
     assert_eq!(fixture.handle.courier_entry(), None);
-    assert!(fixture.steered_texts().is_empty());
-    assert_eq!(fixture.provider_write_count(), 0);
+    assert!(fixture.handle.takes_courier_steers());
     fixture.close();
 }
 

@@ -13,6 +13,7 @@ use std::{os::unix::fs::PermissionsExt, time::Duration};
 const TEST: &str = "host::state::native_upgrade_tests::committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fails";
 const MODE: &str = "CAGENTS_UPGRADE_NATIVE_TEST";
 const THREAD: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const SUBAGENT: &str = "ffffffff-ffff-4fff-8fff-ffffffffffff";
 const ROLLOUT_MISSING: &str = "no rollout found for thread id";
 
 #[cfg(target_os = "macos")]
@@ -135,7 +136,18 @@ fn a_holder_ends_with_its_server_and_with_nothing_else() {
                 "server-ends-with-a-goal-and-its-holder",
                 "server-ends-after-its-connection",
                 "server-ends-with-a-choice-unanswered",
+                "server-ends-with-its-project-off",
+                "server-ends-with-a-picked-mode",
                 "server-ends-with-its-mode-unknown",
+                "server-hangs-up",
+                "server-hangs-up-idle",
+                "server-hangs-up-with-a-subagent",
+                "server-hangs-up-with-a-message-unanswered",
+                "server-hangs-up-with-a-question",
+                "server-hangs-up-and-ends",
+                "server-hangs-up-with-a-goal",
+                "server-hangs-up-with-its-mode-unknown",
+                "server-is-closed-with-a-goal",
                 "server-cannot-be-checked",
                 "server-is-slow",
                 "server-loses-its-launcher",
@@ -188,20 +200,36 @@ fn codex_server_fixture(mode: &str) {
     environment.insert("CAGENTS_UPGRADE_NAMES_MODE".into(), "readOnly".into());
     let setting = match mode {
         "server-ends-asking-for-approval" => Some(("CAGENTS_UPGRADE_IN_TURN", "approval")),
-        "server-ends-with-a-goal" | "server-ends-with-a-goal-and-its-holder" => {
-            Some(("CAGENTS_UPGRADE_IN_TURN", "goal"))
+        "server-ends-with-a-goal"
+        | "server-ends-with-a-goal-and-its-holder"
+        | "server-hangs-up-with-a-goal"
+        | "server-is-closed-with-a-goal" => Some(("CAGENTS_UPGRADE_IN_TURN", "goal")),
+        "server-ends-with-its-mode-unknown" | "server-hangs-up-with-its-mode-unknown" => {
+            Some(("CAGENTS_UPGRADE_NAMES_MODE", "untrusted"))
         }
-        "server-ends-with-its-mode-unknown" => Some(("CAGENTS_UPGRADE_NAMES_MODE", "untrusted")),
         "server-ends-after-its-connection" => Some(("CAGENTS_UPGRADE_DROP_SOCKET", "working")),
-        "server-ends-with-a-choice-unanswered" => {
-            Some(("CAGENTS_UPGRADE_NAMES_MODE", "dangerFullAccess"))
-        }
+        "server-ends-with-a-choice-unanswered"
+        | "server-ends-with-its-project-off"
+        | "server-ends-with-a-picked-mode"
+        | "server-hangs-up"
+        | "server-hangs-up-and-ends" => Some(("CAGENTS_UPGRADE_NAMES_MODE", "dangerFullAccess")),
         "server-cannot-be-checked" => Some(("CAGENTS_UPGRADE_DROP_SOCKET", "1")),
         "server-loses-its-launcher" => Some(("CAGENTS_UPGRADE_LAUNCHER", "1")),
         _ => None,
     };
     if let Some((name, value)) = setting {
         environment.insert(name.into(), value.into());
+    }
+    if mode.starts_with("server-hangs-up") {
+        let then = match mode {
+            "server-hangs-up-idle" => "idle",
+            "server-hangs-up-with-a-subagent" => "subagent",
+            "server-hangs-up-with-a-message-unanswered" => "unanswered",
+            "server-hangs-up-with-a-question" => "question",
+            "server-hangs-up-and-ends" => "ends",
+            _ => "stays",
+        };
+        environment.insert("CAGENTS_UPGRADE_HANGS_UP".into(), then.into());
     }
     // Keeps the lowest descriptors taken, for the limit set below.
     let _taken: Vec<fs::File> = (0..DESCRIPTORS)
@@ -219,6 +247,13 @@ fn codex_server_fixture(mode: &str) {
     let handle = host.lock().unwrap().chats[&chat_id].handle();
     wait_durable(&handle);
     let permission_mode = handle.permission_mode().expect("the server named its mode");
+    let _picks = (mode == "server-ends-with-a-picked-mode").then(|| {
+        let record = root.join("chats.sqlite3");
+        let (chats, writer) = crate::host::unfinished::Handle::at(&record).unwrap();
+        chats.pick_mode(THREAD, "yolo");
+        host.services().set_unfinished(Some(chats));
+        writer
+    });
     let directory = registry::directory(Kind::Native).unwrap();
     let socket = registry::socket(&directory, chat_id);
     let record = registry::evidence(&socket, Kind::Native).unwrap().unwrap();
@@ -284,6 +319,21 @@ fn codex_server_fixture(mode: &str) {
         assert_eq!(handle.failure(), None);
     };
 
+    let takes_a_goal = || {
+        prompt(FIRST_MESSAGE);
+        shows(
+            &|snapshot| format!("{:?}", snapshot.items).contains("Finish the fixture"),
+            "the goal was not shown",
+        );
+        wait_until(|| !handle.update_activity().0, "the turn did not end");
+    };
+
+    let leaves_work = || {
+        let pid = fs::read_to_string(root.join("work-pid")).unwrap();
+        KillAll(vec![pin(pid.trim().parse().unwrap())])
+    };
+    let mut left_work = None;
+
     match mode {
         "server-ends-idle" => {}
         "server-ends-in-turn" => {
@@ -325,6 +375,7 @@ fn codex_server_fixture(mode: &str) {
             stays();
             assert!(!server.exited().unwrap(), "the server was ended");
             assert_eq!(update_review(&host, chat_id), unsettled);
+            left_work = Some(leaves_work());
         }
         "server-ends-with-a-choice-unanswered" | "server-ends-with-its-mode-unknown" => {
             let shown = if mode == "server-ends-with-its-mode-unknown" {
@@ -340,6 +391,100 @@ fn codex_server_fixture(mode: &str) {
             shows(&|snapshot| snapshot.exited, "the chat worker did not stop");
             stays();
             assert!(!server.exited().unwrap(), "the server was ended");
+        }
+        "server-hangs-up"
+        | "server-hangs-up-and-ends"
+        | "server-hangs-up-with-a-goal"
+        | "server-hangs-up-with-its-mode-unknown" => {
+            // Another mode than the one it has. Before a narrower one the goal
+            // would be paused, so that nothing was left to go on.
+            let mut chosen = "readOnly";
+            if mode == "server-hangs-up-with-a-goal" {
+                takes_a_goal();
+                chosen = "yolo";
+            }
+            // It closes the connection in order instead of answering.
+            let _ = handle.command(crate::chat::Command::SetPermissionMode {
+                mode: chosen.into(),
+            });
+            shows(&|snapshot| snapshot.exited, "the chat worker did not stop");
+            // One that runs on is ended with its holder.
+            wait_until(|| server.exited().unwrap(), "the server did not exit");
+        }
+        // Nothing is under way or unanswered, but a command was left running.
+        "server-hangs-up-idle" => {
+            prompt(FIRST_MESSAGE);
+            wait_until(
+                || {
+                    handle.check_update_readiness()
+                        == Ok(crate::chat::runtime::UpdateReadiness::Idle)
+                },
+                "the turn did not end",
+            );
+            left_work = Some(leaves_work());
+            fs::write(root.join("hang-up"), "").unwrap();
+            shows(&|snapshot| snapshot.exited, "the chat worker did not stop");
+            wait_until(|| server.exited().unwrap(), "the server did not exit");
+        }
+        // Codex may still be working on any of these, though no turn is shown.
+        "server-hangs-up-with-a-subagent"
+        | "server-hangs-up-with-a-message-unanswered"
+        | "server-hangs-up-with-a-question" => {
+            if mode == "server-hangs-up-with-a-subagent" {
+                prompt(FIRST_MESSAGE);
+                shows(
+                    &|snapshot| {
+                        !snapshot.busy && snapshot.subagents.iter().any(|agent| agent.is_live())
+                    },
+                    "the subagent did not outlast the turn",
+                );
+                fs::write(root.join("hang-up"), "").unwrap();
+            } else if mode == "server-hangs-up-with-a-question" {
+                prompt(FIRST_MESSAGE);
+                shows(
+                    &|snapshot| !snapshot.busy && !snapshot.requests.is_empty(),
+                    "the question did not outlast the turn",
+                );
+                fs::write(root.join("hang-up"), "").unwrap();
+            } else {
+                disconnect();
+            }
+            shows(&|snapshot| snapshot.exited, "the chat worker did not stop");
+            stays();
+            assert!(!server.exited().unwrap(), "the server was ended");
+            assert_eq!(update_review(&host, chat_id), unsettled);
+            return;
+        }
+        // cagents ends this one itself, which holds nothing back.
+        "server-is-closed-with-a-goal" => {
+            takes_a_goal();
+            handle.close().unwrap();
+            wait_until(|| server.exited().unwrap(), "the server did not exit");
+            assert_eq!(handle.failure(), None);
+            assert_eq!(
+                update_review(&host, chat_id),
+                (Disposition::Resumes, SessionCause::ProviderEnded)
+            );
+            return;
+        }
+        // The project's own file can have set the mode while it was on, unless
+        // somebody picked it.
+        "server-ends-with-its-project-off" | "server-ends-with-a-picked-mode" => {
+            assert_eq!(permission_mode, "yolo");
+            let project = root.join("project").canonicalize().unwrap();
+            fs::create_dir(project.join(".codex")).unwrap();
+            fs::write(
+                project.join(".codex/config.toml"),
+                "approval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n",
+            )
+            .unwrap();
+            let mut settings = crate::settings::AppSettings::default();
+            settings
+                .project_trust
+                .insert(project.to_str().unwrap().to_owned(), false);
+            let path = crate::instance::settings_path().unwrap();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            crate::settings::save(&path, &settings).unwrap();
         }
         // Nothing can be opened, so nothing says that the server runs on.
         "server-cannot-be-checked" => {
@@ -405,17 +550,15 @@ fn codex_server_fixture(mode: &str) {
         _ => panic!("unknown case {mode}"),
     }
 
-    let left_work = (mode == "server-ends-after-its-connection").then(|| {
-        let pid = fs::read_to_string(root.join("work-pid")).unwrap();
-        KillAll(vec![pin(pid.trim().parse().unwrap())])
-    });
     // One that is force-stopped takes its commands along.
     let end = if left_work.is_some() {
         libc::SIGTERM
     } else {
         libc::SIGKILL
     };
-    assert!(server.signal(end).unwrap());
+    if !mode.starts_with("server-hangs-up") {
+        assert!(server.signal(end).unwrap());
+    }
     // Codex would go on by itself in these once the chat is open again, or
     // would do so in a mode nobody can tell.
     let blocks = matches!(
@@ -425,6 +568,8 @@ fn codex_server_fixture(mode: &str) {
             | "server-ends-with-a-goal-and-its-holder"
             | "server-ends-after-its-connection"
             | "server-ends-with-its-mode-unknown"
+            | "server-hangs-up-with-a-goal"
+            | "server-hangs-up-with-its-mode-unknown"
     );
     if blocks {
         // Until its worker notices the end, the chat goes on as before.
@@ -490,10 +635,14 @@ fn codex_server_fixture(mode: &str) {
     );
     assert_eq!(handle.native_continuity(), NativeContinuity::ReconnectOnly);
     let failure = handle.failure().expect("the chat doesn't say it stopped");
-    assert!(
-        failure.starts_with(crate::chat::failure::PROVIDER_EXITED),
-        "{failure}"
-    );
+    let says = match mode {
+        "server-hangs-up"
+        | "server-hangs-up-idle"
+        | "server-hangs-up-with-a-goal"
+        | "server-hangs-up-with-its-mode-unknown" => "Codex closed its connection to this chat",
+        _ => crate::chat::failure::PROVIDER_EXITED,
+    };
+    assert!(failure.starts_with(says), "{failure}");
     let snapshot = handle.snapshot(None).unwrap();
     assert!(
         snapshot
@@ -512,10 +661,11 @@ fn codex_server_fixture(mode: &str) {
     if let Some(work) = &left_work {
         let stopped = Some(crate::chat::ToolStatus::Stopped);
         assert!(
-            snapshot
-                .items
-                .iter()
-                .any(|item| item.content.status() == stopped),
+            mode == "server-hangs-up-idle"
+                || snapshot
+                    .items
+                    .iter()
+                    .any(|item| item.content.status() == stopped),
             "its step was not shown"
         );
         assert!(!work.0[0].exited().unwrap(), "its command was stopped");
@@ -543,12 +693,18 @@ fn codex_server_fixture(mode: &str) {
         assert!(prepared.is_none_or(|prepared| prepared.chats.is_empty()));
         super::super::finish_chat_shutdown(&host).unwrap();
         // Codex may open it again in another mode, so nothing begins there
-        // before it has the last one the person chose.
+        // before it has the last one the person chose, or the person's own
+        // where the project that is off allows more.
         let owed = crate::host::model::Registry::at(&model)
             .unwrap()
             .owed_modes()
             .unwrap();
-        assert_eq!(owed.get(THREAD).map(String::as_str), Some("readOnly"));
+        let left = if mode == "server-ends-with-a-picked-mode" {
+            "yolo"
+        } else {
+            "readOnly"
+        };
+        assert_eq!(owed.get(THREAD).map(String::as_str), Some(left));
     }
     let launches = fs::read_to_string(root.join("provider-launches")).unwrap();
     assert_eq!(launches.lines().count(), 1, "the server was started again");
@@ -3670,6 +3826,33 @@ fn fixture_input_log(root: &std::path::Path, thread: &str) -> std::path::PathBuf
     root.join(format!("queued-provider-inputs-{thread}"))
 }
 
+/// Leaves a command running apart from the provider, as a turn may.
+fn leave_command(root: &std::path::Path) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+
+    let command = std::process::Command::new("/bin/sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    fs::write(root.join("work-pid"), command.id().to_string()).unwrap();
+    command
+}
+
+/// Closes a connection in order once the test asks for it.
+fn hang_up_when_told(root: &std::path::Path, mut stream: std::os::unix::net::UnixStream) {
+    let told = root.join("hang-up");
+    thread::spawn(move || {
+        use std::io::Write;
+
+        while !told.exists() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        // An empty close frame.
+        stream.write_all(&[0x88, 0]).unwrap();
+    });
+}
+
 fn provider() {
     let thread = fixture_thread();
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_UPGRADE_ROOT").unwrap());
@@ -3744,10 +3927,16 @@ fn provider() {
             }
             let mut completion = None;
             let mut follows = None;
+            let mut asks = None;
             let result = match frame["method"].as_str().unwrap() {
                 "initialize" => {
                     json!({"userAgent":format!("cagents/{version} (Linux)"), "codexHome":std::env::var("CODEX_HOME").unwrap()})
                 }
+                "thread/resume" if frame["params"]["threadId"] == SUBAGENT => json!({
+                    "thread":{"id":SUBAGENT,"status":{"type":"active","activeFlags":[]}},
+                    "initialTurnsPage":{"nextCursor":null,"data":[
+                        {"id":"delegated","status":"inProgress","items":[]}]}
+                }),
                 "thread/start" | "thread/resume" => {
                     let mut attached = json!({"thread":{"id":thread,"canAcceptDirectInput":true,"status":{"type":"idle"}},"model":"fixture-model"});
                     if let Ok(sandbox) = std::env::var("CAGENTS_UPGRADE_NAMES_MODE") {
@@ -3764,14 +3953,7 @@ fn provider() {
                 "turn/start" => {
                     if let Ok(how) = std::env::var("CAGENTS_UPGRADE_DROP_SOCKET") {
                         if how == "working" {
-                            use std::os::unix::process::CommandExt;
-                            let command = std::process::Command::new("/bin/sleep")
-                                .arg("60")
-                                .process_group(0)
-                                .spawn()
-                                .unwrap();
-                            fs::write(root.join("work-pid"), command.id().to_string()).unwrap();
-                            work.push(command);
+                            work.push(leave_command(&root));
                             let turn = json!({"id":"working","status":"inProgress","items":[]});
                             let item = json!({"type":"commandExecution","id":"step",
                                 "command":"sleep 60","cwd":root,"status":"inProgress"});
@@ -3788,10 +3970,41 @@ fn provider() {
                         // Lost, not closed in order.
                         break;
                     }
+                    let hangs_up = std::env::var("CAGENTS_UPGRADE_HANGS_UP");
+                    match hangs_up.as_deref() {
+                        Ok("unanswered") => {
+                            websocket.close(None).unwrap();
+                            while websocket.read().is_ok() {}
+                            break;
+                        }
+                        Ok("idle") => {
+                            work.push(leave_command(&root));
+                            hang_up_when_told(&root, websocket.get_ref().try_clone().unwrap());
+                        }
+                        Ok("subagent") => {
+                            hang_up_when_told(&root, websocket.get_ref().try_clone().unwrap());
+                            follows = Some(json!({"method":"thread/started","params":{"thread":{
+                                "id":SUBAGENT,"parentThreadId":thread,
+                                "status":{"type":"active","activeFlags":[]}}}}));
+                        }
+                        Ok("question") => {
+                            hang_up_when_told(&root, websocket.get_ref().try_clone().unwrap());
+                            asks = Some(json!({
+                                "id":"asked",
+                                "method":"mcpServer/elicitation/request",
+                                "params":{"threadId":thread,"turnId":null,"serverName":"fixture",
+                                    "mode":"form","message":"Supply input","requestedSchema":{
+                                        "type":"object","required":["name"],
+                                        "properties":{"name":{"type":"string"}}}}
+                            }));
+                        }
+                        _ => {}
+                    }
                     assert_eq!(frame["params"]["threadId"], thread);
                     turns += 1;
                     let turn = format!("{}-{turns}", std::process::id());
                     let text = frame["params"]["input"][0]["text"].as_str().unwrap();
+                    let in_turn = std::env::var("CAGENTS_UPGRADE_IN_TURN");
                     if text != HELD_PROMPT {
                         use std::io::Write;
                         let mut log = fs::OpenOptions::new()
@@ -3815,20 +4028,21 @@ fn provider() {
                         completion = Some(json!({"id":turn,"status":"completed","items":[]}));
                     } else {
                         assert!(active.replace(turn.clone()).is_none());
-                        follows = match std::env::var("CAGENTS_UPGRADE_IN_TURN").as_deref() {
-                            Ok("approval") => Some(json!({
+                        if in_turn.as_deref() == Ok("approval") {
+                            follows = Some(json!({
                                 "id":"asked",
                                 "method":"item/commandExecution/requestApproval",
                                 "params":{"threadId":thread,"turnId":turn,"itemId":"tool",
                                     "command":"echo asked"}
-                            })),
-                            Ok("goal") => Some(json!({
-                                "method":"thread/goal/updated",
-                                "params":{"threadId":thread,"turnId":null,"goal":{
-                                    "objective":"Finish the fixture","status":"active"}}
-                            })),
-                            _ => None,
-                        };
+                            }));
+                        }
+                    }
+                    if in_turn.as_deref() == Ok("goal") {
+                        follows = Some(json!({
+                            "method":"thread/goal/updated",
+                            "params":{"threadId":thread,"turnId":null,"goal":{
+                                "objective":"Finish the fixture","status":"active"}}
+                        }));
                     }
                     json!({"turn":{"id":turn,"status":"inProgress","items":[]}})
                 }
@@ -3845,8 +4059,17 @@ fn provider() {
                     }));
                     json!({})
                 }
-                // Never answered, though the server runs on.
-                "thread/settings/update" => break,
+                // Never answered, though the server runs on unless it is told to end.
+                "thread/settings/update" => {
+                    if let Ok(then) = std::env::var("CAGENTS_UPGRADE_HANGS_UP") {
+                        websocket.close(None).unwrap();
+                        while websocket.read().is_ok() {}
+                        if then == "ends" {
+                            std::process::exit(0);
+                        }
+                    }
+                    break;
+                }
                 "thread/queue/add" => {
                     queue.push(json!({"id":"queued",
                         "clientUserMessageId":frame["params"]["clientUserMessageId"],
@@ -3859,7 +4082,8 @@ fn provider() {
                     json!({"data":[],"nextCursor":null})
                 }
                 // The adapter reads Codex's effective configuration for where it compacts.
-                "config/read" => json!({"config":{}}),
+                "config/read" => json!({"config":{},"layers":[]}),
+                "thread/goal/get" => json!({"goal":null}),
                 "model/list" | "skills/list" => json!({"data":[]}),
                 method => panic!("unexpected provider request {method}"),
             };
@@ -3883,6 +4107,12 @@ fn provider() {
                             .to_string()
                             .into(),
                     ))
+                    .unwrap();
+            }
+            // No turn waits for this one.
+            if let Some(frame) = asks {
+                websocket
+                    .send(tungstenite::Message::Text(frame.to_string().into()))
                     .unwrap();
             }
         }

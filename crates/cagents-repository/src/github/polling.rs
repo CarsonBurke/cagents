@@ -135,10 +135,14 @@ pub(crate) fn adopt_shared(host: &str) {
 
 #[cfg(not(test))]
 pub(super) fn shared_root() -> Option<PathBuf> {
+    #[cfg(feature = "test-support")]
+    if let Some(root) = TEST_SHARED.with(|root| root.borrow().clone()) {
+        return Some(root);
+    }
     SHARED.get().cloned()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// A test's own shared budget: tests never touch the account's.
     static TEST_SHARED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
@@ -149,8 +153,11 @@ pub(super) fn shared_root() -> Option<PathBuf> {
     TEST_SHARED.with(|root| root.borrow().clone())
 }
 
-#[cfg(test)]
-pub(super) fn set_test_shared_root(root: Option<PathBuf>) -> Option<PathBuf> {
+/// Gives this thread's reads a shared directory of their own, for tests here
+/// and in the crates that read through this one. Returns the one before.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_test_shared_root(root: Option<PathBuf>) -> Option<PathBuf> {
     TEST_SHARED.with(|slot| slot.replace(root))
 }
 

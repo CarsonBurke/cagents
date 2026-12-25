@@ -1,4 +1,5 @@
 use super::*;
+use crate::terminal::typing::TypedInput;
 
 mod agents;
 mod chats;
@@ -7,7 +8,7 @@ mod inventory;
 mod lifecycle;
 mod notifications;
 mod terminal_close;
-mod terminals;
+pub(super) mod terminals;
 mod work;
 mod workspace;
 
@@ -310,18 +311,21 @@ pub(super) fn process_admitted_request(
         }
         ClientRequest::Detach { terminal_id } => terminals::detach(host, client_id, terminal_id),
         ClientRequest::Input { terminal_id, bytes } => {
-            terminals::input(host, client_id, terminal_id, bytes)
+            terminals::type_unnumbered(host, client_id, terminal_id, TypedInput::Bytes(bytes))
         }
         ClientRequest::Paste {
             terminal_id,
             text,
             origin,
-        } => terminals::paste(host, client_id, terminal_id, text, origin),
+        } => {
+            let paste = TypedInput::Paste { text, origin };
+            terminals::type_unnumbered(host, client_id, terminal_id, paste)
+        }
         ClientRequest::Key { terminal_id, input } => {
-            terminals::key(host, client_id, terminal_id, input)
+            terminals::type_unnumbered(host, client_id, terminal_id, TypedInput::Key(input))
         }
         ClientRequest::Mouse { terminal_id, input } => {
-            terminals::mouse(host, client_id, terminal_id, input)
+            terminals::type_unnumbered(host, client_id, terminal_id, TypedInput::Mouse(input))
         }
         ClientRequest::Focus {
             terminal_id,

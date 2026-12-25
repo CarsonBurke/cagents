@@ -2002,8 +2002,11 @@ pub(super) fn admissible(
                     "This chat doesn't offer those permissions.",
                 ));
             }
-            if chat::permission_mode::changes_between_turns(provider) && snapshot.busy {
-                return refuse(&chat::permission_mode::between_turns_refusal(provider));
+            if snapshot.busy
+                && let Some(refusal) =
+                    chat::permission_mode::turn_refusal(provider, &mode, snapshot)
+            {
+                return refuse(&refusal);
             }
             Ok(Command::SetPermissionMode { mode })
         }

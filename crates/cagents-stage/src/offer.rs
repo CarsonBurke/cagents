@@ -162,7 +162,7 @@ impl Stager<'_> {
     fn tidy(&self) -> Result<()> {
         let install = self.install;
         let lock = install.lock()?;
-        // Unknown without a network.
+        // Without a network, what was offered last.
         let state = install.state();
         let latest = state.checked.as_ref();
         let latest = latest.and_then(|checked| checked.version.as_deref());

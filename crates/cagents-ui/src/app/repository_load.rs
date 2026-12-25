@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use crate::github::{GitHubAvailability, GitHubService};
 use crate::model::{Existence, ProjectId, ProjectKind, ProjectState, WorktreeState};
-use crate::repository::{CancellationToken, RepositoryInfo, RepositoryService};
+use crate::repository::{
+    CancellationToken, RepositoryInfo, RepositoryService, StatusSnapshot, WorktreeRecord,
+};
 use crate::sidebar::{SidebarDataState, SidebarModel, SidebarProject};
 
 use super::worktree_pr_refresh::LoadedRepository;
@@ -352,6 +354,7 @@ pub(super) fn load_repository(
     let repository = loaded.repository.as_ref().expect("a Git project");
     (loaded.github, loaded.review_binding) = load_repository_github(
         repository,
+        &loaded.worktrees,
         &GitHubService::system("gh"),
         false,
         &cancellation,
@@ -379,7 +382,12 @@ pub(super) fn load_repository_checkout(
         .discover(&directory, cancellation)
         .map_err(|error| {
             tracing::debug!(path = %directory.display(), %error, "Git discovery failed");
-            unread_repository(&shown)
+            match error {
+                crate::repository::RepositoryError::NoWorkTree { .. } => format!(
+                    "cagents can't find this project's main folder, only {shown}, where Git keeps its data. Open the main folder as a project to bring it back."
+                ),
+                _ => unread_repository(&shown),
+            }
         })?;
     let mut records = service
         .list_worktrees(&repository.common_dir, cancellation)
@@ -473,6 +481,7 @@ pub(super) fn load_repository_checkout(
 /// reads both.
 pub(super) fn load_repository_github(
     repository: &RepositoryInfo,
+    worktrees: &[(WorktreeRecord, Option<StatusSnapshot>)],
     github: &GitHubService<impl crate::repository::ProcessExecutor>,
     revalidate: bool,
     cancellation: &CancellationToken,
@@ -490,9 +499,14 @@ pub(super) fn load_repository_github(
         };
     let mut binding =
         review_request_ui::RepositoryBinding::from_remotes(&repository.selected_path, &remotes);
+    let checked_out = worktrees
+        .iter()
+        .filter_map(|(record, _)| record.branch.as_deref()?.strip_prefix("refs/heads/"))
+        .collect::<Vec<_>>();
     let read = github.read_repository(
         &repository.selected_path,
         &remotes,
+        &checked_out,
         revalidate,
         cancellation,
     );
