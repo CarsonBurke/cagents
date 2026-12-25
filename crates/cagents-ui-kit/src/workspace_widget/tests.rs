@@ -4065,6 +4065,63 @@ fn review_chords_are_reserved_only_while_a_review_pane_has_focus() {
 }
 
 #[test]
+fn f7_and_shift_f7_step_changes_only_in_review_scope() {
+    use keyboard::key::{Code, Named, Physical};
+
+    for platform in [
+        crate::settings::ShortcutPlatform::Linux,
+        crate::settings::ShortcutPlatform::MacOs,
+    ] {
+        let shortcuts = KeyboardShortcuts::for_platform(platform);
+        for (modifiers, expected) in [
+            (
+                keyboard::Modifiers::empty(),
+                GlobalShortcut::ReviewNextChange,
+            ),
+            (
+                keyboard::Modifiers::SHIFT,
+                GlobalShortcut::ReviewPreviousChange,
+            ),
+        ] {
+            for repeat in [false, true] {
+                let press = named_key_press(Named::F7, Code::F7, modifiers, repeat);
+                assert_eq!(
+                    global_shortcut(&press, &shortcuts, FocusedPane::Review),
+                    Some(expected),
+                    "{platform:?} {modifiers:?} repeat={repeat} must match {expected:?} in review"
+                );
+                for outside in [
+                    TERMINAL,
+                    FocusedPane::Other,
+                    FocusedPane::Chat,
+                    FocusedPane::Editor { inspector: false },
+                ] {
+                    assert_eq!(
+                        global_shortcut(&press, &shortcuts, outside),
+                        None,
+                        "{platform:?} {modifiers:?} must not steal F7 from {outside:?}"
+                    );
+                }
+            }
+            assert!(is_global_shortcut_chord(
+                &keyboard::Key::Named(Named::F7),
+                Physical::Code(Code::F7),
+                modifiers,
+                &shortcuts,
+                FocusedPane::Review,
+            ));
+            assert!(!is_global_shortcut_chord(
+                &keyboard::Key::Named(Named::F7),
+                Physical::Code(Code::F7),
+                modifiers,
+                &shortcuts,
+                TERMINAL,
+            ));
+        }
+    }
+}
+
+#[test]
 fn held_page_navigation_crosses_four_cards_and_stops_at_edges() {
     use keyboard::key::{Code, Named};
 
@@ -4717,7 +4774,7 @@ fn a_field_beside_the_pane_keeps_editing_chords_and_the_pane_gets_none() {
         ("Ctrl+Z", SHELL, Pane, true, false),
     ] {
         let input = InputTrace::default();
-        input.set_keyboard(place);
+        input.set_keyboard(place, place.in_field());
         let mut element: Element<'_, Option<CardId>> = WorkspaceSurface::new(
             Element::new(KeyProbe(card)),
             &shortcuts,

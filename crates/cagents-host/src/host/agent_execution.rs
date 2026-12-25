@@ -5,6 +5,7 @@ use super::{
     control_gate::OwnedShared,
     model::{Forgone, Led, Registry, Sandbox, Selection},
     state::{ClientId, HostState, SharedHost},
+    torture_fault,
     unfinished::Who,
 };
 use crate::{
@@ -924,6 +925,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     if accepted.created {
         reservation.bind(accepted.run.id);
         announce(host, &execution_registry);
+        torture_fault::hit(torture_fault::AGENT_RUN_AFTER_COMMIT_BEFORE_START);
         dispatch_accepted_in_directory(host, accepted.clone(), directory)
             .map_err(|error| invalid(unstarted(host, &accepted, error)))?;
     }
@@ -1141,6 +1143,10 @@ fn accept_with_acknowledgment(
         super::unfinished::wrote(host, session.id(), who, stops);
     }
     announce(host, &registry);
+    torture_fault::hit_if(
+        accepted.created,
+        torture_fault::AGENT_RUN_AFTER_COMMIT_BEFORE_START,
+    );
     let start = start_with_interrupt(host, &accepted, interrupt && accepted.created);
     let accepted = without_slot_taken(&registry, accepted);
     Ok((accepted, start))
@@ -2685,6 +2691,7 @@ fn dispatch(
             })?
             .handle()
             .clone();
+        torture_fault::hit(torture_fault::AGENT_DISPATCH_AFTER_SPAWN_BEFORE_BIND);
         let binding = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -4581,12 +4588,7 @@ fn close_as(
                 };
                 if let Some(target) = hosted {
                     note_closer()?;
-                    // Its process can end long before this has closed it.
-                    super::unfinished::ask_agent_to_stop(host, session.id, true);
-                    super::chat::close_captured(host, target).map_err(|error| {
-                        super::unfinished::ask_agent_to_stop(host, session.id, false);
-                        error.message
-                    })?;
+                    super::chat::close_for_good(host, target).map_err(|error| error.message)?;
                 } else if super::chat::retained_actor::has_local_startup(host, session.id) {
                     note_closer()?;
                     super::chat::close_retained_native(host, session)?;
@@ -5096,6 +5098,140 @@ fn offered<'a>(request: &'a chat::Request, action: &str) -> Result<&'a chat::Cho
     })
 }
 
+/// Resolves each answer's field name against `request.fields`, matching an
+/// exact `field.id` first and then an unambiguous `field.label` (exact case
+/// first, then ASCII case-insensitive). Answers that resolve to the same
+/// canonical `field.id` merge their values in order.
+fn resolve_answer_fields(
+    request: &chat::Request,
+    answers: Vec<chat::Answer>,
+) -> Result<Vec<chat::Answer>, String> {
+    let mut resolved: Vec<chat::Answer> = Vec::with_capacity(answers.len());
+    for answer in answers {
+        let field = resolve_answer_field(request, &answer.field)?;
+        match resolved
+            .iter_mut()
+            .find(|existing| existing.field == field.id)
+        {
+            Some(existing) => existing.values.extend(answer.values),
+            None => resolved.push(chat::Answer {
+                field: field.id.clone(),
+                values: answer.values,
+            }),
+        }
+    }
+    Ok(resolved)
+}
+
+fn resolve_answer_field<'a>(
+    request: &'a chat::Request,
+    name: &str,
+) -> Result<&'a chat::Field, String> {
+    if let Some(field) = request.fields.iter().find(|field| field.id == name) {
+        return Ok(field);
+    }
+    let exact_labels: Vec<&chat::Field> = request
+        .fields
+        .iter()
+        .filter(|field| {
+            let label = field.label.trim();
+            !label.is_empty() && label == name
+        })
+        .collect();
+    match exact_labels.as_slice() {
+        [only] => return Ok(*only),
+        [] => {}
+        many => return Err(ambiguous_field_error(request, name, many)),
+    }
+    let ci_labels: Vec<&chat::Field> = request
+        .fields
+        .iter()
+        .filter(|field| {
+            let label = field.label.trim();
+            !label.is_empty() && label.eq_ignore_ascii_case(name)
+        })
+        .collect();
+    match ci_labels.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(unknown_field_error(request, name)),
+        many => Err(ambiguous_field_error(request, name, many)),
+    }
+}
+
+fn ambiguous_field_error(request: &chat::Request, name: &str, matches: &[&chat::Field]) -> String {
+    let keys: Vec<String> = matches
+        .iter()
+        .map(|field| format!("{:?}", field.id))
+        .collect();
+    format!(
+        "Request {} has multiple fields labeled {name}; use the full field key: {}",
+        request.id,
+        keys.join(", ")
+    )
+}
+
+fn unknown_field_error(request: &chat::Request, name: &str) -> String {
+    if request.fields.is_empty() {
+        return format!(
+            "Request {} has no field {name} (this request takes no fields)",
+            request.id
+        );
+    }
+    let accepted: Vec<String> = request
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(index, field)| accepted_field_name(&request.fields, index, field))
+        .collect();
+    let noun = if accepted.len() == 1 {
+        "field"
+    } else {
+        "fields"
+    };
+    format!(
+        "Request {} has no field {name}; accepted {noun}: {}",
+        request.id,
+        accepted.join(", ")
+    )
+}
+
+fn accepted_field_name(fields: &[chat::Field], index: usize, field: &chat::Field) -> String {
+    let is_simple = |text: &str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./~:@%+=,".contains(c))
+    };
+    let label = field.label.trim();
+    let prefer_label =
+        field.id.contains('=') || (!is_simple(&field.id) && label.len() < field.id.len());
+    let unique_label =
+        !label.is_empty() && !label.contains('=') && !label.chars().any(char::is_control) && {
+            let mut matches = 0usize;
+            let mut collides = false;
+            for (other_index, other) in fields.iter().enumerate() {
+                if other_index != index && other.id.eq_ignore_ascii_case(label) {
+                    collides = true;
+                    break;
+                }
+                if other.label.trim().eq_ignore_ascii_case(label) {
+                    matches += 1;
+                }
+            }
+            !collides && matches == 1
+        };
+    let chosen = if prefer_label && unique_label {
+        label
+    } else {
+        field.id.as_str()
+    };
+    if is_simple(chosen) {
+        chosen.to_owned()
+    } else {
+        format!("{chosen:?}")
+    }
+}
+
 /// Whether answering `request` with `choice` lasts past that request, which
 /// an agent that is asked itself doesn't decide. A plan's modes aren't
 /// counted: an agent approves one only into a mode it could start its child
@@ -5530,6 +5666,7 @@ fn control(
                 .find(|request| request.id == request_id)
                 .ok_or(chat::PROMPT_GONE)?;
             let choice = offered(request, &action)?;
+            let answers = resolve_answer_fields(request, answers)?;
             let provider = target.provider();
             let caller = caller_ceiling(host, authority)?;
             // An agent that runs with nothing asking gives any answer the
@@ -5591,15 +5728,6 @@ fn control(
                 }
                 None => ceiling.approval_refusal(),
             };
-            if let Some(answer) = answers
-                .iter()
-                .find(|answer| !request.fields.iter().any(|field| field.id == answer.field))
-            {
-                return Err(format!(
-                    "Request {request_id} has no field {}",
-                    answer.field
-                ));
-            }
             let command = Command::Answer {
                 request_id: request_id.clone(),
                 action,
@@ -5624,6 +5752,7 @@ fn control(
                 handle.command(command)?;
             }
             if let Some(synchronization) = synchronization {
+                torture_fault::hit(torture_fault::APPROVAL_AFTER_PROVIDER_BEFORE_SYNC);
                 synchronization.complete(host).map_err(|error| format!(
                     "The answer was accepted, but its durable run state is unconfirmed: {error}. Do not repeat the answer."
                 ))?;
@@ -5946,6 +6075,9 @@ fn create_console(
         return Err(ConsoleError::Known(error));
     }
     announce(host, registry);
+    if let Some(titles) = host.services().channel_titles() {
+        titles.offer(super::workspace::titles::Target::Terminal(session.id));
+    }
     Ok(())
 }
 
@@ -6070,6 +6202,10 @@ fn operate_console(
                 Operator::Typist(_) | Operator::Caller(_) => Who::Owner,
             };
             super::unfinished::wrote(host, terminal.id, who, stops);
+            torture_fault::hit_if(
+                accepted.created,
+                torture_fault::AGENT_RUN_AFTER_COMMIT_BEFORE_START,
+            );
             dispatch_accepted(host, accepted.clone())?;
             Ok(Reply::Accepted(accepted))
         }

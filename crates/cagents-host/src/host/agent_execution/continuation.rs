@@ -2939,9 +2939,21 @@ pub(in crate::host) fn interrupted(host: &SharedHost, chat: TerminalId) {
     interrupted_by(host, chat, Who::Person);
 }
 
+/// As [`interrupted`], right before the turn is [stopped](unfinished::stopping),
+/// which waits for the disk once for both.
+pub(in crate::host) fn interrupting(host: &SharedHost, chat: TerminalId) {
+    unfinished::interrupting(host, chat, Who::Person);
+    end_waits(host, chat);
+}
+
 /// [`interrupted`], by `who`.
 pub(super) fn interrupted_by(host: &SharedHost, chat: TerminalId, who: Who) {
     unfinished::interrupted(host, chat, who);
+    end_waits(host, chat);
+}
+
+/// Ends what would set an interrupted `chat` to work again.
+fn end_waits(host: &SharedHost, chat: TerminalId) {
     mailbox::interrupted(host, chat);
     if let Some(courier) = host.services().mailbox() {
         courier
@@ -3214,7 +3226,7 @@ fn close_there(host: &SharedHost, session: &chat::Session) -> Result<(), Protoco
         };
         super::super::chat::CloseTarget::for_execution(&state, record, session)
     }?;
-    super::super::chat::close_captured(host, target)?;
+    super::super::chat::close_for_good(host, target)?;
     closed_for_good(host, session.id);
     Ok(())
 }

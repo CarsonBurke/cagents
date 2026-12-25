@@ -1873,4 +1873,493 @@ mod tests {
             "The device this project is on has an older cagents that can't create pull requests from here. Update it, then try again."
         );
     }
+
+    /// Runs `event` through `app.input_focus.input_trace` while `content`'s
+    /// `control` has focus, then delivers the uncaptured key to `app`.
+    fn observe_key_on(
+        app: &mut Cagents,
+        content: Element<'_, ()>,
+        control: widget::Id,
+        press: super::super::tests::KeyPress,
+    ) {
+        use cosmic::iced::advanced::widget::{Tree, operation::focusable};
+        use cosmic::iced::advanced::{Layout, Shell, clipboard, layout};
+
+        let mut window = crate::input_trace::observe(content, &app.input_focus.input_trace);
+        let renderer = headless_renderer();
+        let viewport = iced::Rectangle::with_size(iced::Size::new(300.0, 300.0));
+        let mut tree = Tree::new(&window);
+        let node = window.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+        );
+        window.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut focusable::focus::<()>(control),
+        );
+        let event = press.clone().event();
+        window.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Keyboard(event),
+            Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &viewport,
+        );
+        drop(app.update(press.message(false)));
+    }
+
+    /// Drives immediate `Message` outputs returned by `task` back into `app`.
+    fn pump_messages(app: &mut Cagents, task: Task<Message>) {
+        use cosmic::iced::futures::{FutureExt, StreamExt};
+
+        let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+            return;
+        };
+        while let Some(Some(action)) = stream.next().now_or_never() {
+            if let iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
+                drop(app.update(message));
+            }
+        }
+    }
+
+    /// Ctrl+= / Ctrl+- / Ctrl+0 zoom the diff font and row height when a
+    /// repository diff pane has focus, and leave focused text inputs alone.
+    #[test]
+    fn repository_diff_pane_zooms_font_without_hijacking_inputs() {
+        use super::super::tests::KeyPress;
+
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+        let before = "first\n1\n2\n3\n4\n5\n6\n7\n8\nlast\n";
+        let after = "FIRST\n1\n2\n3\n4\n5\n6\n7\n8\nLAST\n";
+        repository_widget::test_support::finish_comparison(&mut runtime, before, after);
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime)));
+
+        let metrics = |app: &Cagents| {
+            let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
+                panic!("a repository pane");
+            };
+            repository_widget::test_support::diff_font_and_row_height(runtime)
+        };
+        let zoom_in = || {
+            KeyPress::character("=")
+                .code(keyboard::key::Code::Equal)
+                .modifiers(keyboard::Modifiers::COMMAND)
+        };
+        let zoom_out = || {
+            KeyPress::character("-")
+                .code(keyboard::key::Code::Minus)
+                .modifiers(keyboard::Modifiers::COMMAND)
+        };
+        let zoom_reset = || {
+            KeyPress::character("0")
+                .code(keyboard::key::Code::Digit0)
+                .modifiers(keyboard::Modifiers::COMMAND)
+        };
+
+        let (base_size, base_height) = metrics(&app);
+        let ratio = base_height / base_size;
+
+        // Zoom in scales both diff font size and laid-out row height.
+        drop(app.update(zoom_in().message(false)));
+        let (larger, larger_height) = metrics(&app);
+        assert_eq!(larger, base_size + 1.0);
+        assert!((larger_height - larger * ratio).abs() < 1e-4);
+        assert_eq!(app.settings.editor_font_size(), base_size + 1.0);
+
+        // Already-captured events (e.g. from the code editor or a text_input)
+        // must not zoom a second time.
+        drop(app.update(zoom_in().message(true)));
+        assert_eq!(metrics(&app).0, base_size + 1.0);
+
+        // Zoom out decreases back to base size and row height.
+        drop(app.update(zoom_out().message(false)));
+        let (back, back_height) = metrics(&app);
+        assert_eq!(back, base_size);
+        assert!((back_height - base_height).abs() < 1e-4);
+
+        // Zoom in twice, then reset to default (follows terminal font size).
+        drop(app.update(zoom_in().message(false)));
+        drop(app.update(zoom_in().message(false)));
+        assert_eq!(metrics(&app).0, base_size + 2.0);
+        drop(app.update(zoom_reset().message(false)));
+        assert_eq!(app.settings.editor_font_size, None);
+        assert_eq!(metrics(&app).0, base_size);
+
+        // Focused Find input inside the diff pane is not hijacked.
+        drop(app.update(Message::Repository(RepositoryAction::OpenFind { card })));
+        drop(
+            app.update(Message::Repository(RepositoryAction::FindInputFocus {
+                card,
+                focused: true,
+            })),
+        );
+        let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
+            panic!("a repository pane");
+        };
+        assert!(runtime.find_input_is_focused());
+        drop(app.update(zoom_in().message(false)));
+        assert_eq!(metrics(&app).0, base_size);
+        drop(
+            app.update(Message::Repository(RepositoryAction::FindInputFocus {
+                card,
+                focused: false,
+            })),
+        );
+
+        // Focused inspector commit editor is not hijacked.
+        let commit_id = widget::Id::new("commit-box");
+        let commit_content = iced::widget::text_editor::Content::new();
+        let commit_box = crate::input_trace::inspector(
+            card,
+            crate::ui_controls::field::editor("Commit", &commit_content)
+                .id(commit_id.clone())
+                .on_action(|_| ()),
+        );
+        observe_key_on(&mut app, commit_box, commit_id, zoom_in());
+        assert_eq!(metrics(&app).0, base_size);
+
+        // Returning focus to a non-field pane control leaves input_trace on
+        // the pane before F7 / Shift+F7 step through hunks.
+        let button_id = widget::Id::new("local-diff-control");
+        let control: Element<'_, ()> = widget::button::text("Diff")
+            .id(button_id.clone())
+            .on_press(())
+            .into();
+        observe_key_on(&mut app, control, button_id, zoom_in());
+        assert_eq!(metrics(&app).0, base_size + 1.0);
+        drop(app.update(zoom_reset().message(false)));
+        assert_eq!(metrics(&app).0, base_size);
+
+        // F7 and Shift+F7 step forward and back between hunks in a local diff.
+        let f7 = KeyPress::named(keyboard::key::Named::F7).code(keyboard::key::Code::F7);
+        let shift_f7 = f7.clone().shift(true);
+        let current = |app: &Cagents| {
+            let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
+                panic!("a repository pane");
+            };
+            repository_widget::test_support::current_change(runtime)
+        };
+        assert_eq!(current(&app), 0);
+        let task = app.update(f7.message(false));
+        pump_messages(&mut app, task);
+        assert_eq!(current(&app), 1);
+        let task = app.update(shift_f7.message(false));
+        pump_messages(&mut app, task);
+        assert_eq!(current(&app), 0);
+    }
+
+    /// Ctrl+= / Ctrl+- / Ctrl+0 zoom the diff font and row height in a focused
+    /// pull-request diff pane, without hijacking PR comment boxes or Find, and
+    /// F7 / Shift+F7 step through changes.
+    #[test]
+    fn pull_request_diff_pane_zooms_font_and_steps_with_f7() {
+        use super::super::tests::KeyPress;
+
+        let (mut app, _) = pull_request_test_app(&[7]);
+        let card = open_review(&mut app);
+        let zoom_in = || {
+            KeyPress::character("=")
+                .code(keyboard::key::Code::Equal)
+                .modifiers(keyboard::Modifiers::COMMAND)
+        };
+        let zoom_out = || {
+            KeyPress::character("-")
+                .code(keyboard::key::Code::Minus)
+                .modifiers(keyboard::Modifiers::COMMAND)
+        };
+        let zoom_reset = || {
+            KeyPress::character("0")
+                .code(keyboard::key::Code::Digit0)
+                .modifiers(keyboard::Modifiers::COMMAND)
+        };
+
+        // Without a selected file diff, zoom does not change editor font size.
+        let initial_size = app.settings.editor_font_size();
+        assert!(pane(&app, card).review.selected().is_none());
+        drop(app.update(zoom_in().message(false)));
+        assert_eq!(app.settings.editor_font_size(), initial_size);
+
+        // Select a file diff with two hunks.
+        let action = Action::SelectFile(RepoPath::parse("a.rs").unwrap());
+        drop(app.update(Message::PullRequestReview { card, action }));
+        let Some(CardRuntime::PullRequests(shown)) = app.cards.get_mut(&card) else {
+            panic!("a pull request pane");
+        };
+        let before = "first\n1\n2\n3\n4\n5\n6\n7\n8\nlast\n";
+        let after = "FIRST\n1\n2\n3\n4\n5\n6\n7\n8\nLAST\n";
+        repository_widget::test_support::finish_comparison(&mut shown.runtime, before, after);
+
+        let metrics = |app: &Cagents| {
+            repository_widget::test_support::diff_font_and_row_height(&pane(app, card).runtime)
+        };
+        let (base_size, base_height) = metrics(&app);
+        let ratio = base_height / base_size;
+
+        // Zoom in, zoom out, and reset all update the PR diff's typography.
+        drop(app.update(zoom_in().message(false)));
+        let (larger, larger_height) = metrics(&app);
+        assert_eq!(larger, base_size + 1.0);
+        assert!((larger_height - larger * ratio).abs() < 1e-4);
+
+        drop(app.update(zoom_out().message(false)));
+        assert_eq!(metrics(&app).0, base_size);
+
+        drop(app.update(zoom_in().message(false)));
+        assert_eq!(metrics(&app).0, base_size + 1.0);
+        drop(app.update(zoom_reset().message(false)));
+        assert_eq!(app.settings.editor_font_size, None);
+        assert_eq!(metrics(&app).0, base_size);
+
+        // A focused PR comment editor inside the pane is not hijacked.
+        let comment_id = widget::Id::new("pr-comment");
+        let comment_content = iced::widget::text_editor::Content::new();
+        let comment: Element<'_, ()> =
+            crate::ui_controls::field::editor("Review comment", &comment_content)
+                .id(comment_id.clone())
+                .on_action(|_| ())
+                .into();
+        observe_key_on(&mut app, comment, comment_id, zoom_in());
+        assert_eq!(metrics(&app).0, base_size);
+
+        // Returning focus to a non-field control lets zoom act again.
+        let button_id = widget::Id::new("diff-control");
+        let control: Element<'_, ()> = widget::button::text("Diff")
+            .id(button_id.clone())
+            .on_press(())
+            .into();
+        observe_key_on(&mut app, control, button_id, zoom_in());
+        assert_eq!(metrics(&app).0, base_size + 1.0);
+
+        // F7 and Shift+F7 step forward and backward between hunks in PR diff.
+        let f7 = KeyPress::named(keyboard::key::Named::F7).code(keyboard::key::Code::F7);
+        let shift_f7 = f7.clone().shift(true);
+        assert_eq!(
+            repository_widget::test_support::current_change(&pane(&app, card).runtime),
+            0
+        );
+        let task = app.update(f7.message(false));
+        pump_messages(&mut app, task);
+        assert_eq!(
+            repository_widget::test_support::current_change(&pane(&app, card).runtime),
+            1
+        );
+        let task = app.update(shift_f7.message(false));
+        pump_messages(&mut app, task);
+        assert_eq!(
+            repository_widget::test_support::current_change(&pane(&app, card).runtime),
+            0
+        );
+    }
+
+    fn channel_pair(
+        app: &mut Cagents,
+        project: ProjectId,
+    ) -> (crate::model::ChannelId, crate::model::ChannelId) {
+        use crate::model::{ChannelId, ProjectChannel};
+
+        let review_channel = ChannelId::new();
+        let agent_channel = ChannelId::new();
+        Arc::make_mut(&mut app.durable).channels = vec![
+            ProjectChannel {
+                id: review_channel,
+                project_id: project,
+                title: "Review".into(),
+                title_source: Default::default(),
+                ordinal: 0,
+                checkout: None,
+                shared: true,
+                cards: Vec::new(),
+                focused: None,
+            },
+            ProjectChannel {
+                id: agent_channel,
+                project_id: project,
+                title: "Agent".into(),
+                title_source: Default::default(),
+                ordinal: 1,
+                checkout: None,
+                shared: true,
+                cards: Vec::new(),
+                focused: None,
+            },
+        ];
+        (review_channel, agent_channel)
+    }
+
+    fn open_pull_request_cards(app: &Cagents) -> Vec<CardId> {
+        app.durable
+            .cards
+            .iter()
+            .filter(|card| {
+                card.existence.is_open() && matches!(card.kind, CardKind::PullRequests(_))
+            })
+            .map(|card| card.id)
+            .collect()
+    }
+
+    /// Returning to PR #7 from an agent chat in another channel reveals the
+    /// existing PR #7 pane instead of spawning a duplicate, keeping its active
+    /// file, candidates stepping context, and unsent comment draft intact.
+    /// Opening a different PR (#8) from the agent's channel leaves PR #7 alone.
+    #[test]
+    fn returning_to_a_pull_request_from_another_channel_reuses_its_existing_pane() {
+        use cosmic::iced::widget::text_editor::{Action as Type, Edit};
+        use pull_request_review::discussion_ui::Action as Discussion;
+
+        let (mut app, project) = pull_request_test_app(&[7, 8]);
+        let (review_channel, agent_channel) = channel_pair(&mut app, project);
+        let (folder, runtime) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        app.worktree_protections
+            .use_fixture_runtime(runtime.path().to_owned());
+        drop(app.workspace.resize_viewport(1600.0));
+
+        // Open PR #7 in Channel A, move to unviewed file b.rs, record
+        // candidates stepping context, and write an unsent comment draft.
+        drop(app.navigate_to_channel(review_channel));
+        let review_card = open_review_listing(&mut app, &["a.rs", "b.rs"]);
+        drop(app.update(Message::PullRequestReview {
+            card: review_card,
+            action: Action::SelectFile(RepoPath::parse("b.rs").unwrap()),
+        }));
+        drop(app.update(Message::PullRequestReview {
+            card: review_card,
+            action: Action::Discussion(Discussion::CommentBox(Type::Edit(Edit::Paste(Arc::new(
+                "Keep this review draft".into(),
+            ))))),
+        }));
+        if let Some(CardRuntime::PullRequests(shown)) = app.cards.get_mut(&review_card) {
+            shown.from_candidates = Some(7);
+        }
+
+        // Jump to the agent's chat in Channel B.
+        drop(app.navigate_to_channel(agent_channel));
+        let agent_chat = crate::app::chat_ui::tests::live_chat_in(
+            &mut app,
+            crate::agent::Provider::Claude,
+            folder.path(),
+            Some("agent-pr-7"),
+        );
+        assert_eq!(app.durable.active_channel, Some(agent_channel));
+        assert!(app.workspace.card(agent_chat).is_some());
+        assert!(app.workspace.card(review_card).is_none());
+
+        // Clicking PR #7 from the chat's Inspector Work list (changes=true)
+        // reveals Channel A's existing PR #7 pane without spawning a duplicate.
+        let repo_key = GitHubRepoKey::new("github.com", None, "o", "r").unwrap();
+        let pr_url = Url::parse("https://github.com/o/r/pull/7").unwrap();
+        drop(
+            app.update(Message::PullRequestUi(pull_request_ui::Action::Open {
+                repository: repo_key,
+                number: 7,
+                url: pr_url,
+                changes: true,
+            })),
+        );
+        assert_eq!(app.durable.active_channel, Some(review_channel));
+        assert!(app.workspace.card(review_card).is_some());
+        assert_eq!(open_pull_request_cards(&app), vec![review_card]);
+        let shown = pane(&app, review_card);
+        assert_eq!(
+            shown
+                .review
+                .selected()
+                .map(|path| path.display())
+                .as_deref(),
+            Some("b.rs"),
+            "active unviewed file stays open"
+        );
+        assert_eq!(shown.from_candidates, Some(7));
+        assert_eq!(
+            shown.review.answer_text().trim_end(),
+            "Keep this review draft"
+        );
+
+        // Returning to Channel B and opening a DIFFERENT PR (#8) must not yank
+        // back to Channel A or collide with PR #7's unsent draft.
+        drop(app.navigate_to_channel(agent_channel));
+        drop(app.review_pull_request(project, 8, false));
+        assert_eq!(app.durable.active_channel, Some(agent_channel));
+        let cards = open_pull_request_cards(&app);
+        assert_eq!(cards.len(), 2);
+        let pr8_card = app.pull_requests_card(Path::new("/repo")).unwrap();
+        assert_ne!(pr8_card, review_card);
+        assert!(pane(&app, pr8_card).review.is_on(8));
+        assert!(pane(&app, review_card).review.is_on(7));
+        assert_eq!(
+            pane(&app, review_card).review.answer_text().trim_end(),
+            "Keep this review draft"
+        );
+
+        // From Channel B (even while it now holds PR #8), clicking PR #7 again
+        // still returns to Channel A's PR #7 pane rather than duplicating PR #7.
+        drop(app.review_pull_request(project, 7, true));
+        assert_eq!(app.durable.active_channel, Some(review_channel));
+        assert!(app.workspace.card(review_card).is_some());
+        assert_eq!(open_pull_request_cards(&app).len(), 2);
+        assert!(pane(&app, pr8_card).review.is_on(8));
+    }
+
+    /// In Workspace/Slots mode, returning to PR #7 after its slot was replaced
+    /// by the agent's chat puts the existing PR #7 pane back in a slot instead
+    /// of creating a duplicate review pane.
+    #[test]
+    fn returning_to_a_pull_request_in_slots_mode_reuses_its_existing_pane() {
+        let (mut app, project) = pull_request_test_app(&[7]);
+        let (review_channel, agent_channel) = channel_pair(&mut app, project);
+        let (folder, runtime) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        app.worktree_protections
+            .use_fixture_runtime(runtime.path().to_owned());
+        drop(app.workspace.resize_viewport(1600.0));
+
+        drop(app.navigate_to_channel(review_channel));
+        let review_card = open_review_listing(&mut app, &["a.rs", "b.rs"]);
+        drop(app.update(Message::PullRequestReview {
+            card: review_card,
+            action: Action::SelectFile(RepoPath::parse("b.rs").unwrap()),
+        }));
+
+        drop(app.navigate_to_channel(agent_channel));
+        let agent_chat = crate::app::chat_ui::tests::live_chat_in(
+            &mut app,
+            crate::agent::Provider::Claude,
+            folder.path(),
+            Some("agent-slots-pr-7"),
+        );
+
+        // Enter Workspace/Slots mode while on Channel B's agent chat: only the
+        // agent chat is in the slots strip, while Channel A's PR #7 pane stays
+        // open off-strip.
+        app.settings
+            .set_experiment(crate::settings::Experiment::WorkspaceView, true);
+        app.slots_ui.ready = true;
+        drop(app.update(Message::Slots(slots::Action::Toggle)));
+        assert!(app.slots_shown());
+        assert!(app.workspace.card(agent_chat).is_some());
+        assert!(app.workspace.card(review_card).is_none());
+
+        // Clicking PR #7 brings the existing PR #7 pane into the workspace slot
+        // without spawning a second pull request card.
+        drop(app.review_pull_request(project, 7, true));
+        assert!(app.slots_shown());
+        assert!(app.workspace.card(review_card).is_some());
+        assert!(app.is_workspace_slot(review_card));
+        assert_eq!(open_pull_request_cards(&app), vec![review_card]);
+        assert_eq!(
+            pane(&app, review_card)
+                .review
+                .selected()
+                .map(|path| path.display())
+                .as_deref(),
+            Some("b.rs")
+        );
+    }
 }

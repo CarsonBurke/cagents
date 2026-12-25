@@ -9,6 +9,7 @@ use std::{
 use thiserror::Error;
 
 use crate::fs_safety::{self, ResolveError, Root};
+use retained_save::interrupted;
 
 mod image_load;
 pub mod language;
@@ -469,17 +470,19 @@ impl FileRead {
 }
 
 /// The text a window that is gone never saved for the file `relative`, which
-/// reads as `result`, where `place` says which file a path in the worktree is.
+/// reads as `result`, where `place` says which file a path in the worktree is
+/// and `written` when that was last written, if this computer can tell.
 pub(crate) fn left_unsaved(
     relative: &Path,
     result: Result<&LoadedFile, &FileIoError>,
     place: impl Fn(&Path) -> unsaved::Place,
+    written: impl FnOnce(&Path) -> Option<std::time::SystemTime>,
 ) -> Option<unsaved::Recovered> {
     match result {
         Ok(LoadedFile {
             source,
             content: FileContent::Editable { text, .. },
-        }) => unsaved::find_other_than(text, &place(source)),
+        }) => unsaved::find_other_than(text, written(source), &place(source)),
         // A file that can't be read takes nothing back unless it is asked for
         // by the name its text was kept under. A device doesn't tell one that
         // is gone from one it refuses.
@@ -498,12 +501,28 @@ pub(crate) fn read_file_at(
         Some(root) => root,
         None => std::sync::Arc::new(open_read_root(worktree)?),
     };
-    let read = validate_read_root_for_worktree(&root, worktree)
-        .and_then(|()| load_file_at_original(&root, relative, tone))
-        .and_then(|read| {
-            validate_read_root_for_worktree(&root, worktree)?;
-            Ok(read)
-        });
+    let read = || -> Result<_, FileIoError> {
+        validate_read_root_for_worktree(&root, worktree)?;
+        let read = load_file_at_original(&root, relative, tone)?;
+        validate_read_root_for_worktree(&root, worktree)?;
+        Ok(read)
+    };
+    if let Some(directory) = relative.parent() {
+        interrupted::finish(&root, directory);
+    }
+    let read = match read() {
+        Err(FileIoError::Missing(_))
+            if interrupted::bring_back(
+                &root,
+                relative,
+                unsaved::find(&unsaved::Place::new(None, worktree.join(relative)))
+                    .map(|unsaved| unsaved.base),
+            ) =>
+        {
+            read()
+        }
+        read => read,
+    };
     let (result, local_revision) = match read {
         Ok((loaded, revision)) => (Ok(loaded), revision),
         Err(error) => (Err(error), None),
@@ -533,9 +552,20 @@ pub(crate) fn read_file_at(
             .filter(|target| target.is_file()),
         _ => None,
     };
-    let unsaved = left_unsaved(relative, result.as_ref(), |path| {
-        unsaved::Place::new(None, worktree.join(path))
-    });
+    // A time that can't be read tells nothing, so saved text is asked about
+    // rather than hidden.
+    let written = |path: &Path| {
+        fs_safety::metadata_beneath(&root, path)
+            .ok()?
+            .modified()
+            .ok()
+    };
+    let unsaved = left_unsaved(
+        relative,
+        result.as_ref(),
+        |path| unsaved::Place::new(None, worktree.join(path)),
+        written,
+    );
     Ok(FileRead {
         watch_revision: None,
         local_revision,

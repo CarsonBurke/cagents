@@ -835,6 +835,94 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
     }
 }
 
+/// A power cut can undo a save the disk didn't confirm. Its text is then
+/// offered again, but not over what anybody wrote since.
+#[tokio::test]
+async fn text_of_an_unconfirmed_save_is_kept() {
+    if test_support::isolated_test(
+        "repository_widget::live_tests::text_of_an_unconfirmed_save_is_kept",
+    ) {
+        return;
+    }
+    let copies = tempfile::tempdir().unwrap();
+    crate::editor::unsaved::keep_in(copies.path().join("unsaved"));
+    let root = retained_save_tests::Checkout::new();
+    let path = root.path().join("live.txt");
+    // Puts `text` there as written so many seconds from now.
+    let write = |text: &str, from_now: i64| {
+        let distance = Duration::from_secs(from_now.unsigned_abs());
+        let now = std::time::SystemTime::now();
+        std::fs::write(&path, text).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(if from_now < 0 {
+                now - distance
+            } else {
+                now + distance
+            })
+            .unwrap();
+    };
+    let left = || crate::editor::unsaved::find(&on_this_computer(&path)).map(|found| found.text);
+    for confirmed in [false, true] {
+        write("text", -60);
+        let (card, mut runtime) = opened(root.path(), "live.txt").await;
+        assert!(runtime.configure_save_recovery(Default::default(), vec![root.path().to_owned()]));
+        runtime.set_auto_save(false);
+        type_text(card, &mut runtime, "mine").await;
+        let task = runtime.request_save_with_sync_warning_for_test(card);
+        settle(&mut runtime, task).await;
+        assert!(runtime.has_durability_warning() && !runtime.is_dirty());
+        let task = runtime.auto_save_task(card);
+        // Only here: a native watch would time out at once.
+        tokio::time::pause();
+        settle(&mut runtime, task).await;
+        tokio::time::resume();
+        if confirmed {
+            let task = runtime.request_save(card, false);
+            settle(&mut runtime, task).await;
+            assert!(!runtime.has_durability_warning());
+        }
+        drop(runtime);
+        crate::editor::unsaved::end_for_test();
+        assert_eq!(left().as_deref(), (!confirmed).then_some("mine"));
+
+        // Another program wrote the file.
+        write("theirs", 60);
+        let (_, runtime) = opened(root.path(), "live.txt").await;
+        assert_eq!(runtime.editor_text().as_deref(), Some("theirs"));
+        assert!(!runtime.is_dirty() && !runtime.has_save_conflict());
+        // It is gone, which a power cut can do as well.
+        std::fs::remove_file(&path).unwrap();
+        let read = crate::editor::read_file_at(
+            root.path(),
+            Path::new("live.txt"),
+            crate::editor::PdfTone::Original,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            read.unsaved.map(|unsaved| unsaved.text).as_deref(),
+            (!confirmed).then_some("mine")
+        );
+
+        // The disk came back as it was before the save.
+        write("text", -60);
+        let (_, runtime) = opened(root.path(), "live.txt").await;
+        let expected = if confirmed { "text" } else { "mine" };
+        assert_eq!(runtime.editor_text().as_deref(), Some(expected));
+        assert_eq!(runtime.has_save_conflict(), !confirmed);
+        assert!(runtime.newer_on_disk().is_none());
+
+        // The save lasted after all.
+        write("mine", -60);
+        let (_, runtime) = opened(root.path(), "live.txt").await;
+        assert!(!runtime.is_dirty() && !runtime.has_save_conflict());
+        assert_eq!(left(), None);
+    }
+}
+
 /// Edits made to an older version of the file stay a choice while the file
 /// goes away, changes and comes back, however it was before.
 #[tokio::test]

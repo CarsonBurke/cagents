@@ -8,8 +8,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
-    io::{self, Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    io::{self, Read},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -195,14 +195,7 @@ impl ReportedLimits {
             self.remember(report);
         }
         self.0.retain(|report| report.stands(now));
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".account-limits.")
-            .permissions(std::fs::Permissions::from_mode(0o600))
-            .tempfile_in(directory)?;
-        temporary.write_all(&serde_json::to_vec(&self)?)?;
-        temporary
-            .persist(path(directory))
-            .map_err(|error| error.error)?;
+        crate::secure_file::replace_private_file(&path(directory), &serde_json::to_vec(&self)?)?;
         Ok(())
     }
 

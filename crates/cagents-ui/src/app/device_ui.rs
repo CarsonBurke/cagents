@@ -123,7 +123,7 @@ fn editor_loaded(
     let unsaved = read
         .as_ref()
         .ok()
-        .and_then(|read| unsaved::find_other_than(&read.text, place));
+        .and_then(|read| unsaved::find_other_than(&read.text, None, place));
     Action::EditorLoaded {
         generation,
         result: read.map(editor::Reply::Read),
@@ -213,6 +213,10 @@ pub(super) struct State {
     /// How loaded this window's device is, for the status bar.
     pub load: super::device_load_ui::SharedDeviceLoad,
     pub(super) load_watch: Option<super::device_load_ui::LoadWatch>,
+    /// Whether this window wants a device-load watch again once the daemon is
+    /// available (an active watch was paused for an outage, or the status bar
+    /// became visible during one).
+    pub(super) load_watch_suspended: bool,
     pub(super) disk_notice: super::device_load_ui::DiskNotice,
     generation: u64,
     pending: Option<Operation>,
@@ -808,6 +812,7 @@ impl Default for State {
             held_windows: BTreeMap::new(),
             load: Default::default(),
             load_watch: None,
+            load_watch_suspended: false,
             disk_notice: Default::default(),
             generation: 0,
             pending: None,
