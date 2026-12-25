@@ -948,6 +948,94 @@ fn a_selection_far_into_a_block_outlives_the_chunks_before_its_first_catalog() {
     assert_eq!(shown.state().anchor, Some(anchor));
 }
 
+/// A drag from a double or triple click, whose word or paragraph has scrolled
+/// out of view when a chunk lands. It goes on the way it was going.
+#[test]
+fn a_drag_keeps_its_direction_while_the_word_it_began_with_is_out_of_view() {
+    let away = ("away", "some words apart");
+    let before = ("answer", "the words selected");
+    let after = ("answer", "the words selected, and more");
+    let answer = |byte| Streaming::point("answer", byte);
+    for unit in [Unit::Word, Unit::Paragraph] {
+        let (word, hit) = match unit {
+            Unit::Paragraph => (0..away.1.len(), 0..after.1.len()),
+            _ => (5..10, 0..3),
+        };
+        let start = Streaming::point("away", word.start);
+        let end = Streaming::point("away", word.end);
+        for upward in [true, false] {
+            // Upward, the word is below the answer, and is anchored at its
+            // far side.
+            let (rows, all, anchor, kept, extended, painted) = if upward {
+                (
+                    [before, away],
+                    [after, away],
+                    end,
+                    (4, before.1.len()),
+                    hit.start,
+                    (hit.start, after.1.len()),
+                )
+            } else {
+                (
+                    [away, before],
+                    [away, after],
+                    start,
+                    (0, 4),
+                    hit.end,
+                    (0, hit.end),
+                )
+            };
+            let mut shown = Streaming::selected(&rows, None, anchor, answer(4));
+            let state = shown.state();
+            state.initial = Some((start, end));
+            state.unit = unit;
+            state.dragging = true;
+
+            // The answer's row is first either way once it is alone, so only
+            // the upward one is the same row still.
+            shown.chunk(&[after], None);
+            let still = if upward { kept } else { (0, 0) };
+            assert_eq!(shown.painted(), [still]);
+            let at = Point::new(4.0, 8.0);
+            shown.send(
+                &Event::Mouse(mouse::Event::CursorMoved { position: at }),
+                at,
+            );
+            shown.chunk(&[after], None);
+            shown.send(
+                &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                at,
+            );
+            assert_eq!(shown.painted(), [still]);
+            let state = shown.state();
+            assert_eq!(state.anchor, Some(anchor), "upward: {upward}");
+            assert_eq!(state.end, Some(answer(extended)));
+            assert!(shown.bookmark.borrow().anchor_prefix.is_some());
+
+            shown.chunk(&[after], Some(Streaming::catalog(&all)));
+            assert_eq!(shown.painted(), [painted], "upward: {upward}");
+        }
+    }
+}
+
+/// The word a drag began with is too far into its block for a layout to
+/// check, and the drag turns round: its other side is no proof of the text.
+#[test]
+fn a_drag_that_turns_round_does_not_vouch_for_the_word_it_began_with() {
+    let text = "0123456789 ".repeat(500);
+    let rewritten = text.replacen('0', "X", 1);
+    let output = |byte| Streaming::point("output", byte);
+    let mut shown = Streaming::selected(&[("output", &text)], None, output(4300), output(4200));
+    shown.chunk(&[("output", &rewritten)], None);
+    assert!(shown.state().anchor.is_some(), "unchecked at layout");
+    let state = shown.state();
+    state.anchor = Some(output(4290));
+    state.end = Some(output(4400));
+    assert!(shown.copy().is_none());
+    assert_eq!(shown.painted(), [(0, 0)]);
+    assert!(shown.state().anchor.is_none());
+}
+
 /// Chunks overtake a copy. Its ends read as they did each time.
 #[test]
 fn an_overtaken_copy_refuses_a_paragraph_rewritten_between_its_ends() {
@@ -975,10 +1063,13 @@ fn an_overtaken_copy_refuses_a_paragraph_rewritten_between_its_ends() {
         Some("one\n\ntwo\n\nthree")
     );
     let rewritten = [rows[0], ("middle", "changed"), rows[2]];
-    assert_eq!(
-        copied(request, shown.target, Streaming::catalog(&rewritten)),
-        None
-    );
+    let folded = [rows[0], rows[2]];
+    for changed in [&rewritten[..], &folded[..]] {
+        assert_eq!(
+            copied(request.clone(), shown.target, Streaming::catalog(changed)),
+            None
+        );
+    }
 }
 
 /// A long block mounts only a window onto its text, while its selected range
@@ -989,6 +1080,7 @@ fn a_copy_remembers_only_the_mounted_part_of_a_long_block() {
         start,
         block: None,
         identity: 1,
+        logical: true,
         lists: Vec::new(),
         cell: None,
         plain: Arc::from(plain),
@@ -2031,6 +2123,7 @@ fn read() -> Read {
             start: 0,
             block: None,
             identity: index as u64 + 1,
+            logical: true,
             lists: Vec::new(),
             cell: None,
             plain: Arc::from(plain),

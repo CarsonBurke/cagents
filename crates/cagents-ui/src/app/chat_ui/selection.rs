@@ -79,10 +79,11 @@ struct Highlighted {
 
 impl Highlighted {
     /// What of `range` is in the mounted part of its block, which may be a
-    /// window onto a long one.
+    /// window onto a long one. Text no catalog lists is never copied, so
+    /// there is nothing of it to remember.
     fn of(block: &Block, range: &Range<usize>) -> Option<Self> {
         let range = range.start.max(block.start)..range.end.min(block.start + block.plain.len());
-        (!range.is_empty()).then(|| Self {
+        (block.logical && !range.is_empty()).then(|| Self {
             identity: block.identity,
             start: block.start,
             plain: block.plain.clone(),
@@ -90,8 +91,10 @@ impl Highlighted {
         })
     }
 
+    /// Whether it reads otherwise in `catalog`, or is gone from it, as when
+    /// its row was folded away.
     fn changed(&self, catalog: &Catalog) -> bool {
-        catalog.text(self.identity).is_some_and(|text| {
+        catalog.text(self.identity).is_none_or(|text| {
             let then = self
                 .plain
                 .get(self.range.start - self.start..self.range.end - self.start);
@@ -309,12 +312,18 @@ impl Selection<'_> {
             return Standing::Holds;
         }
         let mut standing = Standing::Holds;
-        for (point, previous, prefix) in [
-            (state.anchor, saved.anchor, saved.anchor_prefix),
-            (state.end, saved.end, saved.end_prefix),
+        for (point, prefix) in [
+            // A drag that turns round anchors at the other side of the word
+            // it began with, taken from the press and not from this text. The
+            // side saved still tells whether that word can be trusted.
+            (state.anchor.and(saved.anchor), saved.anchor_prefix),
+            // An end the pointer hit just now is in the text now shown.
+            (
+                state.end.filter(|_| state.end == saved.end),
+                saved.end_prefix,
+            ),
         ] {
-            // An end placed just now is in the text now shown.
-            let Some(point) = point.filter(|_| point == previous) else {
+            let Some(point) = point else {
                 continue;
             };
             match prefix.zip(read.mounted_fingerprint(point, within)) {
@@ -675,7 +684,17 @@ impl State {
                         .map(|index| (index, point.byte))
                 }
             };
-            if index(low) < index(start) {
+            let backward = if low.identity == start.identity {
+                low.byte < start.byte
+            } else {
+                match index(low).zip(index(start)) {
+                    Some((low, start)) => low < start,
+                    // Out of view, and in no catalog yet, the start is still
+                    // on the side the drag left it.
+                    None => self.anchor == Some(end),
+                }
+            };
+            if backward {
                 self.anchor = Some(end);
                 self.end = Some(low);
             } else {
@@ -770,6 +789,8 @@ impl std::ops::Deref for Ranges {
 
 struct Block {
     identity: u64,
+    /// Whether `identity` is the one a catalog lists it by.
+    logical: bool,
     start: usize,
     plain: Arc<str>,
     block: Option<Arc<str>>,
@@ -1383,7 +1404,7 @@ impl Operation for Read {
             y: bounds.y - self.translation.y,
             ..bounds
         };
-        let (identity, start, plain, block, copies, hit, painted, link, mounted, empty_caret) =
+        let (name, start, plain, block, copies, hit, painted, link, mounted, empty_caret) =
             if let Some(prose) = state.downcast_mut::<Prose>() {
                 prose.managed = true;
                 prose.logical_active =
@@ -1410,7 +1431,7 @@ impl Operation for Read {
                 let (plain, copies) =
                     catalogued.unwrap_or_else(|| (prose.plain.clone(), prose.inlines.clone()));
                 (
-                    logical.map_or(prose.identity, |logical| logical.identity),
+                    logical.map_or((prose.identity, false), |logical| (logical.identity, true)),
                     start,
                     plain,
                     block,
@@ -1430,7 +1451,7 @@ impl Operation for Read {
                 )
             } else if let Some(logical) = state.downcast_ref::<LogicalText>() {
                 (
-                    logical.identity,
+                    (logical.identity, true),
                     0,
                     logical.plain.clone(),
                     None,
@@ -1444,6 +1465,7 @@ impl Operation for Read {
             } else {
                 return;
             };
+        let (identity, logical) = name;
         let lists = self.list_markers();
         let mut table = None;
         let mut cell = None;
@@ -1490,6 +1512,7 @@ impl Operation for Read {
         };
         self.blocks.push(Block {
             identity,
+            logical,
             start,
             block,
             lists,
