@@ -68,6 +68,71 @@ impl Target {
     }
 }
 
+/// Reads each of `arguments` against `cwd`: the targets there are, and a
+/// sentence for each one that isn't there or can't be looked at. Asked before
+/// a launch hands anything over, so a mistyped name is told where it was
+/// typed, whether or not a window is already open.
+pub fn find_targets(arguments: &[PathBuf], cwd: &Path) -> (Vec<Target>, Vec<String>) {
+    let mut targets = Vec::new();
+    let mut refused = Vec::new();
+    for argument in arguments {
+        let target = Target::parse(argument, cwd);
+        match unopenable(argument, &target, cwd) {
+            Some(reason) => refused.push(reason),
+            None => targets.push(target),
+        }
+    }
+    (targets, refused)
+}
+
+/// Why `target`, read from `argument`, can't be opened, naming it as it was
+/// typed.
+fn unopenable(argument: &Path, target: &Target, cwd: &Path) -> Option<String> {
+    let error = std::fs::metadata(&target.path).err()?;
+    // A place in a file that isn't there is told as the file. A link whose
+    // own name ends that way is there, whatever it leads to.
+    let named = match argument.to_str().map(split_line) {
+        Some((file, Some(_)))
+            if !file.is_empty() && std::fs::symlink_metadata(&target.path).is_err() =>
+        {
+            Path::new(file)
+        }
+        _ => argument,
+    };
+    let name = named.display();
+    Some(match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+            if let Some(folder) = missing_folder(named, cwd) {
+                format!("The folder {} doesn't exist.", folder.display())
+            } else if cwd.join(named).is_symlink() {
+                format!("{name} is a link to something that doesn't exist.")
+            } else {
+                format!("{name} doesn't exist.")
+            }
+        }
+        io::ErrorKind::PermissionDenied => {
+            format!("{name} can't be opened. You don't have permission to look in its folder.")
+        }
+        _ => format!("{name} can't be opened: {error}."),
+    })
+}
+
+/// The first folder on the way to `named` that doesn't exist, counting
+/// `named` itself when a trailing slash says it is one.
+fn missing_folder<'a>(named: &'a Path, cwd: &Path) -> Option<&'a Path> {
+    let is_folder = named.as_os_str().as_bytes().ends_with(b"/");
+    named
+        .ancestors()
+        .skip(usize::from(!is_folder))
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .filter(|folder| {
+            std::fs::symlink_metadata(cwd.join(folder.components().as_path()))
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        })
+        .last()
+        .map(|folder| folder.components().as_path())
+}
+
 /// What a later launch asks of the running editor.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Request {
@@ -849,6 +914,106 @@ mod tests {
             Launch::Run(instance) => instance,
             Launch::Forwarded => panic!("the launch was forwarded"),
         }
+    }
+
+    /// What `find_targets` refuses of `arguments`, none of them opening.
+    fn refused(cwd: &Path, arguments: &[&str]) -> Vec<String> {
+        let arguments: Vec<PathBuf> = arguments.iter().map(PathBuf::from).collect();
+        let (targets, refused) = find_targets(&arguments, cwd);
+        assert!(targets.is_empty());
+        refused
+    }
+
+    #[test]
+    fn a_missing_path_is_told_and_the_others_still_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        std::fs::write(cwd.join("app.rs"), "").unwrap();
+        std::fs::write(cwd.join("log:12"), "").unwrap();
+        std::fs::create_dir(cwd.join("src")).unwrap();
+        let arguments = ["app.rs:3", "app.sr", "log:12", "src"].map(PathBuf::from);
+        let (targets, refused) = find_targets(&arguments, cwd);
+        assert_eq!(refused, ["app.sr doesn't exist."]);
+        assert_eq!(
+            targets
+                .iter()
+                .map(|target| (target.path.clone(), target.line.map(|at| at.line)))
+                .collect::<Vec<_>>(),
+            [
+                (cwd.join("app.rs"), Some(3)),
+                (cwd.join("log:12"), None),
+                (cwd.join("src"), None),
+            ]
+        );
+        assert_eq!(find_targets(&[], cwd), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn a_missing_path_is_named_as_it_was_typed_or_as_the_folder_that_is_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        std::fs::create_dir(cwd.join("src")).unwrap();
+        std::fs::write(cwd.join("app.rs"), "").unwrap();
+        let absolute = cwd.join("gone.rs").display().to_string();
+        let absolute_told = format!("{absolute} doesn't exist.");
+        for (argument, told) in [
+            ("missing.rs", "missing.rs doesn't exist."),
+            // The place isn't part of the name, but a colon can be.
+            ("missing.rs:12:3", "missing.rs doesn't exist."),
+            ("notes: today", "notes: today doesn't exist."),
+            ("src/missing.rs", "src/missing.rs doesn't exist."),
+            ("app.rs/inner", "app.rs/inner doesn't exist."),
+            ("lib/deep/a.rs", "The folder lib doesn't exist."),
+            ("src/new/a.rs:4", "The folder src/new doesn't exist."),
+            ("src/new/", "The folder src/new doesn't exist."),
+            (absolute.as_str(), absolute_told.as_str()),
+        ] {
+            assert_eq!(refused(cwd, &[argument]), [told], "{argument}");
+        }
+        assert_eq!(
+            refused(cwd, &["one", "two"]),
+            ["one doesn't exist.", "two doesn't exist."]
+        );
+    }
+
+    #[test]
+    fn a_link_that_leads_nowhere_is_told_as_a_link() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        for link in ["link", "link:12", "folder"] {
+            std::os::unix::fs::symlink("nowhere", cwd.join(link)).unwrap();
+        }
+        for (argument, told) in [
+            ("link", "link is a link to something that doesn't exist."),
+            ("link:7", "link is a link to something that doesn't exist."),
+            (
+                "link:12",
+                "link:12 is a link to something that doesn't exist.",
+            ),
+            // The link is there, so it isn't told as a missing folder.
+            ("folder/a.rs", "folder/a.rs doesn't exist."),
+        ] {
+            assert_eq!(refused(cwd, &[argument]), [told], "{argument}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_looked_at_is_not_called_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        let locked = cwd.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("a.rs"), "").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root looks anywhere.
+        if std::fs::metadata(locked.join("a.rs")).is_err() {
+            let told =
+                "locked/a.rs can't be opened. You don't have permission to look in its folder.";
+            assert_eq!(refused(cwd, &["locked/a.rs"]), [told]);
+            assert_eq!(refused(cwd, &["locked/a.rs:3"]), [told]);
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]

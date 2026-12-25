@@ -2759,6 +2759,8 @@ scripts/run-ceditor-development /path/to/project   # isolated development identi
 - Open tabs, their order, and the active tab restore on launch; explicit paths
   are also opened, and a new session with no paths browses the current
   directory. `ceditor FILE:LINE` or `FILE:LINE:COLUMN` puts the caret there.
+  A path that doesn't exist is reported in the terminal and the others open; if
+  none exists, nothing opens and the command fails.
   When ceditor can't reopen the saved tabs safely, or can't use its settings
   folder, it says why, leaves them saved, and asks about untitled notes when it
   closes. A saved-tab list it can't make sense of is kept beside the settings

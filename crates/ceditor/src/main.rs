@@ -89,7 +89,7 @@ fn main() -> std::process::ExitCode {
         success: result.is_ok(),
     });
     match result {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             // Returning the `Result` from `main` instead would render the
             // error with `Debug`, which quotes the message and escapes its
@@ -107,7 +107,7 @@ fn settings_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
         .join("settings.toml"))
 }
 
-fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
+fn run(arguments: Arguments) -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     use std::os::unix::process::CommandExt;
     if let Some(executable) = cagents::control::staged_editor_executable()? {
         let mut command = std::process::Command::new(executable);
@@ -116,11 +116,17 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     }
     let settings_path = settings_path()?;
     let cwd = std::env::current_dir()?;
-    let targets = arguments
-        .paths
-        .iter()
-        .map(|path| launch::Target::parse(path, &cwd))
-        .collect();
+    let (targets, refused) = launch::find_targets(&arguments.paths, &cwd);
+    for reason in &refused {
+        eprintln!("{PRODUCT}: {reason}");
+    }
+    if targets.is_empty() && !refused.is_empty() {
+        // Without its paths the launch would open the saved tabs, or raise
+        // the open window, as if nothing had been named. It is a mistyped
+        // name rather than a failed start, so it isn't recorded as one.
+        let _ = cagents::instance::report_ui_startup(&Err(refused.join("\n")));
+        return Ok(std::process::ExitCode::FAILURE);
+    }
     let request = launch::Request::from_environment(targets);
     let mode = if arguments.new_instance {
         launch::Mode::Apart
@@ -137,7 +143,7 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             // A launcher waiting on the window hears it is ready: the
             // running editor has the request and raises its window.
             let _ = cagents::instance::report_ui_startup(&Ok(()));
-            return Ok(());
+            return Ok(std::process::ExitCode::SUCCESS);
         }
         launch::Launch::Run(instance) => instance,
     };
@@ -209,5 +215,5 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     })
     .run()?;
     drop(instance);
-    Ok(())
+    Ok(std::process::ExitCode::SUCCESS)
 }
