@@ -4389,15 +4389,6 @@ fn handler_failures_lead_with_what_happened_not_the_raw_error() {
         app.settings_ui.save_error.as_deref(),
         Some("Couldn't find where to keep your settings, so changes won't be saved.")
     );
-
-    let mut app = context_inspector_test_app(false);
-    drop(app.update(Message::NewWindowOpened {
-        saved: Err(String::new()),
-        result: Err(raw.to_owned()),
-    }));
-    let notice = latest_notice(&app);
-    assert_eq!(notice.message, "Couldn't open a new window. Try again.");
-    assert_eq!(notice.details.as_deref(), Some(raw));
 }
 
 /// Opening a worktree that removal holds says so; any other failure to hold

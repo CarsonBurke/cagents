@@ -1372,42 +1372,6 @@ impl Cagents {
                     iced::exit()
                 }
             },
-            Message::NewWindow => {
-                // The new window reads settings from disk, so it must see
-                // the drafts this one has not yet saved.
-                let drafts = self.flush_settings_drafts();
-                self.persist();
-                let save = self.capture_workspace_save();
-                let source = instance::window_slot().to_owned();
-                let open = cosmic::task::future(async move {
-                    let (saved, result) = flush_workspace(save).await;
-                    let result = match result {
-                        Ok(()) => tokio::task::spawn_blocking(move || {
-                            instance::launch_window(true, None, Some(&source))
-                                .map_err(|error| error.to_string())
-                        })
-                        .await
-                        .map_err(|error| error.to_string())
-                        .and_then(|result| result),
-                        Err(error) => Err(error),
-                    };
-                    Message::NewWindowOpened { saved, result }
-                });
-                Task::batch([drafts, open])
-            }
-            Message::NewWindowOpened { saved, result } => {
-                if let Ok(saved) = saved {
-                    self.acknowledge_settings_save(saved);
-                }
-                if let Err(error) = result {
-                    self.status = Some(TransientNotice::failure(
-                        Raised::Asked,
-                        "Couldn't open a new window. Try again.",
-                        error,
-                    ));
-                }
-                Task::none()
-            }
             Message::SettingsFileChecked { generation, problem } => {
                 self.settings_file_checked(generation, problem);
                 Task::none()

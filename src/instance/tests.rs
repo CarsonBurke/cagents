@@ -1295,9 +1295,7 @@ fn recovery_guard_relaunch_and_drop_keep_attachment_policy_out_of_ordinary_launc
         // argv or environment policy to inherit.
         launch_window_at(
             &executable,
-            false,
-            Some(PRIMARY_WINDOW),
-            None,
+            PRIMARY_WINDOW,
             WindowRestorePolicy::Ordinary,
             #[cfg(target_os = "linux")]
             None,

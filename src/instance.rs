@@ -1871,14 +1871,13 @@ fn lease_released(lock: &File, expected: &fs::Metadata) -> io::Result<bool> {
     exclusive_lock_is_held(&probe).map(|held| !held)
 }
 
-/// Starts another independent process using the same installed UI executable.
-pub fn launch_window(new_window: bool, slot: Option<&str>, source: Option<&str>) -> io::Result<()> {
+/// Opens saved window `slot` in its own process, using the same installed UI
+/// executable.
+pub fn launch_window(slot: &str) -> io::Result<()> {
     let executable = crate::companion::Product::Ui.beside_current()?;
     launch_window_at(
         &executable,
-        new_window,
         slot,
-        source,
         WindowRestorePolicy::Ordinary,
         #[cfg(target_os = "linux")]
         None,
@@ -1996,21 +1995,14 @@ fn window_device_identity(
 
 fn launch_window_at(
     executable: &Path,
-    new_window: bool,
-    slot: Option<&str>,
-    source: Option<&str>,
+    slot: &str,
     restore_policy: WindowRestorePolicy,
     #[cfg(target_os = "linux")] display: Option<&WindowDisplay>,
 ) -> io::Result<Option<String>> {
-    let device_name = match slot {
-        Some(slot) => window_device_identity(&runtime_directory()?, slot, &crate::device::list()?)?,
-        None => crate::device::selected().map(|device| device.name.clone()),
-    };
+    let device_name = window_device_identity(&runtime_directory()?, slot, &crate::device::list()?)?;
     launch_window_at_with_device(
         executable,
-        new_window,
         slot,
-        source,
         restore_policy,
         device_name.as_deref(),
         #[cfg(target_os = "linux")]
@@ -2020,19 +2012,12 @@ fn launch_window_at(
 
 fn launch_window_at_with_device(
     executable: &Path,
-    new_window: bool,
-    slot: Option<&str>,
-    source: Option<&str>,
+    slot: &str,
     restore_policy: WindowRestorePolicy,
     device_name: Option<&str>,
     #[cfg(target_os = "linux")] display: Option<&WindowDisplay>,
 ) -> io::Result<Option<String>> {
-    if let Some(slot) = slot {
-        validate_window_slot(slot)?;
-    }
-    if let Some(source) = source {
-        validate_window_slot(source)?;
-    }
+    validate_window_slot(slot)?;
     let mut command = process::Command::new(executable);
     #[cfg(target_os = "linux")]
     if let Some(display) = display {
@@ -2044,15 +2029,7 @@ fn launch_window_at_with_device(
     if let Some(name) = device_name {
         command.args(["--device", name, "--device-window-scoped"]);
     }
-    if new_window {
-        command.arg("--new-window");
-    }
-    if let Some(slot) = slot {
-        command.args(["--window", slot]);
-    }
-    if let Some(source) = source {
-        command.args(["--from-window", source]);
-    }
+    command.args(["--window", slot]);
     crate::control::spawn_ui_process(&mut command)
 }
 

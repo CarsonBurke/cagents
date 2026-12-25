@@ -1469,9 +1469,7 @@ impl UiUpdateGuard {
     ) -> io::Result<Option<String>> {
         launch_window_at_with_device(
             executable,
-            false,
-            Some(slot),
-            None,
+            slot,
             self.restore_policy,
             device_name,
             #[cfg(target_os = "linux")]

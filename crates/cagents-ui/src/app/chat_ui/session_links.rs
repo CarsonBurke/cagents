@@ -287,7 +287,7 @@ pub(super) fn handoff_session_window(
             {
                 return Ok(());
             }
-            instance::launch_window(false, Some(&slot), None).map_err(|error| error.to_string())?;
+            instance::launch_window(&slot).map_err(|error| error.to_string())?;
             let deadline = Instant::now() + Duration::from_secs(15);
             loop {
                 if instance::activate_window_session(&slot, session, token.as_deref())
