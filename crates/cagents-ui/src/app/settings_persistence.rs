@@ -361,6 +361,7 @@ impl Cagents {
                 .acknowledged_merged_worktree_notices
                 .clone(),
             saw_disk_is_full: self.device_ui.disk_notice.seen,
+            finished_worktrees_seen_ms: self.project_ui.finished.seen_ms,
             slots: self.slots_ui.slots.clone(),
             put_away: self.put_away.cards().collect(),
         };

@@ -1,5 +1,6 @@
 //! Inspect and snapshot a worktree before the daemon removes it.
 
+use super::record;
 use crate::digest::{DigestWriter, hex};
 use crate::{
     git_requirement::{MINIMUM_GIT, at_least},
@@ -154,6 +155,32 @@ pub(super) fn snapshot(
     abandoned: &[String],
     cancellation: &CancellationToken,
 ) -> Result<Snapshot, ContentError> {
+    let (branch, content) = accepted(request, token, cancellation)?;
+    content.store(branch.as_deref(), abandoned)
+}
+
+/// [`snapshot`] of a worktree that goes because it is finished, as which
+/// [`record`] finds it again.
+pub(super) fn snapshot_finished(
+    request: &Request,
+    token: &str,
+    abandoned: &[String],
+    cancellation: &CancellationToken,
+) -> Result<Snapshot, ContentError> {
+    let (branch, content) = accepted(request, token, cancellation)?;
+    let content = Content {
+        finished: true,
+        ..content
+    };
+    content.store(branch.as_deref(), abandoned)
+}
+
+/// The branch and content of a worktree that still is what `token` judged.
+fn accepted(
+    request: &Request,
+    token: &str,
+    cancellation: &CancellationToken,
+) -> Result<(Option<String>, Content), ContentError> {
     let (inspection, content) = inspect_to_store(request, cancellation)?;
     if let Verdict::Blocked(blocker) = inspection.verdict {
         return Err(ContentError::Blocked(blocker));
@@ -162,7 +189,26 @@ pub(super) fn snapshot(
         return Err(ContentError::Changed);
     }
     let content = content.expect("an unblocked analysis has content");
-    content.store(inspection.branch.as_deref(), abandoned)
+    Ok((inspection.branch, content))
+}
+
+/// The snapshots that keep work, of those that hold `commit` if one is given.
+/// The record of a finished worktree isn't one of them: it says that the
+/// worktree could go, and must not be why another one can.
+fn kept_snapshots(git: &Git, commit: Option<&str>) -> Result<Vec<String>, ContentError> {
+    let format = format!(
+        "--format=%(refname)%00%(trailers:key={},valueonly,separator=%x00)",
+        record::KEY
+    );
+    let mut arguments = vec!["for-each-ref", &format];
+    arguments.extend(commit.iter().flat_map(|commit| ["--contains", *commit]));
+    arguments.push(SNAPSHOT_REFS);
+    let listed = git.read(arguments)?;
+    Ok(String::from_utf8_lossy(&listed)
+        .lines()
+        .filter_map(|line| line.strip_suffix('\0'))
+        .map(str::to_owned)
+        .collect())
 }
 
 /// A [`Snapshot`] of a worktree whose folder is gone, for the commits in
@@ -194,6 +240,7 @@ pub(super) fn snapshot_missing(
         work: tree.clone(),
         full: tree,
         untracked: Vec::new(),
+        finished: false,
         cancellation: cancellation.clone(),
     };
     content.store(branch, abandoned)
@@ -224,6 +271,8 @@ pub(super) struct Content {
     work: String,
     full: String,
     untracked: Vec<Vec<u8>>,
+    /// Whether the worktree goes because it is finished.
+    finished: bool,
     cancellation: CancellationToken,
 }
 
@@ -1496,18 +1545,17 @@ fn analyze_with(
     // is deleted, so it never keeps commits alive.
     let holders = git.read([
         "for-each-ref",
-        // One more than `taken`, which may come first.
-        "--count=2",
+        "--count=1",
         "--format=%(refname)",
         "--contains",
         &head,
         "refs/heads/",
         "refs/tags/",
-        SNAPSHOT_REFS,
     ])?;
-    let reachable = holders
-        .split(|byte| *byte == b'\n')
-        .any(|name| !name.is_empty() && taken.is_none_or(|taken| name != taken.as_bytes()));
+    let reachable = !holders.is_empty()
+        || kept_snapshots(&git, Some(&head))?
+            .iter()
+            .any(|name| Some(name.as_str()) != taken);
 
     let mut targets = crate::repository::RepositoryService::system("git")
         .default_branch_ref(path, cancellation)
@@ -1667,6 +1715,7 @@ fn analyze_with(
             work: work_tree,
             full: full_tree,
             untracked,
+            finished: false,
             cancellation: cancellation.clone(),
         }),
     })
@@ -1747,10 +1796,13 @@ impl Content {
         };
         let mut parents = vec![self.head.as_str(), index.as_str()];
         parents.extend(untracked.as_deref());
-        let message = format!(
+        let mut message = format!(
             "WIP on {subject}\n\nCagents-Worktree: {}\n",
             self.worktree.display()
         );
+        if self.finished {
+            message.push_str(&format!("{}: finished\n", record::KEY));
+        }
         let oid = commit(&self.work, &parents, &message)?;
         let millis = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)

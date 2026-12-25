@@ -251,7 +251,7 @@ enum Held {
     Changes,
     /// Commits no branch holds, with any uncommitted changes.
     Work,
-    /// Only commits it had moved away from; nothing in it was unsaved.
+    /// At most commits it had moved away from; nothing in it was unsaved.
     MovedAwayFrom,
 }
 
@@ -285,6 +285,16 @@ impl Saved {
             ignored: review.inspection().and_then(left_out),
             refname,
         })
+    }
+
+    /// What a finished worktree, which the daemon deleted by itself, was
+    /// recorded in.
+    pub(super) fn finished(refname: String) -> Self {
+        Self {
+            held: Held::MovedAwayFrom,
+            ignored: None,
+            refname: Some(refname),
+        }
     }
 
     /// Whether any of it was unsaved work.
@@ -1050,6 +1060,16 @@ pub(super) fn report(
     }
 }
 
+/// How a command reaches the snapshots of the computer this window shows, from
+/// wherever it is run.
+pub(super) fn program() -> String {
+    // A device's name may start with a dash.
+    crate::device::selected().map_or_else(
+        || "cagents".to_owned(),
+        |device| format!("cagents --device={}", device.name),
+    )
+}
+
 /// Adds how to get back what finished deletions saved, which no later notice
 /// may drop.
 pub(super) fn with_retrieval(
@@ -1063,13 +1083,7 @@ pub(super) fn with_retrieval(
             .collect::<String>();
         (!lines.is_empty()).then(|| format!("{heading}{lines}"))
     };
-    // The snapshots are on the computer this window shows, which these commands
-    // have to reach from wherever they are run. A device's name may start with a
-    // dash.
-    let program = crate::device::selected().map_or_else(
-        || "cagents".to_owned(),
-        |device| format!("cagents --device={}", device.name),
-    );
+    let program = program();
     let details = [
         lines("To bring a worktree back with its work, run:", &|saved| {
             let refname = saved.refname.as_ref()?;

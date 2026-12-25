@@ -615,12 +615,20 @@ impl Cagents {
                     &loaded.github,
                     loaded.review_binding.as_ref(),
                 );
+                // The daemon may have deleted it as finished.
+                let mut worktree_went = false;
                 if let Some(existing) = self
                     .sidebar_model
                     .projects
                     .iter_mut()
                     .find(|project| project.id == loaded.project.id)
                 {
+                    worktree_went = existing.worktrees.iter().any(|known| {
+                        !sidebar_project
+                            .worktrees
+                            .iter()
+                            .any(|row| row.path == known.path)
+                    });
                     *existing = sidebar_project;
                 } else {
                     self.sidebar_model.projects.push(sidebar_project);
@@ -715,6 +723,11 @@ impl Cagents {
                     pending,
                     pr_enrichment,
                     avatar,
+                    if worktree_went {
+                        worktree_restore::ask_finished_deletions()
+                    } else {
+                        Task::none()
+                    },
                     if open_cards {
                         self.reconcile_workspace_model_for_repository(&loaded.project.repository)
                     } else {

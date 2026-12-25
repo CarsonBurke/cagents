@@ -366,6 +366,17 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     // A scan may have seen it, and taken it for work done just now.
     fixture.refresh();
 
+    // Refused once the record is written, also where Git keeps no log.
+    let saved = || git(&fixture.repository, &["for-each-ref", SNAPSHOT_REFS]);
+    let lock = fixture.repository.join(".git/config.lock");
+    std::fs::write(&lock, "").unwrap();
+    stays(3, "Another Git operation");
+    assert_eq!(saved(), "");
+    std::fs::remove_file(fixture.repository.join(".git/worktrees/landed/logs/HEAD")).unwrap();
+    stays(3, "Another Git operation");
+    assert_eq!(saved(), "");
+    std::fs::remove_file(&lock).unwrap();
+
     let removed = remove(3).unwrap();
     assert_eq!(removed.path, landed);
     assert_eq!(removed.deleted_branch, None);
@@ -375,6 +386,47 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
         &fixture.repository,
         &["rev-parse", "--verify", "refs/heads/landed"],
     );
+
+    // A project that can't be read hides no other.
+    let unreadable = root.join("other/repo");
+    std::fs::create_dir_all(&unreadable).unwrap();
+    agent_execution::registry(&fixture.host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::OpenProject {
+            repository: unreadable,
+            name: "other".into(),
+            kind: ProjectKind::Git,
+        })
+        .unwrap();
+    let told = || {
+        handle
+            .finished_deletions(&fixture.host, &Scope::All)
+            .unwrap()
+    };
+    let snapshot = removed.snapshot.unwrap().refname;
+    let deletions = told();
+    let [deletion] = &deletions[..] else {
+        panic!("unexpected {deletions:?}");
+    };
+    assert_eq!(deletion.project, fixture.repository);
+    assert_eq!(deletion.path, landed);
+    assert_eq!(deletion.branch.as_deref(), Some("landed"));
+    assert_eq!(deletion.snapshot, snapshot);
+
+    // Brought back, it is there to stay.
+    let request = crate::work::Restore {
+        project: fixture.repository.clone(),
+        snapshot,
+    };
+    let restored = restore::restore(&request, &CancellationToken::new()).unwrap();
+    assert_eq!(restored.path, landed);
+    assert_eq!(restored.branch.as_deref(), Some("landed"));
+    assert_eq!(git(&landed, &["status", "--porcelain"]), "");
+    assert_eq!(told(), []);
+    fixture.refresh();
+    stays(3, "deleted before and is back");
 }
 
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
@@ -594,6 +646,7 @@ fn unsaved_work_is_kept_as_a_snapshot_before_its_worktree_goes() {
             &request,
             &reviewed,
             Keep::Snapshot,
+            false,
             true,
             &mut taken,
             &cancellation,

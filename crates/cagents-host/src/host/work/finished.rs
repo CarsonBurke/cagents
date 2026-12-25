@@ -6,7 +6,8 @@
 //! [`UNTOUCHED`]. Whatever is less certain stays, and so does anything a pane,
 //! a stopped agent or an automation would come back to. The removal itself is
 //! the one `cagents work rm --landed` makes, except that Git is not told to
-//! force it, and the branch always stays.
+//! force it, the branch always stays, and a snapshot [records](removal::record)
+//! what went. One that a person brought back from it stays, too.
 //!
 //! The setting is read again before each deletion, so turning it off stops
 //! the next one.
@@ -422,6 +423,9 @@ impl Handle {
         // Whatever runs in it may run for days, so this comes before anything
         // that reads all of the worktree.
         ensure_removable_now(host, path)?;
+        let head = item.head.as_ref().map(|head| head.oid.as_str());
+        removal::record::ensure_deletable(&card.project, path, head, cancellation)
+            .map_err(Stays::Lasting)?;
         let subject = self.subject_of(item)?;
         untouched()?;
         let (plan, stays) = self

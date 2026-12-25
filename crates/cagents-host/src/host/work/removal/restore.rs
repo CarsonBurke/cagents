@@ -40,10 +40,10 @@ const UNCHANGED: [&str; 6] = [
 
 /// What a snapshot says of the worktree it was taken from.
 #[derive(Debug, PartialEq, Eq)]
-struct Origin {
-    path: PathBuf,
-    branch: Option<String>,
-    head: String,
+pub(super) struct Origin {
+    pub(super) path: PathBuf,
+    pub(super) branch: Option<String>,
+    pub(super) head: String,
 }
 
 fn run(command: CommandSpec, cancellation: &CancellationToken) -> Result<String, String> {
@@ -112,7 +112,7 @@ fn origin(
         .ok_or_else(|| format!("{snapshot} doesn't say which worktree it was taken from"))
 }
 
-fn parse_origin(shown: &str) -> Option<Origin> {
+pub(super) fn parse_origin(shown: &str) -> Option<Origin> {
     let mut fields = shown.trim_end().split('\0');
     let head = fields.next()?.split(' ').next()?;
     // "WIP on <branch>: <commit>", where a branch name holds no colon.

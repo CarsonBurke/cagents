@@ -1088,6 +1088,8 @@ impl Cagents {
                 .clone_from(&view.acknowledged_merged_worktree_notices);
             self.device_ui.disk_notice =
                 device_load_ui::DiskNotice::restored(view.saw_disk_is_full);
+            // A window from before these were told of has seen none.
+            self.project_ui.finished.seen_ms = Some(view.finished_worktrees_seen_ms.unwrap_or(0));
         }
         let saved_scope = (
             self.durable.active_worktree.clone(),

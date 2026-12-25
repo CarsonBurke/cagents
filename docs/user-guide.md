@@ -1463,11 +1463,13 @@ A worktree goes only if all of this holds:
   untracked files, stashed changes or ignored files outside folders that tools
   recreate
 
-Its branch always stays, so `git worktree add` brings the worktree back. Commits
-you had moved away from there are kept in a snapshot if nothing else holds them;
-`cagents work snapshots` lists it. Files
-in folders that tools recreate, such as `node_modules`, `build` or `dist`, are
-not kept.
+Its branch always stays. The app says once which worktrees went, also when it was
+closed at the time, and **Restore** in that notice brings them back.
+`cagents work snapshots` lists each one too, and `cagents work restore` brings
+one back later. Either way, commits you had moved away from there are kept, but
+files in folders that tools recreate, such as `node_modules`, `build` or `dist`,
+are not. A worktree you brought back isn't deleted again until something new is
+committed in it.
 
 The daemon looks every 10 minutes and deletes one worktree at a time, with a
 rest after each. One that changed lately isn't read again until its day is up.

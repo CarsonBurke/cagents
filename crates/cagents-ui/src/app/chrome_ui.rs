@@ -2142,6 +2142,12 @@ impl Cagents {
                         && !self.device_ui.disk_notice.seen
                         && !self.modal_is_open(),
                 )
+            } else if let Some(seen) = self.project_ui.finished.seen(entry.notice.key.as_ref()) {
+                notice_visibility::observe(
+                    body,
+                    entry.id,
+                    self.refresh_ui.focused && !seen && !self.modal_is_open(),
+                )
             } else {
                 body
             };

@@ -6,6 +6,9 @@ use super::*;
 use crate::device_service::WorktreeDeletionError as Unrestored;
 use crate::work::{Restore, Restored};
 
+mod finished;
+pub(super) use finished::{Finished, ask_finished_deletions};
+
 /// A deleted worktree that can be made again with what it held.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Deleted {
@@ -34,6 +37,9 @@ pub enum Action {
         offer: uuid::Uuid,
         results: Vec<(Deleted, Result<Restored, Unrestored>)>,
     },
+    /// The finished worktrees the daemon deleted lately; `None` from one that
+    /// can't say.
+    Listed(Option<Vec<crate::work::FinishedDeletion>>),
 }
 
 /// Makes each worktree again, in turn. Blocks.
@@ -227,6 +233,15 @@ impl Cagents {
                 let Some(deleted) = self.project_ui.restorable.remove(&offer) else {
                     return Task::none();
                 };
+                // It has been read, so it isn't said again after a restart.
+                let key = Some(NoticeKey::WorktreeRestore(offer));
+                let entry = self
+                    .notices
+                    .recent()
+                    .find(|entry| entry.notice.key == key)
+                    .map(|entry| entry.id);
+                let read =
+                    entry.map_or_else(Task::none, |entry| self.acknowledge_notices(Some(entry)));
                 self.project_ui
                     .saved_work
                     .retain(|saved| !deleted.contains(saved));
@@ -242,7 +257,7 @@ impl Cagents {
                     NoticeKey::WorktreeRestore(offer),
                     format!("Restoring {}…", named(&deleted)),
                 ));
-                cosmic::task::future(async move {
+                let restore = cosmic::task::future(async move {
                     let asked = deleted.clone();
                     let results = tokio::task::spawn_blocking(move || {
                         restore_each(asked, crate::device_service::request_worktree_restore)
@@ -257,7 +272,14 @@ impl Cagents {
                             .collect()
                     });
                     Message::WorktreeRestore(Action::Finished { offer, results })
-                })
+                });
+                Task::batch([read, restore])
+            }
+            Action::Listed(listed) => {
+                if let Some(listed) = listed {
+                    self.tell_finished_deletions(listed);
+                }
+                Task::none()
             }
             Action::Finished { offer, results } => {
                 self.status = Some(report(&results).with_key(NoticeKey::WorktreeRestore(offer)));

@@ -407,6 +407,26 @@ pub struct Restored {
     pub note: Option<String>,
 }
 
+/// Asks which worktrees the daemon deleted lately because they were finished,
+/// in the projects `scope` covers. Those that are back are left out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishedDeletions {
+    pub scope: Scope,
+}
+
+/// One worktree of the answer to [`FinishedDeletions`]. Its branch was kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishedDeletion {
+    /// The project's key in the shared workspace model (its Git common dir).
+    pub project: PathBuf,
+    /// Where the worktree was.
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    /// The full ref name of the snapshot that brings it back.
+    pub snapshot: String,
+    pub at_unix_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Board<S> {
     pub generated_at_unix_ms: u64,

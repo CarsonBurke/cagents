@@ -6,6 +6,7 @@ mod analysis;
 mod branch;
 mod clearing;
 pub(in crate::host) mod deletion;
+pub(super) mod record;
 pub(in crate::host) mod restore;
 
 use std::path::{Path, PathBuf};
@@ -122,6 +123,8 @@ impl Handle {
         if !reservation.protects(target.checkout()) {
             return Err(CHANGED.into());
         }
+        // Nobody saw a plan, so what goes is always written down.
+        let record = matches!(care, Care::Unattended { .. });
         let mut snapshot = None;
         let mut checked = Err(CHANGED.into());
         let removed = remove_fenced(
@@ -143,6 +146,7 @@ impl Handle {
                         request,
                         &removal.token,
                         keep,
+                        record,
                         !removal.delete_branch,
                         &mut snapshot,
                         cancellation,
@@ -157,7 +161,7 @@ impl Handle {
                 })?;
                 // From here it goes on to the end, so this is the last moment
                 // to stop it.
-                if matches!(care, Care::Unattended { .. }) && cancellation.is_cancelled() {
+                if record && cancellation.is_cancelled() {
                     return Err("the daemon is about to stop".into());
                 }
                 checked
@@ -336,24 +340,26 @@ impl Handle {
 /// `token`, saving its unsaved content in `taken` as it does when `keep` asks,
 /// unless this removal already has: a snapshot holds what `token` binds.
 /// Commits only the worktree's own log still reaches are saved too, unless
-/// they are to be discarded, since no plan names them.
+/// they are to be discarded, since no plan names them. The `record` of a
+/// finished worktree is a snapshot even if there is nothing to save.
 fn confirm_content(
     request: &worktree_content::Request,
     token: &str,
     keep: Keep,
+    record: bool,
     branch_stays: bool,
     taken: &mut Option<worktree_content::Snapshot>,
     cancellation: &CancellationToken,
 ) -> Result<(), ContentError> {
     if taken.is_none() && keep != Keep::Discard {
         let abandoned = abandoned_in(&request.path, branch_stays, cancellation)?;
-        if keep == Keep::Snapshot || !abandoned.is_empty() {
-            *taken = Some(analysis::snapshot(
-                request,
-                token,
-                &abandoned,
-                cancellation,
-            )?);
+        if record || keep == Keep::Snapshot || !abandoned.is_empty() {
+            let snapshot = if record {
+                analysis::snapshot_finished
+            } else {
+                analysis::snapshot
+            };
+            *taken = Some(snapshot(request, token, &abandoned, cancellation)?);
             return Ok(());
         }
     }

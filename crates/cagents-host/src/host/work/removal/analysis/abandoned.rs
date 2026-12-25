@@ -1,7 +1,7 @@
 //! The commits a worktree moved away from, by a reset, a rebase or leaving a
 //! detached HEAD. Its own log of HEAD, which goes with it, may be all that
 //! still knows them.
-use super::{ContentError, Git, SNAPSHOT_REFS, Snapshot};
+use super::{ContentError, Git, Snapshot, kept_snapshots};
 use crate::process::CancellationToken;
 use std::{
     collections::HashSet,
@@ -37,9 +37,9 @@ pub(in super::super) fn abandoned(
     })
 }
 
-/// Deletes the snapshot of a removal that failed, which was taken only for
-/// abandoned commits, if the log of the worktree at `admin` still names each
-/// of them. Otherwise it stays.
+/// Deletes the snapshot of a removal that failed, which holds nothing but
+/// commits, if the worktree at `admin` still has each of them, as its HEAD or
+/// in the log of it. Otherwise it stays.
 pub(in super::super) fn forget(
     repository: &Path,
     admin: &Path,
@@ -52,18 +52,38 @@ pub(in super::super) fn forget(
         quarantine: None,
         cancellation,
     };
-    let Ok(log) = logged(&admin.join("logs/HEAD")) else {
+    let Ok(mut held) = logged(&admin.join("logs/HEAD")) else {
         return false;
     };
+    // Git may be set to keep no log.
+    let head = Git {
+        worktree: admin,
+        ..git
+    }
+    .read([
+        git_directory(admin),
+        "rev-parse".into(),
+        "--verify".into(),
+        "HEAD".into(),
+    ]);
+    if let Ok(head) = head {
+        held.insert(head.trim_ascii_end().to_vec());
+    }
     git.read(["rev-parse", &format!("{}^2^@", snapshot.oid)])
         .is_ok_and(|kept| {
             kept.trim_ascii_end()
                 .split(|byte| *byte == b'\n')
-                .all(|commit| log.contains(commit))
+                .all(|commit| held.contains(commit))
         })
         && git
             .read(["update-ref", "-d", &snapshot.refname, &snapshot.oid])
             .is_ok()
+}
+
+fn git_directory(admin: &Path) -> OsString {
+    let mut argument = OsString::from("--git-dir=");
+    argument.push(admin);
+    argument
 }
 
 fn find(
@@ -100,14 +120,23 @@ fn find(
         quarantine: None,
         cancellation,
     };
-    let mut directory = OsString::from("--git-dir=");
-    directory.push(admin);
+    let snapshots = kept_snapshots(
+        &Git {
+            worktree: repository,
+            ..git
+        },
+        None,
+    )
+    .map_err(|error| error.to_string())?;
+    for snapshot in snapshots {
+        revisions.extend_from_slice(format!("^{snapshot}\n").as_bytes());
+    }
     let last = |commit_graph: bool| {
         let command = git
             .command([
                 OsString::from("-c"),
                 format!("core.commitGraph={commit_graph}").into(),
-                directory.clone(),
+                git_directory(admin),
             ])
             .args([
                 "rev-list",
@@ -122,7 +151,6 @@ fn find(
                 "--branches",
                 "--tags",
             ])
-            .arg(format!("--glob={SNAPSHOT_REFS}"))
             .args(default.clone())
             .stdin(revisions.clone());
         git.checked(&command)

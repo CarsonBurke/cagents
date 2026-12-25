@@ -162,6 +162,36 @@ pub(super) fn plan_clearing(
     reply::<crate::work::PlanClearing>(frame, proof, plan, Vec::new())
 }
 
+/// Admitted as the list of snapshots, which these are taken from.
+pub(super) fn finished_deletions(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let request = payload::<crate::work::FinishedDeletions>(frame)?;
+    {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        admit_shared_request(
+            host,
+            client_id,
+            &ClientRequest::Work(crate::work::Request::Snapshots {
+                scope: request.scope.clone(),
+            }),
+        )?;
+    }
+    let invalid =
+        |message: String| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
+    let deletions = host
+        .services()
+        .work()
+        .ok_or_else(|| invalid("The Work board is unavailable".into()))?
+        .finished_deletions(host, &request.scope)
+        .map_err(invalid)?;
+    reply::<crate::work::FinishedDeletions>(frame, proof, deletions, Vec::new())
+}
+
 /// Admitted as a removal is: it writes outside every checkout there is, which
 /// an agent has its own shell for.
 pub(super) fn restore(

@@ -724,3 +724,38 @@ fn a_full_disk_is_said_again_after_a_restart_unless_it_was_seen() {
     let mut app = restart(app, &database, false);
     assert!(full(&mut app, 95), "there was room since");
 }
+
+#[test]
+fn deleted_finished_worktrees_are_said_again_after_a_restart_unless_seen() {
+    use chrome_ui::Action;
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("window.sqlite3");
+    let told = |app: &mut Cagents| {
+        let gone = crate::work::FinishedDeletion {
+            project: "/repo/.git".into(),
+            path: "/worktrees/feature".into(),
+            branch: Some("feature".into()),
+            snapshot: "refs/cagents/snapshots/feature".into(),
+            at_unix_ms: 6,
+        };
+        let listed = worktree_restore::Action::Listed(Some(vec![gone]));
+        drop(app.update(Message::WorktreeRestore(listed)));
+        app.notices
+            .recent()
+            .any(|entry| matches!(entry.notice.key, Some(NoticeKey::WorktreeRestore(_))))
+    };
+
+    // Saved without a word on these, as by a version that didn't tell of them.
+    let mut app = restart(fixture(directory.path()), &database, false);
+    assert!(told(&mut app));
+    let mut app = restart(app, &database, false);
+    assert!(told(&mut app), "nobody saw it");
+
+    let entry = app.notices.recent().next().unwrap().id;
+    drop(app.update(Message::ChromeUi(Action::ToggleNotices)));
+    app.refresh_ui.focused = true;
+    drop(app.update(Message::ChromeUi(Action::NoticeVisible(entry))));
+    let mut app = restart(app, &database, false);
+    assert!(!told(&mut app), "it was seen");
+}

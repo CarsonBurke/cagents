@@ -234,6 +234,10 @@ pub(super) struct WindowView {
     /// last had room.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) saw_disk_is_full: bool,
+    /// When the newest finished worktree the person has seen here to be gone
+    /// was deleted. Absent from a window saved before it told of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) finished_worktrees_seen_ms: Option<u64>,
     /// Absent from a window saved before it had a workspace.
     #[serde(default, skip_serializing_if = "slots::Slots::is_empty")]
     pub(super) slots: slots::Slots,
