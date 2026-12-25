@@ -2840,6 +2840,14 @@ enum Search {
 /// lists after it, before the next `HEAD`.
 const MAX_SEARCH_RETRIES: u8 = 2;
 
+/// What a comparison of `path` showed before it was read again and had no
+/// change left, which it may be before Git's list says where the change went.
+struct EmptiedDiff {
+    path: PathBuf,
+    basis: DiffBasis,
+    model: Arc<DiffModel>,
+}
+
 /// A comparison the pane went over to because an agent staged, unstaged or
 /// committed the change being read.
 #[derive(Debug, Clone, PartialEq)]
@@ -3364,6 +3372,8 @@ pub struct RepositoryRuntime {
     kept_comparison: Option<(PathBuf, DiffBasis)>,
     /// The change on screen, once Git no longer lists it.
     departed: Option<Departed>,
+    /// The change last on screen in a comparison that has none any more.
+    emptied: Option<EmptiedDiff>,
     /// The comparison the pane went over to by itself.
     followed: Option<Followed>,
     /// Whose disk and Git answer this pane's reads, listings and

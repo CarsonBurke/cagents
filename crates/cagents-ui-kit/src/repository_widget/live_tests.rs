@@ -2751,6 +2751,37 @@ async fn staging_and_committing_the_change_being_read_keeps_the_line() {
     assert_eq!(runtime.reviewed_basis(), &DiffBasis::IndexToWorktree);
 }
 
+/// The change is committed after Git listed the file and before its texts were
+/// read, which then are the same. It is still found in the commit, and one
+/// that was discarded is not.
+#[tokio::test]
+async fn a_change_committed_before_its_texts_are_read_is_found() {
+    for commits in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (card, mut runtime) = reading_change(root, false).await;
+        if commits {
+            git(root, &["commit", "-qam", "two"]);
+        } else {
+            git(root, &["checkout", "-q", "--", "notes.md"]);
+        }
+        runtime.retain_displayed_diff();
+        runtime.drop_mutable_diffs();
+        let task = runtime.ensure_current_diff(card);
+        settle(&mut runtime, task).await;
+        assert_eq!(runtime.diff_basis, DiffBasis::IndexToWorktree);
+        if commits {
+            assert!(runtime.diff_model().unwrap().sides_match());
+        }
+
+        refresh(&mut runtime, card).await;
+        assert_eq!(runtime.lost_change(), !commits);
+        if commits {
+            assert_eq!(runtime.diff_basis, head_change(root, "HEAD"));
+        }
+    }
+}
+
 /// Going back to a change an agent staged goes to it as it was left: staged,
 /// in the list it was opened from.
 #[tokio::test]

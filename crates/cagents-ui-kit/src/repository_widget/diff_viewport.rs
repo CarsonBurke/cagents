@@ -22,6 +22,7 @@ impl RepositoryRuntime {
         let mut rebuilt = None;
         let rests = self.rests_where_opened();
         let mut reveal = None;
+        let mut emptied = None;
         if restores_current
             && let Some(DiffState::Ready(
                 RenderedDiff::Text {
@@ -37,6 +38,13 @@ impl RepositoryRuntime {
                 layout.carry_wrapping(model, (previous, previous_layout));
             }
             self.carry_diff_selection(previous, model);
+            if model.sides_match() && !previous.sides_match() {
+                emptied = self.selected_path().map(|path| EmptiedDiff {
+                    path: path.to_path_buf(),
+                    basis: basis.clone(),
+                    model: Arc::clone(previous),
+                });
+            }
             // A pending anchor is logical and is applied below as it stands.
             if self.pending_diff_anchor.is_none() {
                 let mut anchor = self.current_diff_viewport();
@@ -84,6 +92,9 @@ impl RepositoryRuntime {
         }
         if restores_current {
             self.stale_diff = None;
+        }
+        if emptied.is_some() {
+            self.emptied = emptied;
         }
         match self
             .diffs
@@ -641,6 +652,7 @@ impl RepositoryRuntime {
         if !reopening {
             // Coming back to the file is a fresh choice of what to compare.
             self.kept_comparison = None;
+            self.emptied = None;
         }
         // The file actions are the file's: another file's may have no More to
         // hold them, which would keep it open unseen until one does.

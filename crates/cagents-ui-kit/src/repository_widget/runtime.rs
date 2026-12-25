@@ -56,6 +56,7 @@ impl RepositoryRuntime {
             review_origins: HashMap::new(),
             kept_comparison: None,
             departed: None,
+            emptied: None,
             followed: None,
             host: FileHost::for_this_window(),
             original_editor_root: None,
@@ -1475,11 +1476,15 @@ impl RepositoryRuntime {
             return None;
         }
         self.retain_displayed_diff();
-        let shown = Arc::clone(self.shared_diff_model()?);
-        // An empty file that was added or deleted has the same text, too.
-        let same = |sides: [bool; 2]| sides[0] == sides[1];
-        if shown.before == shown.after && same(shown.absent) && same(shown.executable) {
-            return None;
+        let mut shown = Arc::clone(self.shared_diff_model()?);
+        if shown.sides_match() {
+            // It was read after the change had gone, so it can't tell a commit
+            // of the change from one before it.
+            let emptied = self.emptied.as_ref().filter(|emptied| {
+                emptied.basis == self.diff_basis
+                    && self.selected_path() == Some(emptied.path.as_path())
+            })?;
+            shown = Arc::clone(&emptied.model);
         }
         let path = self.selected_path()?.to_path_buf();
         let pathspec = self.diff_pathspec()?;
