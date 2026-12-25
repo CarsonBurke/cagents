@@ -818,7 +818,8 @@ class Proof(torture.TortureRun):
         options.binaries = str(self.versions[self.route[0]])
         super().__init__(options)
         self.patience += options.installer or 0.0
-        options.hold += math.ceil(options.installer or 0)  # a turn has to outlast it to be there when the service changes
+        self.installer_hold = math.ceil(options.installer or 0)  # a turn has to outlast it to see the service change
+        options.hold += self.installer_hold
         self.legs = []
         self.held = {}  # chat -> token of the turn that spans the switch
         self.modes = {}  # chat -> the permission mode it was changed to
@@ -881,8 +882,9 @@ class Proof(torture.TortureRun):
         self.to_work = len(targets) + len(self.others.chats)
         self.others.hold(kill_index, steps, longest)
         # Of different lengths, so that some end while no service is there to see it.
+        shortest = (self.options.hold + self.installer_hold) / 2 / steps
         self.held = self.send_all("hold", {
-            name: f"steps={steps} sleep={round(longest * self.rng.uniform(0.5, 1.0), 2)}" for name in targets
+            name: f"steps={steps} sleep={round(self.rng.uniform(shortest, longest), 2)}" for name in targets
         }, kill_index)
         deadline = time.monotonic() + 45.0
         while time.monotonic() < deadline:

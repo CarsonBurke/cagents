@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import signal
 import socket
@@ -602,6 +603,32 @@ class Installers(unittest.TestCase):
                     raise RuntimeError("the run is over")
             self.assertLess(time.monotonic() - began, 5.0)
             self.assertFalse(installer.is_alive())
+
+    def test_held_turns_outlast_the_installer_by_half_of_their_time_at_least(self):
+        for installer, shortest, longest in ((None, 6.0, 12.0), (15.0, 21.0, 27.0), (60.0, 66.0, 72.0)):
+            with self.subTest(installer=installer):
+                run, sent = object.__new__(proof.Proof), {}
+                run.options, run.installer_hold = SimpleNamespace(hold=12 + int(installer or 0)), int(installer or 0)
+                run.chats, run.pending_approvals, run.idle = dict.fromkeys(map(str, range(50))), {}, set()
+                run.others = SimpleNamespace(chats={}, hold=lambda *_: None)
+                run.rng, run._read_ledger = random.Random(1), lambda: []
+                run.send_all = lambda kind, prompts, kill_index: sent.update(prompts) or {}
+                run.hold_turns(1)
+                lengths = [int(steps) * float(sleep) for steps, sleep in
+                           (re.fullmatch(r"steps=(\d+) sleep=([\d.]+)", prompt).groups() for prompt in sent.values())]
+                self.assertEqual(len(lengths), 50)
+                self.assertGreaterEqual(min(lengths), shortest - 0.2)
+                self.assertLessEqual(max(lengths), longest + 0.2)
+
+    def test_a_release_that_is_replaced_from_outside_says_that_no_installer_was_in_its_way(self):
+        run, failures = object.__new__(proof.InstalledProof), []
+        run.route, run.version, run.legs, run.next_ready_ms = ["0.2.19", "0.2.20"], "0.2.19", [], {}
+        run.asks, run.watch_windows, run.through_its_updater = lambda: [], lambda leg: None, lambda *_: "changed"
+        run.options = SimpleNamespace(strikes=None, unasked=False, installer=15.0, flushes=False, steps=False)
+        run.record_failure = lambda kind, area, detail, kill_index: failures.append((kind, detail))
+        self.assertEqual(run.replace_service(1, 10, 11), "changed")
+        self.assertEqual([kind for kind, _ in failures], ["option_without_effect"])
+        self.assertIn("--installer", failures[0][1])
 
     def test_a_switch_waits_for_an_installer_that_was_there_first_and_not_much_longer(self):
         run = proof.Proof.__new__(proof.Proof)
