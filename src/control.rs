@@ -46,6 +46,8 @@ pub(crate) mod invocation;
 mod launch;
 mod named_client;
 mod takeover;
+#[cfg(feature = "ui")]
+pub(crate) use takeover::daemon_is_coming;
 pub use takeover::{Pauses, Redial, TAKEOVER, daemon_returns, takeover_time};
 pub mod transcript_output;
 

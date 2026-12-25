@@ -635,6 +635,17 @@ has begun, so a change it hasn't answered may still be made. While a supervisor
 is about to start a daemon that ended unasked, `cagents daemon status` says so
 instead of waiting for an answer, and has `restarting` in its JSON.
 
+A window says nothing of it for 10 seconds. Its chats and terminals show what
+they last knew while it attaches them again, and a message written in the
+meantime goes once its chat is back. Keys typed into a terminal arrive once and
+in order when it is back. Only an older daemon, which keeps no record of them,
+can leave open whether those typed just before arrived: they are then reported
+lost, with what followed them until the next pause. A daemon that stays away
+longer is named in the window. One that the window knew to be stopping is named
+at once, and one that nobody is bringing back, as after `cagents daemon stop`,
+after 2 seconds. A daemon that goes away again within a minute has only what is
+left of the 10 seconds. One on another device is named at once.
+
 ### When the daemon stops without an upgrade
 
 On Linux, a daemon that crashes or is killed is started again at once. Once it
