@@ -2249,22 +2249,31 @@ impl Cagents {
             }
             Message::WindowEdgeState {
                 window,
-                filled,
+                fill,
+                tiled,
                 right_edge_tiled,
             } => {
                 if self.core.main_window_id() != Some(window) {
                     return Task::none();
                 }
-                self.window_geometry
-                    .observe_edge_state(filled, right_edge_tiled);
-                Task::none()
+                self.window_observed(|geometry, _| {
+                    geometry.observe_edge_state(fill, tiled, right_edge_tiled);
+                })
             }
-            Message::WindowFilled(window, filled) => {
+            Message::WindowMoved { window, position } => {
+                projection = Projection::Unchanged;
                 if self.core.main_window_id() != Some(window) {
                     return Task::none();
                 }
-                self.window_geometry.filled = filled;
-                Task::none()
+                self.window_observed(|geometry, ui_scale| {
+                    geometry.observe_position(position, ui_scale);
+                })
+            }
+            Message::WindowFilled(window, fill) => {
+                if self.core.main_window_id() != Some(window) {
+                    return Task::none();
+                }
+                self.window_observed(|geometry, _| geometry.observe_queried_fill(fill))
             }
             Message::WindowResized { window, size } => {
                 // A popup is sized to its menu: taken for the window, it
@@ -2278,7 +2287,9 @@ impl Cagents {
                     #[cfg(not(target_os = "linux"))]
                     return Task::none();
                 }
-                self.window_geometry.observe_resize(size);
+                let kept = self.window_observed(|geometry, ui_scale| {
+                    geometry.observe_resize(size, ui_scale);
+                });
                 // Full screen hides the traffic lights, and AppKit may move
                 // them as the titlebar changes.
                 let filled = self.query_window_filled();
@@ -2289,7 +2300,7 @@ impl Cagents {
                         cosmic::Action::App(Message::WindowControlsMeasured(controls))
                     }),
                 ]);
-                filled
+                Task::batch([filled, kept])
             }
             Message::ActivateUi { token } => Task::batch([
                 self.activate_main_window(token),

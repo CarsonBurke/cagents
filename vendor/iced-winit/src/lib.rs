@@ -461,12 +461,35 @@ where
                             }
                             Control::CreateWindow {
                                 id,
-                                settings,
+                                mut settings,
                                 title,
                                 scale_factor,
                                 monitor,
                                 on_open,
                             } => {
+                                // A Wayland compositor places a window itself, and
+                                // tells it how large it can be.
+                                #[cfg(target_os = "linux")]
+                                let places_itself = !winit::platform::wayland::ActiveEventLoopExtWayland::is_wayland(event_loop);
+                                #[cfg(not(target_os = "linux"))]
+                                let places_itself = true;
+                                if places_itself {
+                                    let monitors: Vec<_> = event_loop
+                                        .primary_monitor()
+                                        .into_iter()
+                                        .chain(event_loop.available_monitors())
+                                        .filter_map(|monitor| {
+                                            conversion::monitor_bounds(&monitor)
+                                        })
+                                        .collect();
+                                    (settings.position, settings.size) =
+                                        conversion::within(
+                                            &monitors,
+                                            settings.position,
+                                            settings.size,
+                                        );
+                                }
+
                                 let exit_on_close_request =
                                     settings.exit_on_close_request;
 

@@ -50,6 +50,11 @@ The shell also discarded whether a write succeeded. `write_if_result` and
 Wayland client without keyboard focus may not set the clipboard, and
 window_clipboard takes only text on X11 and macOS.
 
+Where the system lets a window choose its place, one that would open partly
+beyond the monitors opens wholly on one of them, and none opens larger than its
+monitor. The application remembers its window's size and place, and that monitor
+may be gone or have fewer pixels by then.
+
 The pinned shell kept an already-elapsed `WaitUntil` deadline whenever a later
 one was requested, because it always preferred the earlier deadline. A redraw
 scheduled with `RedrawRequest::At` while an older deadline was still the event

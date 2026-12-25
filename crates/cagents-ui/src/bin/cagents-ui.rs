@@ -937,7 +937,8 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
     let _activation = activation;
     let ended = iced::daemon(
         move || {
-            let window_settings = iced::window::Settings {
+            let startup = restored.borrow_mut().take().expect("UI initialized once");
+            let window_settings = startup.placed(iced::window::Settings {
                 size: iced::Size::new(1440.0, 900.0),
                 min_size: Some(iced::Size::new(900.0, 600.0)),
                 // AppKit keeps its titlebar, transparent over the
@@ -965,11 +966,10 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
                     fullsize_content_view: true,
                 },
                 ..iced::window::Settings::default()
-            };
+            });
             let (window, open) = iced::window::open(window_settings);
             let mut core = Core::default();
             core.set_main_window_id(Some(window));
-            let startup = restored.borrow_mut().take().expect("UI initialized once");
             let (shell, initialize) = Shell::init((core, (activation_rx.clone(), startup)));
             let opened = if first_frame_probe {
                 open.discard()
