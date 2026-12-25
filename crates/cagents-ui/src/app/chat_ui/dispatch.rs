@@ -3274,8 +3274,9 @@ impl Cagents {
                         }
                         let reading = pending.page.is_some() || pending.seeks();
                         // Nobody asked to be brought back to their place, so
-                        // nobody is told that it failed. A connection lost
-                        // meanwhile leaves it to the next one.
+                        // the chat hasn't failed: all there is to say is that
+                        // they aren't there. A connection lost meanwhile
+                        // leaves it to the next one.
                         let unasked = pending.seeks() && runtime.kept_place.is_some();
                         if unasked && runtime.handle().is_some_and(|handle| handle.is_connected()) {
                             runtime.kept_place_refused();

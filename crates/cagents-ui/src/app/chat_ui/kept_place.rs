@@ -8,7 +8,8 @@
 //! The daemon is asked for that place a [`PAUSE`] apart, which also has it
 //! fetch what comes before. Scrolling among the kept rows changes what is
 //! asked for. Going to the end, sending or going anywhere else lets go of
-//! them, and so does a place that can't be found: then the newest page shows.
+//! them, and so does a place that can't be found: then the newest page shows,
+//! and the composer says that it isn't where they were.
 //! Going to a message of one's own that isn't among them waits for the place,
 //! and goes on from there.
 //!
@@ -34,6 +35,9 @@ const PATIENCE: Duration = Duration::from_secs(15);
 const LIMIT: Duration = Duration::from_secs(60);
 /// How much of a line is looked for to find a turn by its words.
 const LINE_BYTES: usize = 200;
+/// What is said to those who end up at the newest messages without having gone
+/// there.
+const NOT_FOUND: &str = "Couldn't get back to where you were reading.";
 
 /// What the daemon said about where the place is.
 pub(super) type Answer = Result<Option<Box<Found>>, String>;
@@ -50,7 +54,7 @@ pub(super) struct KeptPlace {
     /// Where the search goes on.
     from: Start,
     /// Where the place was last said to be.
-    index: Option<u64>,
+    told: Option<Told>,
     /// The window was sent there, so the daemon holds it.
     held: bool,
     until: Instant,
@@ -63,6 +67,14 @@ impl KeptPlace {
     fn has_come_further(&mut self, now: Instant) {
         self.until = (now + PATIENCE).min(self.limit);
     }
+}
+
+/// Where in the conversation the daemon said the place is.
+struct Told {
+    index: u64,
+    /// The item itself that is there, where the daemon has it. It is another
+    /// one of the same turn otherwise.
+    item: Option<String>,
 }
 
 /// What a step looks for.
@@ -191,7 +203,7 @@ impl Runtime {
             shown: None,
             asked: None,
             from: Start::Newest,
-            index: None,
+            told: None,
             held: false,
             until: opens,
             limit: opens + LIMIT,
@@ -356,6 +368,14 @@ impl Runtime {
         }
 
         let first = seen.first()?;
+        // The daemon has the row itself, so this isn't the window it is in:
+        // earlier messages arrived before the window moved. Only one that has
+        // another item under its ID can't be waited for.
+        let told = kept.told.as_ref();
+        let sought = canonical(&page.items[first.item].id);
+        if !mistaken && told.is_some_and(|told| told.item.as_deref() == Some(sought)) {
+            return None;
+        }
         let known = nearest_of_a_turn(&page.items, first.item)?;
         let old = &page.items[known];
         let turn = turn_of(&old.id)?;
@@ -363,9 +383,9 @@ impl Runtime {
         let start = read.items.iter().position(|item| of_turn(item))?;
         let end = read.items.iter().rposition(|item| of_turn(item))?;
         // The window was sent to it, or shows what comes before and after it.
-        let sent = kept
-            .index
-            .is_some_and(|index| Self::window_holds(read, index));
+        let sent = told
+            .and_then(|told| Self::window_row(read, told.index))
+            .is_some_and(|row| of_turn(&read.items[row]));
         let begins = start > 0 || (!read.has_earlier && read.history.earlier() == 0);
         let ends = end + 1 < read.items.len() || !read.has_later;
         if !sent && !(begins && ends && !read.history_loading) {
@@ -439,6 +459,14 @@ impl Runtime {
         }
     }
 
+    /// Says that the reader isn't where they were. A refusal of something they
+    /// tried themselves comes first.
+    fn say_kept_place_is_gone(&mut self) {
+        if self.selected_subagent.is_none() && self.attempt_note().is_none() {
+            self.note_attempt(NOT_FOUND);
+        }
+    }
+
     /// The window couldn't be moved to the place. The reader goes to the
     /// newest messages, as nothing else is loaded.
     pub(super) fn kept_place_refused(&mut self) {
@@ -446,6 +474,7 @@ impl Runtime {
         self.stay_from_own_message();
         self.window_held = false;
         self.scroll_memory.request_edge(None, scroll::Edge::Latest);
+        self.say_kept_place_is_gone();
     }
 }
 
@@ -481,7 +510,7 @@ impl Cagents {
                 || read.is_some_and(|read| !read.items.is_empty() && !read.history_loading);
             // Nor while the window is on its way there: each ask has the
             // daemon load on.
-            let moving = kept.index.is_some() && !runtime.commands.is_idle();
+            let moving = kept.told.is_some() && !runtime.commands.is_idle();
             return if starting || !readable || moving {
                 Self::await_kept_place(target)
             } else {
@@ -523,11 +552,14 @@ impl Cagents {
                 }
             };
         };
+        let item = (found.known)
+            .and(kept.asked.as_ref())
+            .map(|asked| asked.item.clone());
         // Being told again where it is brings nobody closer.
-        if kept.index.replace(index).is_none() {
+        if kept.told.replace(Told { index, item }).is_none() {
             kept.has_come_further(now);
         }
-        if read.is_some_and(|read| Runtime::window_holds(&read, index)) {
+        if read.is_some_and(|read| Runtime::window_row(&read, index).is_some()) {
             // The page there is may do, now that the place is known.
             kept.shown = None;
             runtime.refresh();
@@ -612,10 +644,13 @@ impl Cagents {
         })
     }
 
-    /// The place can't be found, so the newest messages are shown. Nobody
-    /// asked for it, so nothing is said.
+    /// The place can't be found, so the newest messages are shown.
     fn kept_place_is_gone(&mut self, target: Target) -> Task<Message> {
-        self.follow_sent_message(target)
+        let shown = self.follow_sent_message(target);
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.say_kept_place_is_gone();
+        }
+        shown
     }
 }
 
@@ -711,6 +746,10 @@ mod tests {
 
     fn keeps(app: &Cagents, card: CardId) -> bool {
         chat_runtime(app, card).kept_place.is_some()
+    }
+
+    fn note(app: &Cagents, card: CardId) -> Option<&str> {
+        chat_runtime(app, card).composer_note()
     }
 
     fn first_row(app: &Cagents, card: CardId) -> &str {
@@ -966,6 +1005,8 @@ mod tests {
             assert_eq!(first_row(&app, card), id(500));
             step(&mut app, target, answer(Some(205), Earlier::None));
             assert!(!seeks(&app, card, 205), "a late answer moves nobody");
+            step(&mut app, target, None);
+            assert_eq!(note(&app, card), None, "they went there themselves");
         }
     }
 
@@ -979,6 +1020,7 @@ mod tests {
             assert!(!keeps(&app, card) && !runtime.window_held);
             assert_eq!(first_row(&app, card), id(500));
             assert_eq!(runtime.scroll_memory.edge(None), Some(scroll::Edge::Latest));
+            assert_eq!(note(&app, card), Some(NOT_FOUND));
         }
     }
 
@@ -1072,6 +1114,7 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert!(!keeps(&app, card) && !runtime.window_held);
         assert_eq!(runtime.error, None, "nobody asked for it");
+        assert_eq!(note(&app, card), Some(NOT_FOUND));
         assert_eq!(first_row(&app, card), id(500));
     }
 
@@ -1110,6 +1153,67 @@ mod tests {
         step(&mut app, target, None);
         assert!(!keeps(&app, card));
         assert_eq!(first_row(&app, card), id(500));
+        assert_eq!(note(&app, card), Some(NOT_FOUND));
+    }
+
+    /// Why something else didn't happen isn't lost to it.
+    #[test]
+    fn a_place_that_is_gone_leaves_what_was_said_before() {
+        let (mut app, card, target, _handle) = reconnected();
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.note_attempt("The file is too large.");
+        step(&mut app, target, answer(None, Earlier::None));
+        assert!(!keeps(&app, card));
+        assert_eq!(note(&app, card), Some("The file is too large."));
+    }
+
+    /// Earlier messages that arrived before the window moved put other items
+    /// at the index it was sent to.
+    #[test]
+    fn a_window_short_of_the_row_is_not_taken_for_its_place() {
+        let (mut app, card, target, handle) = reconnected();
+        step(&mut app, target, None);
+        step(&mut app, target, answer(Some(205), Earlier::Loading));
+        settle(&mut app, card, Ok(()));
+        let short = |snapshot: &mut Snapshot| {
+            let mut read = items(190..205);
+            read.extend((0..20).map(|index| {
+                let id = format!("turn-51/more-{index}");
+                presentation_text(&id, &format!("Step {index}"))
+            }));
+            show(snapshot, 185, read);
+            snapshot.has_later = true;
+        };
+        publish(&mut app, target, &handle, short);
+        assert!(keeps(&app, card));
+        assert_eq!(first_row(&app, card), id(200));
+
+        step(&mut app, target, None);
+        step(&mut app, target, answer(Some(225), Earlier::Loading));
+        assert!(seeks(&app, card, 225));
+    }
+
+    /// Another turn is at the index that the turn's own words were found at.
+    #[test]
+    fn a_window_that_holds_another_turn_there_is_not_the_place() {
+        let (mut app, card, target, handle) = reconnected();
+        step(&mut app, target, None);
+        let mut twin = found(None, Earlier::Loading);
+        twin.matches = vec![Match {
+            item: "turn-51/item-2".into(),
+            index: 180,
+            ..Match::default()
+        }];
+        step(&mut app, target, Some(Ok(Some(Box::new(twin)))));
+        settle(&mut app, card, Ok(()));
+        publish(&mut app, target, &handle, |snapshot| {
+            let mut read = items(150..200);
+            read.push(presentation_text("turn-51/item-1", "Something else"));
+            show(snapshot, 150, read);
+            snapshot.has_later = true;
+        });
+        assert!(keeps(&app, card));
+        assert_eq!(first_row(&app, card), id(200));
     }
 
     /// A turn that has none of its words left is never found.

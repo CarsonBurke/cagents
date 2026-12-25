@@ -190,12 +190,11 @@ impl Runtime {
         Some(items.iter().map(|item| item.id.clone()).collect())
     }
 
-    /// Whether the window of `snapshot` holds the conversation's item at
-    /// `index`.
-    pub(in crate::app::chat_ui) fn window_holds(snapshot: &Snapshot, index: u64) -> bool {
-        index
-            .checked_sub(snapshot.history.before)
-            .is_some_and(|offset| offset < item_rows(&snapshot.items).count() as u64)
+    /// The row the conversation's item at `index` starts at, if the window of
+    /// `snapshot` holds it.
+    pub(in crate::app::chat_ui) fn window_row(snapshot: &Snapshot, index: u64) -> Option<usize> {
+        let offset = index.checked_sub(snapshot.history.before)?;
+        item_rows(&snapshot.items).nth(usize::try_from(offset).ok()?)
     }
 
     /// The row each of the window's items starts at; see [`item_rows`].

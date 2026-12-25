@@ -217,7 +217,7 @@ impl Runtime {
     }
 
     /// The refusal of the last try, while the draft is still as it was tried.
-    fn attempt_note(&self) -> Option<&str> {
+    pub(super) fn attempt_note(&self) -> Option<&str> {
         self.composer_notes
             .attempt
             .as_ref()
