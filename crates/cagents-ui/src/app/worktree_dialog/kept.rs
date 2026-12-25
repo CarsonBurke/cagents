@@ -44,9 +44,10 @@ impl Cagents {
             destination: draft.destination.clone(),
             recreates: draft.recreates.clone(),
             options_shown: dialog.advanced,
-            skips_setup: dialog.skips_setup
-                || dialog.draft.skip_setup
-                || matches!(dialog.setup, WorktreeSetupView::Ready { skip: true, .. }),
+            skips_setup: match &dialog.setup {
+                WorktreeSetupView::Ready { skip, .. } => *skip,
+                _ => dialog.skips_setup || dialog.draft.skip_setup,
+            },
             replaces: dialog.replaces,
         })
     }

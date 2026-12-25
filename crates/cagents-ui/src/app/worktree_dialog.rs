@@ -443,6 +443,7 @@ impl WorktreeDialog {
             && !*trusting
         {
             *skip = !*skip;
+            self.draft.skip_setup = *skip;
         }
     }
 
@@ -895,13 +896,14 @@ impl Cagents {
             }
         };
         dialog.default_parent = Some(project.managed_directory);
-        let skip = std::mem::take(&mut dialog.skips_setup);
+        let skip = std::mem::take(&mut dialog.skips_setup) || dialog.draft.skip_setup;
+        dialog.draft.skip_setup = skip;
         dialog.setup = match project.setup {
             Ok(Some(loaded)) => WorktreeSetupView::Ready {
                 primary: loaded.primary,
                 plan: loaded.plan,
                 trusted: loaded.trusted,
-                skip: skip || dialog.draft.skip_setup,
+                skip,
                 trusting: false,
                 trust_error: None,
             },
@@ -990,6 +992,7 @@ impl Cagents {
                     *trusted = true;
                     *skip = false;
                     *trust_error = None;
+                    dialog.draft.skip_setup = false;
                 }
                 Err(error) => {
                     *trust_error = Some(error);
@@ -1319,16 +1322,10 @@ impl Cagents {
         if let Some(dialog) = &mut self.dialogs.worktree {
             dialog.replaces = Some(id);
             dialog.existing = existed_branch.map(|branch| {
-                let normalized =
-                    crate::repository::worktree_branch_input(dialog.draft.requested_branch()).ok();
-                if normalized
-                    .as_deref()
-                    .is_some_and(|typed| typed == branch || typed.ends_with(&format!("/{branch}")))
-                {
-                    normalized.unwrap()
-                } else {
-                    dialog.resolved_branch_input().unwrap_or(branch)
-                }
+                crate::repository::worktree_branch_input(dialog.draft.requested_branch())
+                    .ok()
+                    .filter(|typed| typed == &branch || typed.ends_with(&format!("/{branch}")))
+                    .unwrap_or(branch)
             });
         }
         if submit {
@@ -4835,21 +4832,23 @@ mod tests {
     }
 
     /// A project's branch prefix keeps existing prefixed branches recognized
-    /// across cached refs, unfetched remotes, prefix edits, and vanished checks.
+    /// across cached refs, unfetched remotes, and prefix edits.
     #[test]
     fn prefixed_existing_branch_warns_about_unused_base_and_keeps_its_prefix() {
+        use crate::repository::test_fixture::git::git;
+        let (_dir, clone, _) = clone_with_branches();
+        git(&clone, &["branch", "agent/task-one"]);
+        let refs = RepositoryService::system("git")
+            .worktree_refs(&clone, &CancellationToken::new())
+            .unwrap();
         let Fixture {
             mut app, project, ..
         } = fixture();
+        dialog_with_base(&mut app, project, &clone, "main");
+        setup_read(&mut app, None);
         drop(app.update(Message::WorktreePrefixChanged("agent/".into())));
         drop(app.update(Message::WorktreeBranchChanged("task-one".into())));
-        drop(app.update(Message::WorktreeBaseChanged("main".into())));
-        // Cached refs know agent/task-one exists.
-        let refs = WorktreeRefs::for_tests(&["main", "agent/task-one"], &[], Some("main"));
-        drop(app.update(Message::WorktreeRefsLoaded {
-            project_id: project,
-            refs: Some(refs),
-        }));
+        branches_read(&mut app, &refs);
         assert_eq!(
             dialog(&app).resolved_branch_input().as_deref(),
             Ok("agent/task-one")
@@ -4857,9 +4856,12 @@ mod tests {
         assert!(dialog(&app).names_existing());
         assert!(dialog(&app).base_unused());
         assert_eq!(dialog(&app).requested_base(), "");
+        let line = dialog(&app)
+            .outcome()
+            .map(|outcome| outcome_text(&outcome, &dialog(&app).compared).0);
         assert_eq!(
-            dialog(&app).outcome().map(|outcome| outcome.say()),
-            Some("Checks out the existing branch agent/task-one.".into())
+            line.as_deref(),
+            Some("Checks out the existing branch agent/task-one.")
         );
 
         // Unfetched remote: agent/fresh is not in cached refs, so Submit sends
@@ -4875,6 +4877,7 @@ mod tests {
             result: Err(WorktreeInputError {
                 field: Some(WorktreeField::Base),
                 message: "already exists".into(),
+                existing: None,
                 branch_exists: true,
             }),
         }));
@@ -4884,9 +4887,12 @@ mod tests {
         );
         assert!(dialog(&app).told_existing());
         assert!(dialog(&app).base_unused());
+        let line = dialog(&app)
+            .outcome()
+            .map(|outcome| outcome_text(&outcome, &dialog(&app).compared).0);
         assert_eq!(
-            dialog(&app).outcome().map(|outcome| outcome.say()),
-            Some("Checks out the existing branch agent/fresh.".into())
+            line.as_deref(),
+            Some("Checks out the existing branch agent/fresh.")
         );
 
         // Editing the prefix clears the existing match for the old prefixed name.
