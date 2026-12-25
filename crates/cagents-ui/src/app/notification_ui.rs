@@ -294,6 +294,10 @@ pub(super) struct State {
     pending_run_read: Option<(CardId, ViewedRun)>,
     viewed_runs: indexmap::IndexMap<RunId, ViewedRun>,
     host: Option<HostSessionProof>,
+    /// The host last bound, kept while none is.
+    last_host: Option<HostSessionProof>,
+    /// When the window last asked, after an outage, for what it had lost.
+    outage_answered: Option<Instant>,
     // HostBound precedes its Snapshot on the one observer FIFO. Retained old
     // snapshots may still inform existing chrome, but cannot authorize a click.
     snapshot_host: Option<HostSessionProof>,
@@ -314,6 +318,30 @@ impl State {
 
     pub(super) fn bound_host(&self) -> Option<&HostSessionProof> {
         self.host.as_ref()
+    }
+
+    /// The daemon answered after an outage, and the window asks it now for
+    /// what it lost.
+    pub(super) fn outage_answered(&mut self, now: Instant) {
+        self.outage_answered = Some(now);
+    }
+
+    /// The watch on the bound host ended. An outage answered before that was
+    /// over while the host still served, unless this only comes late.
+    fn host_unbound(&mut self, now: Instant) {
+        self.outage_answered = self.outage_answered.filter(|answered| {
+            now.saturating_duration_since(*answered) < live_panes::LAGGED_DISCONNECT_WINDOW
+        });
+    }
+
+    /// Binds `proof`, and returns whether it took the place of another host
+    /// without the window having asked again for what it lost with that one.
+    fn bind_host(&mut self, proof: HostSessionProof) -> bool {
+        let asked = self.outage_answered.take().is_some();
+        let replaced = self.last_host.as_ref().is_some_and(|last| *last != proof);
+        self.last_host = Some(proof.clone());
+        self.host = Some(proof);
+        replaced && !asked
     }
 }
 
@@ -345,6 +373,8 @@ impl Default for State {
             pending_run_read: None,
             viewed_runs: Default::default(),
             host: None,
+            last_host: None,
+            outage_answered: None,
             snapshot_host: None,
             snapshot_backend: None,
             inbox_activation: None,
@@ -1344,16 +1374,22 @@ impl Cagents {
                 if self.notification_ui.host.as_ref() != Some(&proof) {
                     self.notification_ui.lifecycle_activation = None;
                 }
-                self.notification_ui.host = Some(proof);
+                let replaced = self.notification_ui.bind_host(proof);
                 // Watching again after a disconnect or outage: catch live
                 // panes up once, merged with `DaemonHealth`'s return signal.
-                self.live_panes_host_bound()
+                let panes = self.live_panes_host_bound();
+                if !replaced {
+                    return panes;
+                }
+                Task::batch([panes, self.daemon_replaced()])
             }
             Action::HostDisconnected => {
                 if self.notification_ui.host.take().is_some() {
                     self.notification_ui.snapshot_host = None;
                     self.notification_ui.lifecycle_activation = None;
-                    self.live_panes.note_host_disconnected(Instant::now());
+                    let now = Instant::now();
+                    self.notification_ui.host_unbound(now);
+                    self.live_panes.note_host_disconnected(now);
                 }
                 Task::none()
             }
