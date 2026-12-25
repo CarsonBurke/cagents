@@ -244,6 +244,72 @@ pub(super) struct Saved {
     commits: bool,
     /// `None` when the answer that named it was lost.
     pub(super) refname: Option<String>,
+    /// What the snapshot couldn't hold, so bringing it back leaves it out.
+    unkept: Vec<Unkept>,
+}
+
+/// One kind of content a deletion lost, as the notice that restores the rest
+/// says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unkept {
+    /// By name, where one worktree is restored.
+    named: String,
+    /// Where several are.
+    of_several: &'static str,
+}
+
+impl Unkept {
+    fn all(inspection: &crate::worktree_content::Inspection) -> Vec<Self> {
+        let mut all = Vec::new();
+        if let Some((names, unlisted)) = notable_ignored(inspection) {
+            let of_several = "Ignored files weren't kept.";
+            all.push(Self {
+                named: if names.is_empty() {
+                    of_several.into()
+                } else {
+                    format!("Ignored files weren't kept: {}.", named(&names, unlisted))
+                },
+                of_several,
+            });
+        }
+        if !inspection.nested.is_empty() {
+            all.push(Self {
+                named: match inspection.nested.as_slice() {
+                    [one] => format!("The Git repository inside it, {one}, wasn't kept."),
+                    several => format!(
+                        "The Git repositories inside it, {}, weren't kept.",
+                        named_all(several)
+                    ),
+                },
+                of_several: "Git repositories inside them weren't kept.",
+            });
+        }
+        if !inspection.filtered.is_empty() {
+            all.push(Self {
+                named: format!(
+                    "Git doesn't store all of {}. What it leaves out wasn't kept.",
+                    named_all(&inspection.filtered)
+                ),
+                of_several: "What Git doesn't store of some files wasn't kept.",
+            });
+        }
+        all
+    }
+}
+
+/// What restoring all of `saved` leaves out, a sentence for each kind.
+pub(super) fn unkept<'a>(saved: impl Iterator<Item = &'a Saved>) -> Vec<&'a str> {
+    let saved: Vec<_> = saved.collect();
+    if let [one] = saved[..] {
+        return one.unkept.iter().map(|lost| lost.named.as_str()).collect();
+    }
+    let mut sentences = Vec::new();
+    for lost in saved.into_iter().flat_map(|saved| &saved.unkept) {
+        if !sentences.contains(&lost.of_several) {
+            sentences.push(lost.of_several);
+        }
+    }
+    sentences
 }
 
 impl Saved {
@@ -256,6 +322,7 @@ impl Saved {
         (files || unreachable).then_some(Self {
             commits: unreachable,
             refname,
+            unkept: Unkept::all(inspection),
         })
     }
 }
@@ -488,6 +555,10 @@ fn named(names: &[&str], unlisted: usize) -> String {
     listed(shown)
 }
 
+fn named_all(names: &[String]) -> String {
+    named(&names.iter().map(String::as_str).collect::<Vec<_>>(), 0)
+}
+
 /// What the confirmation of one worktree's deletion says about it: what stays
 /// and is saved, then what is lost for good.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -625,7 +696,6 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
             }
         }
     }
-    let names = |all: &[String]| named(&all.iter().map(String::as_str).collect::<Vec<_>>(), 0);
     match inspection.nested.as_slice() {
         [] => {}
         [one] => said.lost.push(format!(
@@ -633,24 +703,31 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
         )),
         several => said.lost.push(format!(
             "The Git repositories inside it, {}, can't be saved and will be lost.",
-            names(several)
+            named_all(several)
         )),
     }
     if !inspection.filtered.is_empty() {
         said.lost.push(format!(
             "Git doesn't store all of {}. What it leaves out will be lost.",
-            names(&inspection.filtered)
+            named_all(&inspection.filtered)
         ));
     }
-    if let Some(ignored) = notable_ignored(inspection) {
-        said.lost.push(ignored);
+    if let Some((names, unlisted)) = notable_ignored(inspection) {
+        said.lost.push(if names.is_empty() {
+            format!(
+                "{} will be lost.",
+                count(unlisted, "more ignored file", "more ignored files")
+            )
+        } else {
+            format!("Ignored files will be lost: {}.", named(&names, unlisted))
+        });
     }
     said
 }
 
 /// The ignored files a person may have made, leaving out folders that tools
-/// fill again.
-fn notable_ignored(inspection: &crate::worktree_content::Inspection) -> Option<String> {
+/// fill again, and how many more the review didn't list.
+fn notable_ignored(inspection: &crate::worktree_content::Inspection) -> Option<(Vec<&str>, usize)> {
     let disposable = crate::repository::default_disposable_ignored_directories();
     // Only the first entries are listed; what the rest are is unknown.
     let (notable, unlisted) = crate::repository::ignored_beyond(
@@ -658,14 +735,7 @@ fn notable_ignored(inspection: &crate::worktree_content::Inspection) -> Option<S
         &inspection.ignored,
         inspection.ignored_total,
     );
-    if notable.is_empty() && unlisted > 0 {
-        return Some(format!(
-            "{} will be lost.",
-            count(unlisted, "more ignored file", "more ignored files")
-        ));
-    }
-    (!notable.is_empty())
-        .then(|| format!("Ignored files will be lost: {}.", named(&notable, unlisted)))
+    (!notable.is_empty() || unlisted > 0).then_some((notable, unlisted))
 }
 
 fn short_ref(name: &str) -> &str {

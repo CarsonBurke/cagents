@@ -2,6 +2,13 @@ use super::*;
 use crate::worktree_deletion::Content;
 
 fn deleted(label: &str) -> Deleted {
+    deleted_holding(label, |_| {})
+}
+
+fn deleted_holding(
+    label: &str,
+    holding: impl FnOnce(&mut crate::worktree_content::Inspection),
+) -> Deleted {
     let worktree_deletion::Answer::Reviewed(review) = worktree_deletion::Answer::clean() else {
         unreachable!()
     };
@@ -15,6 +22,7 @@ fn deleted(label: &str) -> Deleted {
         unreachable: false,
         beyond_snapshot: false,
     };
+    holding(inspection);
     let refname = format!("refs/cagents/snapshots/{label}");
     Deleted {
         project: ProjectId::new(),
@@ -203,4 +211,54 @@ fn the_report_says_what_came_back_and_what_did_not() {
 
     let moved = report(&[(deleted("a"), Ok(restored(Some("a has moved on"))))]);
     assert_eq!(moved.details.as_deref(), Some("a: a has moved on."));
+}
+
+/// The deletion said these would be lost; restoring the rest doesn't undo it.
+#[test]
+fn the_report_names_what_the_snapshot_could_not_hold() {
+    let ignoring = |label: &str, path: &str, directory| {
+        deleted_holding(label, |inspection| {
+            inspection.ignored = vec![crate::worktree_content::IgnoredEntry {
+                path: path.into(),
+                directory,
+            }];
+            inspection.ignored_total = 1;
+        })
+    };
+    let back = |deleted| (deleted, Ok(restored(None)));
+    let said = |results: &[_]| report(results).message.to_string();
+    let env = || ignoring("feature", ".env", false);
+    assert_eq!(
+        said(&[back(env())]),
+        "Restored feature with the unsaved work. Ignored files weren't kept: .env."
+    );
+    assert_eq!(
+        said(&[
+            back(env()),
+            back(ignoring("b", "notes.txt", false)),
+            back(deleted("c")),
+        ]),
+        "Restored 3 worktrees with the unsaved work. Ignored files weren't kept."
+    );
+    assert_eq!(
+        said(&[back(env()), (deleted("b"), Err(refused()))]),
+        "Restored feature, but not b. Ignored files weren't kept: .env."
+    );
+    // What didn't come back lost nothing yet, and tools fill this one again.
+    assert_eq!(
+        said(&[
+            back(ignoring("a", "node_modules", true)),
+            (env(), Err(refused())),
+        ]),
+        "Restored a, but not feature."
+    );
+    let inside = deleted_holding("feature", |inspection| {
+        inspection.nested = vec!["vendor/".into()];
+        inspection.filtered = vec!["plot.ipynb".into()];
+    });
+    assert_eq!(
+        said(&[back(inside)]),
+        "Restored feature with the unsaved work. The Git repository inside it, vendor/, wasn't \
+         kept. Git doesn't store all of plot.ipynb. What it leaves out wasn't kept."
+    );
 }
