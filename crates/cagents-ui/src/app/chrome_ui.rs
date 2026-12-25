@@ -3242,6 +3242,12 @@ impl Cagents {
             },
             |chrome| Cow::Borrowed(chrome.accessible_name(focused)),
         );
+        // A key on it may have been typed for the pane this one replaced.
+        let pressed = if self.landed_on(id) {
+            Message::Landing(super::keyboard_focus::LandingEvent::TabPressed(id))
+        } else {
+            Message::FocusCard(id)
+        };
         let title_control = widget::button::custom(
             widget::row::with_children(title_children)
                 .spacing(if compact { space::XS } else { space::S })
@@ -3259,7 +3265,7 @@ impl Cagents {
         .padding([0.0, space::XS])
         .width(Length::Fill)
         .height(Length::Fill)
-        .on_press(Message::FocusCard(id));
+        .on_press(pressed.clone());
         let tip = chrome.map_or_else(
             || {
                 Cow::Owned(match caption {
@@ -3297,7 +3303,7 @@ impl Cagents {
         // Down goes from the tab into its pane, as Enter does.
         let title_control =
             crate::interaction::focused_unclaimed_key(title_control, move |event| {
-                crate::interaction::is_plain_down(event).then_some(Message::FocusCard(id))
+                crate::interaction::is_plain_down(event).then(|| pressed.clone())
             });
         let mut children = vec![tooltip(crate::reorder::handle(title_control, id), tip)];
         // In the workspace, the tab names its slot, and marks the one what

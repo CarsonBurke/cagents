@@ -206,7 +206,7 @@ fn a_pane_moved_or_closed_elsewhere_leaves_the_keyboard_where_it_is() {
         let changed = if closed {
             let view = &mut window.app.workspace_model.views[0];
             view.revision += 1;
-            view.panes.remove(0);
+            view.apply(&Change::Remove { id: moved.id }).unwrap();
             window.app.reconcile_shared_views()
         } else {
             window
@@ -222,6 +222,108 @@ fn a_pane_moved_or_closed_elsewhere_leaves_the_keyboard_where_it_is() {
             window.focused(),
             Some(crate::sidebar::search_focus_id()),
             "closed: {closed}"
+        );
+    }
+}
+
+/// As [`two_panes`] with the first in front, and in place of the other a new
+/// chat, or else a running terminal.
+fn beside(
+    chat: bool,
+    directory: &std::path::Path,
+) -> (Cagents, ChannelId, ChannelId, CardId, CardId) {
+    let (mut app, source, destination, [front, mut next]) = two_panes(0);
+    if chat {
+        drop(app.new_native_chat(crate::agent::Provider::Claude, Some("/repo".into())));
+        let card = app.workspace.focused().unwrap();
+        next = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
+        app.shared_views.pending.clear();
+    } else {
+        next.id = CardId::new();
+        next.kind = moving_terminal_kind();
+    }
+    let view = &mut app.workspace_model.views[0];
+    view.revision += 1;
+    view.panes[1] = next.clone();
+    drop(app.reconcile_shared_views());
+    if let CardKind::Terminal(session) = &next.kind {
+        let surface = crate::app::tests::unconnected_surface(directory, session.id);
+        app.cards.insert(next.id, CardRuntime::Terminal(surface));
+    }
+    drop(app.focus_workspace_card(front.id));
+    drop(app.workspace.resize_viewport(1600.0));
+    assert_eq!(app.workspace.order().count(), 2);
+    assert_eq!(app.workspace.focused(), Some(front.id));
+    (app, source, destination, front.id, next.id)
+}
+
+/// The person moves the pane in front to another channel. That is their own
+/// change, so the pane beside it has the keyboard as soon as it is in front.
+#[test]
+fn a_pane_moved_from_here_gives_the_next_one_the_keyboard() {
+    use crate::app::tests::Keyboard;
+
+    let directory = tempfile::tempdir().unwrap();
+    for chat in [true, false] {
+        let (mut app, source, destination, front, next) = beside(chat, directory.path());
+        let operation = uuid::Uuid::new_v4();
+        app.shared_views.requested_transfers.insert(
+            operation,
+            RequestedTransfer {
+                card: front,
+                created_channel: None,
+            },
+        );
+        let edge = transfer_edge(&app, front, source, destination, operation);
+        let mut window = Keyboard::new(&mut app);
+        window.press(cosmic::iced::keyboard::key::Named::Shift);
+        let tab = window.app.card_header_widget_id(front);
+        window.focus(&tab);
+        let moved = window
+            .app
+            .update(Message::WorkspaceModelObserved(Box::new(edge)));
+        window.run_operations(moved);
+        assert_eq!(window.app.workspace.focused(), Some(next));
+        assert!(!window.app.landed_on(next), "chat: {chat}");
+        assert_eq!(
+            window.focused(),
+            Some(window.app.card_keyboard_focus(next)),
+            "chat: {chat}"
+        );
+    }
+}
+
+/// Another window closes the pane being typed in. What is typed next was for
+/// that pane, so the keyboard waits on the tab of the one beside it until the
+/// typing pauses, and goes to its chat or terminal then.
+#[test]
+fn a_pane_closed_elsewhere_has_the_keyboard_wait_on_the_next_tab() {
+    use crate::app::tests::Keyboard;
+
+    let directory = tempfile::tempdir().unwrap();
+    for chat in [true, false] {
+        let (mut app, _, _, front, next) = beside(chat, directory.path());
+        let mut window = Keyboard::new(&mut app);
+        window.press(cosmic::iced::keyboard::key::Named::Shift);
+        let tab = window.app.card_header_widget_id(front);
+        window.focus(&tab);
+        let view = &mut window.app.workspace_model.views[0];
+        view.revision += 1;
+        view.apply(&Change::Remove { id: front }).unwrap();
+        let closed = window.app.reconcile_shared_views();
+        window.run_operations(closed);
+        assert_eq!(window.app.workspace.focused(), Some(next));
+        assert!(window.app.landed_on(next), "chat: {chat}");
+        let tab = window.app.card_header_widget_id(next);
+        assert_eq!(window.focused(), Some(tab), "chat: {chat}");
+
+        let paused = window.app.pause_typing();
+        let handed_on = window.app.update(paused);
+        window.run_operations(handed_on);
+        assert_eq!(
+            window.focused(),
+            Some(window.app.card_keyboard_focus(next)),
+            "chat: {chat}"
         );
     }
 }

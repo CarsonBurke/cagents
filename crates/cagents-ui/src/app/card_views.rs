@@ -625,7 +625,10 @@ impl Cagents {
                 // answer there. A page that waits on a dialog takes none
                 // either.
                 .model_focused(
-                    card_focused && browser.typing.is_none() && browser.dialog.is_none(),
+                    card_focused
+                        && browser.typing.is_none()
+                        && browser.dialog.is_none()
+                        && !self.landed_on(id),
                 )
                 .shortcuts_focused(card_focused)
                 .on_focus(Message::PaneWidgetFocused(id))

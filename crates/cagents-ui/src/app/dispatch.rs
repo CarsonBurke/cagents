@@ -304,6 +304,7 @@ impl Cagents {
                 | Message::InspectorSidebar(_, _)
                 | Message::FoldInProgress { .. }
                 | Message::FocusCard(_)
+                | Message::Landing(_)
                 | Message::ShowBeside { .. }
                 | Message::PaneWidgetFocused(_)
                 | Message::TerminalReviewMode { .. }
@@ -1111,13 +1112,6 @@ impl Cagents {
                 }
                 if due { self.acknowledge_visible_pane() } else { Task::none() }
             }
-            // Enter pressed on the tab for the pane that was in front before.
-            Message::FocusCard(id)
-                if !crate::interaction::pointer_pressed_last()
-                    && self.types_past_landing(id) =>
-            {
-                Task::none()
-            }
             Message::FocusCard(id) => {
                 // Explicit activation also cancels a pending entry on this same
                 // card, even if no view has observed its acknowledgment yet.
@@ -1316,6 +1310,7 @@ impl Cagents {
             Message::UpdateUi(action) => self.update_update_ui(action),
             Message::UpdateResume(action) => self.update_update_resume(action),
             Message::MovedPane(action) => self.update_pane_follow(action),
+            Message::Landing(event) => self.update_landing(event),
             Message::WorktreeRestore(action) => self.update_worktree_restore(action),
             Message::NoticeRow(action) => {
                 // The pointer coming and going changes nothing but the row,
