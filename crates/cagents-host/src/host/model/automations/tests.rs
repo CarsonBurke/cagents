@@ -5145,6 +5145,10 @@ fn a_run_shows_what_its_agent_said_once_its_subagents_were_done() {
     registry
         .automation_left_running(firing.id, &["npm test".into()], 305)
         .unwrap();
+    // A release tried again finds only what is left by then.
+    registry
+        .automation_left_running(firing.id, &["npm run dev".into()], 305)
+        .unwrap();
     registry
         .finish_automation_release(firing.id, &agent, 306)
         .unwrap();

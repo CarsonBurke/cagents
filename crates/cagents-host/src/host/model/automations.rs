@@ -1568,11 +1568,13 @@ impl Registry {
         let mut firing = read_firing(&tx, firing_id)?;
         let mut automation = read_automation(&tx, firing.automation)?;
         subagents_done(&mut firing);
-        let says = |note: &String| note != SLOT_WAITED;
-        // How a run that was stopped or failed ended matters more.
+        let told = |note: &String| note.starts_with(crate::automations::STOPPED_WITH_IT);
+        // How a run that was stopped or failed ended matters more. What one that
+        // succeeded says otherwise is that it waited for a slot, or what its
+        // run's own result keeps.
         if !automation.holds(firing.id)
             || firing.state != FiringState::Succeeded
-            || firing.diagnostic.as_ref().is_some_and(says)
+            || firing.diagnostic.as_ref().is_some_and(told)
         {
             return Ok(());
         }
