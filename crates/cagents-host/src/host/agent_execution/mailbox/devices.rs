@@ -99,6 +99,17 @@ struct Control {
     changed: Condvar,
 }
 
+/// Why [`Control::pause_in_state`] returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pause {
+    /// The relay was stopped.
+    Stop,
+    /// The pause ran its full course.
+    TimedOut,
+    /// The relay was explicitly asked to connect again at once.
+    Woken,
+}
+
 /// What a relay holds of the sessions on its device.
 #[derive(Clone, Default)]
 enum Held {
@@ -217,7 +228,7 @@ impl Control {
     /// Makes the connection again at once if it is down; an open one stays.
     fn retry(&self) {
         let mut state = self.state();
-        if state.hangup.is_none() {
+        if !state.stopped && state.hangup.is_none() {
             state.kicked = true;
             state.relay_state = RelayState::Connecting;
             self.changed.notify_all();
@@ -239,15 +250,15 @@ impl Control {
     }
 
     /// Records `next_state` unless stopped or already kicked, then waits
-    /// `pause` or until kicked; returns `false` once stopped.
-    fn pause_in_state(&self, pause: Duration, next_state: RelayState) -> bool {
+    /// `pause` or until kicked.
+    fn pause_in_state(&self, pause: Duration, next_state: RelayState) -> Pause {
         let mut state = self.state();
         if state.stopped {
-            return false;
+            return Pause::Stop;
         }
         if state.kicked {
             state.kicked = false;
-            return true;
+            return Pause::Woken;
         }
         state.relay_state = next_state;
         state.directory = Held::Awaited;
@@ -255,8 +266,14 @@ impl Control {
             .changed
             .wait_timeout_while(state, pause, |state| !state.stopped && !state.kicked)
             .unwrap_or_else(|p| p.into_inner());
-        state.kicked = false;
-        !state.stopped
+        if state.stopped {
+            state.kicked = false;
+            Pause::Stop
+        } else if std::mem::take(&mut state.kicked) {
+            Pause::Woken
+        } else {
+            Pause::TimedOut
+        }
     }
 }
 
@@ -363,6 +380,14 @@ impl Relays {
     pub(super) fn kick(&self, device: &str) {
         if let Some(watcher) = self.state().watchers.get(device) {
             watcher.control.kick();
+        }
+    }
+
+    /// Makes the connection to `device` again at once if it is down; an open
+    /// one stays.
+    pub(super) fn retry(&self, device: &str) {
+        if let Some(watcher) = self.state().watchers.get(device) {
+            watcher.control.retry();
         }
     }
 
@@ -589,6 +614,40 @@ impl Pace {
     }
 }
 
+/// Tracks consecutive connection failures to choose the pause before the next
+/// retry, resetting on a successful answer or an explicit wake.
+#[derive(Default)]
+struct Backoff {
+    failures: u32,
+}
+
+impl Backoff {
+    fn next_pause(&mut self) -> Duration {
+        let pause = FIRST_RETRY
+            .saturating_mul(1 << self.failures.min(8))
+            .min(LAST_RETRY);
+        self.failures = self.failures.saturating_add(1);
+        pause
+    }
+
+    fn reset(&mut self) {
+        self.failures = 0;
+    }
+
+    /// Updates the failure count after `pause_in_state` returns; returns
+    /// `false` once the relay has stopped.
+    fn finish_pause(&mut self, outcome: Pause) -> bool {
+        match outcome {
+            Pause::Stop => false,
+            Pause::TimedOut => true,
+            Pause::Woken => {
+                self.reset();
+                true
+            }
+        }
+    }
+}
+
 /// Relays `device`'s mail by `link` until stopped.
 fn watch(
     device: &str,
@@ -597,7 +656,7 @@ fn watch(
     host: &Weak<HostLock>,
     registry: &SharedRegistry,
 ) {
-    let mut failures = 0u32;
+    let mut backoff = Backoff::default();
     let mut said = None::<String>;
     let mut strayed = false;
     loop {
@@ -608,7 +667,9 @@ fn watch(
             }
             // Connecting answers any kick from before; one from now on ends
             // this connection to make it again.
-            state.kicked = false;
+            if std::mem::take(&mut state.kicked) {
+                backoff.reset();
+            }
             state.hangup = Some(hangup);
             Ok(())
         });
@@ -632,7 +693,7 @@ fn watch(
                 )?;
                 // Only a device that answers is in reach again: one that
                 // refuses each watch is asked ever less often.
-                failures = 0;
+                backoff.reset();
                 control.rest(pace.rest(Instant::now(), answered));
             }
             Ok(())
@@ -649,6 +710,7 @@ fn watch(
         };
         // Ended to be made again at once, which is no failure.
         if kicked {
+            backoff.reset();
             control.set_relay_state(RelayState::Connecting);
             continue;
         }
@@ -659,17 +721,13 @@ fn watch(
         }
         let (pause, next_state) = match failure {
             Failure::Unsupported => (UNSUPPORTED_RETRY, RelayState::NeedsUpdate),
-            Failure::Failed(_) | Failure::Refused(_) => (
-                FIRST_RETRY
-                    .saturating_mul(1 << failures.min(8))
-                    .min(LAST_RETRY),
-                RelayState::BackingOff { reason },
-            ),
+            Failure::Failed(_) | Failure::Refused(_) => {
+                (backoff.next_pause(), RelayState::BackingOff { reason })
+            }
         };
-        failures = failures.saturating_add(1);
         // Natural retry wakeups keep `BackingOff` / `NeedsUpdate` until `prove`
         // succeeds, preserving error context and avoiding hourly flicker.
-        if !control.pause_in_state(pause, next_state) {
+        if !backoff.finish_pause(control.pause_in_state(pause, next_state)) {
             return;
         }
     }
@@ -1209,7 +1267,13 @@ pub(in crate::host) fn reached(host: &SharedHost, device: &str, lineage: Lineage
                 courier.0.devices.kick(device);
             }
         }
-        Ok(false) => {}
+        // The session was already known to use the device, so an open relay
+        // already carries its mail; a downed one reconnects at once.
+        Ok(false) => {
+            if let Some(courier) = super::courier_handle(host) {
+                courier.0.devices.retry(device);
+            }
+        }
         Err(error) => {
             tracing::warn!(%device, %error, "cannot record that a session used the device; its mail there stays there");
         }
@@ -1739,12 +1803,15 @@ mod tests {
         assert!(control.seen().is_some());
         control.state().kicked = false;
         // A device out of reach may have started and ended any since.
-        assert!(control.pause_in_state(
-            Duration::ZERO,
-            RelayState::BackingOff {
-                reason: "timeout".into()
-            }
-        ));
+        assert_eq!(
+            control.pause_in_state(
+                Duration::ZERO,
+                RelayState::BackingOff {
+                    reason: "timeout".into()
+                }
+            ),
+            Pause::TimedOut
+        );
         assert_eq!(control.seen(), None);
 
         control.set_directory(listed());
@@ -2639,16 +2706,311 @@ mod tests {
 
         // If a kick races in before `pause_in_state`, it must not overwrite
         // `Connecting` with the prior failure's state.
-        assert!(c_backoff.pause_in_state(
-            Duration::from_secs(60),
-            RelayState::BackingOff {
-                reason: "stale failure".into(),
-            },
-        ));
+        assert_eq!(
+            c_backoff.pause_in_state(
+                Duration::from_secs(60),
+                RelayState::BackingOff {
+                    reason: "stale failure".into(),
+                },
+            ),
+            Pause::Woken
+        );
         assert_eq!(c_backoff.state().relay_state, RelayState::Connecting);
 
         drop(tx);
         relays.stop();
+    }
+
+    #[test]
+    fn reached_wakes_backed_off_relay_for_known_lineage_without_disturbing_open_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::host::service::test_host();
+        host.lock()
+            .unwrap()
+            .install_model(Registry::at(&dir.path().join("registry.sqlite3")).unwrap());
+        let courier = Courier::start(&host).unwrap();
+        courier.wait_for_scan(0);
+
+        // Record `(device, lineage)` once so later `reached` calls take the
+        // `Ok(false)` path from `note_device_lineage`.
+        let lineage = Lineage(TerminalId::new());
+        assert!(
+            super::super::registry(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .note_device_lineage("desktop", lineage)
+                .unwrap()
+        );
+
+        let handle = super::super::courier_handle(&host).unwrap();
+
+        // A downed watcher parked in `LAST_RETRY` backoff wakes immediately.
+        let backing_off = Arc::new(Control::default());
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let parked = backing_off.clone();
+        let watcher_thread = std::thread::spawn(move || {
+            let outcome = parked.pause_in_state(
+                LAST_RETRY,
+                RelayState::BackingOff {
+                    reason: "network down".into(),
+                },
+            );
+            let _ = done_tx.send(outcome);
+        });
+        handle.0.devices.state().watchers.insert(
+            "desktop".into(),
+            Watcher {
+                link: link(1),
+                control: backing_off.clone(),
+                thread: watcher_thread,
+            },
+        );
+        eventually(
+            || {
+                matches!(
+                    backing_off.state().relay_state,
+                    RelayState::BackingOff { .. }
+                )
+            },
+            "watcher never entered backing-off pause",
+        );
+
+        reached(&host, "desktop", lineage);
+        let outcome = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("backed-off watcher should wake immediately on reached()");
+        assert_eq!(outcome, Pause::Woken);
+        assert_eq!(backing_off.state().relay_state, RelayState::Connecting);
+        let watcher = handle.0.devices.state().watchers.remove("desktop").unwrap();
+        watcher.thread.join().unwrap();
+
+        // A watcher parked in `UNSUPPORTED_RETRY` (`NeedsUpdate`) also wakes
+        // immediately once a returning session reaches the device.
+        let needs_update = Arc::new(Control::default());
+        let (update_tx, update_rx) = std::sync::mpsc::channel();
+        let parked = needs_update.clone();
+        let update_thread = std::thread::spawn(move || {
+            let outcome = parked.pause_in_state(UNSUPPORTED_RETRY, RelayState::NeedsUpdate);
+            let _ = update_tx.send(outcome);
+        });
+        handle.0.devices.state().watchers.insert(
+            "desktop".into(),
+            Watcher {
+                link: link(1),
+                control: needs_update.clone(),
+                thread: update_thread,
+            },
+        );
+        eventually(
+            || needs_update.state().relay_state == RelayState::NeedsUpdate,
+            "watcher never entered needs-update pause",
+        );
+
+        reached(&host, "desktop", lineage);
+        let outcome = update_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("needs-update watcher should wake immediately on reached()");
+        assert_eq!(outcome, Pause::Woken);
+        assert_eq!(needs_update.state().relay_state, RelayState::Connecting);
+        let watcher = handle.0.devices.state().watchers.remove("desktop").unwrap();
+        watcher.thread.join().unwrap();
+
+        // An already-connected watcher holding an active `Hangup` is left
+        // undisturbed by `reached` for a known lineage and by `retry()`.
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let server_host = host.clone();
+        let server = std::thread::spawn(move || serve_fixture_user(peer, 91, server_host));
+        let mut client = ControlClient::from_stream(stream).unwrap();
+        let hangup = client.hangup().unwrap();
+        let connected = Arc::new(Control::default());
+        {
+            let mut state = connected.state();
+            state.relay_state = RelayState::Connected;
+            state.hangup = Some(hangup);
+        }
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+        handle.0.devices.state().watchers.insert(
+            "desktop".into(),
+            Watcher {
+                link: link(1),
+                control: connected.clone(),
+                thread: std::thread::spawn(move || {
+                    let _ = hold_rx.recv();
+                }),
+            },
+        );
+
+        reached(&host, "desktop", lineage);
+        connected.retry();
+        assert!(!connected.state().kicked);
+        assert_eq!(connected.state().relay_state, RelayState::Connected);
+        assert_eq!(
+            client.device_relay_statuses().unwrap(),
+            Some(vec![DeviceRelayStatus {
+                device: "desktop".into(),
+                state: RelayState::Connected,
+            }])
+        );
+
+        // A brand-new lineage still kicks the open relay so the device's watch
+        // stops excluding it.
+        let newcomer = Lineage(TerminalId::new());
+        reached(&host, "desktop", newcomer);
+        assert!(connected.state().kicked);
+        assert_eq!(connected.state().relay_state, RelayState::Connecting);
+        assert!(client.device_relay_statuses().is_err());
+
+        drop(client);
+        drop(hold_tx);
+        let watcher = handle.0.devices.state().watchers.remove("desktop").unwrap();
+        watcher.control.stop();
+        watcher.thread.join().unwrap();
+        drop(connected);
+        server.join().unwrap();
+        drop(courier);
+    }
+
+    #[test]
+    fn pause_in_state_distinguishes_explicit_wake_from_timeout_and_resets_backoff() {
+        let control = Control::default();
+        let mut backoff = Backoff::default();
+
+        // Natural timer expiry reports `TimedOut`, preserves `BackingOff`, and
+        // keeps escalating the backoff delay up to `LAST_RETRY`.
+        assert_eq!(backoff.next_pause(), FIRST_RETRY);
+        let timed_out = control.pause_in_state(
+            Duration::ZERO,
+            RelayState::BackingOff {
+                reason: "timeout".into(),
+            },
+        );
+        assert_eq!(timed_out, Pause::TimedOut);
+        assert_eq!(
+            control.state().relay_state,
+            RelayState::BackingOff {
+                reason: "timeout".into(),
+            }
+        );
+        assert!(backoff.finish_pause(timed_out));
+        assert_eq!(backoff.next_pause(), FIRST_RETRY * 2);
+
+        while backoff.next_pause() < LAST_RETRY {
+            assert!(backoff.finish_pause(Pause::TimedOut));
+        }
+        assert_eq!(backoff.next_pause(), LAST_RETRY);
+
+        // Waking a parked watcher via `retry()` reports `Woken` and resets the
+        // backoff so a transient failure after reconnect waits `FIRST_RETRY`.
+        let woken_by_retry = std::thread::scope(|scope| {
+            let parked = scope.spawn(|| {
+                control.pause_in_state(
+                    LAST_RETRY,
+                    RelayState::BackingOff {
+                        reason: "retry-offline".into(),
+                    },
+                )
+            });
+            eventually(
+                || {
+                    control.state().relay_state
+                        == RelayState::BackingOff {
+                            reason: "retry-offline".into(),
+                        }
+                },
+                "watcher never entered backing-off pause for retry",
+            );
+            control.retry();
+            parked.join().unwrap()
+        });
+        assert_eq!(woken_by_retry, Pause::Woken);
+        assert_eq!(control.state().relay_state, RelayState::Connecting);
+        assert!(backoff.finish_pause(woken_by_retry));
+        assert_eq!(backoff.next_pause(), FIRST_RETRY);
+
+        // Waking a parked watcher via `kick()` likewise reports `Woken` and
+        // resets the backoff.
+        while backoff.next_pause() < LAST_RETRY {
+            assert!(backoff.finish_pause(Pause::TimedOut));
+        }
+        let woken_by_kick = std::thread::scope(|scope| {
+            let parked = scope.spawn(|| {
+                control.pause_in_state(
+                    LAST_RETRY,
+                    RelayState::BackingOff {
+                        reason: "kick-offline".into(),
+                    },
+                )
+            });
+            eventually(
+                || {
+                    control.state().relay_state
+                        == RelayState::BackingOff {
+                            reason: "kick-offline".into(),
+                        }
+                },
+                "watcher never entered backing-off pause for kick",
+            );
+            control.kick();
+            parked.join().unwrap()
+        });
+        assert_eq!(woken_by_kick, Pause::Woken);
+        assert_eq!(control.state().relay_state, RelayState::Connecting);
+        assert!(backoff.finish_pause(woken_by_kick));
+        assert_eq!(backoff.next_pause(), FIRST_RETRY);
+
+        // A `retry()` that races in before `pause_in_state` also reports
+        // `Woken` without overwriting `Connecting` and resets the backoff.
+        while backoff.next_pause() < LAST_RETRY {
+            assert!(backoff.finish_pause(Pause::TimedOut));
+        }
+        control.retry();
+        let pre_woken = control.pause_in_state(
+            LAST_RETRY,
+            RelayState::BackingOff {
+                reason: "stale".into(),
+            },
+        );
+        assert_eq!(pre_woken, Pause::Woken);
+        assert_eq!(control.state().relay_state, RelayState::Connecting);
+        assert!(backoff.finish_pause(pre_woken));
+        assert_eq!(backoff.next_pause(), FIRST_RETRY);
+
+        // Stopping a parked watcher reports `Stop` and ends the loop even if
+        // `retry()` is called afterwards.
+        let stopped = std::thread::scope(|scope| {
+            let parked = scope.spawn(|| {
+                control.pause_in_state(
+                    LAST_RETRY,
+                    RelayState::BackingOff {
+                        reason: "stop-offline".into(),
+                    },
+                )
+            });
+            eventually(
+                || {
+                    control.state().relay_state
+                        == RelayState::BackingOff {
+                            reason: "stop-offline".into(),
+                        }
+                },
+                "watcher never entered backing-off pause for stop",
+            );
+            control.stop();
+            parked.join().unwrap()
+        });
+        assert_eq!(stopped, Pause::Stop);
+        assert!(!backoff.finish_pause(stopped));
+        control.retry();
+        assert_eq!(
+            control.pause_in_state(
+                LAST_RETRY,
+                RelayState::BackingOff {
+                    reason: "stopped".into(),
+                },
+            ),
+            Pause::Stop
+        );
     }
 
     #[test]
