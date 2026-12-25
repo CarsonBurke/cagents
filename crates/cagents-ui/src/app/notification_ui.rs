@@ -2084,6 +2084,7 @@ impl Cagents {
             }
             updates.unread.insert(card);
             let concern = match notice.event.evidence.kind {
+                Kind::Failed if notice.event.evidence.out_of_usage() => continue,
                 Kind::Failed => UpdateConcern::Failed,
                 Kind::Interrupted => UpdateConcern::Unconfirmed,
                 _ => continue,

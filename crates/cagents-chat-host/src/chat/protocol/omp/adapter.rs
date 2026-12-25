@@ -1,6 +1,10 @@
 use super::*;
 
 impl Adapter for Omp {
+    fn provider(&self) -> Option<crate::agent::Provider> {
+        Some(crate::agent::Provider::Omp)
+    }
+
     fn courier_prompt(&mut self, command: Command) -> Result<Step, String> {
         let step = self.command(command)?;
         // Another agent's words use nothing offered to the reader.

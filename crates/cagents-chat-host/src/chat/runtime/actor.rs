@@ -2683,7 +2683,11 @@ impl Actor {
                 let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 super::super::notification::FrameContext::capture(&state)
             };
-            frame_context.project(&step.events, &self.receipt_retries.pending)
+            frame_context.project_outcomes(
+                self.adapter.provider(),
+                &step.events,
+                &self.receipt_retries.pending,
+            )
         } else {
             Default::default()
         };
@@ -3058,7 +3062,7 @@ impl Actor {
     pub(super) fn apply_with_attention(
         &mut self,
         event: Event,
-        content: Option<crate::notifications::Content>,
+        outcome: Option<super::super::notification::FrameOutcome>,
         preview_observed: bool,
     ) {
         if matches!(&event, Event::Session { .. })
@@ -3142,7 +3146,13 @@ impl Actor {
                     self.dirty = true;
                 }
             }
-            if let Some(evidence) = self.attention.apply(&event) {
+            if let Some(mut evidence) = self.attention.apply(&event) {
+                let content = outcome.map(|outcome| {
+                    if outcome.out_of_usage {
+                        evidence.mark_out_of_usage();
+                    }
+                    outcome.content
+                });
                 (self.notify)(Update::AttentionContext { evidence, content });
             }
             if !starting {

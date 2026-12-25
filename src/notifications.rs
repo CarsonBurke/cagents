@@ -314,6 +314,17 @@ impl Evidence {
         self.kind == Kind::Failed && self.key.ends_with(OUT_OF_USAGE)
     }
 
+    /// Marks a failed turn as ended by a usage limit, keeping the key within
+    /// the validation bound.
+    pub fn mark_out_of_usage(&mut self) {
+        if self.kind == Kind::Failed
+            && !self.out_of_usage()
+            && self.key.len() + OUT_OF_USAGE.len() <= 1024
+        {
+            self.key.push_str(OUT_OF_USAGE);
+        }
+    }
+
     /// The boundary itself, whatever was known of why the turn ended when it
     /// was told: one outcome told twice is one notice.
     pub fn boundary(&self) -> Self {
@@ -472,7 +483,7 @@ impl Event {
             && Failure::parse(provider, &content.preview)
                 .is_some_and(|failure| failure.kind == FailureKind::AccountLimit)
         {
-            self.evidence.key.push_str(OUT_OF_USAGE);
+            self.evidence.mark_out_of_usage();
         }
         self.content = content;
         self
