@@ -226,6 +226,95 @@ fn an_answer_that_says_nothing_of_send_now_or_fails_shows_nothing() {
     assert_eq!(errors(&failed), ["Claude send now: not now"]);
 }
 
+/// A Send now Claude Code never answers can be asked for again. It names the
+/// same message, which Claude Code can deliver only once.
+#[test]
+fn an_unanswered_request_can_be_made_again_after_a_while() {
+    let mut adapter = working();
+    let first = queue(&mut adapter, "first", PromptMode::Steer, true);
+    assert_eq!(adapter.outcome_deadline(), None);
+    let asked = adapter.command(Command::SendQueuedNow).unwrap();
+    let deadline = adapter.outcome_deadline().expect("a limit");
+    let early = deadline - Duration::from_millis(1);
+    assert!(adapter.expire_outcome(early).is_none());
+    let given_up = adapter.expire_outcome(deadline).unwrap();
+    assert_eq!(states(&given_up), [None]);
+    assert!(given_up.writes.is_empty() && errors(&given_up).is_empty());
+    assert_eq!(adapter.queued.len(), 1, "the message still waits");
+    // Nothing is left to wake for.
+    assert_eq!(adapter.outcome_deadline(), None);
+    assert!(adapter.expire_outcome(deadline).is_none());
+
+    let again = adapter.command(Command::SendQueuedNow).unwrap();
+    assert_eq!(states(&again), [Some(chat::SendNow::Requested)]);
+    assert_eq!(again.writes.len(), 1);
+    assert_eq!(
+        requests(&again)[0]["request"]["message_uuid"],
+        first.as_str()
+    );
+    // The first answer is no longer the one waited for.
+    let old = answer(
+        &mut adapter,
+        &asked,
+        json!({"still_queued":[first],"send_now":"nothing_waiting"}),
+    );
+    assert!(states(&old).is_empty());
+    answer(
+        &mut adapter,
+        &again,
+        json!({"still_queued":[first],"send_now":"delivering"}),
+    );
+    assert_eq!(adapter.send_now, Some(chat::SendNow::Delivering));
+    // Once answered, the wait for the next step has no limit.
+    assert_eq!(adapter.outcome_deadline(), None);
+}
+
+/// An answer that comes after all says what became of the messages, as does
+/// the turn it cut short.
+#[test]
+fn a_late_answer_still_counts() {
+    let late = |response: Option<Value>| {
+        let mut adapter = working();
+        confirm_courier_turn(&mut adapter);
+        queue(&mut adapter, "first", PromptMode::Steer, true);
+        assert!(adapter.courier_steers());
+        let asked = adapter.command(Command::SendQueuedNow).unwrap();
+        let deadline = adapter.outcome_deadline().unwrap();
+        adapter.expire_outcome(deadline).unwrap();
+        assert!(!adapter.courier_steers(), "the request may still act");
+        if let Some(response) = response {
+            answer(&mut adapter, &asked, response);
+        }
+        adapter
+    };
+    let adapter = late(Some(json!({"send_now":"delivering"})));
+    assert_eq!(adapter.send_now, Some(chat::SendNow::Delivering));
+
+    let mut adapter = late(None);
+    let ended = adapter
+        .receive(json!({"type":"result","subtype":"success","is_error":false,
+            "terminal_reason":"aborted_streaming","stop_reason":"tool_use"}))
+        .unwrap();
+    assert_eq!(states(&ended), [Some(chat::SendNow::Stopped)]);
+    assert!(adapter.activity.is_busy(), "the messages start next");
+}
+
+/// A compaction holds the request up for longer, and the queue says so.
+#[test]
+fn a_request_outlasts_a_compaction() {
+    let mut adapter = working();
+    queue(&mut adapter, "first", PromptMode::Steer, true);
+    adapter.command(Command::SendQueuedNow).unwrap();
+    adapter.receive(compacting(0)).unwrap();
+    let deadline = adapter.outcome_deadline().unwrap();
+    assert!(adapter.expire_outcome(deadline).is_none());
+    assert_eq!(adapter.send_now, Some(chat::SendNow::Requested));
+    let next = adapter.outcome_deadline().unwrap();
+    assert!(next > deadline);
+    adapter.receive(compacted("success")).unwrap();
+    assert_eq!(states(&adapter.expire_outcome(next).unwrap()), [None]);
+}
+
 #[test]
 fn a_turn_cut_short_to_deliver_is_not_a_failure_or_a_stop() {
     let mut adapter = working();

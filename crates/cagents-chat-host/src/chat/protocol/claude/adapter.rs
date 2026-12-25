@@ -102,10 +102,14 @@ impl Adapter for Claude {
             .map(|ended| ended.deadline)
             .chain(self.idle_result_deadline())
             .chain(self.stranded_deadline())
+            .chain(self.send_now_deadline())
             .min()
     }
     fn expire_outcome(&mut self, now: Instant) -> Option<Step> {
         if let Some(step) = self.expire_stranded_agent(now) {
+            return Some(step);
+        }
+        if let Some(step) = self.expire_send_now(now) {
             return Some(step);
         }
         if self.idle_result_deadline().is_some_and(|at| at <= now) {
@@ -881,6 +885,7 @@ impl Adapter for Claude {
             && self.execution.is_none()
             && self.interruption.is_none()
             && self.send_now.is_none()
+            && self.send_now_request.is_none()
             && self.hand_over.is_none()
             && self.tracked_compaction.is_none()
             && self.courier_steer.is_none()

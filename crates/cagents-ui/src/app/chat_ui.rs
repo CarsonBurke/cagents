@@ -4695,6 +4695,12 @@ pub(super) struct Runtime {
     /// Until when the composer ignores Enter and Escape: see
     /// [`request_keys::SECOND_PRESS`].
     composer_rests: std::cell::Cell<Option<Instant>>,
+    /// Until when the send key leaves the queue alone: see
+    /// [`Runtime::rest_queue_key`].
+    queue_key_rests: std::cell::Cell<Option<Instant>>,
+    /// The provider left a Send now unanswered, and the messages it was for
+    /// still wait.
+    send_now_unanswered: bool,
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,

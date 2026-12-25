@@ -2165,7 +2165,10 @@ ahead of the rest. Its context menu copies it, and hovering its text shows
 more of it. Two or more messages sit under a heading that folds them, numbered
 in the order they go; where some go at the next step and others the next turn,
 each says which instead. **Send now** hands what is waiting to the agent before
-the turn ends, where the provider can take it early.
+the turn ends, where the provider can take it early. While it is offered, the
+send key does the same when nothing is typed or attached and no request waits
+for your answer. If Claude Code doesn't answer within half a minute, the queue
+says **not taken yet, try again**; trying again never sends a message twice.
 
 Revising a waiting message means taking it back. The message leaves the queue
 and returns to the composer with its attachments, ahead of anything typed

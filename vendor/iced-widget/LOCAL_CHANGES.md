@@ -266,3 +266,11 @@ A press with Shift held moves the selection's end there, from the caret when
 nothing is selected, and goes on as a drag, as in other text fields. Upstream it
 dropped the selection. Coverage: `ui_controls::editable::tests` in
 `crates/cagents-ui-kit`. Remove this when upstream's `TextEditor` extends it.
+
+## A key press says whether it repeats and whether text is being composed
+
+`text_editor::KeyPress` also has `repeat`, for a key still held down, and
+`composing`, for an input method with text under way. A key binding can then
+leave alone an Enter that was held or that ends a composition, as the message
+box does before Enter sends what is queued. Coverage: `request_keys::tests` in
+`crates/cagents-ui`. Remove this when upstream passes both.

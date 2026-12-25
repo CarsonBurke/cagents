@@ -99,6 +99,9 @@ const STOP_REPLY_GRACE: Duration = Duration::from_secs(5);
 /// the settings again sends a fresh read rather than waiting on it.
 const PERMISSION_READ_GRACE: Duration = Duration::from_secs(30);
 const IDLE_RESULT_GRACE: Duration = Duration::from_secs(5);
+/// How long Claude Code may leave a Send now unanswered before the person can
+/// ask again. It answers within a moment, unless it hangs.
+const SEND_NOW_ANSWER_GRACE: Duration = Duration::from_secs(30);
 /// How long an agent waiting on its own background work may go without any
 /// of that work left in Claude Code's level before it counts as ended. Claude
 /// Code resumes an agent within a level or two of its last task ending; one it
@@ -1358,7 +1361,12 @@ struct Claude {
     send_now: Option<chat::SendNow>,
     /// What was written for the current request. Until every queued message
     /// has been admitted the request is held back, and this stays empty.
+    ///
+    /// It outlives its state when Claude Code is slow to answer, so that a
+    /// late answer still says what became of the messages.
     send_now_request: Option<SendNowRequest>,
+    /// When a Send now still only asked for can be asked for again.
+    send_now_ask_again: Option<Instant>,
     /// The notification key of a turn that made way for a Send now, while
     /// the messages it made way for have yet to start. Their turn carries on
     /// its run and settles it; should none start, this one settles then.

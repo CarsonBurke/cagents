@@ -1600,6 +1600,15 @@ fn composer_hint(
     }
 }
 
+/// The key that sends what the composer holds, as `enter_sends` binds it.
+fn send_chord(enter_sends: bool) -> String {
+    if enter_sends {
+        "Enter".to_owned()
+    } else {
+        format!("{}+Enter", crate::settings::ModifierNames::CURRENT.primary)
+    }
+}
+
 /// A submit control's icon and its tooltip, whose title is also its name.
 ///
 /// The tooltip shows the chord that presses it, as `enter_sends` binds it,
@@ -1615,11 +1624,7 @@ fn submit_control(
     refusal: Option<String>,
 ) -> (Icon, crate::interaction::RichTip<'static>) {
     let command = crate::settings::ModifierNames::CURRENT.primary;
-    let primary = if enter_sends {
-        "Enter".to_owned()
-    } else {
-        format!("{command}+Enter")
-    };
+    let primary = send_chord(enter_sends);
     let alternate_chord = format!("{command}+Shift+Enter");
     let verb = match mode {
         PromptMode::Send => "Send message",

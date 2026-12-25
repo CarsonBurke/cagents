@@ -495,6 +495,9 @@ pub enum Action {
     /// Hands everything the provider holds queued to the running turn now,
     /// without stopping its subagents.
     SendQueuedNow(Target),
+    /// The send key pressed with nothing typed while messages wait: what
+    /// [`Self::SendQueuedNow`] does. Text typed since is sent in this mode.
+    SendQueueByKey(Target, PromptMode),
     /// Puts away the notice that messages a provider was holding when it
     /// stopped are back in the composer.
     DismissRestoredWaiting(Target),
@@ -1174,6 +1177,7 @@ impl Action {
             Self::ToggleQueue(..) => "ToggleQueue",
             Self::RemoveQueued(..) => "RemoveQueued",
             Self::SendQueuedNow(..) => "SendQueuedNow",
+            Self::SendQueueByKey(..) => "SendQueueByKey",
             Self::DismissRestoredWaiting(..) => "DismissRestoredWaiting",
             Self::DismissComposerNote(..) => "DismissComposerNote",
             Self::ChangeLimitWait(..) => "ChangeLimitWait",
@@ -1569,6 +1573,7 @@ impl Action {
             | Self::ToggleQueue(target)
             | Self::RemoveQueued(target, _)
             | Self::SendQueuedNow(target)
+            | Self::SendQueueByKey(target, _)
             | Self::Model(target, _)
             | Self::Reasoning(target, _, _)
             | Self::PermissionMode(target, _)

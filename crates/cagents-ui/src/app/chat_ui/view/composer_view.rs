@@ -1711,11 +1711,7 @@ pub(super) fn send_changes_control<'a>(
     enter_sends: bool,
     submit: Action,
 ) -> Element<'a, Message> {
-    let chord = if enter_sends {
-        "Enter".to_owned()
-    } else {
-        format!("{}+Enter", crate::settings::ModifierNames::CURRENT.primary)
-    };
+    let chord = send_chord(enter_sends);
     crate::interaction::tooltip_above(
         crate::ui_controls::button::primary("Send changes")
             .compact()

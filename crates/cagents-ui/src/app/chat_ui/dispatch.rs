@@ -417,6 +417,58 @@ impl Cagents {
         Some(Task::batch(tasks))
     }
 
+    /// Sends what is queued now, in whichever way it waits, or says why it
+    /// can't go.
+    fn send_queued_now(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        if !runtime.can_send_now() {
+            // The control was drawn before the queue or the chat
+            // changed beneath it.
+            let provider = runtime.session.launch.provider.label();
+            let waiting = runtime.send_now_count() > 0;
+            let waits = runtime.send_now_waits().map(Cow::into_owned);
+            let why = waits
+                .or_else(|| self.command_refusal(target, &Command::SendQueuedNow))
+                .unwrap_or_else(|| {
+                    if waiting {
+                        format!(
+                            "{provider} can't take queued messages early, so they go once this turn ends."
+                        )
+                    } else {
+                        "Nothing is waiting to be sent.".into()
+                    }
+                });
+            self.say_in_chat(target.card, why);
+            return Task::none();
+        }
+        if runtime.send_now_skips_usage() {
+            return self.send_queue_before_usage(target);
+        }
+        if runtime.followups_wait_for_reader() {
+            runtime.send_followups();
+            // What the provider holds has waited longer: the turn it
+            // starts sends these when it ends.
+            if !runtime.snapshot.send_now_askable() {
+                self.chat_ui.start_first.remove(&target.card);
+                let sent = self.dispatch_queued(target);
+                return Task::batch([sent, self.follow_sent_message(target)]);
+            }
+        }
+        let Some(sent) = self.enqueue_chat_command(
+            target,
+            Command::SendQueuedNow,
+            Carrying::Nothing,
+            None,
+            LatestReader::Follow,
+        ) else {
+            self.say_command_refused(target, &Command::SendQueuedNow);
+            return Task::none();
+        };
+        Task::batch([sent, self.follow_sent_message(target)])
+    }
+
     /// Has each conversation whose pane changed device since it was last
     /// looked at read again what it read or refused under the other: a
     /// pane refused as elsewhere shows its images once it is found to be
@@ -2406,54 +2458,26 @@ impl Cagents {
                 return Task::batch([stop, focus, back.unwrap_or_else(Task::none)]);
             }
             Action::SendQueuedNow(target) => {
-                let Some(runtime) = self.chat_runtime_mut(target) else {
+                if let Some(runtime) = self.chat_runtime(target) {
+                    runtime.rest_composer_keys();
+                }
+                return self.send_queued_now(target);
+            }
+            Action::SendQueueByKey(target, mode) => {
+                let Some(runtime) = self.chat_runtime(target) else {
                     return Task::none();
                 };
-                runtime.rest_composer_keys();
-                if !runtime.can_send_now() {
-                    // The control was drawn before the queue or the chat
-                    // changed beneath it.
-                    let provider = runtime.session.launch.provider.label();
-                    let waiting = runtime.send_now_count() > 0;
-                    let waits = runtime.send_now_waits().map(Cow::into_owned);
-                    let why = waits
-                        .or_else(|| self.command_refusal(target, &Command::SendQueuedNow))
-                        .unwrap_or_else(|| {
-                            if waiting {
-                                format!(
-                                    "{provider} can't take queued messages early, so they go once this turn ends."
-                                )
-                            } else {
-                                "Nothing is waiting to be sent.".into()
-                            }
-                        });
-                    self.say_in_chat(target.card, why);
+                // Something was typed since the message box was last drawn,
+                // so the key is for that.
+                if runtime.composer_has_draft() {
+                    let submit = runtime.submit_action(mode, false);
+                    return self.handle_chat_ui(submit);
+                }
+                if !runtime.send_key_sends_queue() {
                     return Task::none();
                 }
-                if runtime.send_now_skips_usage() {
-                    return self.send_queue_before_usage(target);
-                }
-                if runtime.followups_wait_for_reader() {
-                    runtime.send_followups();
-                    // What the provider holds has waited longer: the turn it
-                    // starts sends these when it ends.
-                    if !runtime.snapshot.send_now_askable() {
-                        self.chat_ui.start_first.remove(&target.card);
-                        let sent = self.dispatch_queued(target);
-                        return Task::batch([sent, self.follow_sent_message(target)]);
-                    }
-                }
-                let Some(sent) = self.enqueue_chat_command(
-                    target,
-                    Command::SendQueuedNow,
-                    Carrying::Nothing,
-                    None,
-                    LatestReader::Follow,
-                ) else {
-                    self.say_command_refused(target, &Command::SendQueuedNow);
-                    return Task::none();
-                };
-                return Task::batch([sent, self.follow_sent_message(target)]);
+                runtime.rest_queue_key();
+                return self.send_queued_now(target);
             }
             Action::CancelAutomaticSend(card) => {
                 let cancelled = self.cancel_automatic_send(card);

@@ -2147,6 +2147,8 @@ impl Runtime {
             request_cards: request_card::Cards::default(),
             keyboard_card: None,
             composer_rests: std::cell::Cell::new(None),
+            queue_key_rests: std::cell::Cell::new(None),
+            send_now_unanswered: false,
             commands: commands::Commands::default(),
             next_command: 0,
             disconnected: false,

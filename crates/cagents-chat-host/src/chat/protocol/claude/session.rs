@@ -469,7 +469,10 @@ impl Claude {
             self.set_send_now(None, &mut step);
             return Ok(step);
         }
+        // One left unanswered is replaced: Claude Code finds what it names by
+        // ID, so a message the first request sent is not there for the second.
         self.send_now_request = None;
+        self.send_now_ask_again = Some(Instant::now() + SEND_NOW_ANSWER_GRACE);
         self.set_send_now(Some(chat::SendNow::Requested), &mut step);
         self.release_send_now(&mut step);
         Ok(step)
@@ -520,6 +523,27 @@ impl Claude {
             }
         }
     }
+    /// When a Send now Claude Code hasn't answered can be asked for again.
+    pub(super) fn send_now_deadline(&self) -> Option<Instant> {
+        self.send_now_ask_again
+            .filter(|_| self.send_now == Some(chat::SendNow::Requested))
+    }
+
+    /// Lets the person ask again once Claude Code has left a Send now
+    /// unanswered. The messages stay queued, and a late answer still counts.
+    /// A compaction is a wait the person is told of, so the request
+    /// stands through one.
+    pub(super) fn expire_send_now(&mut self, now: Instant) -> Option<Step> {
+        self.send_now_deadline().filter(|at| *at <= now)?;
+        if self.activity.is_compacting() {
+            self.send_now_ask_again = Some(now + SEND_NOW_ANSWER_GRACE);
+            return None;
+        }
+        let mut step = Step::default();
+        self.set_send_now(None, &mut step);
+        Some(step)
+    }
+
     /// Whether the queued message `id` has been asked back and not yet left.
     pub(super) fn taking_back(&self, id: &str) -> bool {
         self.controls.values().any(|request| {
@@ -728,10 +752,11 @@ impl Claude {
     /// Send now rather than an ending of its own: Claude Code stopped it, or
     /// cut it short to start the messages as a new turn. A Stop the person
     /// pressed meanwhile makes it their stop, and a failure with its own
-    /// account of itself is still that failure.
+    /// account of itself is still that failure. A request Claude Code was slow
+    /// to answer may have cut the turn short all the same.
     pub(super) fn result_made_way(&self, frame: &Value) -> bool {
         self.send_now_request.is_some()
-            && self.send_now.is_some_and(chat::SendNow::in_flight)
+            && self.send_now.is_none_or(chat::SendNow::in_flight)
             && self.interruption.is_none()
             && cut_short(frame)
     }

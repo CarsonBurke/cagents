@@ -1093,6 +1093,23 @@ impl Runtime {
         self.provider_compacting() && !self.snapshot.stopping()
     }
 
+    /// Whether `next` has given up waiting for the provider to say what became
+    /// of a Send now, or did before: the turn goes on, without a failure of its
+    /// own to report, and every message there was still waits.
+    pub(in crate::app::chat_ui) fn leaves_send_now_unanswered(&self, next: &Snapshot) -> bool {
+        let shown = &*self.snapshot;
+        (self.send_now_unanswered || shown.send_now == Some(chat::SendNow::Requested))
+            && next.send_now.is_none()
+            && next.busy
+            && next.turn_generation == shown.turn_generation
+            && next.error == shown.error
+            && shown.queued_messages.iter().all(|waiting| {
+                next.queued_messages
+                    .iter()
+                    .any(|queued| queued.id == waiting.id)
+            })
+    }
+
     /// How a Send now asked for stands, while something is left for it to
     /// send.
     pub(super) fn send_now_standing(&self) -> Option<chat::SendNow> {
@@ -1146,6 +1163,9 @@ impl Runtime {
             }
             Some(chat::SendNow::Stopped) if send_now > 0 => queued("reply cut short, sending now…"),
             Some(chat::SendNow::Declined) if send_now > 0 => queued("couldn't send early"),
+            None if self.send_now_unanswered && self.can_send_now() => {
+                queued("not taken yet, try again")
+            }
             _ if self.update_holds && !self.followups.is_empty() => queued("held for the update"),
             _ if self.queue_held() => queued("waiting for you"),
             // Restored after an update, they may have gone already.
@@ -1244,10 +1264,12 @@ impl Runtime {
     /// the `listed` messages. It names how many go where that is not all of
     /// them. It is quiet beside a turn that sends the queue anyway, and
     /// filled when the queue is held for the reader, whose next move it is.
-    /// A narrow queue, by its `width`, drops its words.
+    /// A narrow queue, by its `width`, drops its words. The tooltip names the
+    /// key that does the same, as `enter_sends` binds it, while it would.
     pub(super) fn send_now_control(
         &self,
         transitioning: bool,
+        enter_sends: bool,
         listed: usize,
         width: f32,
     ) -> Option<Element<'_, Message>> {
@@ -1303,6 +1325,12 @@ impl Runtime {
                  reply being written may be cut short.{stop}"
             )
             .into()
+        };
+        let tooltip: Cow<'_, str> = if !transitioning && self.send_key_sends_queue() {
+            let key = send_chord(enter_sends);
+            format!("{tooltip} With nothing typed, {key} does the same.").into()
+        } else {
+            tooltip
         };
         let press = (!transitioning).then(|| action(Action::SendQueuedNow(self.target)));
         let id = card_control_id(self.target.card, "chat-send-now");
@@ -3728,6 +3756,19 @@ impl Runtime {
                             target,
                         ))));
                     }
+                    // With nothing typed the key sends what waits, as Send
+                    // now does. Not one still held down from sending the
+                    // message, nor one that ends a composition.
+                    if available
+                        && !press.repeat
+                        && !press.composing
+                        && let Some(mode) = submit_chord(&press, key_submit.0, None, enter_sends)
+                        && self.send_key_sends_queue()
+                    {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::SendQueueByKey(target, mode),
+                        )));
+                    }
                     if let Some(mode) =
                         submit_chord(&press, key_submit.0, key_submit.1, enter_sends)
                     {
@@ -3878,7 +3919,7 @@ impl Runtime {
                 widget::column::with_children(vec![
                     subagent_bar,
                     widget::column::with_children(
-                        self.queue_view(transitioning, content_width)
+                        self.queue_view(transitioning, enter_sends, content_width)
                             .into_iter()
                             .chain(self.restored_waiting_notice())
                             .chain(self.dictation_view())

@@ -105,6 +105,7 @@ impl Runtime {
         source_clock: Option<chat::client::SourceClock>,
     ) {
         snapshot = self.over_saved_view(snapshot);
+        self.send_now_unanswered = self.leaves_send_now_unanswered(&snapshot);
         // Hidden publications number new children too, so a child keeps the
         // number it first appeared with for as long as it stays listed.
         self.child_ordinals.observe(&snapshot.subagents);
