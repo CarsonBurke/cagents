@@ -194,6 +194,10 @@ pub struct FontSystem {
     /// Texts that made shaping or layout panic, by hash, so that drawing one
     /// again does not panic again.
     distrusted: HashMap<u64, Trust>,
+
+    /// Glyphs the rasterizer panicked on.
+    #[cfg(feature = "swash")]
+    pub(crate) unusable_glyphs: crate::HashSet<(fontdb::ID, u16)>,
 }
 
 impl fmt::Debug for FontSystem {
@@ -299,6 +303,8 @@ impl FontSystem {
             dyn_fallback: Box::new(impl_fallback),
             fallbacks,
             distrusted: HashMap::default(),
+            #[cfg(feature = "swash")]
+            unusable_glyphs: crate::HashSet::default(),
         }
     }
 

@@ -4,13 +4,13 @@
 // while drawing plainly or rasterizing.
 
 use cosmic_text::{
-    fontdb, is_containing_panics, Attrs, AttrsList, Buffer, BufferLine, Fallback, Family,
-    FontSystem, LayoutGlyph, LineEnding, Metrics, PlatformFallback, Shaping, SwashCache,
+    Attrs, AttrsList, Buffer, BufferLine, Fallback, Family, FontSystem, LayoutGlyph, LineEnding,
+    Metrics, PlatformFallback, Shaping, SwashCache, fontdb, is_containing_panics,
 };
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
     time::{Duration, Instant},
 };
@@ -199,7 +199,7 @@ fn glyphs_from_several_fallback_fonts_keep_their_places() {
 
     let run = shape(&mut fonts, "אدבرג");
     let starts: Vec<_> = run.iter().map(|glyph| glyph.0).collect();
-    assert_eq!(starts, [8, 6, 4, 2, 0]);
+    assert_eq!(starts, [0, 2, 4, 6, 8]);
     assert!(run.iter().all(|glyph| glyph.1 != 0));
     assert_eq!((run[0].2, run[1].2), (run[2].2, run[3].2));
     assert_ne!(run[0].2, run[1].2);

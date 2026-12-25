@@ -280,8 +280,8 @@ files and messages nobody has checked, so a panic in harfrust, skrifa, swash or
 this crate closed the application, or failed every draw after it.
 `FontSystem::contain` catches one and renews the scratch state it interrupted.
 `BufferLine` then shapes that text with `Shaping::Basic`, and leaves the line
-blank if that panics as well; `SwashCache` leaves the glyph out. Both remember
-what panicked, so the next frame does not repeat it. A panic hook can ask
+blank if that panics as well; `SwashCache` leaves the glyph out. The font
+system remembers what panicked, so the next frame does not repeat it. A panic hook can ask
 `is_containing_panics`. Without the `std` feature nothing is caught.
 
 Fallback glyphs are merged in one pass
