@@ -270,6 +270,7 @@ enum EntryIdentity {
     ResumeConversation,
     NextFailed,
     MarkAllRead,
+    PullRequests(ProjectId),
     MovePane(CardId, crate::model::ChannelId),
     SlotPane(slots::Pick, CardId),
     Diagnostic(CardId, bool),
@@ -301,6 +302,9 @@ impl EntryIdentity {
             Message::ResumeConversation(resume_ui::Action::Open) => Self::ResumeConversation,
             Message::Sidebar(SidebarAction::NextFailed) => Self::NextFailed,
             Message::Sidebar(SidebarAction::MarkAllRead) => Self::MarkAllRead,
+            Message::Sidebar(SidebarAction::BrowsePullRequests { project_id }) => {
+                Self::PullRequests(*project_id)
+            }
             Message::MovePaneToChannel { card, channel } => Self::MovePane(*card, *channel),
             Message::Slots(slots::Action::Choose { pick, card }) => Self::SlotPane(*pick, *card),
             Message::Repository(RepositoryAction::Language {
@@ -337,6 +341,10 @@ impl EntryIdentity {
             }
             (Self::NextFailed, Message::Sidebar(SidebarAction::NextFailed)) => true,
             (Self::MarkAllRead, Message::Sidebar(SidebarAction::MarkAllRead)) => true,
+            (
+                Self::PullRequests(expected),
+                Message::Sidebar(SidebarAction::BrowsePullRequests { project_id }),
+            ) => expected == project_id,
             (Self::ResumeConversation, Message::ResumeConversation(resume_ui::Action::Open)) => {
                 true
             }
@@ -2486,6 +2494,21 @@ impl Cagents {
                     open(Current::Project(project)),
                 ));
             }
+            if project.lists_pull_requests() {
+                let reviews = project.reviews_requested();
+                entries.push((
+                    format!("Pull requests in {}", project.name),
+                    if reviews == 0 {
+                        String::new()
+                    } else {
+                        format!("{reviews} to review")
+                    }
+                    .into(),
+                    Message::Sidebar(SidebarAction::BrowsePullRequests {
+                        project_id: project.id,
+                    }),
+                ));
+            }
             for channel in &project.channels {
                 entries.push((
                     format!("Open channel: {} · {}", channel.title, project.name),
@@ -3071,6 +3094,7 @@ impl Cagents {
             Message::ResumeConversation(_) => Icon::History,
             Message::Sidebar(SidebarAction::NextFailed) => Icon::Warning,
             Message::Sidebar(SidebarAction::MarkAllRead) => Icon::Check,
+            Message::Sidebar(SidebarAction::BrowsePullRequests { .. }) => Icon::PullRequest,
             Message::Repository(_) => Icon::Warning,
             Message::RunCommand(command) => command_icon(*command),
             Message::ContextSection(context_sections::Action::Commit(_)) => Icon::Changes,

@@ -1706,6 +1706,7 @@ impl Cagents {
                         command,
                         ProjectCommand::NewWorktree
                             | ProjectCommand::Delete
+                            | ProjectCommand::PullRequests
                             | ProjectCommand::RepositoryUrl
                     )
                 {
@@ -1723,6 +1724,11 @@ impl Cagents {
                     return Task::none();
                 }
                 match command {
+                    ProjectCommand::PullRequests => {
+                        return self.dispatch(Message::Sidebar(
+                            SidebarAction::BrowsePullRequests { project_id },
+                        ));
+                    }
                     ProjectCommand::CopyPath => {
                         chat_ui::invalidate_copy_intent();
                         return iced::clipboard::write(target.path.display().to_string());

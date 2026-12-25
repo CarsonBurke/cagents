@@ -8,6 +8,8 @@ pub enum ProjectCommand {
     CopyPath,
     CopyBranch,
     PullRequest,
+    /// The project's open pull requests, to review.
+    PullRequests,
     NewWorktreeFromBranch,
     MoveUp,
     MoveDown,
@@ -93,7 +95,8 @@ fn project_menu_group(command: &ProjectCommand) -> u8 {
         ProjectCommand::Reveal
         | ProjectCommand::OpenEditor(_)
         | ProjectCommand::RepositoryUrl
-        | ProjectCommand::PullRequest => 2,
+        | ProjectCommand::PullRequest
+        | ProjectCommand::PullRequests => 2,
         ProjectCommand::MoveUp | ProjectCommand::MoveDown | ProjectCommand::ResetSidebarOrder => 3,
         ProjectCommand::Steward(_) => 4,
         ProjectCommand::Delete | ProjectCommand::Remove => 5,
@@ -111,6 +114,7 @@ fn project_menu_icon(command: &ProjectCommand) -> Icon {
         ProjectCommand::Reveal | ProjectCommand::OpenEditor(_) => Icon::OpenFolder,
         ProjectCommand::RepositoryUrl => Icon::Browser,
         ProjectCommand::PullRequest => Icon::Changes,
+        ProjectCommand::PullRequests => Icon::PullRequest,
         ProjectCommand::MoveUp => Icon::ChevronUp,
         ProjectCommand::MoveDown => Icon::ChevronDown,
         ProjectCommand::ResetSidebarOrder => Icon::History,
@@ -133,6 +137,9 @@ pub(super) struct ProjectMenus<'a> {
     pub(super) known_pull_request: bool,
     /// The daemon keeps a steward queue to put a worktree's work on.
     pub(super) steward: bool,
+    /// How many of the project's pull requests wait for the person's review,
+    /// or `None` where the project has no list of them to open.
+    pub(super) pull_requests: Option<usize>,
 }
 
 /// The commands a project or checkout row's menu lists, before grouping.
@@ -210,6 +217,19 @@ pub(super) fn project_menu_commands(
             ProjectCommand::OpenEditor(editor.id.clone()),
         )
     }));
+    if worktree_id.is_none()
+        && let Some(reviews) = menus.pull_requests
+    {
+        commands.push((
+            if reviews == 0 {
+                "Pull requests".to_owned()
+            } else {
+                format!("Pull requests, {reviews} to review")
+            },
+            None,
+            ProjectCommand::PullRequests,
+        ));
+    }
     if github == GitHubOffer::Ready {
         commands.push((
             "Open repository on GitHub".to_owned(),
@@ -287,6 +307,7 @@ pub(super) fn context_controls_with_display<'a>(
     let device = menus.device.map(str::to_owned);
     let (primary, steward) = (menus.primary, menus.steward);
     let known_pull_request = menus.known_pull_request;
+    let pull_requests = menus.pull_requests;
     if modal_open || selection_count.is_none() {
         return content.into();
     }
@@ -302,6 +323,7 @@ pub(super) fn context_controls_with_display<'a>(
                 primary,
                 known_pull_request,
                 steward,
+                pull_requests,
             },
             selection_count,
         );

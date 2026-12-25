@@ -22597,6 +22597,58 @@ fn a_worktrees_menu_opens_its_pull_request_for_review() {
     }
 }
 
+/// The sidebar's menu and the palette open the same list.
+#[test]
+fn a_projects_pull_requests_open_from_its_menu_and_the_palette() {
+    let from_menu = |_: &mut Cagents, project_id: ProjectId| {
+        Message::Sidebar(SidebarAction::ProjectCommand {
+            project_id,
+            worktree_id: None,
+            command: sidebar::ProjectCommand::PullRequests,
+        })
+    };
+    let from_palette = |app: &mut Cagents, project: ProjectId| {
+        let listed = |app: &Cagents| {
+            app.palette_entries().into_iter().find(|(_, _, message)| {
+                matches!(
+                    message,
+                    Message::Sidebar(SidebarAction::BrowsePullRequests { project_id })
+                        if *project_id == project
+                )
+            })
+        };
+        drop(app.update_palette(palette_ui::Action::Open));
+        drop(app.update_palette(palette_ui::Action::Query(">pull requests in".into())));
+        assert!(listed(app).is_none(), "GitHub doesn't know its repository");
+
+        let row = &mut app.sidebar_model.projects[0];
+        assert_eq!(row.id, project);
+        row.github_ready = true;
+        let mut waiting = sidebar::SidebarPullRequest::from_github(
+            project,
+            &crate::pull_request_review::test_support::pull_request(7),
+        );
+        waiting.needs_review = true;
+        row.replace_pull_requests(vec![waiting]);
+        let (label, detail, message) = listed(app).expect("the project's pull requests");
+        assert_eq!(label, "Pull requests in project");
+        assert_eq!(detail, "1 to review");
+        drop(app.update_palette(palette_ui::Action::Close));
+        message
+    };
+    for way in [
+        &from_menu as &dyn Fn(&mut Cagents, ProjectId) -> Message,
+        &from_palette,
+    ] {
+        let (mut app, project) = pull_request_test_app(&[7]);
+        assert!(pull_request_cards(&app).is_empty());
+        let message = way(&mut app, project);
+        drop(app.update(message));
+        let cards = pull_request_cards(&app);
+        assert!(matches!(cards[..], [(_, None)]), "{cards:?}");
+    }
+}
+
 #[test]
 fn pull_request_panes_stay_in_the_worktree_where_the_user_opened_them() {
     let (mut app, project) = pull_request_test_app(&[7]);

@@ -535,10 +535,12 @@ was created** to try again, so you don't open it twice.
 ### Find a pull request to review
 
 Your own open pull requests are in [Candidates](#candidates), including those with
-no local worktree. A notice that someone asks for your review opens theirs. The
-**pull request pane** shows its project's open pull requests on the left, and the
-selected one's changed files with their GitHub **viewed** marks under a header that shows
-progress and links to GitHub. To open one that has merged or closed, search for
+no local worktree. For the others, right-click a project in the sidebar and choose
+**Pull requests**, which says how many wait for your review, or choose **Pull
+requests in** the project in the command palette. A notice that someone asks for
+your review opens theirs. The **pull request pane** shows its project's open pull
+requests on the left, and the selected one's changed files with their GitHub
+**viewed** marks under a header that shows progress and links to GitHub. To open one that has merged or closed, search for
 its number, such as `#123`, and choose **Open #123**. **Alt+PageDown** and
 **Alt+PageUp** open the next and the previous one in the list, as it is
 filtered, from anywhere in the pane. Going back to the list returns to the row
