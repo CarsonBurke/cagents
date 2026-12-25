@@ -123,7 +123,7 @@ fn own_input() -> io::Result<std::fs::File> {
 /// can flush input between the two.
 #[cfg(target_os = "macos")]
 fn own_input() -> io::Result<std::fs::File> {
-    use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
+    use std::os::{fd::FromRawFd, unix::fs::MetadataExt};
     // SAFETY: isatty only inspects the descriptor.
     if unsafe { libc::isatty(libc::STDIN_FILENO) } != 1 {
         // SAFETY: F_DUPFD_CLOEXEC returns a new descriptor this function owns.
@@ -134,6 +134,29 @@ fn own_input() -> io::Result<std::fs::File> {
         // SAFETY: the descriptor was just created and nothing else owns it.
         return Ok(unsafe { std::fs::File::from_raw_fd(duplicate) });
     }
+    let (name, device) = input_terminal()?;
+    let input = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY)
+        .open(name)?;
+    // The name must still be our terminal, not a device that took it since.
+    if input.metadata()?.rdev() != device as u64 {
+        return Err(io::Error::other(
+            "standard input's terminal changed while it was reopened",
+        ));
+    }
+    Ok(input)
+}
+
+/// The name and device of the terminal that is standard input.
+///
+/// An installer that came through a pipe hands over `/dev/tty`. Darwin's poll
+/// refuses that one, so waiting there for an answer would return at once, over
+/// and over. The terminal it stands for has a name of its own, which poll
+/// accepts.
+#[cfg(target_os = "macos")]
+fn input_terminal() -> io::Result<(PathBuf, libc::dev_t)> {
+    use std::{ffi::CStr, os::unix::ffi::OsStrExt};
     let mut name = [0 as libc::c_char; libc::PATH_MAX as usize];
     // SAFETY: the buffer is writable for its whole length.
     let status = unsafe { libc::ttyname_r(libc::STDIN_FILENO, name.as_mut_ptr(), name.len()) };
@@ -141,13 +164,21 @@ fn own_input() -> io::Result<std::fs::File> {
         return Err(io::Error::from_raw_os_error(status));
     }
     // SAFETY: a successful ttyname_r NUL-terminated the name in the buffer.
-    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
-    let input = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY)
-        .open(std::ffi::OsStr::from_bytes(name.to_bytes()))?;
-    // The name must still be our terminal, not a device that took it since.
-    use std::os::unix::fs::MetadataExt;
+    let name = unsafe { CStr::from_ptr(name.as_ptr()) };
+    if name == c"/dev/tty"
+        && let Ok(device) = crate::pinned_process::controlling_terminal()
+    {
+        // SAFETY: devname takes scalars and answers null or a NUL-terminated
+        // name, which only the one prompt that reads standard input asks for.
+        let name = unsafe {
+            let name = libc::devname(device, libc::S_IFCHR);
+            (!name.is_null()).then(|| CStr::from_ptr(name))
+        };
+        if let Some(name) = name {
+            let name = Path::new("/dev").join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+            return Ok((name, device));
+        }
+    }
     let mut stdin = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: fstat writes a whole stat into the buffer when it succeeds.
     if unsafe { libc::fstat(libc::STDIN_FILENO, stdin.as_mut_ptr()) } != 0 {
@@ -155,12 +186,8 @@ fn own_input() -> io::Result<std::fs::File> {
     }
     // SAFETY: fstat succeeded, so the stat is initialized.
     let stdin = unsafe { stdin.assume_init() };
-    if input.metadata()?.rdev() != stdin.st_rdev as u64 {
-        return Err(io::Error::other(
-            "standard input's terminal changed while it was reopened",
-        ));
-    }
-    Ok(input)
+    let name = PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes()));
+    Ok((name, stdin.st_rdev))
 }
 
 pub(super) fn read_line_with(

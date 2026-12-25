@@ -503,55 +503,68 @@ mod tests {
         }
     }
 
+    const ASKING: &str = "CAGENTS_TEST_INSTALLER_QUESTION";
+
+    /// What `test` prints when it runs again in a session of its own, with
+    /// [`ASKING`] set and a script as standard input. The session has a
+    /// terminal if something is `typed` there, once `test` asked "Go on? ".
+    fn answered(test: &str, typed: Option<&[u8]>) -> String {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", test, "--nocapture"])
+            .env(ASKING, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
+        let terminal = typed.map(|typed| (typed, pseudoterminal()));
+        let slave = terminal.as_ref().map(|(_, (_, slave))| slave.as_raw_fd());
+        // SAFETY: only async-signal-safe calls run between fork and exec,
+        // and the parent keeps the descriptor open until after the spawn.
+        unsafe {
+            child.pre_exec(move || {
+                if libc::setsid() == -1
+                    || slave.is_some_and(|slave| {
+                        // The copy stays open in the child, whose session
+                        // would lose its terminal with the last one.
+                        libc::ioctl(slave, libc::TIOCSCTTY as _, 0) == -1 || libc::dup(slave) == -1
+                    })
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = child.spawn().unwrap();
+        if let Some((typed, (mut master, slave))) = terminal {
+            // The child's end is the terminal's, too, from here on.
+            drop(slave);
+            let mut asked = Vec::new();
+            while !asked.ends_with(b"Go on? ") {
+                let mut byte = [0];
+                master.read_exact(&mut byte).unwrap();
+                asked.push(byte[0]);
+            }
+            master.write_all(typed).unwrap();
+            // Darwin holds back the child's exit until all its terminal shows
+            // was read. Linux ends that with an error.
+            let _ = io::copy(&mut master, &mut io::sink());
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    }
+
     /// Its own session has the terminal, while standard input is a script.
     #[test]
     fn only_a_line_typed_at_the_terminal_is_an_answer() {
-        const CHILD: &str = "CAGENTS_TEST_INSTALLER_QUESTION";
-        if std::env::var_os(CHILD).is_some() {
+        if std::env::var_os(ASKING).is_some() {
             print!("answer={:?}", ask_in_terminal("Go on? ").unwrap());
             return;
         }
-        let ask = |typed: Option<&[u8]>| {
-            let mut child = Command::new(std::env::current_exe().unwrap());
-            child
-                .args([
-                    "--exact",
-                    "update::stuck::tests::only_a_line_typed_at_the_terminal_is_an_answer",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped());
-            let terminal = typed.map(|typed| (typed, pseudoterminal()));
-            let slave = terminal.as_ref().map(|(_, (_, slave))| slave.as_raw_fd());
-            // SAFETY: only async-signal-safe calls run between fork and exec,
-            // and the parent keeps the descriptor open until after the spawn.
-            unsafe {
-                child.pre_exec(move || {
-                    if libc::setsid() == -1
-                        || slave
-                            .is_some_and(|slave| libc::ioctl(slave, libc::TIOCSCTTY as _, 0) == -1)
-                    {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            let child = child.spawn().unwrap();
-            // Held until the child ends, as closing it would hang up on it.
-            let _terminal = terminal.map(|(typed, (mut master, slave))| {
-                let mut asked = Vec::new();
-                while !asked.ends_with(b"Go on? ") {
-                    let mut byte = [0];
-                    master.read_exact(&mut byte).unwrap();
-                    asked.push(byte[0]);
-                }
-                master.write_all(typed).unwrap();
-                (master, slave)
-            });
-            let output = child.wait_with_output().unwrap();
-            assert!(output.status.success());
-            String::from_utf8(output.stdout).unwrap()
+        let ask = |typed| {
+            answered(
+                "update::stuck::tests::only_a_line_typed_at_the_terminal_is_an_answer",
+                typed,
+            )
         };
         assert!(ask(None).contains("answer=None"));
         for (typed, answer) in [
@@ -566,6 +579,44 @@ mod tests {
         }
     }
 
+    /// An installer that came through a pipe hands `/dev/tty` to the update it
+    /// starts. Waiting there for an answer has to wait.
+    #[test]
+    fn an_update_waits_for_an_answer_at_dev_tty() {
+        if std::env::var_os(ASKING).is_none() {
+            let said = answered(
+                "update::stuck::tests::an_update_waits_for_an_answer_at_dev_tty",
+                Some(b"yes\n"),
+            );
+            assert!(said.contains(r#"answer="yes\n""#), "{said}");
+            return;
+        }
+        let mut terminal = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .unwrap();
+        // SAFETY: both descriptors are open, and only this test runs here.
+        let replaced = unsafe { libc::dup2(terminal.as_raw_fd(), libc::STDIN_FILENO) };
+        assert_eq!(replaced, libc::STDIN_FILENO);
+        let mut asked = false;
+        let mut answer = String::new();
+        cancellation::read_line_with(&mut answer, |input| {
+            let wait =
+                |until| progress::TerminalChanges::wait_with_input(None, Some(input), Some(until));
+            if !asked {
+                let soon = Instant::now() + Duration::from_millis(50);
+                assert_eq!(wait(soon), progress::TerminalWake::Deadline);
+                terminal.write_all(b"Go on? ")?;
+                asked = true;
+            }
+            Ok(wait(Instant::now() + Duration::from_secs(10)) == progress::TerminalWake::Input)
+        })
+        .unwrap();
+        print!("answer={answer:?}");
+    }
+
+    /// A terminal's two ends, which no other child of this process inherits.
     fn pseudoterminal() -> (File, File) {
         let (mut master, mut slave) = (-1, -1);
         // SAFETY: writable descriptors and optional defaults for a private PTY.
@@ -582,7 +633,12 @@ mod tests {
         };
         assert_eq!(opened, 0);
         // SAFETY: successful openpty returned two new owned descriptors.
-        unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) }
+        unsafe {
+            for end in [master, slave] {
+                assert_eq!(libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+            }
+            (File::from_raw_fd(master), File::from_raw_fd(slave))
+        }
     }
 
     #[test]
