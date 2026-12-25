@@ -468,9 +468,13 @@ the first one there is to review.
 
 What you are reading stays where it is while agents work. If one stages or
 commits the change, its diff goes on as **Staged** or **Committed**, on the line
-you were on, and the next file is still the one that followed it. A file opened
-from **Branch** goes on to the branch's new commits. If the change is discarded,
-the pane says **No changes left**.
+you were on, and the next file is still the one that followed it, also when you
+come back to it with **Back**. If the commit is amended or rebased, the diff goes
+on to the new one, and if it is undone, back to the staged or unstaged change. It
+says **Not on this branch** while the branch that's checked out doesn't have the
+commit, as after a switch to another one or while a rebase waits for a conflict
+to be resolved. A file opened from **Branch** goes on to the branch's new commits.
+If the change is discarded, the pane says **No changes left**.
 
 The Source control, Files and Search views:
 
@@ -1711,9 +1715,10 @@ A run's page also lists what its chat worked on: the pull requests it opened,
 pushed to or reviewed, with their state and checks, and the worktrees it edited,
 with what is uncommitted there now. What it did after the run is listed too, and
 work whose branch or worktree can no longer be told is left out. **Show prompt**
-shows exactly what its agent was sent. The list is read from the chat of a Claude
-or Codex run. An automation that keeps one chat lists the work of all that chat's
-runs.
+shows exactly what its agent was sent. The list is read from the chat of a
+Claude or Codex run. An automation that keeps one chat lists the work of all
+that chat's runs. Below them are the issues the chat named, the latest first,
+whether it filed them or only read them.
 
 Each automation keeps up to 500 finished entries. Runs still in progress or
 needing your attention stay however old they are. A removed automation's

@@ -186,6 +186,48 @@ fn avatar_lifetime_follows_the_last_project_and_rejects_abandoned_loads() {
     });
 }
 
+/// A device's project shows its owner's picture once the device has said whose
+/// repository it is, and keeps it when a later read fails.
+#[test]
+fn a_device_projects_owner_picture_follows_the_devices_github_read() {
+    removal_callback_test(|| {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let project = add_avatar_project(&mut app, "first");
+        let read = |app: &mut Cagents, result| {
+            drop(app.read_device_github(project, false));
+            drop(app.device_github_read(project, result));
+        };
+        let ready = || {
+            Ok(crate::repository::GitHubRead {
+                availability: avatar_availability("octocat", "first"),
+                head_repositories: vec![],
+            })
+        };
+        read(&mut app, Err("The device stopped answering".into()));
+        assert!(app.project_ui.avatar_projects.is_empty());
+
+        read(&mut app, ready());
+        let owner = app.project_ui.avatar_projects[&project].clone();
+        let loaded = Action::AvatarLoaded {
+            request: avatar_request(&app, &owner).id,
+            owner,
+            image: Some(iced::advanced::image::Handle::from_rgba(
+                1,
+                1,
+                vec![0, 0, 0, 255],
+            )),
+        };
+        assert!(runs_in_device_window(&loaded));
+        drop(app.handle_project_action(loaded));
+        let shown = |app: &Cagents| app.sidebar_model.project(project).unwrap().avatar.is_some();
+        assert!(shown(&app));
+        read(&mut app, ready());
+        assert!(shown(&app));
+        read(&mut app, Err("The device stopped answering".into()));
+        assert!(shown(&app));
+    });
+}
+
 #[test]
 fn avatar_failure_retries_once_per_owner_after_backoff_on_ready_refresh() {
     removal_callback_test(|| {

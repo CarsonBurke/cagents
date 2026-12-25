@@ -110,3 +110,4 @@ in cagents-ui-kit.
 `SurfaceError::DeviceLost` tells the shell that the compositor, and every
 surface and renderer it created, must be replaced. See
 "A lost graphics device closes no window" in `vendor/iced-winit/README.cagents.md`.
+`request_device_loss` causes one on purpose, for development builds.

@@ -823,6 +823,10 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
                 })
                 .ok()
         };
+        #[cfg(feature = "development")]
+        if let Err(error) = cagents_ui_kit::window_system::lose_graphics_on_signal() {
+            tracing::warn!(%error, "SIGUSR2 won't take the graphics device away");
+        }
         let restored = cagents_ui::app::Cagents::load_startup(first_frame_probe)?;
         cagents_ui_kit::ui_trace::startup("workspace read");
         Ok((lease, (listener, activation_rx), restored, termination))
