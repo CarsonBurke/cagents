@@ -328,8 +328,9 @@ class ReleaseStatus(unittest.TestCase):
             ("the candidate 0.2.20 is not newer than 0.2.21", "--candidate", "0.2.20"),
             ("the candidate 0.2.22 is taken back", "--candidate", "0.2.22", "--withdraw", "0.2.22", "--reason", "It hangs."),
             ("GitHub offers 0.2.21 to everybody, not 0.2.22", "--latest", "0.2.22"),
-            ("GitHub offers 0.2.21 to everybody, and", "--withdraw", "0.2.21", "--reason", "It hangs."),
-            ("GitHub offers 0.2.21 to everybody, and", "--withdraw", "0.2.21", "--reason", "It hangs.",
+            ('GitHub offers 0.2.21 to everybody; first follow "Taking a release back" in docs/releasing.md',
+             "--withdraw", "0.2.21", "--reason", "It hangs."),
+            ("GitHub offers 0.2.21 to everybody; first", "--withdraw", "0.2.21", "--reason", "It hangs.",
              "--target", LINUX, "--target", MAC),
             ("0.2.20 is not taken back", "--restore", "0.2.20"),
             ("a withdrawn version is not a version like 0.2.21: 'v0.2.20'", "--withdraw", "v0.2.20", "--reason", "It hangs."),
@@ -576,6 +577,24 @@ class ReleaseStatus(unittest.TestCase):
         self.state["latest"] = "v0.2.20"
         self.save()
         self.refuses("GitHub offers 0.2.20 to everybody", "publish", withdrawn, "--yes")
+
+    def test_a_version_that_the_latest_release_leads_older_builds_to_is_not_taken_back_yet(self):
+        # 0.2.20 was the first of its trust generation, so the good 0.2.21 still names it to the builds of the one before.
+        self.load()
+        raw = b'{"version": "0.2.20"}'
+        latest = next(entry for entry in self.state["releases"] if entry["tag_name"] == "v0.2.21")
+        older = next(asset for asset in latest["assets"] if asset["name"] == "release-metadata.json")
+        (self.root / f"blob-{older['id']}").write_bytes(raw)
+        older["size"] = len(raw)
+        self.save()
+        withdraw = ("--withdraw", "0.2.20", "--reason", "It hangs.")
+        self.refuses("GitHub's latest release, 0.2.21, leads builds of an older trust generation to 0.2.20; "
+                     'first follow "Taking a release back"', "make", *withdraw, "--output", self.root / "refused.json")
+        self.make("--withdraw", "0.2.22", "--reason", "It hangs.")
+        self.release("0.2.19")
+        self.state["latest"] = "v0.2.19"
+        self.save()
+        self.make(*withdraw)
 
     def test_a_release_that_could_become_the_latest_is_refused(self):
         self.publish("--candidate", "0.2.22")

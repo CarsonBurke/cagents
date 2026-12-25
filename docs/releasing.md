@@ -1018,16 +1018,12 @@ version of cagents. It is signed with a release key, for the namespace
 `cagents-status`, and each status has a higher number than the one before:
 installed builds ignore any other.
 
-Only GitHub's latest release decides what everybody is offered. Installers and
-builds before 0.2.20 know nothing else, so taking a version back always starts
-there:
-
-1. Make the release before it the latest again:
-   `gh release edit vPREVIOUS -R CarsonBurke/cagents --latest`
-2. Publish a status that takes the version back. `scripts/release-status`
-   refuses to while GitHub still offers it to everybody.
-
-On a computer that has a release key, that is:
+Only GitHub's latest release decides what everybody is offered, and installers
+and builds before 0.2.20 know nothing else. So a version is taken back as
+"Taking a release back" above says, and only then does a status name it:
+`scripts/release-status` refuses to while GitHub's latest release still offers
+it to anybody. The status then takes it also from computers that try versions
+early, and says why. On a computer that has a release key:
 
 ```bash
 scripts/release-status make --withdraw 0.2.21 --reason "Chats lose their drafts" --output status.json

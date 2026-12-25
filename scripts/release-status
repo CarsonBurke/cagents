@@ -376,6 +376,15 @@ def published_status(entry: dict | None) -> Published | None:
         raise Unreadable(f"no installed build accepts the published {STATUS}: {error}") from None
 
 
+def leads_to(listing: list[dict], version: str) -> set[str]:
+    """The releases that VERSION's names to builds of each trust generation: it
+    is what they are offered while it is the latest."""
+    metadata = (asset for asset in published_release(listing, version)["assets"]
+                if release.PUBLISHED_METADATA.fullmatch(asset["name"]) and not asset["name"].endswith(".sig"))
+    return {str(decode(asset_bytes(asset, release.METADATA_LIMIT).decode(errors="replace")).get("version"))
+            for asset in metadata}
+
+
 def require_true(document: dict, before: Published | None, listing: list[dict], latest: str) -> None:
     """Refuse DOCUMENT when it says something of GitHub's releases that isn't so."""
     known = {entry["version"] for entry in before.document["withdrawn"]} if before else set()
@@ -384,9 +393,12 @@ def require_true(document: dict, before: Published | None, listing: list[dict], 
         if entry["version"] not in known:
             published_release(listing, entry["version"])
     withdrawn = taken_back(document)
+    # The installers and builds before 0.2.20 know nothing but GitHub's latest release.
+    first = 'first follow "Taking a release back" in docs/releasing.md'
     if latest in withdrawn:
-        raise Refused(f"GitHub offers {latest} to everybody, and builds before 0.2.20 and the installers follow GitHub "
-                      f"alone; first make the release before it the latest: gh release edit vPREVIOUS -R {REPOSITORY} --latest")
+        raise Refused(f"GitHub offers {latest} to everybody; {first}")
+    if withdrawn and (led := sorted(leads_to(listing, latest) & withdrawn)):
+        raise Refused(f"GitHub's latest release, {latest}, leads builds of an older trust generation to {led[0]}; {first}")
     if "latest" in document and document["latest"] != latest:
         raise Refused(f"GitHub offers {latest} to everybody, not {document['latest']}")
     candidate = document.get("candidate")
