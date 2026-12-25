@@ -447,6 +447,7 @@ impl Cagents {
         self.cancel_source_read();
         // This read begins after every change the watcher has reported.
         self.refresh_ui.source_reload.read_started();
+        self.refresh_ui.source_missed = false;
         self.refresh_ui.device_source_watch.read_started();
         let request = self.refresh_ui.source_generation;
         let cancellation = CancellationToken::default();

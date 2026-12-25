@@ -789,6 +789,8 @@ impl Cagents {
         self.branch_ui
             .retain(|key| active == Some(key) || needed.contains(key));
         self.sidebar_state.set_secondary_worktrees(needed.clone());
+        // Changes seen since wait out their burst, as the bound worktree's do.
+        let waits = self.refresh_ui.source_reload.due().is_some();
         let mut tasks = Vec::new();
         for key in needed {
             let browse_files = self.worktree_shows_files(&key);
@@ -808,7 +810,8 @@ impl Cagents {
                 }
                 Some(entry) => {
                     entry.cancel.is_none()
-                        && (entry.dirty || (browse_files && !entry.model.files_built()))
+                        && (entry.dirty && !(waits && entry.generation > 0)
+                            || browse_files && !entry.model.files_built())
                 }
             };
             if needs_start {
@@ -886,12 +889,11 @@ impl Cagents {
         }
         let panes = self.device_checkout_read(&key, moved);
         let amended = self.load_amended_message(&key);
-        let follow_up = if dirty_during_read {
-            self.secondary_source_snapshot_task(key)
-        } else {
-            self.load_pending_history()
-        };
-        ControlFlow::Continue(Task::batch([panes, amended, follow_up]))
+        if dirty_during_read {
+            self.refresh_ui.source_reload.owe(Instant::now(), false);
+        }
+        let history = self.load_pending_history();
+        ControlFlow::Continue(Task::batch([panes, amended, history]))
     }
 
     pub(super) fn secondary_directory_files_loaded(
@@ -917,10 +919,9 @@ impl Cagents {
             Err(error) => entry.model.read_failed(error),
         }
         if dirty_during_read {
-            self.secondary_source_snapshot_task(key)
-        } else {
-            Task::none()
+            self.refresh_ui.source_reload.owe(Instant::now(), false);
         }
+        Task::none()
     }
 }
 
@@ -1932,7 +1933,7 @@ mod tests {
     }
 
     #[test]
-    fn watch_change_during_inflight_secondary_read_retriggers_snapshot() {
+    fn a_change_during_a_secondary_read_owes_it_another() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let key = ActiveWorktreeKey {
             project_id: ProjectId::new(),
@@ -1959,10 +1960,13 @@ mod tests {
             ))),
         );
         assert!(matches!(handled, ControlFlow::Continue(_)));
-        let entry = &app.inspector_sources.entries[&key];
         assert!(
-            entry.generation > req && entry.cancel.is_some(),
-            "a dirty flag raised during an in-flight read must immediately start a fresh read"
+            app.inspector_sources.entries[&key].cancel.is_none(),
+            "saves without pause don't read back to back"
         );
+        let due = app.refresh_ui.source_reload.due().expect("a read is owed");
+        drop(app.update_refresh(refresh_ui::Action::SourceReload(due)));
+        let entry = &app.inspector_sources.entries[&key];
+        assert!(entry.generation > req && entry.cancel.is_some());
     }
 }

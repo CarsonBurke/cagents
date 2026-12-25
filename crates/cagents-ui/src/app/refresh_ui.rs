@@ -206,6 +206,11 @@ pub(super) struct State {
     /// Repository panes whose checkout changed since they last read it. One
     /// out of view waits here until it is shown.
     pub(super) changed_panes: HashSet<CardId>,
+    /// Whether the bound worktree changed while nothing on screen showed its
+    /// changes, which are read once something does.
+    pub(super) source_missed: bool,
+    /// The diffs on screen after the last update.
+    shown_diffs: Vec<CardId>,
     /// Whether a Work pane listing candidates was on screen then.
     shown_candidates: bool,
     /// Whether the Accounts pane was on screen then.
@@ -694,7 +699,7 @@ impl Cagents {
             .source_control
             .as_ref()
             .filter(|source| source.key.project_id == project)?;
-        checkout_change(change, source.key.worktree_id).filter(|_| self.source_control_on_screen())
+        checkout_change(change, source.key.worktree_id)
     }
 
     /// Marks any other worktree in `project` that an inspector or a diff
@@ -779,14 +784,16 @@ impl Cagents {
         if self.refresh_ui.source_cancel.is_some() {
             return Task::batch([panes, secondary]);
         }
+        let shown = self.source_control_on_screen();
+        // What this read was owed for may be the bound worktree's changes.
+        self.refresh_ui.source_missed |= !shown;
         let key = self
             .sidebar_model
             .source_control
             .as_ref()
             // A mutation reads the worktree again when it finishes.
-            .filter(|source| !source.busy())
-            .map(|source| source.key.clone())
-            .filter(|_| self.source_control_on_screen());
+            .filter(|source| shown && !source.busy())
+            .map(|source| source.key.clone());
         let primary = match key {
             // A background read: the rows stay as they are, without the
             // "Refreshing…" state or its stand-down of row actions, which a
@@ -1229,14 +1236,7 @@ impl Cagents {
         let accounts = self.accounts_pane_on_screen();
         let accounts_newly = accounts && !self.refresh_ui.shown_accounts;
         self.refresh_ui.shown_accounts = accounts;
-        // On this computer, one in view may still be waiting out its burst.
-        let changed = (crate::device::is_remote() || self.refresh_ui.source_reload.due().is_none())
-            && self
-                .refresh_ui
-                .changed_panes
-                .iter()
-                .any(|card| self.workspace.visibility(*card) == Some(VisibilityClass::Visible));
-        if newly.is_empty() && !candidates_newly && !accounts_newly && !changed {
+        if newly.is_empty() && !candidates_newly && !accounts_newly {
             return None;
         }
         let now = Instant::now();
@@ -1252,10 +1252,36 @@ impl Cagents {
         if accounts_newly {
             tasks.push(self.accounts_pane_shown_again());
         }
-        if changed {
-            tasks.push(self.refresh_changed_panes());
-        }
         Some(Task::batch(tasks))
+    }
+
+    /// Owes a read to what is on screen and went without one, because it was
+    /// out of view as its checkout changed or was being read already. Moving
+    /// the workspace projects nothing, so a diff that this brings into view
+    /// has its worktree's changes read here.
+    pub(super) fn catch_up_shown_changes(&mut self) -> Option<Task<Message>> {
+        let visible = |card| self.workspace.visibility(card) == Some(VisibilityClass::Visible);
+        let pane = self.refresh_ui.changed_panes.iter().any(|&card| {
+            visible(card)
+                && matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
+                    if !runtime.file_list_read_outstanding())
+        });
+        let source = self.refresh_ui.source_missed && self.source_control_on_screen();
+        let diffs: Vec<CardId> = (self.cards.iter())
+            .filter(|(card, runtime)| {
+                matches!(runtime, CardRuntime::Repository(runtime) if runtime.shows_diff())
+                    && visible(**card)
+            })
+            .map(|(&card, _)| card)
+            .collect();
+        if pane || source {
+            self.refresh_ui.source_missed &= !source;
+            self.refresh_ui.source_reload.owe(Instant::now(), false);
+        }
+        let shown = std::mem::replace(&mut self.refresh_ui.shown_diffs, diffs);
+        (self.refresh_ui.shown_diffs.iter())
+            .any(|card| !shown.contains(card))
+            .then(|| self.sync_inspector_sources())
     }
 
     /// Catches up pull request panes after computer sleep or device reconnect:
