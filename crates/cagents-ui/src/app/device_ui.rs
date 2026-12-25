@@ -5400,26 +5400,25 @@ impl Cagents {
         } else {
             None
         };
-        let file_action = |glyph: Icon, label: &'static str, value: Action| {
-            let discard = matches!(value, Action::DiscardChanges);
-            let unavailable = if !discard && !editable {
-                Some("Update cagents on the device to edit")
-            } else {
-                unavailable
+        let file_action =
+            |glyph: Icon, label: &'static str, value: Action| -> Element<'_, Message> {
+                let discard = matches!(value, Action::DiscardChanges);
+                let unavailable = if !discard && !editable {
+                    Some("Update cagents on the device to edit")
+                } else {
+                    unavailable
+                };
+                let mut control = crate::ui_controls::icon_button(glyph, label)
+                    .selected(!discard && dirty)
+                    .on_press_maybe(unavailable.is_none().then(|| action(value)));
+                if let Some(reason) = unavailable {
+                    control = control.disabled_reason(reason);
+                }
+                if discard {
+                    control = control.tone(design::Tone::Themed(design::destructive_color));
+                }
+                control.into()
             };
-            let control = crate::ui_controls::icon_button(glyph, label)
-                .selected(!discard && dirty)
-                .on_press_maybe(unavailable.is_none().then(|| action(value)));
-            let control = if discard {
-                control.tone(design::Tone::Themed(design::destructive_color))
-            } else {
-                control
-            };
-            match unavailable {
-                Some(reason) => crate::interaction::disabled_tooltip(control, reason),
-                None => control.into(),
-            }
-        };
         header.push(crate::ui_controls::toolbar_actions(vec![
             file_action(
                 Icon::RevertFile,
@@ -5435,16 +5434,10 @@ impl Cagents {
                 },
                 Action::Save,
             ),
-            {
-                let control =
-                    crate::ui_controls::icon_button(Icon::PopOut, "Open in this computer's app")
-                        .on_press_maybe((!state.busy).then(|| action(Action::OpenInSystemApp)));
-                if state.busy {
-                    crate::interaction::disabled_tooltip(control, "Waiting for the device")
-                } else {
-                    control.into()
-                }
-            },
+            crate::ui_controls::icon_button(Icon::PopOut, "Open in this computer's app")
+                .disabled_reason("Waiting for the device")
+                .on_press_maybe((!state.busy).then(|| action(Action::OpenInSystemApp)))
+                .into(),
         ]));
         let content: Element<'_, Message> = match &state.preview {
             Some(preview) => {
