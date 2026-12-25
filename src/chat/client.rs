@@ -294,9 +294,56 @@ fn carries_on(handle: &ClientHandle, source: &Session) -> bool {
         && super::goes_on_as(source, &handle.session())
 }
 
-/// The window that asks is still closing the chat it asks for.
+/// The chats a window that looks for one leaves where they run.
+#[derive(Debug, Default)]
+pub struct LeftAlone {
+    /// Those open in another of its panes.
+    pub shown: BTreeSet<TerminalId>,
+    /// Those it is still closing.
+    pub closing: BTreeSet<TerminalId>,
+    /// Those an automation runs. `None` until the window has read which agents
+    /// there are, when any chat could be one.
+    pub automations: Option<BTreeSet<TerminalId>>,
+}
+
+/// Why a chat that runs the conversation was left where it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StillClosing;
+pub enum WhyLeft {
+    Closing,
+    Automation,
+    /// The window doesn't know yet whether an automation runs it.
+    AgentsUnread,
+}
+
+impl LeftAlone {
+    fn why(&self, chat: TerminalId) -> Option<WhyLeft> {
+        if self.closing.contains(&chat) {
+            return Some(WhyLeft::Closing);
+        }
+        match &self.automations {
+            None => Some(WhyLeft::AgentsUnread),
+            Some(automations) => automations.contains(&chat).then_some(WhyLeft::Automation),
+        }
+    }
+}
+
+/// The chats in `live` to attach in place of `source`, whose conversation they
+/// run, and why one of the others was left, if one was.
+fn to_attach<'a>(
+    source: &'a Session,
+    live: &'a [Session],
+    left: &'a LeftAlone,
+) -> (Vec<&'a Session>, Option<WhyLeft>) {
+    let mut why = None;
+    let mut chats = Vec::new();
+    for chat in runs_as(source, live, &left.shown) {
+        match left.why(chat.id) {
+            None => chats.push(chat),
+            reason => why = why.or(reason),
+        }
+    }
+    (chats, why)
+}
 
 /// The chats in `live` that may run `source`'s conversation in its place,
 /// except those `shown` elsewhere in the window that asks.
@@ -1990,15 +2037,15 @@ impl ClientHandle {
     /// Attaches the chat that runs `source`'s conversation in its place, such
     /// as on the account it moved to while nobody waited for the answer. The
     /// daemon starts no other while that runs, so `source` can't be resumed.
-    /// Nothing is started, sent or closed. One in `shown` is open in another
-    /// pane already, and is left to it. One in `closing` is about to end.
+    /// Nothing is started, sent or closed. One that is `left` alone stays as it
+    /// is, and where only such run it, the answer says why, except for one
+    /// that another pane shows.
     pub fn attach_where_it_runs(
         endpoint: DeviceEndpoint,
         source: &Session,
-        shown: &BTreeSet<TerminalId>,
-        closing: &BTreeSet<TerminalId>,
+        left: &LeftAlone,
         wake: impl Fn(Wake) + Send + Sync + 'static,
-    ) -> Option<Result<Self, StillClosing>> {
+    ) -> Option<Result<Self, WhyLeft>> {
         let socket = endpoint.socket_path().ok()?;
         let live = crate::control::ControlClient::connect(&socket)
             .and_then(|mut client| client.list_chats())
@@ -2007,8 +2054,7 @@ impl ClientHandle {
             })
             .ok()?;
         let wake: Arc<dyn Fn(Wake) + Send + Sync> = Arc::new(wake);
-        let (ending, running): (Vec<_>, Vec<_>) =
-            runs_as(source, &live, shown).partition(|chat| closing.contains(&chat.id));
+        let (running, why) = to_attach(source, &live, left);
         // One that ended or only reads the history can be listed beside it.
         for chat in running {
             match Self::look(endpoint, chat.clone(), Some(AttachmentTarget::Exact), &wake) {
@@ -2025,7 +2071,7 @@ impl ClientHandle {
                 }
             }
         }
-        (!ending.is_empty()).then_some(Err(StillClosing))
+        why.map(Err)
     }
 
     /// Moves this idle conversation, saved as `source`, to `replacement`'s

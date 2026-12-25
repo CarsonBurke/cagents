@@ -529,6 +529,28 @@ impl Cagents {
         self.pump_reattach(now)
     }
 
+    /// Tries to put `card` back now, or as soon as nothing of the reader's is
+    /// in the way, with a new set of attempts. Nothing if it is left to its
+    /// pane's own controls.
+    pub(super) fn reattach_afresh(&mut self, card: CardId, now: Instant) -> Option<Task<Message>> {
+        if matches!(self.reattach_readiness(card), Readiness::Never(_)) {
+            return None;
+        }
+        self.chat_ui.reattach.chats.insert(
+            card,
+            Lost {
+                attempts: 0,
+                step: Step::Waiting(now),
+                waiting_for_workspace: None,
+                attach_only: false,
+                away: false,
+                stopped: false,
+                returning: false,
+            },
+        );
+        Some(self.pump_reattach(now))
+    }
+
     /// `card` is gone, and with it whatever was owed to its conversation.
     pub(super) fn reattach_forget(&mut self, card: CardId) {
         if self.chat_ui.reattach.chats.remove(&card).is_some() {

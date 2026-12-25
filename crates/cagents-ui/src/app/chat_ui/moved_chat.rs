@@ -5,30 +5,38 @@
 //! start it a second time. The pane then takes the chat that runs.
 
 use super::*;
-use crate::chat::client::StillClosing;
+use crate::chat::client::{LeftAlone, WhyLeft};
 
 const STILL_CLOSING: &str = "This chat is still closing. Try again in a moment.";
 
-/// Why a pane doesn't take the chat it found.
-const RUN_BY_AUTOMATION: &str = "An automation is running this chat, so it can’t open here.";
+const RUN_BY_AUTOMATION: &str =
+    "An automation is running this chat, so it can’t open here. Try again once it has finished.";
+
+pub(super) const WORKSPACE_LOADING: &str =
+    "cagents is still loading your workspace. Try again in a moment.";
+
+/// What a pane says in place of [`WORKSPACE_LOADING`] where the window makes
+/// the start again (see `retry_starts_refused_while_loading`).
+pub(super) const CONNECTS_ONCE_LOADED: &str =
+    "cagents is still loading your workspace. This chat will connect once it has loaded.";
 
 /// What a refused start looks for.
 pub(super) struct MovedChat {
     source: chat::Session,
-    /// The chats other panes of this window show, or an automation runs.
-    shown: BTreeSet<TerminalId>,
-    /// The chats this window is still closing, or deleting with their channel.
-    closing: BTreeSet<TerminalId>,
+    /// The chats it doesn't take. Those of a channel being deleted count as
+    /// closing.
+    left: LeftAlone,
 }
 
 impl Cagents {
-    /// What to look for if `card`'s conversation `source` can't start. Nothing
-    /// until the window has read which agents there are: a chat it found could
-    /// be an automation's.
+    /// What to look for if `card`'s conversation `source` can't start. Until
+    /// the window has read which agents there are, a chat it finds could be an
+    /// automation's, so none is taken. Nothing if it can't read them.
     pub(super) fn moved_chat(&self, card: CardId, source: &chat::Session) -> Option<MovedChat> {
+        let read = self.workspace_model.identity != crate::workspace_model::NO_REGISTRY;
         if source.launch.session_id.is_none()
             || source.terminal.is_some()
-            || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
+            || !(read || self.shared_registry_connecting())
         {
             return None;
         }
@@ -48,10 +56,8 @@ impl Cagents {
         // An automation's chat can run with no pane. An ordinary pane of it
         // wouldn't say whose it is, and would end the automation's agent as
         // it closes. Only the agent's own pane may show it.
-        let mut shown = self
-            .automation_chats_beside(card)
-            .filter(|chat| !closing.contains(chat))
-            .collect::<BTreeSet<_>>();
+        let automations = read.then(|| self.automation_chats_beside(card).collect::<BTreeSet<_>>());
+        let mut shown = BTreeSet::new();
         let deleting = self
             .durable
             .channels
@@ -63,7 +69,13 @@ impl Cagents {
             let CardKind::Chat(session) = kind else {
                 continue;
             };
-            if other == card || closing.contains(&session.id) || shown.contains(&session.id) {
+            if other == card
+                || closing.contains(&session.id)
+                || shown.contains(&session.id)
+                || automations
+                    .as_ref()
+                    .is_some_and(|chats| chats.contains(&session.id))
+            {
                 continue;
             }
             if deleting.contains(&other) {
@@ -79,8 +91,11 @@ impl Cagents {
         }
         Some(MovedChat {
             source: source.clone(),
-            shown,
-            closing,
+            left: LeftAlone {
+                shown,
+                closing,
+                automations,
+            },
         })
     }
 
@@ -117,6 +132,64 @@ impl Cagents {
             return Err(chat::StartFailure::retry(RUN_BY_AUTOMATION));
         }
         Ok(found)
+    }
+
+    /// Makes each start again that was refused only because the workspace was
+    /// still loading ([`WORKSPACE_LOADING`]). Once the workspace has loaded, or
+    /// can't, a start isn't refused for that.
+    pub(in crate::app) fn retry_starts_refused_while_loading(&mut self) -> Task<Message> {
+        if self.chat_ui.refused_while_loading.is_empty()
+            || self.shared_registry_connecting()
+            || self.workspace_write_held()
+        {
+            return Task::none();
+        }
+        let refused = std::mem::take(&mut self.chat_ui.refused_while_loading);
+        Task::batch(
+            refused
+                .into_iter()
+                .map(|card| self.start_again_once_loaded(card))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Starts `card` as its pane's own button would. Only the daemon starts an
+    /// open agent's provider, so that agent's pane just joins it.
+    fn start_again_once_loaded(&mut self, card: CardId) -> Task<Message> {
+        match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) if runtime.disconnected => {
+                let (target, session) = (runtime.target, runtime.session.clone());
+                let attaching_files = runtime.reconnect_attachment_refusal().is_some();
+                let agents = self.chat_runs_as_open_agent(card, &session);
+                if (agents || attaching_files)
+                    && let Some(task) = self.reattach_afresh(card, Instant::now())
+                {
+                    return task;
+                }
+                if agents {
+                    return self.start_chat(
+                        card,
+                        session,
+                        chat::Intent::RestoreExisting,
+                        None,
+                        false,
+                    );
+                }
+                self.handle_chat_ui(Action::Reconnect(target))
+            }
+            Some(CardRuntime::Chat(runtime)) if runtime.resume_failed => {
+                let target = runtime.target;
+                self.handle_chat_ui(Action::Reconnect(target))
+            }
+            Some(CardRuntime::Failed(_)) => {
+                let agents = self.card_state(card).is_some_and(|state| {
+                    matches!(&state.kind, CardKind::Chat(session)
+                        if self.chat_runs_as_open_agent(card, session))
+                });
+                self.retry_card_as(card, agents.then_some(chat::Intent::RestoreExisting))
+            }
+            _ => Task::none(),
+        }
     }
 
     /// Whether what the closed pane `card` leaves running isn't settled yet.
@@ -259,34 +332,37 @@ impl MovedChat {
         let Ok(endpoint) = endpoint else {
             return Err(refused);
         };
-        match ClientHandle::attach_where_it_runs(
-            endpoint,
-            &self.source,
-            &self.shown,
-            &self.closing,
-            wake,
-        ) {
+        match ClientHandle::attach_where_it_runs(endpoint, &self.source, &self.left, wake) {
             Some(Ok(handle)) => Ok(handle),
-            Some(Err(StillClosing)) => Err(chat::StartFailure::retry(STILL_CLOSING)),
+            Some(Err(why)) => Err(chat::StartFailure::retry(said_of(why))),
             None => Err(refused),
         }
+    }
+}
+
+/// What the pane says of the chat it found and left where it runs.
+fn said_of(why: WhyLeft) -> &'static str {
+    match why {
+        WhyLeft::Closing => STILL_CLOSING,
+        WhyLeft::Automation => RUN_BY_AUTOMATION,
+        WhyLeft::AgentsUnread => WORKSPACE_LOADING,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        KNOWN_THREAD, account_commit_reply, chat_runtime, chat_runtime_attempt, flush_session,
-        live_app_for, live_chat, open_session_at,
+        KNOWN_THREAD, account_commit_reply, answer_start, chat_runtime, chat_runtime_attempt,
+        flush_session, in_isolated_child, live_app_for, live_chat, open_session_at, visible_text,
     };
     use super::*;
 
     /// `source`'s conversation as it runs on another account.
     fn running_elsewhere(source: &chat::Session, home: &str) -> chat::Session {
         let mut moved = source.account_successor();
-        moved
-            .launch
-            .recipe
+        let recipe = &mut moved.launch.recipe;
+        recipe.unset_environment.remove("CLAUDE_CONFIG_DIR");
+        recipe
             .environment
             .insert("CLAUDE_CONFIG_DIR".into(), home.into());
         moved.proof = source.proof.clone();
@@ -307,17 +383,17 @@ mod tests {
 
     /// A saved chat with something typed.
     fn saved(directory: &std::path::Path) -> (Cagents, CardId, Target, chat::Session) {
-        saved_as(directory, |_| {})
+        saved_as(directory, |_, _| {})
     }
 
     fn saved_as(
         directory: &std::path::Path,
-        change: impl FnOnce(&mut chat::Session),
+        change: impl FnOnce(&mut Cagents, &mut chat::Session),
     ) -> (Cagents, CardId, Target, chat::Session) {
         let (mut app, card, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
-        let runtime = app.chat_runtime_mut(target).unwrap();
-        change(&mut runtime.session);
-        let source = runtime.session.clone();
+        let mut source = chat_runtime(&app, card).session.clone();
+        change(&mut app, &mut source);
+        app.chat_runtime_mut(target).unwrap().session = source.clone();
         app.install_chat_session(card, source.clone());
         app.chat_runtime_mut(target)
             .unwrap()
@@ -331,12 +407,12 @@ mod tests {
     /// A saved chat whose person sent something, which is resuming it, with
     /// another message queued behind that.
     fn resuming(directory: &std::path::Path) -> (Cagents, CardId, chat::Session) {
-        resuming_as(directory, |_| {})
+        resuming_as(directory, |_, _| {})
     }
 
     fn resuming_as(
         directory: &std::path::Path,
-        change: impl FnOnce(&mut chat::Session),
+        change: impl FnOnce(&mut Cagents, &mut chat::Session),
     ) -> (Cagents, CardId, chat::Session) {
         let (mut app, card, target, source) = saved_as(directory, change);
         app.chat_runtime_mut(target)
@@ -501,7 +577,7 @@ mod tests {
         for doubtful in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let mut proof = None;
-            let (mut app, card, source) = resuming_as(directory.path(), |session| {
+            let (mut app, card, source) = resuming_as(directory.path(), |_, session| {
                 proof = session.proof.take();
                 let environment = &mut session.launch.recipe.environment;
                 environment.insert("HOME".into(), "/home/fixture".into());
@@ -593,25 +669,21 @@ mod tests {
         for waiting in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let mut proof = None;
-            let (mut app, card, target, _) = saved_as(directory.path(), |session| {
+            let (mut app, card, target, source) = saved_as(directory.path(), |app, session| {
                 proof = session.proof.take();
-                let environment = &mut session.launch.recipe.environment;
-                environment.insert("HOME".into(), "/home/fixture".into());
+                let recipe = &mut session.launch.recipe;
+                recipe
+                    .environment
+                    .insert("HOME".into(), "/home/fixture".into());
+                let own = app.account_ui.add_managed_fixture(Provider::Claude, 107);
+                bind_chat_account(recipe, &app.known_account(&own).unwrap()).unwrap();
             });
             if waiting {
                 app.chat_runtime_mut(target)
                     .unwrap()
                     .hold_followup("And then this".into());
             }
-            let own = app.account_ui.add_managed_fixture(Provider::Claude, 107);
             let chosen = app.account_ui.add_managed_fixture(Provider::Claude, 108);
-            let mut source = chat_runtime(&app, card).session.clone();
-            bind_chat_account(&mut source.launch.recipe, &app.known_account(&own).unwrap())
-                .unwrap();
-            app.chat_runtime_mut(target).unwrap().session = source.clone();
-            app.install_chat_session(card, source.clone());
-            app.persist();
-            flush_session(&app);
             let name = app
                 .chat_account_name(Provider::Claude, &source.launch.recipe)
                 .expect("a known account")
@@ -735,7 +807,7 @@ mod tests {
         let other = live_chat(&mut app, Some("another-conversation"));
         app.workspace_model.identity = uuid::Uuid::new_v4();
         let source = chat_runtime(&app, card).session.clone();
-        let shown = app.moved_chat(card, &source).unwrap().shown;
+        let shown = app.moved_chat(card, &source).unwrap().left.shown;
         assert!(shown.contains(&chat_runtime(&app, other).session.id));
         assert!(!shown.contains(&source.id));
 
@@ -759,12 +831,12 @@ mod tests {
                 reason: None,
             },
         };
-        let left = app.moved_chat(card, &source).unwrap();
+        let left = app.moved_chat(card, &source).unwrap().left;
         assert!(!left.shown.contains(&id) && !left.closing.contains(&id));
         // What its pane started or attached isn't settled.
         let target = app.chat_ui.next_target(other);
         app.chat_ui.retiring.insert(target);
-        let ending = app.moved_chat(card, &source).unwrap();
+        let ending = app.moved_chat(card, &source).unwrap().left;
         assert!(!ending.shown.contains(&id) && ending.closing.contains(&id));
 
         let mut unnamed = source;
@@ -773,9 +845,9 @@ mod tests {
     }
 
     /// An automation's chat runs with no pane. A row of its conversation is
-    /// refused as before, rather than shown in a pane that doesn't say whose
-    /// it is. Only the agent's own pane, or anyone's once a person took the
-    /// agent over, may show it.
+    /// refused, and says that an automation runs it, rather than shown in a
+    /// pane that doesn't say whose it is. Only the agent's own pane, or
+    /// anyone's once a person took the agent over, may show it.
     #[test]
     fn a_chat_an_automation_runs_is_not_looked_for() {
         use crate::agent_execution::{HostedSession, Origin};
@@ -786,35 +858,255 @@ mod tests {
         assert_eq!(agent.session, Some(HostedSession::Chat(running.clone())));
         app.workspace_model.identity = uuid::Uuid::new_v4();
         app.workspace_model.agents.push(agent);
-        let shown = |app: &Cagents| {
-            let found = app.moved_chat(card, &source).unwrap();
-            assert!(!found.closing.contains(&running.id));
-            found.shown.contains(&running.id)
+        let automation = |app: &Cagents| {
+            let left = app.moved_chat(card, &source).unwrap().left;
+            assert!(!left.closing.contains(&running.id));
+            assert!(!left.shown.contains(&running.id));
+            left.automations.unwrap().contains(&running.id)
         };
-        assert!(shown(&app), "it isn't this pane's");
+        assert!(automation(&app), "it isn't this pane's");
+        assert_eq!(said_of(WhyLeft::Automation), RUN_BY_AUTOMATION);
 
         let own = crate::model::AgentId::from_uuid(card.as_uuid());
         let other = std::mem::replace(&mut app.workspace_model.agents[0].id, own);
-        assert!(!shown(&app), "the agent's own pane");
+        assert!(!automation(&app), "the agent's own pane");
         app.workspace_model.agents[0].id = other;
 
         app.workspace_model.agents[0].closed = true;
-        assert!(!shown(&app), "it ended");
+        assert!(!automation(&app), "it ended");
         app.workspace_model.agents[0].closed = false;
         app.workspace_model.agents[0].origin = Origin::User;
-        assert!(!shown(&app), "a person took it over");
+        assert!(!automation(&app), "a person took it over");
     }
 
     /// Before the window has read the shared workspace it knows of no agents,
-    /// so it can't tell whose a chat is, and looks for none.
+    /// so it can't tell whose a chat is, takes none, and says that it is still
+    /// loading. One that can't read the workspace doesn't say so for ever.
     #[test]
-    fn no_chat_is_looked_for_before_the_agents_are_known() {
+    fn no_chat_is_taken_before_the_agents_are_known() {
         let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
         let source = chat_runtime(&app, card).session.clone();
         app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
+        app.shared_views.registry_unavailable = false;
+        let found = app.moved_chat(card, &source).unwrap();
+        assert_eq!(found.left.automations, None);
+        assert_eq!(said_of(WhyLeft::AgentsUnread), WORKSPACE_LOADING);
+        app.shared_views.registry_unavailable = true;
         assert!(app.moved_chat(card, &source).is_none());
         app.workspace_model.identity = uuid::Uuid::new_v4();
-        assert!(app.moved_chat(card, &source).is_some());
+        let found = app.moved_chat(card, &source).unwrap();
+        assert_eq!(found.left.automations, Some(BTreeSet::new()));
+    }
+
+    /// Answers one request each from `peers` windows for the chats that run.
+    fn lists_running(running: chat::Session, peers: usize) -> std::thread::JoinHandle<()> {
+        use crate::terminal_ipc::{
+            ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
+            ServerResponse, read_frame, write_frame,
+        };
+        let socket = crate::device::DeviceEndpoint::LOCAL
+            .existing_socket_path()
+            .unwrap();
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            let proof = running.proof.clone().unwrap();
+            for _ in 0..peers {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                for listing in [false, true] {
+                    let request = read_frame::<ClientEnvelope>(&mut stream).unwrap().unwrap();
+                    let response = if listing {
+                        assert_eq!(request.request, ClientRequest::ChatList);
+                        ServerResponse::ChatListed {
+                            sessions: vec![running.clone()],
+                        }
+                    } else {
+                        assert!(matches!(request.request, ClientRequest::Connect { .. }));
+                        ServerResponse::Connected {
+                            proof: proof.clone(),
+                            resumed: Vec::new(),
+                        }
+                    };
+                    write_frame(
+                        &mut stream,
+                        &ServerEnvelope {
+                            version: PROTOCOL_VERSION,
+                            request_id: Some(request.request_id),
+                            proof: proof.clone(),
+                            message: ServerMessage::Response { response },
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+        })
+    }
+
+    /// The pane a person tried to connect says why the chat it found isn't
+    /// opened there, in place of what the background service answered.
+    #[test]
+    fn a_refused_start_says_in_its_pane_why_the_running_chat_stays_away() {
+        if in_isolated_child(
+            "app::chat_ui::moved_chat::tests::a_refused_start_says_in_its_pane_why_the_running_chat_stays_away",
+        ) {
+            return;
+        }
+        const REFUSED: &str =
+            "This exact conversation already owns work; attach to its existing chat";
+        let (mut app, card, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let source = chat_runtime(&app, card).session.clone();
+        let running = running_elsewhere(&source, "/other-account");
+        app.workspace_model
+            .agents
+            .push(crate::app::channel_ui::close_tests::agent(&running));
+        app.shared_views.registry_unavailable = false;
+        let service = lists_running(running, 2);
+        app.chat_runtime_mut(target).unwrap().set_disconnected(true);
+        for (identity, says) in [
+            (crate::workspace_model::NO_REGISTRY, CONNECTS_ONCE_LOADED),
+            (uuid::Uuid::new_v4(), RUN_BY_AUTOMATION),
+        ] {
+            app.workspace_model.identity = identity;
+            let target = chat_runtime(&app, card).target;
+            drop(app.update(Message::ChatUi(Action::Reconnect(target))));
+            let attempt = chat_runtime_attempt(&app, card);
+            let answer = app
+                .moved_chat(card, &source)
+                .unwrap()
+                .instead_of(
+                    chat::StartFailure::retry(REFUSED),
+                    Ok(crate::device::DeviceEndpoint::LOCAL),
+                    |_| {},
+                )
+                .map(Arc::new);
+            assert!(answer.is_err(), "the chat was attached");
+            answer_start(&mut app, attempt, answer);
+
+            assert!(!app.chat_start_pending(card));
+            let shown = visible_text(&app, card).join("\n");
+            assert!(shown.contains(says), "{shown}");
+            assert!(!shown.contains("already owns work"), "{shown}");
+        }
+        service.join().unwrap();
+    }
+
+    /// A start refused only because the workspace was loading is made again
+    /// once, when that ends, also if it ended before the refusal came or the
+    /// workspace can't be read at all.
+    #[test]
+    fn a_start_refused_while_the_workspace_loaded_is_made_again_once() {
+        for (loads, before_the_answer) in [(true, false), (true, true), (false, false)] {
+            let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+            let source = chat_runtime(&app, card).session.clone();
+            app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
+            app.shared_views.registry_unavailable = false;
+            let end_loading = |app: &mut Cagents| {
+                if loads {
+                    app.workspace_model.identity = uuid::Uuid::new_v4();
+                } else {
+                    app.shared_views.registry_unavailable = true;
+                }
+            };
+            let refuse = |app: &mut Cagents, message: &str| {
+                let attempt = chat_runtime_attempt(app, card);
+                answer_start(app, attempt, Err(chat::StartFailure::retry(message)));
+            };
+            drop(app.start_chat_with_admission(
+                card,
+                source,
+                chat::Intent::Restore,
+                None,
+                false,
+                None,
+                None,
+                None,
+                false,
+            ));
+            if before_the_answer {
+                end_loading(&mut app);
+                refuse(&mut app, WORKSPACE_LOADING);
+            } else {
+                refuse(&mut app, WORKSPACE_LOADING);
+                assert_eq!(
+                    chat_runtime(&app, card).error.as_deref(),
+                    Some(CONNECTS_ONCE_LOADED)
+                );
+                drop(app.release_held_terminals());
+                assert!(!app.chat_start_pending(card), "it still loads");
+                end_loading(&mut app);
+                drop(app.release_held_terminals());
+            }
+            assert!(app.chat_start_pending(card), "nobody has to press anything");
+
+            refuse(&mut app, RUN_BY_AUTOMATION);
+            drop(app.release_held_terminals());
+            assert!(!app.chat_start_pending(card), "that refusal stands");
+        }
+    }
+
+    /// Only the daemon starts an open agent's provider. Which panes are
+    /// agents' is known once the workspace has loaded, and one of them then
+    /// joins what runs, by the window's own reconnecting.
+    #[test]
+    fn an_agents_pane_refused_while_the_workspace_loaded_only_joins() {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let source = chat_runtime(&app, card).session.clone();
+        app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
+        app.shared_views.registry_unavailable = false;
+        drop(app.start_chat(card, source.clone(), chat::Intent::Restore, None, false));
+        let attempt = chat_runtime_attempt(&app, card);
+        answer_start(
+            &mut app,
+            attempt,
+            Err(chat::StartFailure::retry(WORKSPACE_LOADING)),
+        );
+
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        app.workspace_model
+            .agents
+            .push(crate::app::channel_ui::close_tests::agent(&source));
+        drop(app.release_held_terminals());
+
+        let attempt = app.chat_ui.attempt(card).expect("the pane joins its agent");
+        assert_eq!(attempt.intent, chat::Intent::RestoreExisting);
+        assert!(app.chat_ui.reattach.attaching(attempt.target));
+    }
+
+    /// The window can't repeat a choice of another account, so the pane
+    /// doesn't say that it will.
+    #[test]
+    fn a_choice_of_account_refused_while_the_workspace_loaded_is_left_to_the_person() {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let source = chat_runtime(&app, card).session.clone();
+        app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
+        app.shared_views.registry_unavailable = false;
+        let chosen = running_elsewhere(&source, "/other-account");
+        drop(app.start_chat(card, chosen, chat::Intent::Restore, None, false));
+        let Some(Phase::Starting(attempt)) = app.chat_ui.phases.get_mut(&card) else {
+            panic!("the chosen account starts");
+        };
+        attempt.recovery = Some(AccountRecovery {
+            source,
+            committed: false,
+            submit: None,
+        });
+        let attempt = attempt.target;
+        answer_start(
+            &mut app,
+            attempt,
+            Err(chat::StartFailure::retry(WORKSPACE_LOADING)),
+        );
+        assert_eq!(
+            chat_runtime(&app, card).error.as_deref(),
+            Some(WORKSPACE_LOADING)
+        );
+
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        drop(app.release_held_terminals());
+        assert!(!app.chat_start_pending(card));
     }
 
     /// An automation can turn out to run the chat while the pane looks for
@@ -857,9 +1149,10 @@ mod tests {
             .find(|channel| channel.cards.contains(&other))
             .unwrap()
             .id;
-        assert!(app.moved_chat(card, &source).unwrap().shown.contains(&id));
+        let left = app.moved_chat(card, &source).unwrap().left;
+        assert!(left.shown.contains(&id));
         app.channel_ui.delete_for_test(channel);
-        let ending = app.moved_chat(card, &source).unwrap();
+        let ending = app.moved_chat(card, &source).unwrap().left;
         assert!(!ending.shown.contains(&id) && ending.closing.contains(&id));
     }
 }

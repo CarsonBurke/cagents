@@ -1045,6 +1045,12 @@ impl Cagents {
                 ])
             }
             Err(mut failure) => {
+                // A choice of account stays the person's to make again.
+                let while_loading =
+                    account_source.is_none() && failure.message == moved_chat::WORKSPACE_LOADING;
+                if while_loading {
+                    failure.message = moved_chat::CONNECTS_ONCE_LOADED.into();
+                }
                 // Starting over would give up the agent's card, so its
                 // conversation is refused for good, with Close to end it.
                 let unnamed_agent = failure.recovery == chat::Recovery::Fresh
@@ -1225,6 +1231,13 @@ impl Cagents {
                             && matches!(&pane.kind, CardKind::Chat(canonical)
                                 if self.chat_shows_replaced_conversation(target.card, canonical))
                     });
+                let again = if while_loading && !moved_on {
+                    self.chat_ui.refused_while_loading.insert(target.card);
+                    // It can have loaded while this start was under way.
+                    self.retry_starts_refused_while_loading()
+                } else {
+                    Task::none()
+                };
                 // A superseded attempt cannot restore its account on
                 // behalf of the conversation this pane now holds.
                 let restore = if !moved_on && let Some(removed) = restore_account {
@@ -1253,6 +1266,7 @@ impl Cagents {
                         Task::none()
                     },
                     restore,
+                    again,
                 ])
             }
         }
