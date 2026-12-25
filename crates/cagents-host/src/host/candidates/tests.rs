@@ -932,6 +932,133 @@ fn author_feedback_timeline_tracks_delivery_and_reposts_after_workspace_downgrad
     actor.close();
 }
 
+/// A new agent can wait for a slot long after its feedback was accepted. One
+/// that ends without starting never had the feedback, which then can be sent
+/// again.
+#[test]
+fn feedback_whose_new_agent_ends_while_it_waits_for_a_slot_failed_to_start() {
+    use crate::{
+        agent::Provider,
+        agent_execution::{
+            Destination, Placement, Spec, Submit, Surface, Target, WAITS_FOR_SLOT,
+            concurrency::Setting,
+        },
+        host::model::Selection,
+    };
+
+    let (temp, host, _repo, worktree) = fixture();
+    install_execution_registry(&host, &temp.path().join("model.sqlite3"));
+    let id = Uuid::new_v4();
+    let candidate = create(&host, id, &worktree);
+    let channel = ChannelId::new();
+    let feedback_id = Uuid::new_v4();
+    let feedback = Feedback::Comment("Please preserve ordering.".into());
+    let submission = |idempotency_key: String| Submit {
+        name: None,
+        destination: Destination::New(Spec {
+            provider: Provider::Claude,
+            account: None,
+            target: Target {
+                repository: candidate.project.clone(),
+                directory: candidate.worktree.clone(),
+                placement: Some(Placement::Channel(channel)),
+            },
+            surface: Surface::Chat,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+        }),
+        prompt: feedback_text(&candidate, &feedback).unwrap(),
+        idempotency_key,
+    };
+    let registry = agent_execution::registry(&host).unwrap();
+    let waiting = {
+        let mut registry = registry.lock().unwrap();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: candidate.project.clone(),
+                name: "Candidate fixture".into(),
+                kind: ProjectKind::Git,
+            })
+            .unwrap();
+        registry
+            .apply(&ModelEdit::CreateChannel {
+                id: channel,
+                repository: candidate.project.clone(),
+                title: candidate.title.clone(),
+                title_source: ChannelTitleSource::Manual,
+                checkout: None,
+            })
+            .unwrap();
+        registry.use_concurrency(Setting::fixed(1));
+        let now = agent_execution::now();
+        registry
+            .submit_agent(&Origin::User, &submission("takes-the-slot".into()), now)
+            .unwrap();
+        registry
+            .submit_agent_with_spec(
+                &Origin::User,
+                &submission(format!("cagents-candidate-feedback:{id}:{feedback_id}")),
+                Selection {
+                    waits_for_slot: true,
+                    ..Default::default()
+                },
+                None,
+                now,
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        waiting.run.result.diagnostic.as_deref(),
+        Some(WAITS_FOR_SLOT)
+    );
+
+    let agent = waiting.agent.id;
+    let assert_delivery = |delivery: FeedbackDelivery, status: SessionStatus| {
+        // The answer, to the same feedback sent again too, and the timeline
+        // read later say the same.
+        let Response::Feedback(receipt) = send(
+            &host,
+            Request::Feedback {
+                id,
+                feedback_id,
+                feedback: feedback.clone(),
+                destination: FeedbackDestination::NewSession {
+                    provider: None,
+                    account: None,
+                },
+            },
+        ) else {
+            panic!("expected feedback receipt");
+        };
+        assert_eq!(receipt.delivery, delivery);
+        let events = timeline(&host, id, None, 50).events;
+        assert!(events.contains(&receipt.event));
+        assert!(events.iter().any(|event| event.kind
+            == EventKind::SessionLinked {
+                agent: Some(agent),
+                session: None,
+                status,
+            }));
+    };
+    assert_delivery(
+        FeedbackDelivery::Started {
+            agent,
+            session: None,
+        },
+        SessionStatus::Pending,
+    );
+
+    agent_execution::close_owned(&host, &Origin::User, agent, None).unwrap();
+    assert_delivery(
+        FeedbackDelivery::FailedToStart {
+            agent,
+            reason: "The agent was closed before it started".into(),
+        },
+        SessionStatus::Ended,
+    );
+}
+
 #[test]
 fn startup_repairs_feedback_from_durable_handoffs_without_sending_again() {
     use crate::agent::Provider;

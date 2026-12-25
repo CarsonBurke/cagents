@@ -743,8 +743,9 @@ impl Page {
                 let mut parts = vec![
                     design::caption(session_name(*session)).into(),
                     muted(match status {
-                        SessionStatus::Pending => "was started for this",
+                        SessionStatus::Pending => "hasn’t started yet",
                         SessionStatus::Running => "joined this candidate",
+                        SessionStatus::Ended if session.is_none() => "never started",
                         SessionStatus::Ended => "worked on this; its chat has ended",
                     })
                     .into(),
@@ -805,6 +806,18 @@ impl Page {
         }
     }
 
+    /// Whether the timeline says that `agent` started. An older daemon tells
+    /// it only there, not on the feedback the agent was started for.
+    fn has_begun(&self, agent: crate::model::AgentId) -> bool {
+        self.events.values().any(|event| {
+            matches!(event.kind, EventKind::SessionLinked {
+                agent: Some(linked),
+                status: SessionStatus::Running | SessionStatus::Ended,
+                ..
+            } if linked == agent)
+        })
+    }
+
     /// Feedback the user sent: what, to whom, and whether it arrived.
     fn feedback_card<'a>(
         &'a self,
@@ -859,6 +872,12 @@ impl Page {
                     None => ("Message unavailable", design::warning_color),
                 };
                 (label.to_owned(), tone, None)
+            }
+            FeedbackDelivery::Started {
+                agent,
+                session: None,
+            } if !self.has_begun(*agent) => {
+                ("Waiting to start".to_owned(), design::muted_color, None)
             }
             FeedbackDelivery::Started { session, .. } => {
                 ("Started a chat".to_owned(), design::success_color, *session)

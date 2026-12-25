@@ -463,7 +463,9 @@ fn feedback_human(receipt: &FeedbackReceipt, id: Option<Uuid>) -> (&'static str,
             session: None,
         } => (
             "succeeded",
-            format!("Feedback accepted as the first message for agent {agent}"),
+            format!(
+                "Feedback accepted as the first message for agent {agent}, which hasn’t started yet"
+            ),
         ),
         FeedbackDelivery::Pending => (
             "pending",
