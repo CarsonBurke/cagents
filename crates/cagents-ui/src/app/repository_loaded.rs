@@ -394,9 +394,28 @@ impl Cagents {
                         .generations
                         .get(&existing.id)
                         .is_some_and(|&latest| latest > generation);
+                    let mut found = None;
                     let listed = if superseded {
                         &[][..]
                     } else {
+                        // An earlier read couldn't find the main checkout this
+                        // one did, and listed the key in its place.
+                        found = loaded
+                            .relocated_checkout()
+                            .filter(|_| {
+                                existing.repository == loaded.project.repository
+                                    && !existing.is_relocated()
+                            })
+                            .map(Path::to_path_buf);
+                        if found.is_some() {
+                            if let Some(session) = &self.session {
+                                session.save_worktrees(worktree_ui::retired_key_row(existing));
+                            }
+                            existing
+                                .worktrees
+                                .retain(|row| row.path != existing.repository);
+                            existing.primary.clone_from(&found);
+                        }
                         // This read reached the same repository, so
                         // whatever an earlier failure recorded about
                         // the row it landed on no longer holds.
@@ -418,7 +437,11 @@ impl Cagents {
                         &loaded.worktrees[..]
                     };
                     for (record, status) in listed {
-                        if existing.worktrees.iter().any(|known| known.id == record.id) {
+                        if existing.worktrees.iter().any(|known| known.id == record.id)
+                            // Read from a linked worktree, which can't always
+                            // name the main checkout already known here.
+                            || (existing.is_relocated() && record.path == existing.repository)
+                        {
                             continue;
                         }
                         // A newly created linked worktree can be added
@@ -465,7 +488,17 @@ impl Cagents {
                     // opened.
                     self.refresh_sidebar_channels();
                     let folder_owners = self.refresh_sidebar_worktree_panes();
-                    task = Task::batch([task, folder_owners]);
+                    // What is read about that project from here on starts from
+                    // its main checkout too.
+                    let reread = found.map_or_else(Task::none, |checkout| {
+                        self.begin_repository_load(
+                            checkout,
+                            existing_id,
+                            false,
+                            Some(ProjectKind::Git),
+                        )
+                    });
+                    task = Task::batch([task, folder_owners, reread]);
                     if open_cards {
                         // The picker can resolve to a project already in this
                         // window. Finish the explicit reopen against that row;
@@ -485,6 +518,13 @@ impl Cagents {
                     session.save_worktrees(loaded.worktrees.iter().map(|(record, _)| {
                         worktree_ui::worktree_state(loaded.project.id, record, Existence::Open)
                     }));
+                    if loaded.relocated_checkout().is_some() {
+                        session.save_worktrees(
+                            self.sidebar_model
+                                .project(project_id)
+                                .and_then(worktree_ui::retired_key_row),
+                        );
+                    }
                 }
                 if let Some(repository) = shared_repository {
                     self.shared_project_recovery.remember_alias(
@@ -509,8 +549,8 @@ impl Cagents {
                         ..
                     } => pull_requests
                         .iter()
-                        .map(|(pull_request, checks)| {
-                            SidebarPullRequest::from_github(loaded.project.id, pull_request, checks)
+                        .map(|(pull_request, _)| {
+                            SidebarPullRequest::from_github(loaded.project.id, pull_request)
                                 .read_by(*read)
                         })
                         .collect(),
@@ -536,6 +576,7 @@ impl Cagents {
                     pull_requests,
                 )
                 .with_kind(loaded.project.kind);
+                sidebar_project.primary.clone_from(&loaded.primary);
                 sidebar_project.github_ready = loaded.github.repository_key().is_some();
                 sidebar_project.github_refusal = match &loaded.github {
                     // GitHub hasn't answered this load yet, so the last
@@ -699,13 +740,27 @@ impl Cagents {
                 self.repository_load
                     .github_availability
                     .insert(project_id, unavailable);
+                let row = self.sidebar_model.project(project_id);
+                let message = match row {
+                    Some(project) => {
+                        format!("Couldn't read {}. It stays in the sidebar.", project.name)
+                    }
+                    // A folder just picked has no row yet.
+                    None if open_cards => "Couldn't open the folder.".to_owned(),
+                    None => {
+                        "Couldn't read one of your projects. It stays in the sidebar.".to_owned()
+                    }
+                };
                 self.status = Some(TransientNotice::failure(
-                    Raised::Background,
-                    "Couldn't read one of your projects. It stays in the sidebar.",
+                    Raised::asked_if(open_cards),
+                    message,
                     &error,
                 ));
                 finish_repository_load_failure(&mut self.sidebar_model, project_id, error);
-                task = self.apply_closed_project_tombstones();
+                task = Task::batch([
+                    self.apply_closed_project_tombstones(),
+                    self.look_for_unread_project(project_id),
+                ]);
             }
         }
         ControlFlow::Continue(task)
@@ -775,13 +830,181 @@ mod tests {
         assert_eq!(app.sidebar_model.project(project).unwrap().name, "metadata");
         settle(&mut app, &nested, ProjectId::new(), 2, true);
         assert_eq!(app.sidebar_model.projects.len(), 1);
-        assert_eq!(app.sidebar_model.project(project).unwrap().name, "primary");
+        let row = app.sidebar_model.project(project).unwrap();
+        assert_eq!(row.name, "primary");
+        assert!(row.is_primary_worktree(&primary));
+        assert!(row.worktrees.iter().all(|row| row.path != metadata));
+        // The row is read again from the checkout just found.
+        assert!(row.reloading);
         settle(&mut app, &linked, project, 3, false);
         assert_eq!(app.sidebar_model.project(project).unwrap().name, "primary");
 
         git(&primary, &["config", "core.worktree", "../primary"]);
         let reopened = load_repository_checkout(&linked, None, &CancellationToken::new()).unwrap();
         assert_eq!(reopened.project.name, "primary");
+    }
+
+    /// A submodule's Git directory names its checkout in `core.worktree`.
+    /// Older versions listed and saved the directory as the main checkout.
+    #[test]
+    fn a_separate_main_checkout_replaces_its_saved_git_directory_row() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let [primary, metadata, linked] =
+            ["primary", "metadata", "linked"].map(|name| root.join(name));
+        let git = |directory: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(directory)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(
+            &root,
+            &[
+                "init",
+                "--template=",
+                "--separate-git-dir",
+                "metadata",
+                "primary",
+            ],
+        );
+        git(&primary, &["commit", "--allow-empty", "-m", "initial"]);
+        git(&primary, &["worktree", "add", "--detach", "../linked"]);
+        git(&primary, &["config", "core.worktree", "../primary"]);
+
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let id = ProjectId::new();
+        let old = SidebarWorktree::from_durable(
+            crate::repository::stable_worktree_id(&metadata),
+            metadata.clone(),
+            Some("main".into()),
+        );
+        let (session, _) = SessionRuntime::open(
+            &root.join("window.sqlite3"),
+            crate::model::BootId::new("separate-main-checkout"),
+        )
+        .unwrap();
+        let store = session.operation_store();
+        session.save_project(ProjectState {
+            id,
+            generation: 0,
+            name: "metadata".into(),
+            repository: metadata.clone(),
+            kind: ProjectKind::Git,
+            existence: Existence::Open,
+        });
+        session.save_worktrees([WorktreeState {
+            id: old.id,
+            project_id: id,
+            generation: 0,
+            path: metadata.clone(),
+            branch: old.branch.clone(),
+            existence: Existence::Open,
+        }]);
+        app.session = Some(session);
+        app.sidebar_model.projects.push(SidebarProject::new(
+            id,
+            RepositoryId(id.as_uuid()),
+            "metadata".into(),
+            metadata.clone(),
+            vec![old.clone()],
+            Vec::new(),
+        ));
+        let settle = |app: &mut Cagents, path: &Path, generation| {
+            let loaded =
+                load_repository_checkout(path, Some(id), &CancellationToken::new()).unwrap();
+            app.repository_load.generations.insert(id, generation);
+            drop(app.update(Message::RepositoryLoaded {
+                open_cards: false,
+                project_id: id,
+                generation,
+                result: Ok(Box::new(loaded)),
+            }));
+        };
+        settle(&mut app, &metadata, 1);
+
+        let project = app.sidebar_model.project(id).unwrap();
+        assert_eq!(project.name, "primary");
+        assert_eq!(project.folder(), primary);
+        assert!(project.is_primary_worktree(&primary) && project.is_relocated());
+        assert_eq!(
+            project
+                .worktrees
+                .iter()
+                .map(|row| row.path.as_path())
+                .collect::<Vec<_>>(),
+            [primary.as_path(), linked.as_path()]
+        );
+        app.session
+            .as_ref()
+            .unwrap()
+            .flush(std::time::Duration::from_secs(5))
+            .unwrap();
+        let retired = store.load_worktree(old.id).unwrap().unwrap();
+        assert_eq!(retired.path, metadata);
+        assert!(!retired.existence.is_open());
+        let saved = store
+            .load_worktree(crate::repository::stable_worktree_id(&primary))
+            .unwrap()
+            .unwrap();
+        assert!(saved.existence.is_open());
+        // The next start knows the main checkout from its saved row.
+        let state = ProjectState {
+            id,
+            generation: 0,
+            name: "primary".into(),
+            repository: metadata.clone(),
+            kind: ProjectKind::Git,
+            existence: Existence::Open,
+        };
+        let rows = [&linked, &primary].map(|path| {
+            SidebarWorktree::from_durable(crate::model::WorktreeId::new(), path.clone(), None)
+        });
+        assert_eq!(
+            saved_primary(&state, rows.iter().map(|row| row.path.as_path())),
+            Some(primary.clone())
+        );
+        // One saved beside the Git directory's own row closes that row then.
+        let mut saved = [&metadata, &linked, &primary].map(|path| WorktreeState {
+            id: crate::model::WorktreeId::new(),
+            project_id: id,
+            generation: 3,
+            path: path.clone(),
+            branch: None,
+            existence: Existence::Open,
+        });
+        let retired =
+            worktree_ui::retire_key_rows(std::slice::from_ref(&state), saved.as_mut_slice());
+        assert_eq!(retired, saved[..1]);
+        assert!(!saved[0].existence.is_open());
+        assert!(saved[1..].iter().all(|row| row.existence.is_open()));
+
+        // With nothing left to name it, no chat starts among Git's own data.
+        git(&primary, &["config", "--unset", "core.worktree"]);
+        settle(&mut app, &linked, 2);
+        assert!(app.sidebar_model.project(id).unwrap().lacks_main_checkout());
+        drop(app.new_native_chat(crate::agent::Provider::Codex, Some(metadata.clone())));
+        assert_eq!(
+            app.status.as_ref().map(|notice| notice.message.as_str()),
+            Some(crate::project_location::NO_MAIN_CHECKOUT)
+        );
+        // Moving a draft out still asks which account it would have used.
+        assert!(
+            app.new_draft_session(crate::agent::Provider::Codex, metadata.clone())
+                .is_ok()
+        );
     }
 
     #[test]

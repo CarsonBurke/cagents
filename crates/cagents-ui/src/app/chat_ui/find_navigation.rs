@@ -139,14 +139,23 @@ impl State {
         self.whole.stay();
     }
     /// How many times the reader has moved, written, answered or sent
-    /// something, searched or left here. What was to bring them somewhere later does so only while this
-    /// is what it was when they asked.
+    /// something, searched or left here. What was to bring them somewhere
+    /// later does so only while this is what it was when they asked.
     pub(super) fn moves(&self) -> u64 {
         self.moves.load(Ordering::Acquire)
     }
     /// Counts one more of [`Self::moves`].
     pub(super) fn reader_moved(&self) {
         self.moves.fetch_add(1, Ordering::AcqRel);
+    }
+    /// Nothing is looked for any more. A reader who was going to no match goes
+    /// on to wherever else they are going.
+    fn end_search(&mut self) {
+        if self.pending.is_some() {
+            self.stand_down();
+        }
+        self.moved.store(true, Ordering::Release);
+        self.whole.clear();
     }
     pub(super) fn cancel_all(&mut self) {
         self.search.fetch_add(1, Ordering::AcqRel);
@@ -1020,6 +1029,7 @@ impl Cagents {
             retry: ask.retry,
             known: runtime.find_navigation.whole.known().map(str::to_owned),
             words,
+            message: None,
         };
         cosmic::task::future(async move {
             if !ask.after.is_zero() {
@@ -1790,8 +1800,7 @@ impl Runtime {
                 self.find_matches.edit().clear();
             }
             self.find_index = 0;
-            self.find_navigation.stand_down();
-            self.find_navigation.whole.clear();
+            self.find_navigation.end_search();
             return;
         }
         let mut stamp = raw_stamp(self);

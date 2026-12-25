@@ -584,7 +584,7 @@ fn a_fetch_waiting_for_another_can_be_cancelled() {
     let common_dir = service()
         .common_dir(&fixture.work, &CancellationToken::new())
         .unwrap();
-    let other = FETCHES.lock(&common_dir);
+    let other = REMOTE_FETCHES.lock(&common_dir);
     let cancellation = CancellationToken::new();
     let outcome = std::thread::scope(|scope| {
         let waiting =

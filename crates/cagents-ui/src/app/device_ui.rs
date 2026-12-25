@@ -936,13 +936,13 @@ impl Cagents {
                 entry.repository == repository && entry.kind != ProjectEntryKind::CreatedWorktree
             })
             .map(|entry| &entry.path)
-            .or_else(|| project.and_then(|project| project.device_primary.as_ref()))
+            .or_else(|| project.and_then(|project| project.primary.as_ref()))
             .filter(|path| kind == ProjectKind::Git && **path != repository)
             .cloned();
         let saved_checkouts = project
             .filter(|_| kind == ProjectKind::Git)
             .map(|project| {
-                if let Some(path) = &project.device_primary {
+                if let Some(path) = &project.primary {
                     vec![path.clone()]
                 } else {
                     project
@@ -1160,7 +1160,7 @@ impl Cagents {
                 };
             }
         };
-        project.device_primary = navigation.worktrees.first().map(|row| row.path.clone());
+        project.primary = navigation.worktrees.first().map(|row| row.path.clone());
         // An unresolved read must leave a previously learned name in place.
         let name = navigation
             .separate_primary_checkout()
@@ -1174,7 +1174,7 @@ impl Cagents {
             .into_iter()
             // A non-bare main row still naming the common directory means
             // Git had no checkout location to report. Keep its place in
-            // device_primary so a linked row cannot take over as main.
+            // `primary` so a linked row cannot take over as main.
             .filter(|row| {
                 project.kind == ProjectKind::Folder || row.bare || row.path != project.repository
             })
@@ -1319,8 +1319,7 @@ impl Cagents {
         let Some(project) = self.sidebar_model.projects.iter().find(|project| {
             project.repository == entry.repository
                 && !project.reloading
-                && (entry.kind == ProjectEntryKind::CreatedWorktree
-                    || project.device_primary.is_some())
+                && (entry.kind == ProjectEntryKind::CreatedWorktree || project.primary.is_some())
         }) else {
             return Task::none();
         };
@@ -3277,7 +3276,7 @@ impl Cagents {
                 project.repository == *key
                     && kind == ProjectKind::Git
                     && !project.reloading
-                    && (project.device_primary.is_none()
+                    && (project.primary.is_none()
                         || !project.worktrees.iter().any(|row| row.path == path))
             })
             .map(|project| {

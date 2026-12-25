@@ -224,6 +224,26 @@ fn ignoring_whitespace_hides_a_reindent_and_counts_its_lines() {
     assert_eq!(model.inline_text(&model.inline_rows[2]), "\tlet  b = 2;  ");
 }
 
+/// The layouts number their rows differently after a changed line, and count
+/// the same hidden changes in the same lines.
+#[test]
+fn hidden_whitespace_is_counted_within_a_run_in_both_layouts() {
+    let model = build_unspaced("a\nb\nold\nc\nd\ne\n", "  a\nb\nnew\nc\n  d\n  e\n");
+    assert_eq!(model.hidden_whitespace(), 3);
+    for mode in [DiffMode::Inline, DiffMode::Split] {
+        let [first, last] = model.unchanged_runs(mode) else {
+            panic!("one changed line lies between two runs");
+        };
+        let hidden = |run, rows| model.hidden_whitespace_in(mode, run, &rows);
+        assert_eq!(hidden(0, first.clone()), 1, "{mode:?}");
+        assert_eq!(hidden(0, first.start + 1..first.end), 0, "{mode:?}");
+        assert_eq!(hidden(1, last.clone()), 2, "{mode:?}");
+        assert_eq!(hidden(1, last.start..last.end - 1), 1, "{mode:?}");
+    }
+    let exact = build_diff("a\n", "a\n");
+    assert_eq!(exact.hidden_whitespace_in(DiffMode::Inline, 0, &(0..1)), 0);
+}
+
 #[test]
 fn ignoring_whitespace_keeps_joined_words_blank_lines_and_other_spaces() {
     for (before, after, added) in [
@@ -1471,6 +1491,116 @@ fn line_ending_only_changes_have_distinct_visible_rows() {
             .iter()
             .any(|row| shifted.inline_text(row) == "same [LF]")
     );
+}
+
+/// A line's new text doesn't hide that the file lost its final newline.
+#[test]
+fn a_final_newline_that_came_or_went_shows_on_a_changed_line() {
+    let texts = |model: &DiffModel| -> Vec<String> {
+        model
+            .inline_rows
+            .iter()
+            .map(|row| model.inline_text(row).to_owned())
+            .collect()
+    };
+    for (before, after, shown) in [
+        ("a\n", "b", vec!["a", "b [no newline]"]),
+        ("a", "b\n", vec!["a [no newline]", "b"]),
+        ("a\n", "a\nb", vec!["a", "b [no newline]"]),
+        ("a\nb", "a\n", vec!["a", "b [no newline]"]),
+        // Neither file has one, or one file has no lines.
+        ("a", "b", vec!["a", "b"]),
+        ("", "b", vec!["b"]),
+        ("a", "", vec!["a"]),
+    ] {
+        assert_eq!(
+            texts(&build_diff(before, after)),
+            shown,
+            "{before:?} -> {after:?}"
+        );
+    }
+    let split = build_diff("a\n", "a\nb");
+    let added = split.split_rows.last().unwrap();
+    assert_eq!(split.split_new_text(added), Some("b [no newline]"));
+}
+
+/// A file whose every line ending changed says so on all its lines. One that
+/// mixes endings says so only where a line's text stayed.
+#[test]
+fn a_converted_file_shows_its_endings_on_changed_lines() {
+    let added = |before, after| {
+        let model = build_diff(before, after);
+        added_lines(&model)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(added("a\r\nb\r\n", "a\nc\n"), ["a [LF]", "c [LF]"]);
+    assert_eq!(added("a\n", "b\r\n"), ["b [CRLF]"]);
+    assert_eq!(added("a\r\nb\nc\r\n", "a\r\nb\nd\n"), ["d"]);
+    // Ignoring whitespace ignores this too.
+    let unspaced = build_unspaced("a\r\nb\r\n", "a\nc\n");
+    assert_eq!(added_lines(&unspaced), ["c"]);
+}
+
+/// What separates paragraphs for the shaper is drawn, measured and wrapped as
+/// a space within the row's one line, and moves no byte after it.
+#[test]
+fn a_separator_inside_a_line_stays_on_its_row() {
+    let palette = DiffPalette::new(&cosmic::Theme::dark());
+    let mut measurer = LineMeasurer::default();
+    let mut shaper = WorkerShaper::new();
+    let mut lines = |text: &str| {
+        shaper.shape_spans(text, &[(0..text.len(), MONO)], MONO);
+        shaper.buffer.lines.len()
+    };
+    for (text, drawn) in [
+        ("é 10%\rdone", "é 10% done"),
+        ("10%\r\u{1b}[Kdone", "10% \u{1b}[Kdone"),
+        ("10%\rdone", "10% done"),
+        ("a\u{1c}b\u{1d}c\u{1e}d", "a b c d"),
+        ("a\u{85}b", "a\u{a0}b"),
+        ("a\u{2029}b", "a\u{2007}b"),
+    ] {
+        let spans = styled_line_spans::<()>(
+            text,
+            &[],
+            &[],
+            DiffRowKind::Addition,
+            &palette,
+            Some(MONO.family),
+        );
+        let shown: String = spans.iter().map(|span| span.text.as_ref()).collect();
+        assert_eq!(shown, drawn);
+        assert_eq!(shown.len(), text.len(), "{text:?}");
+        assert_eq!(lines(&shown), 1, "{text:?}");
+        let (measured, expected) = (
+            measurer.width(text, &[], MONO),
+            measurer.width(drawn, &[], MONO),
+        );
+        assert!(
+            measured == expected || (measured - expected).abs() < 0.02,
+            "{text:?}: {measured} is not {expected}"
+        );
+    }
+    assert_eq!(lines("é 10%\rdone"), 2, "what the row would lose");
+
+    let wrapped = |line: &str| {
+        let model = build_diff("", &format!("{line}\n"));
+        wrapped_rows(
+            &model,
+            DiffMode::Inline,
+            MONO,
+            DIFF_FONT_SIZE,
+            80.0,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("not cancelled")
+    };
+    let rows = wrapped("é several\rwords\u{2029}to wrap");
+    assert!(!rows.is_empty());
+    assert_eq!(rows, wrapped("é several words\u{2007}to wrap"));
 }
 
 #[test]

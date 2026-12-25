@@ -233,6 +233,7 @@ impl Cagents {
             home: None,
             retry: !wish.asked,
             known: Some(wish.item.clone()),
+            message: None,
             words: false,
         };
         wish.asked = true;

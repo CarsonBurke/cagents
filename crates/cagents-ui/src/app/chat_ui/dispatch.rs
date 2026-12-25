@@ -1570,6 +1570,7 @@ impl Cagents {
                     return Task::none();
                 };
                 if runtime.history.is_browsing() {
+                    runtime.find_navigation.reader_moved();
                     runtime.recall(true);
                     return Task::none();
                 }
@@ -1587,6 +1588,7 @@ impl Cagents {
                     && before.position.line == 0
                     && runtime.composer.cursor() == before
                 {
+                    runtime.find_navigation.reader_moved();
                     runtime.recall(true);
                 }
                 return task;
@@ -2143,6 +2145,9 @@ impl Cagents {
             }
             Action::SeekFiledTurn(ticket, answer) => return self.seek_filed_turn(ticket, answer),
             Action::FindFrom(target, seen) => return self.find_from(target, seen),
+            Action::OwnMessage(target, intent, side, found) => {
+                return self.own_message_found(target, intent, side, found);
+            }
             Action::FindAvailable => return self.find_available(),
             Action::FindGroups(target, epoch, query_epoch, run, result) => {
                 return self.find_groups(target, epoch, query_epoch, run, result);
@@ -3109,7 +3114,10 @@ impl Cagents {
                             due = commands_due(target);
                         }
                         if pending.page == Some(view::Page::Latest)
-                            && runtime.deferred_page == Some(HistoryNavigation::Latest)
+                            && matches!(
+                                runtime.deferred_page,
+                                Some(HistoryNavigation::Latest | HistoryNavigation::CatchUp)
+                            )
                         {
                             runtime.deferred_page = None;
                         }
@@ -3260,6 +3268,7 @@ impl Cagents {
                             runtime.earlier_asked = None;
                             runtime.later_asked = None;
                             runtime.sought = None;
+                            runtime.own_message_seek_failed();
                             // Stop the failed request's own continuation.
                             // A newer gesture still gets to choose the next window.
                             if runtime.deferred_page != Some(HistoryNavigation::Seek) {

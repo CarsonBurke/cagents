@@ -115,27 +115,13 @@ impl Cagents {
                 move |result| Action::Pinned(ticket, result),
             ),
             Effect::OpenWorktree { project, path } => {
-                let opened = self
+                let project = self
                     .sidebar_model
                     .projects
                     .iter()
                     .find(|candidate| candidate.repository == project)
-                    .and_then(|project| {
-                        let worktree = project
-                            .worktrees
-                            .iter()
-                            .find(|worktree| worktree.path == path)?;
-                        Some(SidebarAction::OpenWorktree {
-                            project_id: project.id,
-                            worktree_id: worktree.id,
-                            path: worktree.path.clone(),
-                        })
-                    });
-                match opened {
-                    Some(action) => self.dispatch(Message::Sidebar(action)),
-                    // A worktree the sidebar has not listed yet still opens.
-                    None => self.navigate_to_worktree(path, false),
-                }
+                    .map(|project| project.id);
+                self.open_project_worktree(project, path)
             }
             Effect::OpenPullRequest {
                 project,
@@ -405,6 +391,8 @@ fn watch(
     let mut first = true;
     let mut told = None;
     loop {
+        let standings = read_standings(&mut client).map_err(format_error)?;
+        crate::work::tell_standings(&mut board, &standings);
         send(Watch::Board {
             version: BoardVersion {
                 daemon: daemon.clone(),
@@ -438,6 +426,24 @@ fn read_sent_back(
             Ok(Vec::new())
         }
         Err(error) => Err(error),
+    }
+}
+
+/// What each agent is doing by everything the daemon knows. The daemon sends
+/// the board again when this changes. A board stands without it, in what its
+/// agents last reported.
+fn read_standings(
+    client: &mut crate::control::ControlClient,
+) -> Result<
+    std::collections::BTreeMap<crate::model::TerminalId, crate::agent::standing::Standing>,
+    crate::control::ControlError,
+> {
+    match client.agent_standings(crate::agent_execution::Authority::default()) {
+        Err(error @ crate::control::ControlError::Remote { .. }) => {
+            tracing::debug!(%error, "what the board's agents are doing can't be read");
+            Ok(Default::default())
+        }
+        read => read,
     }
 }
 

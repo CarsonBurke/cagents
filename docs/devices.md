@@ -119,17 +119,30 @@ worktree setup, once. **Check out pull request** in a device window's review mak
 opens the pull request's worktree on the device the same way. A device too old for
 this opens its own simpler worktree tools instead, and says to run
 `cagents device update NAME`.
-**Open repository** (the sidebar's Projects **+**, the empty window or the
-command palette) chooses a folder on the device: pick it, or type its path, and
-choose **Open**. The project is published to the remote daemon and the window
-enters its checkout, as a local open does. In the file browser, the folder
-button beside the path does the same for the folder being browsed.
+**Open project folder** (the sidebar's Projects **+** or the command palette;
+**Open folder on NAME…** in an empty window) chooses a folder on the device:
+pick it, or type its path, and choose the **Open** button, which names the
+folder. The project is published to the remote daemon and the window enters its
+checkout, as a local open does. In the file browser, the folder button beside
+the path does the same for the folder being browsed.
 
 VS Code, VSCodium, Cursor and Zed on this computer open the device's files and
 folders over SSH, from the same menus and buttons as in a local window. The
 editor makes its own SSH connection to the destination cagents uses, and sets
 up its own server on the device the first time. VS Code and Cursor need
 their Remote - SSH extension, and VSCodium needs Open Remote - SSH.
+
+An open file, **Changes** and **Files** follow the device: when an agent there
+edits a file, the window shows it as a window on that computer would, and an
+edit you have not saved stays yours to keep or give up. The window holds one
+request open for everything it shows and the device's daemon answers it when
+something happens, so nothing is asked over the link while nothing does. After
+a lost connection it asks what changed meanwhile. The filter of a folder
+project's **Files** is searched by the device's daemon, which honors the same
+ignore files as on this computer, stops when you change the filter, and says
+when it left something out. A device whose cagents predates this says so under
+an open file, has **Changes** and **Files** read again every few seconds
+instead, and has a filter search at most its first 500 folders.
 
 Saves compare the loaded content and serialize with other cagents saves; a changed file requires a
 reload. If the replacement is published but syncing its directory fails, the

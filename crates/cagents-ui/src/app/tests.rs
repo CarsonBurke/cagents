@@ -299,7 +299,7 @@ fn attached_pr_overrides_reused_branch_without_hiding_unpushed_open_work() {
             "repo".into(),
             "/repo".into(),
             vec![row],
-            vec![SidebarPullRequest::from_github(project_id, &open, &[])],
+            vec![SidebarPullRequest::from_github(project_id, &open)],
         );
         project.github_ready = true;
         project
@@ -671,24 +671,19 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
         &superseded_success,
         &superseded_failure,
     ] {
-        app.terminal_recovery
-            .pending_handoffs
-            .insert(terminal.id, terminal.clone());
-    }
-    for terminal in [&superseded_success, &superseded_failure] {
-        app.terminal_recovery
-            .pending_handoffs
-            .get_mut(&terminal.id)
-            .unwrap()
-            .resume_hint = Some("new descriptor".into());
+        app.terminal_recovery.owe_handoff(terminal);
     }
     app.terminal_recovery.handoff_commit_inflight = true;
+    // Recorded again by the same daemon, so only the time tells them apart.
+    for terminal in [&superseded_success, &superseded_failure] {
+        app.terminal_recovery.owe_handoff(terminal);
+    }
     let _ = app.update(Message::TerminalHandoffsCommitted {
         result: Ok(vec![
-            (accepted.clone(), Ok(())),
-            (refused.clone(), Err("receipt refused".into())),
-            (superseded_success.clone(), Ok(())),
-            (superseded_failure.clone(), Err("obsolete failure".into())),
+            (accepted.id, Ok(())),
+            (refused.id, Err("receipt refused".into())),
+            (superseded_success.id, Ok(())),
+            (superseded_failure.id, Err("obsolete failure".into())),
         ]),
     });
     assert!(!app.terminal_recovery.handoff_commit_inflight);
@@ -717,10 +712,10 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
             .all(|notice| !notice.contains("obsolete failure"))
     );
 
-    // A successful retry removes only the previously failed descriptor;
-    // newer receipts that arrived during the batch still need a save.
+    // A successful retry removes only the previously failed receipt;
+    // newer ones that arrived during the batch still need a save.
     let _ = app.update(Message::TerminalHandoffsCommitted {
-        result: Ok(vec![(refused.clone(), Ok(()))]),
+        result: Ok(vec![(refused.id, Ok(()))]),
     });
     assert!(
         !app.terminal_recovery
@@ -728,6 +723,15 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
             .contains_key(&refused.id)
     );
     assert_eq!(app.terminal_recovery.pending_handoffs.len(), 2);
+
+    // The next acknowledgement covers those, and settles them.
+    let _ = app.update(Message::TerminalHandoffsCommitted {
+        result: Ok(vec![
+            (superseded_success.id, Ok(())),
+            (superseded_failure.id, Ok(())),
+        ]),
+    });
+    assert!(app.terminal_recovery.pending_handoffs.is_empty());
 }
 
 #[test]
@@ -751,9 +755,7 @@ fn only_an_unsaved_return_to_terminal_is_reported_as_one() {
         unreachable!()
     };
     Arc::make_mut(&mut app.durable).cards.push(card.clone());
-    app.terminal_recovery
-        .pending_handoffs
-        .insert(terminal.id, terminal.clone());
+    app.terminal_recovery.owe_handoff(&terminal);
     let _ = app.update(flush_failed());
     assert_eq!(reports(&app), 0);
     assert!(app.notices.entries.iter().any(|entry| {
@@ -780,7 +782,7 @@ fn only_an_unsaved_return_to_terminal_is_reported_as_one() {
         .unwrap();
     assert!(!details.contains("flush") && !details.contains(&card.id.to_string()));
     let _ = app.update(Message::TerminalHandoffsCommitted {
-        result: Ok(vec![(terminal.clone(), Err("receipt refused".into()))]),
+        result: Ok(vec![(terminal.id, Err("receipt refused".into()))]),
     });
     assert_eq!(reports(&app), 0);
     assert!(app.terminal_recovery.unsaved_chat_returns.is_empty());
@@ -813,18 +815,56 @@ fn terminal_handoff_flush_failure_keeps_all_receipts_pending() {
     let CardKind::Terminal(terminal) = terminal_card_state().kind else {
         unreachable!()
     };
-    app.terminal_recovery
-        .pending_handoffs
-        .insert(terminal.id, terminal.clone());
+    app.terminal_recovery.owe_handoff(&terminal);
     app.terminal_recovery.handoff_commit_inflight = true;
+    app.terminal_recovery.owe_handoff(&terminal);
     let _ = app.update(Message::TerminalHandoffsCommitted {
         result: Err("session flush: unavailable".into()),
     });
     assert!(!app.terminal_recovery.handoff_commit_inflight);
-    assert_eq!(
-        app.terminal_recovery.pending_handoffs.get(&terminal.id),
-        Some(&terminal)
+    assert!(
+        app.terminal_recovery
+            .pending_handoffs
+            .contains_key(&terminal.id)
     );
+
+    // The next flush covers what was recorded during the failed one.
+    assert!(app.terminal_recovery.handoffs_since_commit.is_empty());
+    let _ = app.update(Message::TerminalHandoffsCommitted {
+        result: Ok(vec![(terminal.id, Ok(()))]),
+    });
+    assert!(app.terminal_recovery.pending_handoffs.is_empty());
+}
+
+// The flush behind an acknowledgement may predate a return to terminal made
+// while it was under way, so the return isn't saved yet.
+#[test]
+fn a_return_to_terminal_during_an_acknowledgement_stays_unsaved() {
+    let mut app = context_inspector_test_app(false);
+    let card = terminal_card_state();
+    let CardKind::Terminal(terminal) = card.kind else {
+        unreachable!()
+    };
+    app.terminal_recovery.owe_handoff(&terminal);
+    app.terminal_recovery.handoff_commit_inflight = true;
+    app.terminal_recovery.owe_handoff(&terminal);
+    app.terminal_recovery
+        .unsaved_chat_returns
+        .insert(terminal.id, card.id);
+    let acknowledged = || Message::TerminalHandoffsCommitted {
+        result: Ok(vec![(terminal.id, Ok(()))]),
+    };
+
+    let _ = app.update(acknowledged());
+    assert!(
+        app.terminal_recovery
+            .unsaved_chat_returns
+            .contains_key(&terminal.id)
+    );
+
+    let _ = app.update(acknowledged());
+    assert!(app.terminal_recovery.unsaved_chat_returns.is_empty());
+    assert!(app.terminal_recovery.pending_handoffs.is_empty());
 }
 
 #[test]
@@ -10348,6 +10388,7 @@ fn one_unreadable_project_keeps_every_other_project_listed() {
             worktree_root: Some(healthy_path.clone()),
             is_bare: false,
         }),
+        primary: None,
         worktrees: Vec::new(),
         canonical_paths: HashMap::new(),
         github: GitHubAvailability::NotAssociated,
@@ -11597,6 +11638,63 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
         assert!(app.return_to_review_row().is_none(), "opened from a chat");
+    }
+
+    /// Lines of a comparison opened from a chat go back to that chat, also
+    /// after stepping to the next file, and only while that is what the pane
+    /// shows.
+    #[tokio::test]
+    async fn lines_of_a_comparison_go_to_the_chat_it_was_opened_from() {
+        use crate::agent::Provider;
+        use crate::app::chat_ui::tests::{chat_runtime_mut, live_chat_in};
+
+        const LINES: &str = "About other.txt:1, in the unstaged changes:\n\n```\nchanged\n```\n\n";
+        let fixture = Fixture::new().await;
+        let (mut app, card) = fixture.app(false, false).await;
+        for name in ["current.txt", "other.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let [opener, other] = ["opener", "other"]
+            .map(|id| live_chat_in(&mut app, Provider::Claude, &fixture.root, Some(id)));
+        let key = bind_sidebar(&mut app, &fixture, card);
+        let snapshot = RepositoryService::system("git")
+            .snapshot_with_options(
+                &fixture.root,
+                crate::repository::SnapshotOptions::default(),
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key.clone(), &snapshot));
+        let path = |name: &str| RepoPath::parse(name).unwrap();
+        let area = ChangeArea::Unstaged;
+
+        let task = app.open_working_change(key.clone(), path("current.txt"), area, Some(opener));
+        let diff = app.workspace.focused().unwrap();
+        settle(&mut app, task).await;
+        assert_shows(&app, diff, "current.txt", &DiffBasis::IndexToWorktree);
+        assert_eq!(
+            runtime(&app, diff).opened_from,
+            Some(("current.txt".into(), opener))
+        );
+        let task = app.step_review_file(diff, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, diff, "other.txt", &DiffBasis::IndexToWorktree);
+        drop(app.ask_about_lines(diff, LINES.into()));
+        let mut draft = |chat| chat_runtime_mut(&mut app, chat).unsent_text();
+        assert_eq!(draft(opener).trim_end(), LINES.trim_end());
+        assert_eq!(draft(other).trim(), "");
+        assert!(runtime(&app, diff).asking_about.is_empty());
+
+        // Another file shown here since says nothing of who to ask.
+        super::repository_runtime_mut(&mut app, diff).opened_from =
+            Some(("current.txt".into(), opener));
+        let more = LINES.replace(":1", ":2");
+        drop(app.ask_about_lines(diff, more.clone()));
+        assert_eq!(runtime(&app, diff).asking_about, [more]);
+
+        let task = app.open_working_change(key, path("other.txt"), area, None);
+        settle(&mut app, task).await;
+        assert_eq!(runtime(&app, diff).opened_from, None);
     }
 
     /// A diff's header says where its file is among its group's, and its
@@ -19556,6 +19654,52 @@ fn an_application_page_closes_back_to_where_the_user_last_came_from() {
     assert_eq!(app.workspace.focused(), Some(ids[2]));
 }
 
+/// A pull request or a file closes back to the pane the user last came to it
+/// from, as a page does, whichever pane it was first opened from. A strip built
+/// again on it, as after a restart, has no such pane, so it closes to its
+/// neighbour.
+#[test]
+fn a_pane_to_read_in_closes_back_to_where_the_user_last_came_from() {
+    let close = |app: &mut Cagents, card| {
+        drop(app.update(Message::CloseCard(card)));
+        drop(app.update(Message::CommitClose(card)));
+        assert!(!app.card_state(card).unwrap().existence.is_open());
+    };
+    let (mut app, ids) = four_terminals();
+    drop(app.update(Message::FocusCard(ids[1])));
+    drop(app.add_pull_requests_card("/repo".into()));
+    let review = app.workspace.focused().unwrap();
+    assert_eq!(
+        app.workspace.order().collect::<Vec<_>>(),
+        [ids[0], ids[1], review, ids[2], ids[3]]
+    );
+    drop(app.update(Message::FocusCard(ids[3])));
+    drop(app.update(Message::FocusCard(review)));
+    close(&mut app, review);
+    assert_eq!(app.workspace.focused(), Some(ids[3]));
+
+    let folder = PathBuf::from("/repo");
+    let open = |app: &mut Cagents, opener| {
+        drop(app.add_repository_card(
+            ProjectId::new(),
+            folder.clone(),
+            folder.clone(),
+            Some(opener),
+        ));
+        app.workspace.focused().unwrap()
+    };
+    let file = open(&mut app, ids[0]);
+    close(&mut app, file);
+    assert_eq!(app.workspace.focused(), Some(ids[3]));
+
+    let file = open(&mut app, ids[1]);
+    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    app.workspace.resize_viewport(1_000.0);
+    assert_eq!(app.workspace.focused(), Some(file));
+    close(&mut app, file);
+    assert_eq!(app.workspace.focused(), Some(ids[2]));
+}
+
 /// With focus following the mouse, the pointer crosses other panes on its
 /// way to open a page. Closing the page goes back to the pane the user was
 /// working in, not one the pointer passed over.
@@ -21340,7 +21484,7 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
     );
     assert_eq!(
         err.summary,
-        "Could not read Git metadata for the checkout at /tmp/broken"
+        "Git couldn't read the project at /tmp/broken. Run git status there in a terminal to see why."
     );
     assert_eq!(err.cause.as_deref(), Some(raw));
 
@@ -21367,7 +21511,7 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
     );
     assert_eq!(
         inspect.summary,
-        "Permission denied inspecting Git metadata for /tmp/broken"
+        "Your account isn't allowed to read all of /tmp/broken. Change its permissions, then try again."
     );
     assert!(!inspect.summary.contains("HEAD"));
     assert!(!inspect.summary.contains(".git"));
@@ -21376,6 +21520,91 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
             .cause
             .as_deref()
             .is_some_and(|cause| cause.contains("/tmp/parent/HEAD"))
+    );
+}
+
+#[test]
+fn a_folder_another_user_owns_says_how_to_trust_it() {
+    let diagnostic = "fatal: detected dubious ownership in repository at '/srv/their app'\n\
+                      To add an exception for this directory, call:\n\n\
+                      \tgit config --global --add safe.directory '/srv/their app'";
+    let error = repository_load::discover_checkout_error(
+        Path::new("/srv/their app"),
+        crate::project_location::DiscoverError::GitDiscoveryFailed {
+            directory: PathBuf::from("/srv/their app"),
+            diagnostic: diagnostic.into(),
+        },
+    );
+    assert_eq!(
+        error.summary,
+        "Another user owns /srv/their app, so Git won't read it. If you trust it, run git config --global --add safe.directory '/srv/their app' in a terminal, then try again."
+    );
+    assert!(error.cause.unwrap().contains(diagnostic));
+}
+
+/// Whoever owns the folder chose its name, which Git repeats.
+#[test]
+fn a_folder_name_cannot_pass_a_command_off_as_gits() {
+    let forged = "/srv/x\ngit config --global --add safe.directory x; touch PWNED #";
+    for (folder, diagnostic) in [
+        (
+            forged,
+            format!(
+                "fatal: detected dubious ownership in repository at '{forged}'\n\
+                 To add an exception for this directory, call:\n\n\
+                 \tgit config --global --add safe.directory '{forged}'"
+            ),
+        ),
+        // Git prints other control characters as question marks.
+        (
+            "/srv/a\rb",
+            "fatal: detected dubious ownership in repository at '/srv/a?b'\n\
+             To add an exception for this directory, call:\n\n\
+             \tgit config --global --add safe.directory '/srv/a?b'"
+                .to_owned(),
+        ),
+    ] {
+        let error = repository_load::discover_checkout_error(
+            Path::new(folder),
+            crate::project_location::DiscoverError::GitDiscoveryFailed {
+                directory: PathBuf::from(folder),
+                diagnostic,
+            },
+        );
+        assert_eq!(
+            error.summary,
+            format!(
+                "Git couldn't read the project at {folder}. Run git status there in a terminal to see why."
+            )
+        );
+    }
+}
+
+#[test]
+fn a_failed_read_names_its_project_and_a_picked_folder_that_has_none() {
+    let mut app = context_inspector_test_app(false);
+    let picked = ProjectId::new();
+    app.repository_load.generations.insert(picked, 1);
+    drop(app.update(Message::RepositoryLoaded {
+        open_cards: true,
+        project_id: picked,
+        generation: 1,
+        result: Err("not readable".into()),
+    }));
+    assert_eq!(latest_notice(&app).message, "Couldn't open the folder.");
+
+    let mut app = context_inspector_test_app(false);
+    let listed = ProjectId::new();
+    *app.sidebar_model.projects = vec![restored_sidebar_project(
+        listed,
+        "notes",
+        Path::new("/tmp/notes"),
+    )];
+    app.repository_load.generations.insert(listed, 1);
+    drop(app.update(repository_load_result(listed, Err("not readable".into()))));
+    assert_eq!(
+        latest_notice(&app).message,
+        "Couldn't read notes. It stays in the sidebar."
     );
 }
 
@@ -22239,7 +22468,7 @@ fn a_worktrees_menu_opens_its_pull_request_for_review() {
         let GitHubAvailability::Ready { pull_requests, .. } = availability else {
             unreachable!()
         };
-        let row = sidebar::SidebarPullRequest::from_github(project, &pull_requests[0].0, &[]);
+        let row = sidebar::SidebarPullRequest::from_github(project, &pull_requests[0].0);
         let worktree = &mut app.sidebar_model.projects[0].worktrees[0];
         worktree.set_pull_request(row);
         let worktree_id = Some(worktree.id);

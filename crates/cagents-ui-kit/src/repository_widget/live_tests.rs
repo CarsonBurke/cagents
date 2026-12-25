@@ -1,7 +1,7 @@
 //! Contract tests use the real native backend and actual asynchronous reader.
-#[cfg(target_os = "linux")]
-use super::document_watch::native_watch_count;
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::file_watch::{Target, paths::native_watch_count};
 use iced::futures::StreamExt;
 
 async fn settle(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction>) {
@@ -1678,6 +1678,73 @@ async fn dirty_buffer_survives_change_deletion_and_explicit_reload() {
     std::fs::write(&path, "live after recovery").unwrap();
     text(card, &mut runtime, "live after recovery").await;
 }
+/// The read let through after others were dropped must not be one that began
+/// before the reader's own save.
+#[tokio::test]
+async fn a_read_from_before_a_save_never_replaces_what_was_saved() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.txt"), "before").unwrap();
+    let (card, mut runtime) = opened(root.path(), "a.txt").await;
+    assert!(runtime.configure_save_recovery(Default::default(), vec![root.path().to_owned()]));
+    let identity = runtime.current_identity(card, "a.txt".into());
+    let read = crate::editor::read_file_at(
+        root.path(),
+        Path::new("a.txt"),
+        crate::editor::PdfTone::Original,
+        runtime.original_editor_root.clone(),
+    )
+    .unwrap();
+    let stale = |runtime: &mut RepositoryRuntime| {
+        let mut read = read.clone();
+        let watch = runtime.document_watch.as_ref().unwrap();
+        read.watch_revision = Some(watch.revision().wrapping_sub(1));
+        drop(runtime.update(RepositoryAction::FileLoadedAt {
+            identity: identity.clone(),
+            result: Ok(Box::new(read)),
+        }));
+    };
+    for _ in 0..3 {
+        stale(&mut runtime);
+    }
+    if let DocumentState::Editable(document) = &mut runtime.document {
+        document.replace_text("mine");
+    }
+    drop(runtime.update(RepositoryAction::Save {
+        card,
+        overwrite: false,
+    }));
+    let saved = runtime.durable_active_save_completion();
+    drop(runtime.update(saved));
+    assert!(!runtime.is_dirty());
+    stale(&mut runtime);
+    assert_eq!(runtime.editor_text().as_deref(), Some("mine"));
+}
+/// A file written faster than it is read is still shown, a little behind.
+#[tokio::test]
+async fn a_file_that_never_stops_changing_is_read_all_the_same() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.txt"), "first").unwrap();
+    let (card, mut runtime) = opened(root.path(), "a.txt").await;
+    std::fs::write(root.path().join("a.txt"), "later").unwrap();
+    let identity = runtime.current_identity(card, "a.txt".into());
+    let read = crate::editor::read_file_at(
+        root.path(),
+        Path::new("a.txt"),
+        crate::editor::PdfTone::Original,
+        runtime.original_editor_root.clone(),
+    )
+    .unwrap();
+    for shown in ["first", "first", "first", "later"] {
+        let mut read = read.clone();
+        let watch = runtime.document_watch.as_ref().unwrap();
+        read.watch_revision = Some(watch.revision().wrapping_sub(1));
+        drop(runtime.update(RepositoryAction::FileLoadedAt {
+            identity: identity.clone(),
+            result: Ok(Box::new(read)),
+        }));
+        assert_eq!(runtime.editor_text().as_deref(), Some(shown));
+    }
+}
 #[tokio::test]
 async fn background_read_cannot_overwrite_edits_or_newer_selection() {
     let root = tempfile::tempdir().unwrap();
@@ -1799,7 +1866,7 @@ async fn native_alias_parent_deduplicates_and_survives_other_owner_close() {
     drop(second);
     // An empty registration acknowledges preceding removals without
     // rearming either owner's watch.
-    let barrier = DocumentWatch::new();
+    let barrier = FileWatch::here();
     barrier.arm(Vec::new());
     #[cfg(target_os = "linux")]
     assert_eq!(
@@ -1824,13 +1891,13 @@ async fn native_alias_parent_deduplicates_and_survives_other_owner_close() {
 fn native_watch_count_observes_acknowledged_removal() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("live.txt");
-    let watch = DocumentWatch::new();
-    watch.arm(vec![path]);
+    let watch = FileWatch::here();
+    watch.arm(vec![Target::File(path)]);
     assert_eq!(native_watch_count(root.path()), 1);
     drop(watch);
     // The coordinator can briefly own the last reference during another
     // registration. Its next acknowledgment prunes that expired entry.
-    let barrier = DocumentWatch::new();
+    let barrier = FileWatch::here();
     barrier.arm(Vec::new());
     assert_eq!(native_watch_count(root.path()), 0);
 }
@@ -1855,12 +1922,12 @@ async fn losing_a_native_descendant_watch_keeps_a_sibling_document_armed() {
         std::fs::write(directory.join("live.txt"), "before").unwrap();
     }
 
-    let affected = DocumentWatch::new();
-    affected.arm(vec![nested.join("live.txt")]);
+    let affected = FileWatch::here();
+    affected.arm(vec![Target::File(nested.join("live.txt"))]);
     assert_eq!(affected.error(), None);
-    let healthy = DocumentWatch::new();
+    let healthy = FileWatch::here();
     let healthy_file = sibling.join("live.txt");
-    healthy.arm(vec![healthy_file.clone()]);
+    healthy.arm(vec![Target::File(healthy_file.clone())]);
     let healthy_revision = healthy.revision();
     assert_eq!(healthy.error(), None);
     assert_eq!(native_watch_count(&sibling), 1);
@@ -2021,7 +2088,7 @@ fn native_registration_failure_is_visible_and_explicit_retry_restores_delivery()
         .enable_all()
         .build()
         .unwrap();
-    let watch = DocumentWatch::new();
+    let watch = FileWatch::here();
     // Only this disposable child changes its own limit. Exhaust real native
     // descriptors, then release them and explicitly rearm the same watch.
     let mut limit = libc::rlimit {
@@ -2038,13 +2105,13 @@ fn native_registration_failure_is_visible_and_explicit_retry_restores_delivery()
     while let Ok(file) = std::fs::File::open("/dev/null") {
         held.push(file);
     }
-    watch.arm(vec![path.clone()]);
+    watch.arm(vec![Target::File(path.clone())]);
     assert!(
         watch.error().is_some(),
         "native registration failure was hidden"
     );
     drop(held);
-    watch.arm(vec![path.clone()]);
+    watch.arm(vec![Target::File(path.clone())]);
     assert!(
         watch.error().is_none(),
         "explicit native rearm failed: {:?}",

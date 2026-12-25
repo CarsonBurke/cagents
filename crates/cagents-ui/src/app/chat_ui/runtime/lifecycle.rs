@@ -146,6 +146,16 @@ impl Runtime {
         if changed && !visible {
             self.find_navigation.reader_moved();
         }
+        if changed
+            && !visible
+            && let Some(last) = self.snapshot.items.last()
+        {
+            self.scroll_memory.look_away(Some(scroll::Seen {
+                last: last.id.clone(),
+                token: ChangeToken::of(&last.content),
+                later: view::later_history(&self.snapshot),
+            }));
+        }
         let rewarmed = visible && self.warm.take().is_some();
         if !visible && changed && self.warm.is_none() && self.keeps_warm() {
             self.warm = Some(warm::stamp());

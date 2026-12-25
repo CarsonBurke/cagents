@@ -2518,7 +2518,7 @@ impl Cagents {
             };
             (
                 command.name.clone(),
-                command_run::detail(command, context).into(),
+                command_run::detail(command, context, &anywhere).into(),
                 Message::Palette(Action::SavedCommand(command_run::Action::Choose(
                     command.id,
                 ))),
