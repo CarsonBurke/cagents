@@ -271,6 +271,15 @@ pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
         ],
         Message::Sidebar(SidebarAction::MarkAllRead) => &["mark read", "clear unread"],
         Message::Sidebar(SidebarAction::OpenWork) => &["board", "work", "branches"],
+        Message::Sidebar(SidebarAction::NewWorktree { .. }) => {
+            &["worktree", "create worktree", "new checkout", "new branch"]
+        }
+        Message::NewBrowser => &["browser", "new browser", "web page"],
+        Message::ChromeUi(chrome_ui::Action::CopyPath(_)) => &["path", "copy folder"],
+        Message::ChromeUi(chrome_ui::Action::CloseOthers(_)) => {
+            &["close others", "close all others"]
+        }
+        Message::ChatUi(chat_ui::Action::BranchPicker(..)) => &["fork", "branch chat"],
         _ => &[],
     }
 }
