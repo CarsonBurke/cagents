@@ -19,6 +19,7 @@ import dev.cagents.mobile.protocol.LimitWait
 import dev.cagents.mobile.protocol.LimitWaitChange
 import dev.cagents.mobile.protocol.MessageOutcome
 import dev.cagents.mobile.protocol.MergeOffer
+import dev.cagents.mobile.protocol.Stewarding
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.SendMode
@@ -880,6 +881,10 @@ class RemoteController(
     /** Commits, pushes, opens a pull request or merges one, as [step] asks, and says what came of it. */
     suspend fun takeStep(step: Call): WorkDone =
         answer(step).done ?: throw unexpected("what came of it", ErrorCode.OutcomeUnknown)
+
+    /** How a work item stands in the steward queue after [request], which reads or changes that; see docs/mobile-api.md#stewarding. */
+    suspend fun stewarding(request: Call): Stewarding =
+        answer(request).stewarding ?: throw unexpected("how it stands in the steward queue", ErrorCode.OutcomeUnknown)
 
     /** What [request] found; see docs/mobile-api.md#saved-conversations. */
     suspend fun searchHistory(request: Call.SearchHistory): SavedConversations =

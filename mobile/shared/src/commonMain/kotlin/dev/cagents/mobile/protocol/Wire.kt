@@ -63,6 +63,7 @@ sealed interface ServerLine {
         val next: WorkNext? = null,
         val merge: MergeOffer? = null,
         val done: WorkDone? = null,
+        val stewarding: Stewarding? = null,
         val accounts: Accounts? = null,
         val limit: LimitWait? = null,
         val received: Long? = null,
@@ -121,6 +122,7 @@ fun decodeServerLine(line: String): ServerLine {
             next = obj["next"]?.let { WireJson.decodeFromJsonElement<WorkNext>(it) },
             merge = obj["merge"]?.let { WireJson.decodeFromJsonElement<MergeOffer>(it) },
             done = obj["done"]?.let { WireJson.decodeFromJsonElement<WorkDone>(it) },
+            stewarding = obj["stewarding"]?.let { WireJson.decodeFromJsonElement<Stewarding>(it) },
             accounts = obj["accounts"]?.let { WireJson.decodeFromJsonElement<Accounts>(it) },
             limit = obj["limit"]?.let { WireJson.decodeFromJsonElement<LimitWait>(it) },
             received = obj.long("received"),
@@ -337,6 +339,21 @@ sealed class Call(val op: String) {
             message?.let { put("message", WireJson.encodeToJsonElement(it)) }
             if (anyway) put("anyway", true)
         }
+    }
+
+    /** Reads how [item] stands in the steward queue; it and the two below answer with a [Stewarding]. */
+    data class ReadStewarding(val item: String) : Call("work.stewarding") {
+        override fun params() = buildJsonObject { put("item", item) }
+    }
+
+    /** Queues [item] for an automation to steward, leaving its merge to the person. */
+    data class StewardWork(val item: String) : Call("work.steward") {
+        override fun params() = buildJsonObject { put("item", item) }
+    }
+
+    /** Takes [item] off the steward queue. */
+    data class UnstewardWork(val item: String) : Call("work.unsteward") {
+        override fun params() = buildJsonObject { put("item", item) }
     }
 
     data class AcknowledgeNotification(val id: String) : Call("notification.acknowledge") {

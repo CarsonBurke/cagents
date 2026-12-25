@@ -301,6 +301,7 @@ clock, so count how long until one from it: the phone's own may be off.
 | `work` | The `work` event, and `work.watch`, `work.unwatch`, `work.pull_request`, `work.changes` and `work.file`: the branches and pull requests in progress, and what each says and changes. See [Work in progress](#work-in-progress). |
 | `publish` | `work.next`, `work.commit`, `work.push` and `work.open_pull_request`: committing a branch's changes, pushing them and opening its pull request, each shown before it is done. Only for a phone paired to allow it. See [Committing, pushing and pull requests](#committing-pushing-and-pull-requests). |
 | `merge` | `work.merge_question` and `work.merge`: merging a pull request, with all that stands against it shown first. Only for a phone allowed to, and only while the computer's background service can merge. See [Merging](#merging). |
+| `steward` | `work.stewarding`, `work.steward` and `work.unsteward`: whether a listed item is in the steward queue, putting it there and taking it off. Only for a phone paired to start work, and only while the computer's background service keeps the queue. See [Stewarding](#stewarding). |
 | `attach_files` | `file.stage`, `file.discard` and `conversation.send_files`: up to 5 files that aren't images, such as a log or a PDF, with one message. See [Files](#files). |
 | `resume_uploads` | `file.resume`: a file whose connection dropped goes on from what the computer has. See [Files](#files). |
 | `message_keys` | The welcome's `service`, a message's `key`, and `message.outcome`: finding out what became of a message whose answer was lost. See [Messages whose answer was lost](#messages-whose-answer-was-lost). |
@@ -432,6 +433,9 @@ Detail requests return one page in the request's `ok` reply.
 | `work.open_pull_request` | `item`, `seen`, `title`, `body`, `draft` | Opens the pull request `next.pull_request` described, and answers with `done`. |
 | `work.merge_question` | `item`, `shown` | Asks GitHub what merging the item's pull request would do and what stands against it, and answers with that in `merge`. See [Merging](#merging). |
 | `work.merge` | `item`, `seen`, `message`, `anyway` | Merges what `merge` described, and answers with `done`. |
+| `work.stewarding` | `item` | Answers with how the item stands in the steward queue, in `stewarding`. See [Stewarding](#stewarding). |
+| `work.steward` | `item` | Puts the item at the end of the queue, without asking for its merge, and answers with its `stewarding`. |
+| `work.unsteward` | `item` | Takes the item off the queue, and answers with its `stewarding`. |
 | `history.search` | `query`, `project`, `from` | Answers with `saved`: the conversations in the computer's open projects, or in `project`, that match. See [Saved conversations](#saved-conversations). |
 | `history.reopen` | `session` | Opens the session a saved conversation is open in, reopening it if its provider stopped, and answers with `session`. |
 | `history.resume` | `conversation`, `prompt`, `idempotency_key` | Starts an agent that goes on with a saved conversation from `prompt`, and answers as `session.start` does. |
@@ -1361,6 +1365,40 @@ a `bad_request`. After either, read the question again. `outcome_unknown`, or a
 connection lost before the answer, means it may have merged: read the question
 again before another merge can be sent. `merged` says that it did. A merge still
 under way can finish after an answer without it, so keep saying it may have.
+
+### Stewarding
+
+The steward queue holds the branches and pull requests the person marked for an
+agent to work through. An automation of theirs on the computer takes them in
+turn, with the prompt and the permissions they gave it there: the prompt decides
+what is done, and is only told whether the person asked for the merge. On a computer with
+the `steward` feature the phone reads how a listed item stands in it, puts it
+there and takes it off. All three ops answer with `stewarding`:
+
+```json
+{"type":"ok","id":87,"stewarding":{
+  "state":"queued","text":"Steward: Queued 2",
+  "notes":["“Nightly” takes it when its turn comes"],"can_remove":true}}
+```
+
+- `state` is `queued`, `running`, `needs_you`, `finished` or `failed`, and
+  absent for an item that isn't in the queue.
+- `text` says it as the desktop does. One queued there to be merged as well
+  says "Steward and merge": show `text` rather than words of the phone's own.
+- `notes` say which automation takes it, that none does, or why it can't go on.
+- `can_mark` says that `work.steward` would queue it, for the first time or,
+  once finished or failed, again. The phone can't ask for the merge, and one
+  queued again no longer asks for the merge it had been queued with. An item
+  that waits or is worked on already stays as it is, however it was queued.
+- `can_remove` says that `work.unsteward` would take it off, which leaves the
+  branch and its pull request as they are. While an agent works on it, that is
+  refused.
+
+No event says that the queue changed: read it again when the item is shown,
+when the `work` event changes the item, and now and then while it waits or is
+worked on. After `outcome_unknown`, or a connection
+lost before the answer, either change may have been made: read it again. Asking
+for the same change twice does nothing more.
 
 ### Starting work
 

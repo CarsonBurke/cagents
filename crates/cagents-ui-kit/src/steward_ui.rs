@@ -8,17 +8,18 @@ use std::{borrow::Cow, collections::HashMap, path::Path, sync::Arc};
 use cosmic::{Element, Theme, iced, widget};
 use uuid::Uuid;
 
+pub use crate::candidates::steward::{line, merged, words};
 use crate::{
     candidates::{
         items::ItemRef,
-        steward::{Entry, Mode, Queue, Request, State},
+        steward::{Entry, Mode, Queue, Request, State, taken, was_to_merge},
     },
     design,
     github_identity::PullRequestKey,
     interaction::{RichTip, tooltip},
     model::AgentId,
     ui_controls::{Icon, owned, pointer_moves_focus, popover_item},
-    work::{Item, ItemKey, PullRequestState},
+    work::ItemKey,
 };
 
 const MENU_WIDTH: f32 = 280.0;
@@ -215,92 +216,11 @@ pub fn choices_for_all(queue: &Queue, items: &[ItemRef]) -> Vec<Choice> {
     choices
 }
 
-/// Whether the pull request that has all of `item`'s work has merged, where
-/// one is known.
-pub fn merged(item: &Item) -> Option<bool> {
-    let whole = ItemRef::of(item).pull_request.is_some();
-    let shown = item.pull_request.as_ref().filter(|_| whole)?;
-    Some(shown.state == PullRequestState::Merged)
-}
-
-/// Whether `entry`'s run ended and it was to be merged.
-fn was_to_merge(entry: &Entry) -> bool {
-    entry.state == State::Done && entry.mode == Mode::Merge
-}
-
-/// An entry's state in a few words, with its place while it waits and whether
-/// something besides its turn keeps it waiting. One that was to be merged says
-/// whether it is, as far as `merged` tells; see [`merged`].
-pub fn words(queue: &Queue, entry: &Entry, merged: Option<bool>) -> Cow<'static, str> {
-    let label = entry.state.label();
-    if let Some(merged) = merged.filter(|_| was_to_merge(entry)) {
-        return if merged {
-            "Merged".into()
-        } else {
-            format!("{label} · not merged").into()
-        };
-    }
-    if entry.state != State::Queued {
-        // Its run has something to say only while it can't go on.
-        return if entry.state == State::Running && entry.note.is_some() {
-            format!("{label} · held up").into()
-        } else {
-            label.into()
-        };
-    }
-    let held_up = if entry.automation.is_none() {
-        " · no automation on"
-    } else if entry.note.is_some() {
-        " · held up"
-    } else {
-        ""
-    };
-    queue
-        .entries
-        .iter()
-        .filter(|other| other.state == State::Queued)
-        .position(|other| other.id == entry.id)
-        .map_or(label.into(), |ahead| {
-            format!("{label} {}{held_up}", ahead + 1).into()
-        })
-}
-
-/// The same with what it is about, for where nothing beside it says that.
-pub fn line(queue: &Queue, entry: &Entry, merged: Option<bool>) -> String {
-    format!("{}: {}", entry.mode.label(), words(queue, entry, merged))
-}
-
 /// What the state doesn't say by itself: how far it is to be taken, by which
 /// automation, and why it is in that state.
 pub fn tip(entry: &Entry, merged: Option<bool>) -> RichTip<'static> {
-    let automation = entry.automation.as_ref().map(|it| it.name.as_str());
-    let taken = match (entry.state, automation) {
-        // The note says what else it waits for.
-        (State::Queued, Some(name)) if entry.note.is_some() => {
-            Some(format!("“{name}” takes it once it can"))
-        }
-        (State::Queued, Some(name)) => Some(format!("“{name}” takes it when its turn comes")),
-        (State::Queued, None) => Some("No automation that is on takes the queue".to_owned()),
-        (State::Running, Some(name)) if entry.agent.is_none() => Some(format!(
-            "“{name}” has taken it. Its agent hasn’t started yet"
-        )),
-        (State::Running, Some(name)) if entry.note.is_some() => {
-            Some(format!("“{name}” has taken it and can’t go on yet"))
-        }
-        (State::Running, Some(name)) => Some(format!("“{name}” is working on it")),
-        (State::NeedsMe, Some(name)) if entry.is_held() => {
-            Some(format!("“{name}” is working on it and waits for you"))
-        }
-        (State::Done, Some(name)) if was_to_merge(entry) && merged == Some(false) => Some(format!(
-            "“{name}” worked on it, and its pull request hasn’t merged. Its chat says how far it came"
-        )),
-        (State::NeedsMe | State::Done | State::Failed, Some(name)) => {
-            Some(format!("“{name}” worked on it"))
-        }
-        (_, None) => None,
-    };
     let mut tip = RichTip::new(entry.mode.label());
-    for note in taken.into_iter().chain(entry.note.clone()) {
+    for note in taken(entry, merged).into_iter().chain(entry.note.clone()) {
         tip = tip.note(note);
     }
     tip
