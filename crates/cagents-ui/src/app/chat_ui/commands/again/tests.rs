@@ -319,6 +319,44 @@ fn what_was_caught_goes_first() {
     chat.says_nothing();
 }
 
+/// A message sent while the chat is away is taken, and goes once, after what
+/// was caught.
+#[test]
+fn a_message_sent_meanwhile_goes_after_what_was_caught() {
+    for fate in CAUGHT {
+        let mut chat = Chat::open();
+        chat.publish(|snapshot| snapshot.capabilities.queue = true);
+        chat.say("Run the tests");
+        let caught = chat.going();
+        chat.service_goes(fate, true);
+
+        write(&mut chat.app, chat.card, "And then this");
+        assert!(chat.runtime().composer_submit_available(), "{fate:?}");
+        let submitted = Action::Submit(chat.target(), chat.runtime().submit_modes()[0]);
+        chat.update(submitted);
+        assert!(chat.app.waits_for_chat_return(chat.card), "{fate:?}");
+        assert_eq!(chat.runtime().composer_note(), None, "{fate:?}");
+
+        chat.is_back(|_| {});
+        assert_eq!(chat.going(), caught, "{fate:?}");
+        chat.says_nothing();
+        settle(&mut chat.app, chat.card, Ok(()));
+        chat.begins_a_turn();
+        let going = chat.going();
+        assert!(
+            matches!(
+                &going[..],
+                [(Command::Prompt { text, .. }, Some(key))]
+                    if text == "And then this" && Some(*key) != caught[0].1
+            ),
+            "{fate:?}: {going:?}"
+        );
+        settle(&mut chat.app, chat.card, Ok(()));
+        assert!(chat.going().is_empty(), "{fate:?}");
+        chat.says_nothing();
+    }
+}
+
 /// An answer goes again while the very question it was given to waits. One to
 /// a question that is gone has arrived, or answers nothing.
 #[test]
