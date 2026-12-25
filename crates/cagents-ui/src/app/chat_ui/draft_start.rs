@@ -1626,8 +1626,7 @@ impl Cagents {
         runtime.replace_edited_draft(text_editor::Content::new());
         runtime.error = None;
         runtime.view_refused = None;
-        runtime.model_picker = None;
-        runtime.close_account_picker();
+        runtime.close_start_pickers();
         runtime.set_session(pending.candidate.clone());
         // The checkpoint saves the candidate here. Only the host's reservation
         // publishes it to the shared pane, together with its draft lineage.

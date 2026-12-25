@@ -1,6 +1,8 @@
 //! One handle for a daemon-local actor or its authenticated retained owner.
 use super::retained_actor::journal::OutboxEntry;
-use super::retained_actor::transport::{ActorIdentity, RemoteActor, WeakRemote};
+use super::retained_actor::transport::{
+    ActorIdentity, RemoteActor, RetirementUnconfirmed, WeakRemote,
+};
 use super::{
     CourierEntry, IdleCloseOutcome, LocalHandle, Rejection, Store, TitleUnavailable, TurnState,
     Update, UpdateReadiness, UpgradeRestoreQueueBudget,
@@ -925,14 +927,16 @@ impl Handle {
         self.provider_state() == ProviderState::Parked
     }
 
+    /// Whether the provider, if it is idle, was asked to end and leave its chat
+    /// paused. Where its helper didn't answer, the caller decides who waits.
     pub fn try_retire_idle_provider(
         &self,
         generation: u64,
         detached: crate::daemon::owned_children::DetachedWork,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, RetirementUnconfirmed> {
         match &self.0 {
             Owner::Remote(remote) => remote.try_retire_idle_provider(generation, detached),
-            Owner::Local(local) => local.try_retire_idle_provider(generation, detached),
+            Owner::Local(local) => Ok(local.try_retire_idle_provider(generation, detached)?),
         }
     }
     pub fn usage(&self) -> chat::Usage {

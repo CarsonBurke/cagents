@@ -10,6 +10,7 @@ import socket
 import threading
 import tempfile
 import time
+import uuid
 import unittest
 from unittest import mock
 
@@ -564,6 +565,34 @@ class CodexToolRowsFixture(unittest.TestCase):
                 "sandbox_workspace_write": {"network_access": False, "writable_roots": []}}), chosen)
             permissions.write_text(json.dumps({**account, "ignoresResume": True}))
             self.assertEqual(resumed(later(), sandbox="danger-full-access"), {"type": "readOnly"})
+
+    def test_a_thread_the_session_index_names_keeps_its_name(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
+            home = Path(directory, "home")
+            home.mkdir()
+            named, unnamed = str(uuid.uuid4()), str(uuid.uuid4())
+            for thread in (named, unnamed):
+                PEER["write_rollout"](str(home), thread, directory)
+            Path(home, "session_index.jsonl").write_text("".join(line + "\n" for line in (
+                json.dumps({"id": named, "thread_name": "Page the orders"}), "{cut off",
+                json.dumps({"id": named, "thread_name": "Page the orders by cursor"}))))
+            peer = PEER["Scenario"]()
+
+            def name(method, thread):
+                [reply] = peer.request({"id": 1, "method": method, "params": {"threadId": thread}}, str(home))
+                return reply["result"]["thread"]["name"]
+
+            self.assertEqual(name("thread/read", named), "Page the orders by cursor")
+            self.assertEqual(name("thread/resume", named), "Page the orders by cursor")
+            self.assertEqual(name("thread/resume", unnamed), "Offline tool rows")
+            # A script written since names the threads it plays, not that one.
+            Path(home, "fixture-turn.json").write_text(json.dumps(
+                {"name": "Race", "answer": "Done.", "items": []}))
+            self.assertEqual(name("thread/resume", named), "Page the orders by cursor")
+            [started] = PEER["Scenario"]().request(
+                {"id": 2, "method": "thread/start", "params": {"cwd": directory}}, str(home))
+            self.assertEqual(started["result"]["thread"]["name"], "Race")
 
     def test_a_resumed_thread_serves_its_every_turn_with_thread_history(self):
         import json

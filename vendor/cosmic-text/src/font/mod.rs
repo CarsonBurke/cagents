@@ -21,6 +21,7 @@ use self_cell::self_cell;
 pub mod fallback;
 pub use fallback::{Fallback, PlatformFallback};
 
+pub(crate) use self::system::Trust;
 pub use self::system::*;
 mod system;
 
