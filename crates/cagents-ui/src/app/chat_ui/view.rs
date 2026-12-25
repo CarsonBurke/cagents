@@ -1868,6 +1868,14 @@ impl QueueTiming {
 enum LocalStatus {
     /// Still on its way, for the reason given.
     Waiting(String),
+    /// Held back longer than a load takes, for this reason, with the button
+    /// that does something about it.
+    Held {
+        why: String,
+        /// Whether it can end without the reader doing anything.
+        passes: bool,
+        control: Option<Element<'static, Message>>,
+    },
     /// Taken by the agent, which has yet to show it.
     Sent,
     /// Sent without the agent confirming it got it, under this key.
