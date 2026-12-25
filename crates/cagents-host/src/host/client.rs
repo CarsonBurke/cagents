@@ -381,7 +381,11 @@ fn serve_connection<R: Into<Answer>>(
 /// Serve a stream owned by an in-process unit test's private fixture. The
 /// kernel peer must be the test process itself to act as the synthetic user.
 #[cfg(test)]
-pub(super) fn serve_fixture_user(stream: UnixStream, client_id: ClientId, host: SharedHost) {
+pub(in crate::host) fn serve_fixture_user(
+    stream: UnixStream,
+    client_id: ClientId,
+    host: SharedHost,
+) {
     serve_with_fixture_user(stream, client_id, host, |peer| {
         peer.pid == std::process::id()
     });

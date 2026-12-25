@@ -16,18 +16,19 @@ use crate::terminal_ipc::named::{
     ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRequestTime, ChatRequestTimes,
     ChatRequestTimesReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent, ChatSentReply,
     ChatSettle, ChatStop, ChatStopReply, ChatTaskStop, ChatTaskStopReply, ChatUnfinished,
-    ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel, HostedChat,
-    InterruptAgent, LimitWaitChange, LimitWaits, MergePullRequest, MergePullRequestReply,
-    MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine,
-    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices,
-    PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName, ReopenObservedProject,
-    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SearchFiles, SendOnce,
-    SessionListing, SessionListingV2, ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent,
-    StartAgentReply, StartAttached, StartAttachedReply, StartUpdate, StartUpdateReply,
-    StewardQueue, StewardQueueReply, TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus,
-    UpdateStatusReply, UsageReport, UsageReportReply, WatchFiles, WorkFetch, WorkHolders,
-    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
-    WorkspaceSequenceReply, WorktreeCreation,
+    ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel,
+    DaemonShutdownWaiting, DaemonShutdownWaitingReply, HostedChat, InterruptAgent, LimitWaitChange,
+    LimitWaits, MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions,
+    MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
+    PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, Recorded,
+    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2,
+    ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
+    StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
+    TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport,
+    UsageReportReply, WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack,
+    WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
+    WorktreeCreation,
 };
 
 mod accounts;
@@ -245,6 +246,17 @@ fn dispatch(
         Some(crate::device_trust::RelayStatuses::CAPABILITY) => {
             device::relay_statuses(host, client_id, frame, proof)
         }
+        Some(DaemonShutdownWaiting::CAPABILITY) => {
+            let DaemonShutdownWaiting = payload::<DaemonShutdownWaiting>(frame)?;
+            reply::<DaemonShutdownWaiting>(
+                frame,
+                proof,
+                DaemonShutdownWaitingReply {
+                    waiting: host.lifecycle().shutdown_waiting(),
+                },
+                Vec::new(),
+            )
+        }
         Some(crate::device_trust::Sessions::CAPABILITY) => {
             device::sessions(host, client_id, frame, proof)
         }
@@ -380,6 +392,9 @@ fn dispatch(
         }
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)
+        }
+        Some(crate::work::RemovalBlocker::CAPABILITY) => {
+            worktrees::removal_blocker(host, client_id, frame, proof)
         }
         Some(WorkFetch::CAPABILITY) => worktrees::fetch(host, client_id, frame, proof),
         Some(device_service::file_upload::TerminalFilePart::CAPABILITY) => {
@@ -656,6 +671,7 @@ fn reopen_observed_project(
 /// request.
 fn needs(frame: &NamedEnvelope, capability: Option<Capability>) -> Needs {
     match capability {
+        Some(DaemonShutdownWaiting::CAPABILITY) => Needs::Nothing,
         Some(AttachCheckedTerminal::CAPABILITY) => payload::<AttachCheckedTerminal>(frame)
             .map_or(Needs::Nothing, |attach| {
                 Needs::Session(Kind::Terminal, attach.terminal_id)

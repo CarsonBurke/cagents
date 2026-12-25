@@ -132,6 +132,8 @@ pub enum Capability {
     WorkFetch,
     ProjectTrustV2,
     ChatRequestTimes,
+    DaemonShutdownWaiting,
+    WorktreeRemovalBlocker,
 }
 
 impl Capability {
@@ -234,6 +236,8 @@ impl Capability {
         Self::WorkFetch,
         Self::ProjectTrustV2,
         Self::ChatRequestTimes,
+        Self::DaemonShutdownWaiting,
+        Self::WorktreeRemovalBlocker,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -340,6 +344,8 @@ impl Capability {
             Self::WorkFetch => "work.fetch.v1",
             Self::ProjectTrustV2 => "project.trust.v2",
             Self::ChatRequestTimes => "chat.request_times.v1",
+            Self::DaemonShutdownWaiting => "daemon.shutdown_waiting.v1",
+            Self::WorktreeRemovalBlocker => "worktree.removal_blocker.v1",
         }
     }
 

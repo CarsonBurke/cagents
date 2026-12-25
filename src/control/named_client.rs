@@ -136,6 +136,18 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + timeout)
     }
 
+    /// Whether a card's worktree is currently blocked from removal by hosted
+    /// work or a running process, attributed to this connection's caller.
+    /// `Ok(None)` from a daemon that predates it; `Ok(Some(None))` when
+    /// nothing blocks removal.
+    pub fn removal_blocker(
+        &mut self,
+        request: crate::work::RemovalBlocker,
+        timeout: Duration,
+    ) -> Result<Option<Option<String>>, ControlError> {
+        self.request_named_until(request, Instant::now() + timeout)
+    }
+
     /// Fetches the remotes of the project `scope` names so work that landed
     /// upstream counts as landed. `Ok(None)` from a daemon that predates it.
     pub fn work_fetch(
@@ -276,6 +288,24 @@ impl ControlClient {
             Some(reply) => Ok(Some(reply.0)),
             None => self.chat_unfinished(crate::chat::unfinished::Request::Settle(sessions)),
         }
+    }
+
+    /// What an in-progress daemon shutdown is currently waiting on, if
+    /// anything. `Ok(None)` from a daemon that predates it.
+    pub fn daemon_shutdown_waiting(&mut self) -> Result<Option<Option<String>>, ControlError> {
+        Ok(self
+            .request_named(crate::terminal_ipc::named::DaemonShutdownWaiting)?
+            .map(|reply| reply.waiting))
+    }
+
+    /// Like [`Self::daemon_shutdown_waiting`], bounded by `deadline`.
+    pub fn daemon_shutdown_waiting_before(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Option<Option<String>>, ControlError> {
+        Ok(self
+            .request_named_until(crate::terminal_ipc::named::DaemonShutdownWaiting, deadline)?
+            .map(|reply| reply.waiting))
     }
 
     /// The commands agents run in the background, which stopping the daemon
@@ -1436,6 +1466,19 @@ mod tests {
                     force: true,
                     sign_in: crate::terminal_ipc::named::SignIn::Finished,
                 })
+                .unwrap(),
+            None
+        );
+        // Nor can it say whether a worktree removal is currently blocked.
+        assert_eq!(
+            client
+                .removal_blocker(
+                    crate::work::RemovalBlocker {
+                        scope: crate::work::Scope::All,
+                        item: "feature".into(),
+                    },
+                    Duration::from_secs(5),
+                )
                 .unwrap(),
             None
         );

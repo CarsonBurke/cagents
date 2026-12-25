@@ -291,6 +291,14 @@ pub struct ClearingPlan {
     pub stays: Option<String>,
 }
 
+/// Asks why the card named by `item` cannot be removed right now, using the
+/// daemon's occupancy and process checks for the requesting caller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovalBlocker {
+    pub scope: Scope,
+    pub item: String,
+}
+
 impl RemovalPlan {
     /// What removal keeps and loses, in a sentence.
     pub fn summary(&self) -> String {
