@@ -788,7 +788,7 @@ fn files_undo_could_put_back_are_named_before_they_go() {
         let all = Capabilities::supported();
         assert_eq!(fixture.review_offering(all), named);
         // An app from before it is told too, as well as it can show it.
-        let older = fixture.review_offering(all.without(Capability::WorktreeDisconnected));
+        let older = fixture.review_offering(all.without(Capability::WorktreeDiscards));
         assert!(matches!(older.content, Content::Inspected(_)));
         assert_eq!(older.token(), named.token());
         let inspection = older.inspection().unwrap();

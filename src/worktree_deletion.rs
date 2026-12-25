@@ -91,8 +91,8 @@ pub enum Content {
         token: String,
     },
     /// Inspected, and files somebody discarded there, of which copies are kept,
-    /// can't be put back afterwards. No snapshot holds them. Also only for a client
-    /// that offered [`Capability::WorktreeDisconnected`].
+    /// can't be put back afterwards. No snapshot holds them. Only for a client that
+    /// offered [`Capability::WorktreeDiscards`]; see [`Review::readable_by`].
     WithDiscards {
         inspection: Inspection,
         /// Says so in a sentence.
@@ -105,12 +105,15 @@ impl Review {
     /// says of [`Content::Missing`] also asks about the disk, and it names
     /// ignored files among what is lost.
     pub fn readable_by(mut self, capabilities: Capabilities) -> Self {
-        if capabilities.contains(Capability::WorktreeDisconnected) {
-            return self;
-        }
         self.content = match self.content {
-            Content::Disconnected { branch, token } => Content::Missing { branch, token },
-            Content::WithDiscards { mut inspection, .. } => {
+            Content::Disconnected { branch, token }
+                if !capabilities.contains(Capability::WorktreeDisconnected) =>
+            {
+                Content::Missing { branch, token }
+            }
+            Content::WithDiscards { mut inspection, .. }
+                if !capabilities.contains(Capability::WorktreeDiscards) =>
+            {
                 let discarded = IgnoredEntry {
                     path: "discarded files that Undo could still put back".into(),
                     directory: false,
