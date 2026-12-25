@@ -44,7 +44,9 @@ pub fn package_upgrade_waits() -> bool {
         // An open window is one of those that would have to close.
         Ok(Some(Unfinished::LeftBehind(_))) => !crate::instance::window_is_initialized(),
         Ok(Some(Unfinished::Begun)) => true,
-        Ok(None) | Err(_) => false,
+        Ok(None) => false,
+        // Nobody can say who serves while one takes the other's place.
+        Err(_) => Kept::of("package").is_ok_and(|kept| kept.began()),
     }
 }
 
@@ -95,14 +97,15 @@ pub fn run_package_upgrade() -> Result<bool, UpdateError> {
         return Ok(false);
     };
     let deadline = Instant::now() + PACKAGE_UPGRADE_LIMIT;
-    let (mut guard, unfinished) = loop {
+    let mut guard = loop {
         // Another one may have finished it, and the windows it opens need the
-        // fence.
-        let Some(unfinished) = package.unfinished(package.service.running()?) else {
+        // fence. While it is at it, nobody can say who serves.
+        let running = crate::daemon::running_process_at(&package.service.paths);
+        if running.is_ok_and(|running| package.unfinished(running).is_none()) {
             return Ok(false);
-        };
+        }
         match UiUpdateGuard::acquire() {
-            Ok(guard) => break (guard, unfinished),
+            Ok(guard) => break guard,
             Err(error)
                 if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
             {
@@ -110,6 +113,9 @@ pub fn run_package_upgrade() -> Result<bool, UpdateError> {
             }
             Err(error) => return Err(error.into()),
         }
+    };
+    let Some(unfinished) = package.unfinished(package.service.running()?) else {
+        return Ok(false);
     };
     let kept = &package.service.kept;
     let begun = kept.began();
@@ -129,7 +135,8 @@ pub fn run_package_upgrade() -> Result<bool, UpdateError> {
     let closed = kept.windows();
     if let Err(error) = kept.finish() {
         eprintln!("Could not remove what a package upgrade kept: {error}");
-        // Each window would begin this again as it opens.
+        // The guard opens those it closed. Each looks here once more and finds
+        // the new service.
         return Ok(true);
     }
     let slots: Vec<_> = closed.slots.into_iter().collect();
@@ -192,6 +199,9 @@ impl Package {
             self.close_windows(guard)?;
             parked.check_running()?;
             service.end(running, false)?;
+        } else if service.paths.is_unserved() {
+            // The desktop those windows were on ended meanwhile.
+            service.kept.forget_displays()?;
         }
         let lease = service.lease()?;
         service.kept.copy_stores().map_err(in_plain_words)?;
@@ -279,6 +289,16 @@ impl Kept {
             (earlier, now) => now.or(earlier),
         };
         self.note("windows", &closed)
+    }
+
+    fn forget_displays(&self) -> Result<(), UpdateError> {
+        self.note(
+            "windows",
+            &ClosedWindows {
+                displays: None,
+                ..self.windows()
+            },
+        )
     }
 }
 
@@ -372,7 +392,10 @@ mod tests {
             kept: Kept::beside(data.path().to_path_buf(), "package"),
         };
         assert!(service.running().unwrap().is_none());
+        assert!(service.paths.is_unserved());
         let lease = service.lease().unwrap();
+        // Nobody has served there by that alone.
+        assert!(service.paths.is_unserved());
         // It is this process's now.
         assert!(LeaseHandoff::try_acquire(&service.paths).unwrap().is_none());
         drop(lease);

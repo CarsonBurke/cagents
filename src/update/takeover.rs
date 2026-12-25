@@ -788,9 +788,12 @@ impl Kept {
         self.note("hosted", hosted)
     }
 
+    /// On the disk before anything it is about ends.
     fn note(&self, name: &str, content: &impl Serialize) -> Result<(), UpdateError> {
         let partial = self.directory.join(format!("{name}.partial"));
-        fs::write(&partial, serde_json::to_vec(content)?)?;
+        let mut file = File::create(&partial)?;
+        file.write_all(&serde_json::to_vec(content)?)?;
+        file.sync_all()?;
         Ok(fs::rename(
             partial,
             self.directory.join(format!("{name}.json")),
