@@ -3810,7 +3810,7 @@ impl ControlClient {
     /// [`Self::device_operation`] answered by `deadline`, or failed with a
     /// timeout.
     #[cfg(feature = "ui")]
-    pub(crate) fn device_operation_until(
+    pub fn device_operation_until(
         &mut self,
         operation: crate::device_service::Operation,
         deadline: Instant,
