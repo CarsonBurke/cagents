@@ -457,7 +457,9 @@ impl Row {
 }
 
 /// How far beyond where it was opened the picker lists conversations.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Reach {
     Worktree,
     #[default]

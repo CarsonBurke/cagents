@@ -46,6 +46,52 @@ impl Cagents {
         })
     }
 
+    pub(in crate::app) fn hash_kept_pull_request(&self, state: &mut impl std::hash::Hasher) {
+        use cosmic::widget::text_editor::LineEnding;
+        use std::hash::Hash;
+        let Some(dialog) = self.dialogs.pull_request.as_ref() else {
+            false.hash(state);
+            return;
+        };
+        if (dialog.worktree.as_deref()).is_some_and(|path| path.to_str().is_none()) {
+            false.hash(state);
+            return;
+        }
+        true.hash(state);
+        dialog.repository.hash(state);
+        dialog.project_id.hash(state);
+        dialog
+            .worktree
+            .as_deref()
+            .and_then(|path| path.to_str())
+            .hash(state);
+        dialog.branch.hash(state);
+        dialog.base.hash(state);
+        dialog.head.hash(state);
+        dialog.edited.hash(state);
+        if !dialog.edited {
+            dialog.title.hash(state);
+            let content = &dialog.body.0;
+            let line_count = content.line_count();
+            line_count.hash(state);
+            for index in 0..line_count {
+                content.with_line(index, |line| {
+                    line.text.hash(state);
+                    if index + 1 < line_count {
+                        let ending = if line.ending == LineEnding::None {
+                            LineEnding::default().as_str()
+                        } else {
+                            line.ending.as_str()
+                        };
+                        ending.hash(state);
+                    }
+                });
+            }
+        }
+        dialog.draft.hash(state);
+        dialog.candidate.hash(state);
+    }
+
     pub(in crate::app) fn reopen_pull_request(&mut self, kept: KeptPullRequest) -> Task<Message> {
         let (Some(repository), Some(project)) = (kept.repository, kept.project) else {
             return Task::none();

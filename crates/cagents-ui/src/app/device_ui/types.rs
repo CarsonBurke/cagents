@@ -504,7 +504,9 @@ pub enum OpenFailure {
     },
     Other(String),
 }
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Default, Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Panel {
     #[default]
     Files,

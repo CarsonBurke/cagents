@@ -62,6 +62,20 @@ impl State {
             conversation: row.conversation().map(str::to_owned),
         })
     }
+
+    fn hash_chosen(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let chosen = match self.selected {
+            None => self
+                .returning
+                .as_ref()
+                .map(|chosen| (chosen.card, chosen.conversation.as_deref())),
+            Some(at) => self
+                .row_at(at)
+                .map(|row| (Some(row.card), row.conversation())),
+        };
+        chosen.hash(state);
+    }
 }
 
 impl Cagents {
@@ -82,6 +96,57 @@ impl Cagents {
             replace: state.replace,
             asked_from: state.asked_from,
         })
+    }
+
+    pub(in crate::app) fn hash_kept_resume(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let resume = &self.resume_ui;
+        if !resume.open {
+            false.hash(state);
+            return;
+        }
+        let named = (resume.scope.as_ref()).is_none_or(|scope| {
+            let worktree = scope.worktree.iter();
+            (scope.roots.iter())
+                .chain(worktree.flat_map(|worktree| worktree.roots.iter().chain(&worktree.nested)))
+                .all(|path| path.to_str().is_some())
+        });
+        if !named {
+            false.hash(state);
+            return;
+        }
+        true.hash(state);
+        resume.query.hash(state);
+        match &resume.scope {
+            None => false.hash(state),
+            Some(scope) => {
+                true.hash(state);
+                scope.reach.hash(state);
+                scope.project.hash(state);
+                scope.roots.len().hash(state);
+                for path in &scope.roots {
+                    path.as_os_str().hash(state);
+                }
+                match &scope.worktree {
+                    None => false.hash(state),
+                    Some(worktree) => {
+                        true.hash(state);
+                        worktree.label.hash(state);
+                        worktree.roots.len().hash(state);
+                        for path in &worktree.roots {
+                            path.as_os_str().hash(state);
+                        }
+                        worktree.nested.len().hash(state);
+                        for path in &worktree.nested {
+                            path.as_os_str().hash(state);
+                        }
+                    }
+                }
+            }
+        }
+        resume.hash_chosen(state);
+        resume.replace.hash(state);
+        resume.asked_from.hash(state);
     }
 
     pub(in crate::app) fn reopen_resume(&mut self, kept: KeptResume) -> Task<Message> {
