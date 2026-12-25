@@ -1174,7 +1174,12 @@ impl Cagents {
                 views,
             } => {
                 if receipt.identity != self.workspace_model.identity {
-                    return Task::none();
+                    // The registry that answered is gone, and with it the only
+                    // answer a deletion waiting on it gets.
+                    return match edit {
+                        ModelEdit::DeleteChannel { id } => self.channel_deletion_accepted(id),
+                        _ => Task::none(),
+                    };
                 }
                 let operation = match &edit {
                     ModelEdit::ChangeView { operation, .. } => Some(*operation),
@@ -1233,6 +1238,7 @@ impl Cagents {
                     | ModelEdit::RetireUnnamedChannel { home, .. } => {
                         self.finish_channel_reopen(home.channel)
                     }
+                    ModelEdit::DeleteChannel { id } => self.channel_deletion_accepted(id),
                     _ => Task::none(),
                 };
                 let projected = title
@@ -1263,6 +1269,10 @@ impl Cagents {
                     &format!("Could not reopen the channel: {error}. Try reopening again."),
                 );
                 Task::none()
+            }
+            ModelUpdate::DeletionRefused { channel, error } => {
+                tracing::warn!(%channel, %error, "the registry refused to delete a channel");
+                self.channel_deletion_refused(channel, error)
             }
             ModelUpdate::RetitleRefused { channel, error } => {
                 tracing::warn!(%channel, %error, "the registry refused a change of a channel's name");
