@@ -9,7 +9,7 @@ use crate::{
     repository::{RemovedWorktree, WorktreeLockStatus},
     worktree_cleanup::{WORKTREE_CHANGED, is_worktree_changed},
     worktree_content::{Blocker, Verdict},
-    worktree_deletion::{Confirmed, Content, Reply, Request, Review, SessionKind},
+    worktree_deletion::{Confirmed, Content, Judgement, Reply, Request, Review, SessionKind},
 };
 
 /// Reviews and deletions this window has running at once. Each review reads a
@@ -153,6 +153,10 @@ impl Answer {
             merged_pull_request: None,
             unpushed: None,
             sessions: Vec::new(),
+            judgement: Some(Judgement {
+                disposable: Some(crate::repository::default_disposable_ignored_directories()),
+                ..Default::default()
+            }),
         }))
     }
 }
@@ -287,7 +291,7 @@ impl Saved {
         };
         Some(Self {
             held,
-            ignored: inspection.and_then(left_out),
+            ignored: inspection.and_then(|found| left_out(found, disposable(review))),
             refname,
         })
     }
@@ -349,27 +353,22 @@ fn clear_abandoned_lock(subject: &Subject, store: &StateStore) -> bool {
 pub(super) fn review(subject: &Subject) -> Answer {
     review_with(
         subject,
-        crate::device_service::request_worktree_deletion,
+        crate::device_service::request_worktree_review,
         crate::device_service::request_worktree_removal_check,
     )
 }
 
 fn review_with(
     subject: &Subject,
-    ask: impl FnOnce(Request) -> Result<Option<Reply>, WorktreeDeletionError>,
+    ask: impl FnOnce(PathBuf, PathBuf) -> Result<Option<Box<Review>>, WorktreeDeletionError>,
     ask_older: impl FnOnce(
         PathBuf,
         String,
     ) -> Result<crate::device_service::worktree_removal::CheckResult, String>,
 ) -> Answer {
     use crate::device_service::worktree_removal::CheckResult;
-    let request = Request::Review {
-        repository: subject.repository.clone(),
-        path: subject.path.clone(),
-    };
-    match ask(request) {
-        Ok(Some(Reply::Reviewed(review))) => Answer::Reviewed(Arc::from(review)),
-        Ok(Some(_)) => Answer::unknown("cagents gave an unexpected answer"),
+    match ask(subject.repository.clone(), subject.path.clone()) {
+        Ok(Some(review)) => Answer::Reviewed(Arc::from(review)),
         Ok(None) => {
             let Some(main) = &subject.device_main else {
                 return Answer::Refused(OUTDATED_SERVICE.into());
@@ -398,6 +397,10 @@ fn review_with(
 
 const OUTDATED_SERVICE: &str = "cagents' background service is older than this window and can't \
      check what would be lost. Restart it, then try again.";
+
+/// What a review by a service from before [`Judgement`] leaves out.
+const UNJUDGED: &str = "cagents' background service is older than this window, so it didn't look \
+     for stashed changes or for pull requests into the branch.";
 
 /// Deletes the worktree on the person's `consent`. Blocks.
 pub(super) fn delete(subject: &Subject, consent: &Consent) -> Result<Done, Failure> {
@@ -563,9 +566,9 @@ pub(super) fn landed_branch(review: &Review) -> Option<&str> {
 
 /// Whether `answer` has nothing for the person to read or choose before the
 /// worktree goes: no work that isn't on a branch, no ignored files that may be
-/// theirs, no agent at work, no terminal, no refusal, and no branch that could
-/// go too. This names all that is fine, so whatever else a review may come to
-/// say has to be shown first.
+/// theirs, nothing stashed, no agent at work, no terminal, no refusal, and no
+/// branch that could go too. This names all that is fine, so whatever else a
+/// review may come to say has to be shown first.
 pub(super) fn nothing_to_show(answer: &Answer) -> bool {
     let Answer::Reviewed(review) = answer else {
         return false;
@@ -576,6 +579,14 @@ pub(super) fn nothing_to_show(answer: &Answer) -> bool {
         // They stay on the branch.
         unpushed: _,
         sessions,
+        judgement:
+            Some(Judgement {
+                stash: None,
+                // Both are about a branch that could go.
+                elsewhere: _,
+                base_of: _,
+                disposable: _,
+            }),
     } = &**review
     else {
         return false;
@@ -600,7 +611,7 @@ pub(super) fn nothing_to_show(answer: &Answer) -> bool {
         && [staged, modified, untracked].into_iter().all(|n| *n == 0)
         && filtered.is_empty()
         && nested.is_empty()
-        && notable_ignored(inspection).is_none()
+        && notable_ignored(inspection, disposable(review)).is_none()
         && token.is_some()
         && sessions
             .iter()
@@ -608,9 +619,31 @@ pub(super) fn nothing_to_show(answer: &Answer) -> bool {
 }
 
 /// Whether the branch goes too unless the person says otherwise: its pull
-/// request merged at the very commit the worktree is on.
+/// request merged at the very commit the worktree is on, and nothing speaks for
+/// keeping it.
 pub(super) fn deletes_branch_by_default(review: &Review) -> bool {
-    review.merged_pull_request.is_some() && landed_branch(review).is_some()
+    review.merged_pull_request.is_some()
+        && landed_branch(review).is_some()
+        && branch_doubt(review).is_none()
+}
+
+/// What speaks for keeping a branch that could go, in one line. Only a person
+/// who saw it may tick such a branch.
+pub(super) fn branch_doubt(review: &Review) -> Option<String> {
+    match &review.judgement {
+        Some(judgement) => judgement.reasons().into_iter().next(),
+        None => Some(UNJUDGED.to_owned()),
+    }
+}
+
+/// The ignored folders that tools fill again, as the project lists them. None
+/// while its list isn't known, so whatever is ignored counts as the person's.
+fn disposable(review: &Review) -> &[String] {
+    review
+        .judgement
+        .as_ref()
+        .and_then(|judgement| judgement.disposable.as_deref())
+        .unwrap_or_default()
 }
 
 /// Where a worktree's consequences are told.
@@ -726,6 +759,18 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
             }
         }
     }
+    // The control that asks about the branch says it otherwise.
+    if !matches!(
+        telling,
+        Telling::Alone {
+            branch_offered: true
+        }
+    ) {
+        said.kept.extend(match &review.judgement {
+            Some(judgement) => judgement.stashed(),
+            None => Some(UNJUDGED.to_owned()),
+        });
+    }
     let names = |all: &[String]| named(&all.iter().map(String::as_str).collect::<Vec<_>>(), 0);
     match inspection.nested.as_slice() {
         [] => {}
@@ -743,7 +788,7 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
             names(&inspection.filtered)
         ));
     }
-    if let Some(ignored) = notable_ignored(inspection) {
+    if let Some(ignored) = notable_ignored(inspection, disposable(review)) {
         said.lost.push(ignored);
     }
     said
@@ -751,11 +796,13 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
 
 /// The ignored files a person may have made, leaving out folders that tools
 /// fill again.
-fn notable_ignored(inspection: &crate::worktree_content::Inspection) -> Option<String> {
-    let disposable = crate::repository::default_disposable_ignored_directories();
+fn notable_ignored(
+    inspection: &crate::worktree_content::Inspection,
+    disposable: &[String],
+) -> Option<String> {
     // Only the first entries are listed; what the rest are is unknown.
     let (notable, unlisted) = crate::repository::ignored_beyond(
-        &disposable,
+        disposable,
         &inspection.ignored,
         inspection.ignored_total,
     );
@@ -771,14 +818,16 @@ fn notable_ignored(inspection: &crate::worktree_content::Inspection) -> Option<S
 
 /// The names of all ignored files, those a person may have made first, since
 /// tools make the others again.
-fn left_out(inspection: &crate::worktree_content::Inspection) -> Option<String> {
+fn left_out(
+    inspection: &crate::worktree_content::Inspection,
+    disposable: &[String],
+) -> Option<String> {
     let total = inspection.ignored_total as usize;
     if total == 0 {
         return None;
     }
-    let disposable = crate::repository::default_disposable_ignored_directories();
     let (mut names, _) = crate::repository::ignored_beyond(
-        &disposable,
+        disposable,
         &inspection.ignored,
         inspection.ignored_total,
     );
@@ -804,6 +853,7 @@ fn short_ref(name: &str) -> &str {
 /// group's list says it of each.
 pub(super) fn group_consequences<'a>(reviews: impl Iterator<Item = &'a Review>) -> Consequences {
     let (mut saved, mut unpushed, mut ignored, mut missing) = (0, 0, 0, 0);
+    let (mut stashed, mut unjudged) = (0, false);
     for review in reviews {
         let Some(inspection) = review.inspection() else {
             missing += 1;
@@ -816,7 +866,11 @@ pub(super) fn group_consequences<'a>(reviews: impl Iterator<Item = &'a Review>) 
                 && inspection.branch.is_some()
                 && review.unpushed.is_some_and(|commits| commits > 0),
         );
-        ignored += usize::from(notable_ignored(inspection).is_some());
+        ignored += usize::from(notable_ignored(inspection, disposable(review)).is_some());
+        match &review.judgement {
+            Some(judgement) => stashed += usize::from(judgement.stash.is_some()),
+            None => unjudged = true,
+        }
     }
     let has = |n: usize, what: &str| {
         format!(
@@ -857,6 +911,15 @@ pub(super) fn group_consequences<'a>(reviews: impl Iterator<Item = &'a Review>) 
             "{}, which Git snapshots save first.",
             has(saved, "unsaved work")
         ));
+    }
+    if stashed > 0 {
+        said.kept.push(format!(
+            "{}, named above.",
+            has(stashed, "a stash to check")
+        ));
+    }
+    if unjudged {
+        said.kept.push(UNJUDGED.to_owned());
     }
     said
 }

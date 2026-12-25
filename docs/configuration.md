@@ -679,8 +679,9 @@ ignored-file check cannot finish, the notice says so instead of reporting
 nothing. Each merged worktree is noticed once per app launch.
 
 The notice never deletes anything. To remove a worktree, choose **Delete
-worktree** from its menu in Projects and confirm; the branch is retained. To
-have finished ones deleted without being asked, turn on
+worktree** from its menu in Projects and confirm. The branch stays unless
+**Delete the branch … too** is ticked, as it usually is after a merge into the
+default branch. To have finished ones deleted without being asked, turn on
 [Delete finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves).
 The option is saved as
 `notify_merged_worktrees`; a value saved under its earlier name,
@@ -697,6 +698,10 @@ name matches at any depth, including its nested contents, but only where Git
 ignores the directory as a whole. With only `.env` in `.gitignore`, `build/.env`
 is reported. A regular file with a listed name is reported too, and so is other
 ignored content, such as `.env`. `.pyc` files in `__pycache__` are left out.
+
+The dialog that deletes a worktree reads this list too: it doesn't mention a
+listed directory that Git ignores as a whole, and names other ignored files as
+lost. If the list can't be read, it names them all.
 
 `cagents work rm --landed` reads this list too, and is stricter. It leaves a
 worktree with any ignored file or folder except:

@@ -4561,6 +4561,51 @@ fn a_merged_branch_goes_with_its_worktree_unless_unticked() {
     }
 }
 
+/// The daemon's word against deleting a branch leaves it unticked, also when it
+/// comes at the second look at one that was ticked by default. The person's own
+/// tick still counts.
+#[test]
+fn a_stash_unticks_the_branch_until_the_person_ticks_it() {
+    let merged = |stash: Option<&str>| {
+        reviewed(|review, inspection| {
+            review.merged_pull_request = Some(12);
+            review.judgement.as_mut().unwrap().stash = stash.map(Into::into);
+            inspection.verdict = crate::worktree_content::Verdict::Landed;
+        })
+    };
+    let (mut app, _directory, project, [first, _]) = two_worktrees();
+    drop(app.handle_project_action(Action::Command {
+        project_id: project,
+        worktree_id: Some(first.id),
+        command: ProjectCommand::Delete,
+    }));
+    for (answer, tick, deletes) in [
+        (merged(None), None, true),
+        (merged(Some("it has changes stashed")), None, false),
+        (merged(Some("it has changes stashed")), Some(true), true),
+        // They ticked it knowing of the stash.
+        (merged(Some("it has changes stashed")), None, true),
+    ] {
+        app.project_ui
+            .answer_deletion_check(first.id, answer.clone());
+        if let Some(tick) = tick {
+            drop(app.handle_project_action(Action::DeleteBranchToo("feature".into(), tick)));
+        }
+        drop(app.handle_project_action(Action::ConfirmDelete));
+        assert_eq!(
+            Some(&app.project_ui.deletions[&first.id].consent),
+            answer.consent(deletes).as_ref()
+        );
+        let target = app.project_ui.deletions[&first.id].target.clone();
+        drop(app.handle_project_action(Action::Deleted {
+            capture: Box::new(app.capture_worktree_removal(&target)),
+            target,
+            result: Err(Failure::reconfirm(WORKTREE_CHANGED)),
+        }));
+        drop(app.handle_project_action(Action::RetryDelete(first.id)));
+    }
+}
+
 /// An answer about one branch says nothing of another that the worktree is on
 /// by the second look, ticked or not.
 #[test]

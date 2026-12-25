@@ -127,6 +127,24 @@ impl Fixture {
         assert_eq!(shared.projects[&self.repository].scan_error, None);
     }
 
+    /// The poll that finds no remotes yet is the last for minutes, so what a
+    /// test then says of its pull requests stands.
+    #[cfg(target_os = "linux")]
+    fn await_poll(&self) {
+        let handle = self.service.handle();
+        let (shared, waited) = handle
+            .0
+            .updated
+            .wait_timeout_while(
+                handle.shared(),
+                std::time::Duration::from_secs(30),
+                |shared| shared.projects[&self.repository].forge != crate::work::Forge::NotGitHub,
+            )
+            .unwrap();
+        drop(shared);
+        assert!(!waited.timed_out(), "the fixture was never polled");
+    }
+
     fn plan(&self, item: &str) -> RemovalPlan {
         match self.process(Request::RemovalPlan {
             scope: Scope::All,
@@ -298,6 +316,107 @@ fn a_clearing_plan_leaves_what_a_person_might_miss() {
     assert_eq!(stays("landed"), None);
 }
 
+/// What the plan of one removal says about the stash, the default branch, open
+/// pull requests and ignored folders is what clearing several goes by, and a
+/// branch that is still merged into stays.
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
+fn one_judgement_covers_a_plan_and_a_clearing() {
+    let Some(root) = isolated("one_judgement_covers_a_plan_and_a_clearing") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let repository = &fixture.repository;
+    let landed = repository.join(".worktrees/landed");
+    let handle = fixture.service.handle();
+    let judged = || {
+        handle
+            .judged_removal_plan(&fixture.host, &Scope::All, "landed", false)
+            .unwrap()
+    };
+    let stays = || {
+        let request = crate::work::PlanClearing {
+            scope: Scope::All,
+            item: "landed".into(),
+        };
+        handle.clearing_plan(&fixture.host, &request).unwrap().stays
+    };
+    fixture.refresh();
+    fixture.await_poll();
+    let (_, judgement) = judged();
+    assert_eq!(judgement.reasons(), Vec::<String>::new());
+    assert!(judgement.disposable.unwrap().contains(&"target".to_owned()));
+
+    std::fs::write(landed.join("readme"), "half done\n").unwrap();
+    git(&landed, &["stash", "push", "-q"]);
+    let (_, judgement) = judged();
+    assert!(judgement.stash.is_some());
+    assert_eq!(judgement.stash, stays());
+    git(&landed, &["stash", "drop", "-q"]);
+
+    // It merged into part-1, which main doesn't have yet, and another pull
+    // request merges into it.
+    std::fs::write(landed.join("readme"), "done\n").unwrap();
+    git(&landed, &["commit", "-q", "-am", "landed work"]);
+    let head = git(&landed, &["rev-parse", "HEAD"]);
+    git(
+        repository,
+        &["update-ref", "refs/remotes/origin/part-1", &head],
+    );
+    fixture.refresh();
+    let pull_request = |number: u64, state: &str, branch: &str, oid: &str, base: &str| {
+        serde_json::from_value(serde_json::json!({
+            "number": number, "title": "A feature", "state": state, "isDraft": false,
+            "headRefName": branch, "headRefOid": oid,
+            "headRepository": {"name": "app"}, "headRepositoryOwner": {"login": "acme"},
+            "baseRefName": base, "baseRepository": null,
+            "updatedAt": "2026-10-01T00:00:00Z",
+            "url": format!("https://github.example/acme/app/pull/{number}")
+        }))
+        .unwrap()
+    };
+    let key = crate::github::GitHubRepoKey::new("github.example", None, "acme", "app").unwrap();
+    let snapshot = super::super::forge::Snapshot {
+        repository: key.clone(),
+        remotes: vec![key],
+        pull_requests: vec![
+            pull_request(9, "OPEN", "part-3", &"2".repeat(40), "landed"),
+            pull_request(8, "MERGED", "part-2", &"3".repeat(40), "landed"),
+            pull_request(7, "MERGED", "landed", &head, "part-1"),
+        ],
+        others: std::collections::BTreeMap::new(),
+        read: None,
+        others_read: std::collections::BTreeMap::new(),
+        validator: None,
+    };
+    handle
+        .shared()
+        .projects
+        .get_mut(repository)
+        .unwrap()
+        .snapshot = Some(Arc::new(snapshot));
+    let (plan, judgement) = judged();
+    assert_eq!(plan.inspection.verdict, Verdict::Landed);
+    assert_eq!(
+        judgement.elsewhere.as_deref(),
+        Some("it landed in origin/part-1, not in the default branch")
+    );
+    assert_eq!(judgement.elsewhere, stays());
+    assert_eq!(judgement.base_of, Some(9));
+
+    let token = plan.inspection.token.unwrap();
+    let removed = fixture
+        .remove("landed", &token, Keep::Nothing, true)
+        .unwrap();
+    assert!(!landed.exists());
+    assert_eq!(removed.deleted_branch, None);
+    assert_eq!(
+        removed.branch_error.as_deref(),
+        Some("open pull request #9 merges into landed")
+    );
+    assert_eq!(git(repository, &["rev-parse", "refs/heads/landed"]), head);
+}
+
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
 #[test]
 fn work_that_landed_in_a_fork_alone_stays() {
@@ -312,19 +431,8 @@ fn work_that_landed_in_a_fork_alone_stays() {
         &["commit", "-q", "--allow-empty", "-m", "a feature"],
     );
     fixture.refresh();
+    fixture.await_poll();
     let handle = fixture.service.handle();
-    // The poll that finds no remotes yet is the last for minutes.
-    let (shared, waited) = handle
-        .0
-        .updated
-        .wait_timeout_while(
-            handle.shared(),
-            std::time::Duration::from_secs(30),
-            |shared| shared.projects[repository].forge != crate::work::Forge::NotGitHub,
-        )
-        .unwrap();
-    drop(shared);
-    assert!(!waited.timed_out(), "the fixture was never polled");
 
     let head = git(&landed, &["rev-parse", "HEAD"]);
     for (remote, owner, tip) in [

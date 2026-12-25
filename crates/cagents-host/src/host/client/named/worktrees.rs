@@ -129,6 +129,56 @@ pub(super) fn delete(
     reply::<Request>(frame, proof, outcome, Vec::new())
 }
 
+/// Admitted as the Work board's plan is: both only read.
+pub(super) fn judge(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::terminal_ipc::named::JudgedWorktree;
+    let request = payload::<JudgeWorktree>(frame)?;
+    let baseline = ClientRequest::Work(match &request {
+        JudgeWorktree::Review { .. } => crate::work::Request::RemovalPlan {
+            scope: crate::work::Scope::All,
+            item: String::new(),
+            fetch: false,
+        },
+        JudgeWorktree::Plan { scope, item, fetch } => crate::work::Request::RemovalPlan {
+            scope: scope.clone(),
+            item: item.clone(),
+            fetch: *fetch,
+        },
+    });
+    ensure_request_open(host, &baseline)?;
+    ensure_startup_recovery_request(host, &baseline)?;
+    {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        admit_shared_request(host, client_id, &baseline)?;
+    }
+    // Reading the content can take minutes, which must not hold the
+    // fence that shutdown and upgrades take.
+    let judged = match request {
+        JudgeWorktree::Review { repository, path } => {
+            crate::host::work::removal::deletion::review(host, client_id, &repository, &path).map(
+                |mut review| {
+                    let judgement = review.judgement.take();
+                    JudgedWorktree::Review(Box::new(review), judgement)
+                },
+            )
+        }
+        JudgeWorktree::Plan { scope, item, fetch } => host
+            .services()
+            .work()
+            .ok_or_else(|| "The Work board is unavailable".to_owned())
+            .and_then(|work| work.judged_removal_plan(host, &scope, &item, fetch))
+            .map(|(plan, judgement)| JudgedWorktree::Plan(Box::new(plan), judgement)),
+    }
+    .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
+    reply::<JudgeWorktree>(frame, proof, judged, Vec::new())
+}
+
 pub(super) fn plan_clearing(
     host: &SharedHost,
     client_id: ClientId,

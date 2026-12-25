@@ -496,8 +496,8 @@ impl Dialog {
         self.opened.elapsed() < super::branch_ui::DOUBLE_PRESS
     }
 
-    /// `project` knows the pull requests that would lose the branch they merge
-    /// into here, so such a branch goes only when the person says so.
+    /// A branch that [`branch_doubt`] speaks for goes only when the person says
+    /// so.
     fn deletes_branch(
         &self,
         review: &crate::worktree_deletion::Review,
@@ -511,12 +511,25 @@ impl Dialog {
             }
             _ => {
                 worktree_deletion::deletes_branch_by_default(review)
-                    && !worktree_deletion::landed_branch(review)
-                        .zip(project)
-                        .is_some_and(|(branch, project)| project.pull_requests_target(branch))
+                    && branch_doubt(review, project).is_none()
             }
         }
     }
+}
+
+/// [`worktree_deletion::branch_doubt`], or what `project` knows of pull requests
+/// that would lose the branch they merge into: the daemon lists the person's
+/// own, and this window may have seen others.
+fn branch_doubt(
+    review: &crate::worktree_deletion::Review,
+    project: Option<&SidebarProject>,
+) -> Option<String> {
+    worktree_deletion::branch_doubt(review).or_else(|| {
+        worktree_deletion::landed_branch(review)
+            .zip(project)
+            .is_some_and(|(branch, project)| project.pull_requests_target(branch))
+            .then(|| "An open pull request merges into its branch.".to_owned())
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -2475,7 +2488,8 @@ impl Cagents {
         let changed = failure.is_some_and(|failure| failure.reconfirm);
         let failure = failure.map(|failure| failure.reason.clone());
         // Confirming again keeps what they said about the branch, if the
-        // dialog asked.
+        // dialog asked. A tick that was there by default they never said, and
+        // what speaks for the branch may be new.
         let delete_branch = target
             .worktree
             .and_then(|id| self.project_ui.deletions.get(&id))
@@ -2483,9 +2497,11 @@ impl Cagents {
                 Consent::Review {
                     review,
                     delete_branch,
-                } => worktree_deletion::landed_branch(review)
-                    .map(|branch| (branch.to_owned(), *delete_branch)),
-                Consent::Device(_) => None,
+                } if !delete_branch || !worktree_deletion::deletes_branch_by_default(review) => {
+                    worktree_deletion::landed_branch(review)
+                        .map(|branch| (branch.to_owned(), *delete_branch))
+                }
+                Consent::Review { .. } | Consent::Device(_) => None,
             });
         let check = if blocker.is_none() {
             self.check_worktree_deletion(&target)
@@ -3467,6 +3483,7 @@ impl Cagents {
                     branch,
                     dialog.deletes_branch(review, project),
                 ));
+                rows.extend(branch_doubt(review, project).map(super::notice_detail));
             }
         }
         if let Some(reason) = workspace_hold {

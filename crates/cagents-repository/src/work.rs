@@ -298,7 +298,7 @@ impl RemovalPlan {
         use crate::worktree_content::Verdict;
         match &self.inspection.verdict {
             Verdict::Landed => format!(
-                "Everything landed in {}: removing the worktree loses nothing, and its branch may go too.",
+                "Everything landed in {}: removing the worktree loses nothing.",
                 self.inspection
                     .landed_in
                     .as_deref()

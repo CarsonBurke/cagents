@@ -983,6 +983,57 @@ fn a_removal_says_where_its_snapshot_can_be_restored() {
     }
 }
 
+/// The plan of a single removal says what keeps a worktree out of a clearing,
+/// and a daemon that can't tell isn't taken for one that found nothing.
+#[test]
+fn a_plan_says_what_speaks_for_the_branch() {
+    let plan = RemovalPlan {
+        project: "/repo/.git".into(),
+        project_name: "repo".into(),
+        item: "fix/login".into(),
+        inspection: cagents::worktree_content::Inspection {
+            path: "/repo/.worktrees/login".into(),
+            branch: Some("fix/login".into()),
+            head: Some("1".repeat(40)),
+            verdict: Verdict::Landed,
+            landed_in: Some("refs/remotes/origin/part-1".into()),
+            staged: 0,
+            modified: 0,
+            untracked: 0,
+            untracked_bytes: 0,
+            filtered: Vec::new(),
+            nested: Vec::new(),
+            ignored: Vec::new(),
+            ignored_total: 0,
+            token: Some("token".into()),
+        },
+        merged_pull_request: None,
+    };
+    let said = |judgement: Option<&Judgement>| {
+        let human = plan_human(&plan, judgement);
+        human.lines().skip(2).map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        said(Some(&Judgement::default())),
+        ["Its branch may go too."]
+    );
+    let judgement = Judgement {
+        stash: Some("it has changes stashed on its branch".into()),
+        elsewhere: Some("it landed in origin/part-1, not in the default branch".into()),
+        base_of: Some(13),
+        disposable: None,
+    };
+    assert_eq!(
+        said(Some(&judgement)),
+        [
+            "It has changes stashed on its branch.",
+            "It landed in origin/part-1, not in the default branch.",
+            "Open pull request #13 merges into its branch.",
+        ]
+    );
+    assert_eq!(said(None), [UNJUDGED]);
+}
+
 #[test]
 fn non_utf8_card_json_preserves_the_action_identifier_and_escaped_label() {
     let mut invalid = card(r"legacy-\xFF", Column::InProgress);

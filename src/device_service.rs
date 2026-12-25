@@ -2403,6 +2403,19 @@ pub enum WorktreeDeletionError {
     Unanswered(String),
 }
 
+/// Reviews a worktree of the computer this window shows; see
+/// [`crate::control::ControlClient::review_worktree`].
+#[cfg(feature = "ui")]
+pub fn request_worktree_review(
+    repository: PathBuf,
+    path: PathBuf,
+) -> Result<Option<Box<crate::worktree_deletion::Review>>, WorktreeDeletionError> {
+    editor_client()
+        .map_err(WorktreeDeletionError::Unreachable)?
+        .review_worktree(repository, path)
+        .map_err(WorktreeDeletionError::after_asking)
+}
+
 /// Reviews or deletes a worktree of the computer this window shows. `None`
 /// from a daemon that predates [`crate::worktree_deletion`].
 #[cfg(feature = "ui")]

@@ -185,7 +185,11 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   uncommitted changes or a checked-out commit on no branch. The branch stays unless
   **Delete the branch … too** is ticked. Deleting one worktree offers that when
   the branch's work is also somewhere else, and ticks it when its pull request
-  has merged. You can press **Delete worktree** while the check runs: the
+  has merged into the default branch. It stays unticked, with the reason beneath
+  it, while changes are stashed on the branch, when the work landed in another
+  branch, and while an open pull request merges into it; you can still tick it.
+  A background service older than the window can't tell, so then it stays
+  unticked too. You can press **Delete worktree** while the check runs: the
   worktree is then deleted only if there is nothing to tell you, and otherwise
   the dialog shows what it found and waits for another press. The primary
   worktree cannot be deleted, nor one locked with `git worktree lock`; a lock
@@ -1394,8 +1398,9 @@ judges what removal would lose:
 
 - **Landed**: the commits and any uncommitted changes are already in the
   default branch, or the branch's merged pull request is at this exact commit.
-  Squash and rebase merges count. The branch may be deleted too, unless it is
-  the default branch, which always stays.
+  Squash and rebase merges count. The branch may be deleted too with
+  `--delete-branch`. The default branch always stays, and so does a branch that
+  an open pull request known to cagents merges into.
 - **Commits kept**: nothing uncommitted would be lost, and a branch or tag
   still holds the commits.
 - **Unsaved**: changes that are in no landing target, or commits that no
@@ -1403,6 +1408,11 @@ judges what removal would lose:
 - **Refused**: for example, the primary or a locked worktree, a merge or
   rebase in progress, a submodule with untracked files, another file system
   mounted inside it, or more than 1 GiB of untracked files.
+
+The plan also says when changes were stashed on the branch, when the work landed
+in a branch other than the default one, and when an open pull request merges into
+the branch. None of these stops the removal of a worktree you name;
+[`--landed`](#remove-every-landed-worktree) keeps the worktree for the first two.
 
 Ignored files, such as `node_modules` and `.env`, are always deleted with the
 worktree; the plan lists them. A snapshot cannot keep files that a clean
@@ -1476,7 +1486,8 @@ It never discards unsaved work. A worktree stays if:
 
 Each worktree is removed on its own plan, so one that changes in the meantime
 is left alone. If any can't be removed, the others still are, and the command
-names those and fails. Remove a worktree that stays by naming its branch.
+names those and fails. With `--delete-branch`, a branch that an open pull request
+merges into still stays. Remove a worktree that stays by naming its branch.
 Commits only its own reflog still reaches, such as those left behind on a
 detached HEAD, are kept in a snapshot. If they can't be read, the worktree stays.
 

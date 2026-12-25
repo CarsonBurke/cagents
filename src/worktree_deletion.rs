@@ -72,6 +72,62 @@ pub struct Review {
     /// Commits on no remote, when the repository has one.
     pub unpushed: Option<u32>,
     pub sessions: Vec<Session>,
+    /// Not in this revision's frames: `terminal_ipc::named::JudgeWorktree`
+    /// carries it beside them. `None` from a daemon that predates that, and
+    /// for a folder that is gone.
+    #[serde(skip)]
+    pub judgement: Option<Judgement>,
+}
+
+/// What an [`Inspection`] leaves open about a removal: by one set of rules for
+/// the app's dialog, `cagents work rm` and the automatic deletion. It travels
+/// as JSON, so it can gain fields that an older peer passes over.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Judgement {
+    /// Changes wait in the stash for this worktree, or that can't be told.
+    pub stash: Option<String>,
+    /// Why landed work isn't known to be in the project's default branch.
+    pub elsewhere: Option<String>,
+    /// An open pull request that merges into the worktree's branch.
+    pub base_of: Option<u64>,
+    /// The ignored folders tools fill again, as this project lists them.
+    /// `None` when its list can't be read, so none may be passed over.
+    pub disposable: Option<Vec<String>>,
+}
+
+impl Judgement {
+    /// Why the branch shouldn't go unless somebody says so, as sentences. The
+    /// stash comes first, since nothing else shows it.
+    pub fn reasons(&self) -> Vec<String> {
+        let base_of = self
+            .base_of
+            .map(|number| format!("open pull request #{number} merges into its branch"));
+        [
+            self.stash.as_deref(),
+            self.elsewhere.as_deref(),
+            base_of.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(sentence)
+        .collect()
+    }
+
+    /// [`Self::stash`] as a sentence.
+    pub fn stashed(&self) -> Option<String> {
+        self.stash.as_deref().map(sentence)
+    }
+}
+
+fn sentence(reason: &str) -> String {
+    let mut characters = reason.trim_end_matches('.').chars();
+    characters.next().map_or_else(String::new, |first| {
+        first
+            .to_uppercase()
+            .chain(characters)
+            .chain(['.'])
+            .collect()
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
