@@ -14,6 +14,8 @@ pub struct Reference {
     relaunches: Option<String>,
 }
 
+const DIRECTORY: &str = "lineage";
+
 #[derive(Serialize, Deserialize)]
 struct Link<T> {
     prior: Option<String>,
@@ -44,44 +46,69 @@ impl Reference {
 }
 
 impl Store {
-    fn terminal_history_store(&self, create: bool) -> Result<Self, String> {
-        let directory = Path::new("lineage");
-        if create {
-            let created = fs_safety::create_directory_beneath(&self.root, directory, 0o700)
-                .map_err(|error| error.to_string())?;
-            if let fs_safety::DirectoryCreation::Unverified { reason, .. } = &created {
-                return Err(format!(
-                    "Upgrade lineage directory could not be verified: {reason}"
-                ));
-            }
-            let archive = Self::from_private_root(created.into_directory())?;
-            fs_safety::sync_directory(&self.root).map_err(|error| error.to_string())?;
-            return Ok(archive);
-        }
-        Self::observe_directory(&self.root.path().join(directory))?
+    fn terminal_history_store(&self) -> Result<Self, String> {
+        Self::observe_directory(&self.root.path().join(DIRECTORY))?
             .ok_or_else(|| "The terminal lineage store is missing".into())
     }
 
+    fn create_terminal_history_store(&self, lasts: Lasts) -> Result<Self, String> {
+        let created = fs_safety::create_directory_beneath(&self.root, Path::new(DIRECTORY), 0o700)
+            .map_err(|error| error.to_string())?;
+        if let fs_safety::DirectoryCreation::Unverified { reason, .. } = &created {
+            return Err(format!(
+                "Upgrade lineage directory could not be verified: {reason}"
+            ));
+        }
+        let archive = Self::from_private_root(created.into_directory())?;
+        self.sync_for(lasts)?;
+        Ok(archive)
+    }
+
+    /// For a checkpoint, which refers to this past a restart of the computer.
     #[cfg(any(feature = "host", test))]
     pub fn archive_terminal_history(
         &self,
         sources: &[TerminalSession],
         relaunches: &[UpgradeRelaunch],
     ) -> Result<Reference, String> {
-        let archive = self.terminal_history_store(true)?;
+        self.archive_terminal_history_for(sources, relaunches, Lasts::Always)
+    }
+
+    /// For the record of a running holder.
+    #[cfg(any(feature = "host", test))]
+    pub fn archive_holder_history(
+        &self,
+        sources: &[TerminalSession],
+        relaunches: &[UpgradeRelaunch],
+    ) -> Result<Reference, String> {
+        self.archive_terminal_history_for(sources, relaunches, Lasts::ThisBoot)
+    }
+
+    #[cfg(any(feature = "host", test))]
+    fn archive_terminal_history_for(
+        &self,
+        sources: &[TerminalSession],
+        relaunches: &[UpgradeRelaunch],
+        lasts: Lasts,
+    ) -> Result<Reference, String> {
+        let archive = self.create_terminal_history_store(lasts)?;
         Ok(Reference {
-            sources: archive.write_history(sources)?,
-            relaunches: archive.write_history(relaunches)?,
+            sources: archive.write_history(sources, lasts)?,
+            relaunches: archive.write_history(relaunches, lasts)?,
         })
     }
 
-    fn write_history<T: Serialize>(&self, entries: &[T]) -> Result<Option<String>, String> {
+    fn write_history<T: Serialize>(
+        &self,
+        entries: &[T],
+        lasts: Lasts,
+    ) -> Result<Option<String>, String> {
         let mut prior = None;
         for entry in entries {
-            prior = Some(self.append_history(prior, entry)?);
+            prior = Some(self.append_history(prior, entry, lasts)?);
         }
         if prior.is_some() {
-            fs_safety::sync_directory(&self.root).map_err(|error| error.to_string())?;
+            self.sync_for(lasts)?;
         }
         Ok(prior)
     }
@@ -90,26 +117,39 @@ impl Store {
         &self,
         prior: Option<String>,
         entry: &T,
+        lasts: Lasts,
     ) -> Result<String, String> {
         let link = Link { prior, entry };
         let bytes = encode_bounded(&link, "One upgrade lineage page exceeds its byte limit")?;
         let digest = sha256_hex(&bytes);
-        if let Some(saved) = self.read_named(&digest)? {
-            if saved != bytes {
-                return Err("An immutable upgrade lineage page changed".into());
-            }
-        } else {
-            self.publish_lineage_page(&digest, &bytes)?;
+        match self.read_named(&digest)? {
+            Some(saved) if saved == bytes => self.keep_lineage_page(&digest, lasts)?,
+            // Its name says what belongs in it. A power cut can leave a page
+            // that nothing lasting referred to empty or cut short.
+            Some(_) => self.publish_named(&digest, &bytes, fs_safety::rename_within, lasts)?,
+            None => self.publish_lineage_page(&digest, &bytes, lasts)?,
         }
         Ok(digest)
     }
 
-    fn publish_lineage_page(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
-        if let Err(error) = self.create_named(name, bytes) {
+    fn publish_lineage_page(&self, name: &str, bytes: &[u8], lasts: Lasts) -> Result<(), String> {
+        if let Err(error) = self.publish_named(name, bytes, fs_safety::rename_new_within, lasts) {
             if self.read_named(name)?.as_deref() != Some(bytes) {
                 return Err(error);
             }
-            fs_safety::sync_directory(&self.root).map_err(|error| error.to_string())?;
+            self.keep_lineage_page(name, lasts)?;
+            self.sync_for(lasts)?;
+        }
+        Ok(())
+    }
+
+    /// Whoever wrote the page already there need not have waited for the disk.
+    fn keep_lineage_page(&self, name: &str, lasts: Lasts) -> Result<(), String> {
+        if lasts == Lasts::Always {
+            fs_safety::open_beneath(&self.root, Path::new(name))
+                .map_err(|error| error.to_string())?
+                .sync_all()
+                .map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -121,10 +161,10 @@ impl Store {
         owner: [u8; 32],
         history: &Option<Reference>,
     ) -> Result<(), String> {
-        let archive = self.terminal_history_store(true)?;
+        let archive = self.create_terminal_history_store(Lasts::ThisBoot)?;
         let name = holder_binding_name(record, owner)?;
         let bytes = serde_json::to_vec(history).map_err(|error| error.to_string())?;
-        archive.publish_lineage_page(&name, &bytes)
+        archive.publish_lineage_page(&name, &bytes, Lasts::ThisBoot)
     }
 
     #[cfg(feature = "host")]
@@ -135,7 +175,7 @@ impl Store {
         let Some(store) = Self::observe_existing()? else {
             return Ok(None);
         };
-        let directory = store.path.with_file_name("lineage");
+        let directory = store.path.with_file_name(DIRECTORY);
         let Some(archive) = Self::observe_directory(&directory)? else {
             return Ok(None);
         };
@@ -151,9 +191,8 @@ impl Store {
         prior: &Reference,
         source: &TerminalSession,
     ) -> Result<Reference, String> {
-        let archive = self.terminal_history_store(true)?;
-        let sources = archive.append_history(prior.sources.clone(), source)?;
-        fs_safety::sync_directory(&archive.root).map_err(|error| error.to_string())?;
+        let archive = self.create_terminal_history_store(Lasts::ThisBoot)?;
+        let sources = archive.append_history(prior.sources.clone(), source, Lasts::ThisBoot)?;
         Ok(Reference {
             sources: Some(sources),
             relaunches: prior.relaunches.clone(),
@@ -170,7 +209,7 @@ impl Store {
         if !reference.is_well_formed() {
             return Ok(false);
         }
-        let archive = self.terminal_history_store(false)?;
+        let archive = self.terminal_history_store()?;
         let head = archive.read_history_link::<TerminalSession>(
             reference
                 .sources
@@ -189,7 +228,7 @@ impl Store {
         if !reference.is_well_formed() {
             return Err("Malformed terminal lineage reference".into());
         }
-        let archive = self.terminal_history_store(false)?;
+        let archive = self.terminal_history_store()?;
         Ok((
             archive.read_history(reference.sources.clone())?,
             archive.read_history(reference.relaunches.clone())?,
@@ -244,11 +283,12 @@ impl Store {
         &self,
         sources: &[chat::Session],
     ) -> Result<Option<String>, String> {
-        self.terminal_history_store(true)?.write_history(sources)
+        self.create_terminal_history_store(Lasts::Always)?
+            .write_history(sources, Lasts::Always)
     }
 
     pub(crate) fn read_recovery_chats(&self, head: String) -> Result<Vec<chat::Session>, String> {
-        self.terminal_history_store(false)?.read_history(Some(head))
+        self.terminal_history_store()?.read_history(Some(head))
     }
 
     #[cfg(feature = "host")]
@@ -257,10 +297,8 @@ impl Store {
         head: Option<String>,
         source: &chat::Session,
     ) -> Result<String, String> {
-        let archive = self.terminal_history_store(true)?;
-        let head = archive.append_history(head, source)?;
-        fs_safety::sync_directory(&archive.root).map_err(|error| error.to_string())?;
-        Ok(head)
+        self.create_terminal_history_store(Lasts::ThisBoot)?
+            .append_history(head, source, Lasts::ThisBoot)
     }
 
     #[cfg(feature = "host")]
@@ -270,7 +308,7 @@ impl Store {
     ) -> Result<(), String> {
         let store = Self::observe_existing()?.ok_or("The native lineage store is missing")?;
         store
-            .terminal_history_store(false)?
+            .terminal_history_store()?
             .visit_history(Some(head.into()), visit)
     }
 
@@ -340,11 +378,12 @@ impl Store {
         &self,
         aliases: &[ChatSource],
     ) -> Result<Option<String>, String> {
-        self.terminal_history_store(true)?.write_history(aliases)
+        self.create_terminal_history_store(Lasts::Always)?
+            .write_history(aliases, Lasts::Always)
     }
 
     pub(crate) fn read_chat_aliases(&self, head: String) -> Result<Vec<ChatSource>, String> {
-        self.terminal_history_store(false)?.read_history(Some(head))
+        self.terminal_history_store()?.read_history(Some(head))
     }
 
     /// Preserve an inline edge for the old reader, including its accepted
@@ -460,6 +499,26 @@ mod tests {
                 host_incarnation: proof.host_incarnation.clone(),
             },
         }
+    }
+
+    #[test]
+    fn pages_that_a_power_cut_left_empty_are_written_again() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let shell = LaunchRecipe::shell(directory.path().into()).unwrap();
+        let id = TerminalId::new();
+        let sources = [0, 1].map(|generation| source(id, &proof(generation), &shell));
+        let held = store.archive_holder_history(&sources, &[]).unwrap();
+        assert_eq!(store.read_terminal_history(&held).unwrap().0, sources);
+
+        for page in std::fs::read_dir(directory.path().join(DIRECTORY)).unwrap() {
+            std::fs::write(page.unwrap().path(), b"").unwrap();
+        }
+        assert!(store.read_terminal_history(&held).is_err());
+
+        let saved = store.archive_terminal_history(&sources, &[]).unwrap();
+        assert_eq!(saved, held);
+        assert_eq!(store.read_terminal_history(&saved).unwrap().0, sources);
     }
 
     #[test]
@@ -658,7 +717,7 @@ mod tests {
         assert!(validate_checkpoint_at(&store.path, &published).is_err());
         assert!(store.load_for_restore(Some(&digest)).is_err());
         assert_eq!(store.read_bytes().unwrap().unwrap(), published);
-        let archive = store.terminal_history_store(false).unwrap();
+        let archive = store.terminal_history_store().unwrap();
         archive.create_named(head, &saved_page).unwrap();
         assert!(store.load_for_restore(Some(&digest)).is_ok());
     }

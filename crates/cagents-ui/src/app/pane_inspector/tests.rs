@@ -3195,3 +3195,111 @@ fn a_chord_in_the_inspector_is_placed_there() {
     );
     assert_eq!(trace.keyboard(&chord), KeyboardPlace::InspectorControl);
 }
+
+#[test]
+fn escape_in_overlay_inspector_clears_files_filter_before_closing_overlay() {
+    use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
+
+    let narrow = iced::Size::new(600.0, 800.0);
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.context_sections.workspace_view = context_sections::WorkspaceView::Files;
+    app.sidebar_model = sidebar::test_support::panel_model();
+    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+    let key = app.sidebar_state.active_worktree().unwrap().clone();
+    let resize = |app: &mut Cagents, width: f32| {
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Resized(width),
+        }));
+    };
+    let escape = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+        modified_key: Key::Named(Named::Escape),
+        key: Key::Named(Named::Escape),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    let mut cache = cosmic::iced::runtime::user_interface::Cache::new();
+
+    resize(&mut app, 1200.0);
+    app.open_pane_inspector_now(card);
+    resize(&mut app, narrow.width);
+    drop(pane_keyboard(
+        &app,
+        card,
+        narrow,
+        &mut cache,
+        Task::none(),
+        &[],
+    ));
+    drop(app.update(Message::TogglePaneInspector(card)));
+    app.settle_pane_inspectors();
+    assert_eq!(
+        app.pane_inspector_layout(card),
+        Some(InspectorLayout::Overlay)
+    );
+
+    drop(app.update(Message::InspectorSidebar(
+        card,
+        SidebarAction::FilesQueryChanged {
+            key: key.clone(),
+            query: "main".into(),
+        },
+    )));
+    let filter_id = sidebar::files_filter_focus_id_for(sidebar::PanelScope::Pane(card), &key);
+    let focus_filter = iced::widget::operation::focus(filter_id.clone()).map(cosmic::Action::App);
+    let (_, focused) = pane_keyboard(&app, card, narrow, &mut cache, focus_filter, &[]);
+    assert_eq!(focused, Some(filter_id.clone()));
+
+    // First Escape clears the non-empty filter, keeps focus there, and leaves
+    // the overlay inspector open.
+    let (messages, focused) = pane_keyboard(
+        &app,
+        card,
+        narrow,
+        &mut cache,
+        Task::none(),
+        std::slice::from_ref(&escape),
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|message| matches!(message, Message::ClosePaneInspector(_))),
+        "first Escape must clear the filter before closing the overlay: {messages:?}"
+    );
+    let clear = messages
+        .into_iter()
+        .find(|message| {
+            matches!(
+                message,
+                Message::InspectorSidebar(id, SidebarAction::FilesQueryChanged { query, .. })
+                    if *id == card && query.is_empty()
+            )
+        })
+        .expect("Escape clears the non-empty Files filter");
+    assert_eq!(focused, Some(filter_id));
+
+    drop(app.update(clear));
+    assert!(app.sidebar_state.files_query().is_empty());
+
+    // Second Escape on the now-empty filter closes the overlay inspector.
+    let (messages, _) = pane_keyboard(
+        &app,
+        card,
+        narrow,
+        &mut cache,
+        Task::none(),
+        std::slice::from_ref(&escape),
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::ClosePaneInspector(id) if *id == card)),
+        "Escape on an empty filter closes the overlay: {messages:?}"
+    );
+}
