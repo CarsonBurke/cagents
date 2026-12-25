@@ -479,7 +479,7 @@ impl Takeover<'_> {
         guard.capture_window_displays()?;
         if guard.window_displays().is_some() {
             let guard = &*guard;
-            guard.while_free(FENCE_WAIT, || self.open_window(guard))??;
+            guard.while_free(FENCE_WAIT, || self.open_window(guard))?;
         }
         Ok(())
     }
