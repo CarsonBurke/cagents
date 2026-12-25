@@ -32,7 +32,17 @@ impl Store {
     /// Makes every later write fail.
     #[cfg(test)]
     pub(super) fn break_for_test(&self) {
-        self.db.execute_batch("DROP TABLE schedules").unwrap();
+        self.db
+            .execute_batch("ALTER TABLE schedules RENAME TO away")
+            .unwrap();
+    }
+
+    /// Undoes [`Self::break_for_test`].
+    #[cfg(test)]
+    pub(super) fn mend_for_test(&self) {
+        self.db
+            .execute_batch("ALTER TABLE away RENAME TO schedules")
+            .unwrap();
     }
 
     fn with(db: Connection) -> Result<Self, String> {
@@ -40,6 +50,7 @@ impl Store {
             .map_err(|error| error.to_string())?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
              CREATE TABLE IF NOT EXISTS schedules(
                  lineage TEXT PRIMARY KEY,
                  record TEXT NOT NULL

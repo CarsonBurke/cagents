@@ -90,6 +90,7 @@ const ANTIGRAVITY_LOCK_RETRY: Duration = Duration::from_millis(100);
 const SCRUBBED_ENVIRONMENT: &[&str] = &[
     crate::instance::UI_LAUNCH_HANDSHAKE_ENV,
     crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV,
+    crate::instance::UI_LAUNCH_FROM_APP_ENV,
 ];
 
 /// Removes [`SCRUBBED_ENVIRONMENT`], `extra` and every provider session
@@ -149,21 +150,42 @@ pub use background::{BackgroundProbes, run_probe_launcher};
 /// (see [`inputs`]). Explicit refreshes
 /// wait for an in-flight reader within the provider's deadline and take a fresh reading:
 /// a read that started before a reset cannot establish its resulting state.
+///
+/// Earlier figures outlive a check that couldn't read them, whether or not
+/// it was `force`d: it is reported as failed.
 pub async fn run(account: Account, cache: Option<Cache>, force: bool) -> Outcome {
     let second_home = second_home(&account, &|name| std::env::var(name).ok());
     if force {
-        let timeout = probe_timeout(account.provider, Reuse::Never);
-        run_forced(account, cache, second_home, timeout).await
+        let timeout = probe_timeout(account.provider, Reuse::Refresh);
+        run_forced(account, cache, Reuse::Refresh, second_home, timeout).await
     } else {
         run_reading(account, cache, Reuse::Reading, second_home, None).await
     }
 }
 
-/// Refreshes one account inside a caller's budget for several account reads.
-#[cfg(feature = "host")]
-pub async fn run_with_standard_deadline(account: Account, cache: Option<Cache>) -> Outcome {
+/// A `force`d [`run`] for a login that may have changed. Its answer stands
+/// even without figures, since the earlier ones may be another login's.
+pub async fn run_after_sign_in(account: Account, cache: Option<Cache>) -> Outcome {
     let second_home = second_home(&account, &|name| std::env::var(name).ok());
-    run_forced(account, cache, second_home, TIMEOUT).await
+    let timeout = probe_timeout(account.provider, Reuse::Never);
+    run_forced(account, cache, Reuse::Never, second_home, timeout).await
+}
+
+/// Refreshes one account inside a caller's budget for several account reads.
+/// `sign_in` asks who is signed in, as [`run_after_sign_in`] does.
+#[cfg(feature = "host")]
+pub async fn run_with_standard_deadline(
+    account: Account,
+    cache: Option<Cache>,
+    sign_in: bool,
+) -> Outcome {
+    let second_home = second_home(&account, &|name| std::env::var(name).ok());
+    let reuse = if sign_in {
+        Reuse::Never
+    } else {
+        Reuse::Refresh
+    };
+    run_forced(account, cache, reuse, second_home, TIMEOUT).await
 }
 
 /// Read stale routing evidence without overriding another reader or probing
@@ -218,8 +240,11 @@ pub async fn login(account: Account, cache: Option<Cache>) -> Outcome {
 /// Which cached answer a probe may return instead of running the CLI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reuse {
-    /// None: the caller needs a reading taken now.
+    /// None, and nothing of an earlier answer is kept: the login may have
+    /// changed since.
     Never,
+    /// None: the reader asked for a reading taken now.
+    Refresh,
     /// A complete reading, whose plan, credits and windows are as current as
     /// its figures. The caller treats the answer's time as the inventory's.
     Reading,
@@ -230,6 +255,19 @@ enum Reuse {
     /// Opportunistic routing evidence, with its own cadence and no cooldown.
     #[cfg(feature = "host")]
     Background,
+}
+
+impl Reuse {
+    /// Whether the CLI is asked however recent the cached answer is.
+    fn asks_anyway(self) -> bool {
+        matches!(self, Self::Never | Self::Refresh)
+    }
+
+    /// Whether figures read earlier stay when this check couldn't read them
+    /// for a passing reason, which it then reports as its failure.
+    fn keeps_figures(self) -> bool {
+        matches!(self, Self::Reading | Self::Refresh | Self::Routing)
+    }
 }
 
 fn probe_timeout(provider: Provider, reuse: Reuse) -> Duration {
@@ -245,6 +283,7 @@ fn probe_timeout(provider: Provider, reuse: Reuse) -> Duration {
 async fn run_forced(
     account: Account,
     cache: Option<Cache>,
+    reuse: Reuse,
     second_home: Option<PathBuf>,
     timeout: Duration,
 ) -> Outcome {
@@ -254,7 +293,7 @@ async fn run_forced(
             let outcome = run_reading(
                 account.clone(),
                 cache.clone(),
-                Reuse::Never,
+                reuse,
                 second_home.clone(),
                 Some(deadline),
             )
@@ -347,7 +386,10 @@ async fn run_reading(
         .as_mut()
         .ok()
         .and_then(|probed| probed.antigravity.take());
-    let unread_resets = result.as_ref().ok().and_then(|probed| probed.unread_resets);
+    let unread_resets = result
+        .as_mut()
+        .ok()
+        .and_then(|probed| probed.unread_resets.take());
     let mut outcome = completed_probe(result);
     if let (Some(identity), Some(cache), Some(key), Some(home)) = (
         outcome.identity_mut(),
@@ -377,37 +419,26 @@ async fn run_reading(
     {
         return Outcome::Failed("The background probe did not obtain usage".into());
     }
-    // A reset that could not be read is unknown, not gone. Keep its earlier
-    // row, disabled until a check reads it.
+    // A reset that could not be read is not gone, nor does it stop being
+    // usable. Keep what an earlier check read of it.
     if let Outcome::Answered {
         identity, snapshot, ..
     } = &mut outcome
-        && let Some(unread) = unread_resets
+        && let Some(unread) = &unread_resets
         && let Some(previous) = cache.as_ref().and_then(|cache| {
             key.as_ref()
                 .and_then(|key| cache.load(now_ms()).remove(key))
         })
         && super::resets::may_act_for(identity.as_ref(), previous.identity.as_ref())
     {
-        for mut reset in previous.snapshot.resets {
-            if !unread.contains(reset.kind)
-                || snapshot.resets.iter().any(|read| read.id == reset.id)
-            {
-                continue;
-            }
-            reset.usable = false;
-            reset.unused_limit_hold = None;
-            reset.restriction = None;
-            reset.claude_usage = None;
-            snapshot.resets.push(reset);
-        }
+        unread.keep(snapshot, previous, now_ms());
     }
-    // Scheduled checks keep previous quota through transient failures. An
-    // explicit refresh or sign-in check reports its own answer instead.
+    // Previous quota outlives transient failures, which the check reports.
+    // One after a sign-in reports its own answer instead.
     let retryable_quota_error = antigravity
         .as_ref()
         .and_then(|agy| agy.quota_error)
-        .filter(|error| matches!(reuse, Reuse::Reading | Reuse::Routing) && error.retryable());
+        .filter(|error| reuse.keeps_figures() && error.retryable());
     if let (
         Outcome::Answered {
             identity,
@@ -555,7 +586,7 @@ fn prepare(
     // the same, in case it signed in without writing there; once the agent
     // has answered, its answer is what stands.
     if !set_up
-        && reuse != Reuse::Never
+        && !reuse.asks_anyway()
         && !cache
             .zip(key.as_ref())
             .is_some_and(|(cache, key)| cache.load(now).contains_key(key))
@@ -596,7 +627,7 @@ fn prepare(
     };
     // A routing reply still goes through the ordinary inventory owner.
     // Reuse a complete reading if the routing freshness test accepts it.
-    if reuse != Reuse::Never
+    if !reuse.asks_anyway()
         && let Some(entry) = key.as_ref().and_then(|key| cache.load(now).remove(key))
         && match reuse {
             Reuse::Routing => {
@@ -678,9 +709,9 @@ struct Probed {
     /// A model response has its own observation, independent of quota.
     catalog: Option<CatalogObservation>,
     antigravity: Option<AntigravityProbe>,
-    /// The kinds of reset this check could not read, for which an earlier
-    /// check's rows are kept. The snapshot says why.
-    unread_resets: Option<reset_transport::UnreadKinds>,
+    /// The resets this check could not read, for which an earlier check's
+    /// rows are kept. The snapshot says why.
+    unread_resets: Option<reset_transport::UnreadResets>,
 }
 
 struct AntigravityProbe {
@@ -712,17 +743,17 @@ impl Probed {
     fn resets_unread(
         &mut self,
         account: &Account,
-        kinds: reset_transport::UnreadKinds,
+        unread: reset_transport::UnreadResets,
         reason: String,
     ) {
         tracing::warn!(account = %account.id(), %reason, "Claude resets could not be read");
         // The CLI's own usage answer can list resets too, but not in the
         // context they are offered in, so it can't stand in for the read.
-        if kinds == reset_transport::UnreadKinds::ALL {
+        if unread == reset_transport::UnreadResets::ALL {
             self.snapshot.resets.clear();
         }
         self.snapshot.set_resets_unread(reason);
-        self.unread_resets = Some(kinds);
+        self.unread_resets = Some(unread);
     }
 
     fn into_outcome(self) -> Outcome {
@@ -780,12 +811,12 @@ async fn probe_cli(
     search_path: Option<&OsStr>,
     cache: Option<(&Cache, &str)>,
     deadline: Instant,
-    refresh_login: bool,
+    account_first: bool,
 ) -> Result<Probed, Failure> {
     match account.provider {
         Provider::Claude => probe_claude_with_path(account, program, search_path, cache).await,
         Provider::Codex => {
-            probe_codex_with_path(account, program, search_path, refresh_login).await
+            probe_codex_with_path(account, program, search_path, account_first).await
         }
         Provider::Omp => Err("Omp does not report account usage".into()),
         Provider::Antigravity => {
@@ -1065,6 +1096,9 @@ async fn shell_path_in_mode(shell: &Path, mode: &str, timeout: Duration) -> Opti
     let mut command = Command::new(shell);
     command.args([mode, "-c", SHELL_PATH_COMMAND]);
     scrub(&mut command, SHELL_SCRUBBED_ENVIRONMENT);
+    for name in login_path::TERMINAL_INTEGRATION_ENVIRONMENT {
+        command.env_remove(name);
+    }
     if let Some(home) = std::env::var_os("HOME") {
         command.current_dir(home);
     }
@@ -1146,6 +1180,18 @@ pub fn find_executable(name: &str, search_path: Option<&OsStr>) -> Option<PathBu
         .filter(|directory| directory.is_absolute())
         .map(|directory| directory.join(name))
         .find(|candidate| is_executable(candidate))
+}
+
+/// Whether `provider`'s CLI is where a terminal here finds it, as far as the
+/// shell has said, or on this process's own `PATH`.
+#[cfg(feature = "host")]
+pub fn finds_cli(provider: Provider) -> bool {
+    let found = |path: Option<OsString>| {
+        provider
+            .programs()
+            .any(|program| find_executable(program, path.as_deref()).is_some())
+    };
+    found(current_search_path()) || found(std::env::var_os("PATH"))
 }
 
 /// CLI availability from the search path on the machine that will launch it.
@@ -1978,11 +2024,11 @@ async fn probe_claude_with_path(
                     Ok(inventory) => {
                         probed.snapshot.resets = inventory.resets;
                         if let Some(unread) = inventory.unread {
-                            probed.resets_unread(account, unread.kinds, unread.reason);
+                            probed.resets_unread(account, unread.resets, unread.reason);
                         }
                     }
                     Err(reason) => {
-                        probed.resets_unread(account, reset_transport::UnreadKinds::ALL, reason)
+                        probed.resets_unread(account, reset_transport::UnreadResets::ALL, reason)
                     }
                 }
             }
@@ -1990,7 +2036,7 @@ async fn probe_claude_with_path(
                 if reset_transport::login_was_removed(account).await {
                     invalidate_claude_plan(cache).await?;
                 }
-                probed.resets_unread(account, reset_transport::UnreadKinds::ALL, reason);
+                probed.resets_unread(account, reset_transport::UnreadResets::ALL, reason);
             }
         }
     }
@@ -2008,7 +2054,7 @@ fn reset_inventory_decreased(
         let unread = after
             .unread
             .as_ref()
-            .is_some_and(|unread| unread.kinds.contains(prior.kind));
+            .is_some_and(|unread| unread.resets.contains(prior.kind));
         prior.available_count > 0
             && !unread
             && after
@@ -2279,7 +2325,7 @@ fn finish_claude_probe(
             )),
             // Most likely the service, not the account: retried with
             // backoff while the figures already on screen stay.
-            None => Err("Claude Code could not read usage just now"),
+            None => Err(super::claude::USAGE_UNREAD),
         },
     };
     let mut snapshot = match read {
@@ -2435,10 +2481,10 @@ async fn probe_codex_with_path(
     account: &Account,
     program: &Path,
     search_path: Option<&OsStr>,
-    refresh_login: bool,
+    account_first: bool,
 ) -> Result<Probed, Failure> {
     let mut session = Session::spawn_codex(account, program, search_path).await?;
-    let result = codex_exchange(&mut session, refresh_login).await;
+    let result = codex_exchange(&mut session, account_first).await;
     finish_codex_probe(after_close(result, session.close()).await)
 }
 
@@ -2567,7 +2613,7 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, Fa
                 "This version of Codex does not report usage",
                 observed_at,
             )),
-            None => Err("Codex could not read usage just now"),
+            None => Err(super::codex::USAGE_UNREAD),
         },
     };
     let mut snapshot = match read {
@@ -2643,21 +2689,19 @@ async fn codex_request_models(session: &mut Session) -> Result<(), String> {
 
 async fn codex_exchange(
     session: &mut Session,
-    refresh_login: bool,
+    account_first: bool,
 ) -> Result<CodexSession, String> {
     codex_initialize(session).await?;
-    let params = if refresh_login {
-        json!({"refreshToken": true})
-    } else {
-        json!({})
-    };
+    // Never ask for a renewal: Codex spends its saved refresh token before it
+    // saves the next one, so a probe killed in between, as any may be, could
+    // leave the account signed out. Codex renews a login that needs it.
     session
-        .send(&json!({"id": 2, "method": "account/read", "params": params}))
+        .send(&json!({"id": 2, "method": "account/read", "params": {}}))
         .await?;
     let mut answers = CodexAnswers::default();
-    if refresh_login {
-        // The native client refreshes its own session. Get that answer before
-        // quota so a signed-out or unverifiable account cannot look usable.
+    if account_first {
+        // Get this answer before quota so a signed-out or unverifiable
+        // account cannot look usable.
         let value = codex_response(session, 2).await?;
         let observed_at = now_ms();
         // A key or a cloud account names nobody, and has no limits to ask for.

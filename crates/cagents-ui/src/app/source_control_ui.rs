@@ -58,7 +58,9 @@ impl InspectorSources {
         Some((entry.model, needs_reload))
     }
 
-    pub(super) fn store_demoted(&mut self, key: ActiveWorktreeKey, model: SourceControlModel) {
+    pub(super) fn store_demoted(&mut self, key: ActiveWorktreeKey, mut model: SourceControlModel) {
+        // The panel's next binding refuses the page this one waits for.
+        model.abandon_history_page();
         if let Some(existing) = self.entries.remove(&key)
             && let Some(cancel) = existing.cancel
         {
@@ -181,7 +183,7 @@ impl Cagents {
                 };
                 // The rows stand as built. The worktree row and the branch
                 // comparison are kept current exactly as a rebuild would.
-                self.apply_worktree_status(&key, &snapshot.status);
+                self.apply_worktree_snapshot(&key, &snapshot);
                 let branch = self.refresh_branch_changes(&snapshot);
                 self.leave_empty_branch();
                 let amended = self.load_amended_message(&key);
@@ -192,6 +194,7 @@ impl Cagents {
                 ]));
             }
             Err(error) => {
+                crate::ui_trace::forget("changes shown");
                 self.replace_source_control(SourceControlModel::failed(key, error));
                 self.cancel_branch_changes();
                 // A device that could not be read once is tried again later.
@@ -205,8 +208,9 @@ impl Cagents {
         let Some(snapshot) = model.source_snapshot().cloned() else {
             return ControlFlow::Break(Task::none());
         };
-        self.apply_worktree_status(&key, &snapshot.status);
+        self.apply_worktree_snapshot(&key, &snapshot);
         self.replace_source_control(model);
+        crate::ui_trace::arrived("changes shown");
         // A worktree's first read decides which Git view it opens on.
         if let Some(source) = self.sidebar_model.source_control.as_ref() {
             self.sidebar_state.settle_changes_tab(source);
@@ -366,8 +370,33 @@ impl Cagents {
         self.refresh_ui.source_reload.expedite(now + delay);
     }
 
+    /// Shows a snapshot's status and preferred remote on the sidebar rows it
+    /// read.
+    fn apply_worktree_snapshot(&mut self, key: &ActiveWorktreeKey, snapshot: &RepositorySnapshot) {
+        self.apply_worktree_status(key, &snapshot.status);
+        let default_remote =
+            crate::repository::preferred_remote(&snapshot.remotes).map(str::to_owned);
+        if let Some(project) = self
+            .sidebar_model
+            .projects
+            .iter_mut()
+            .find(|project| project.id == key.project_id)
+        {
+            project.default_remote.clone_from(&default_remote);
+        }
+        self.refresh_ui
+            .git
+            .note_default_remote(key.project_id, default_remote);
+    }
+
     /// Shows a read's status on the sidebar row of the worktree it read.
     fn apply_worktree_status(&mut self, key: &ActiveWorktreeKey, status: &StatusSnapshot) {
+        self.refresh_ui.git.note_worktree_status(
+            key.project_id,
+            key.worktree_id,
+            &key.canonical_path,
+            status,
+        );
         if let Some(worktree) = self
             .sidebar_model
             .projects
@@ -480,7 +509,35 @@ impl Cagents {
             return ControlFlow::Break(Task::none());
         };
         let kind = mutation.queue.behind.unwrap_or(mutation.kind);
-        let fetched = kind == MutationKind::Fetch && report.is_none();
+        // What it changed may be out of sight, or nothing at all.
+        let done = match kind {
+            _ if report.is_some() => None,
+            MutationKind::Fetch => Some("Fetched the remote’s commits"),
+            MutationKind::Commit if committed => Some("Committed your changes"),
+            MutationKind::Push => Some("Pushed your branch"),
+            MutationKind::Stash => Some("Stashed your changes"),
+            MutationKind::RestoreStash => Some("Restored the stash"),
+            MutationKind::DropStash => Some("Deleted the stash"),
+            // Git may have stopped again at a later step.
+            MutationKind::Continue => Some("Continued past that step"),
+            MutationKind::Skip => Some("Skipped that step"),
+            _ => None,
+        };
+        // Git may keep the commits of the steps already done, so this says no
+        // more than that.
+        let aborted = (kind == MutationKind::Abort && report.is_none()).then(|| {
+            mutation.during.map_or_else(
+                || "Aborted".to_owned(),
+                |operation| format!("Aborted the {}", operation.noun()),
+            )
+        });
+        // Of several clicked in turn, the last.
+        let indexed = match mutation.kind {
+            _ if report.is_some() || mutation.queue.questioned => None,
+            MutationKind::Stage => Some("Staged the changes"),
+            MutationKind::Unstage => Some("Unstaged the changes"),
+            _ => None,
+        };
         // Otherwise "Cancelling…" would end as if it had been cancelled.
         let outran_cancel = match kind {
             _ if report.is_some() || !mutation.cancellation.is_cancelled() => None,
@@ -503,6 +560,7 @@ impl Cagents {
             | MutationKind::Unstage
             | MutationKind::Discard
             | MutationKind::RestoreDiscarded
+            | MutationKind::ResolveConflict
             | MutationKind::Abort
             | MutationKind::Continue
             | MutationKind::Skip
@@ -576,23 +634,26 @@ impl Cagents {
             // captured here, so the other Git actions keep their notices.
             self.resolve_notice(notice_key);
         }
-        if fetched {
-            // It may have found nothing, and then nothing else would change.
-            self.status = Some(TransientNotice::success(
-                Raised::Asked,
-                "Fetched the remote’s commits",
-            ));
-        } else if let Some(notice) = outran_cancel {
+        if let Some(notice) = outran_cancel {
             self.status = Some(TransientNotice::warning(Raised::Asked, notice));
+        } else if let Some(done) = aborted.or_else(|| done.map(str::to_owned)) {
+            self.status = Some(TransientNotice::success(Raised::Asked, done));
+        } else if let Some(indexed) = indexed {
+            self.status = Some(
+                TransientNotice::success(Raised::Asked, indexed)
+                    .with_key(NoticeKey::GitIndex(key.clone())),
+            );
         }
         // Navigation does not cancel Git. Only this exact completion
         // releases the worktree, then the index is read afresh.
+        let reloaded_in_panel = bound.is_some() || !secondary.is_empty();
         if let Some(bound) = bound {
             refreshes.push(self.reload_source_control(&bound));
         }
-        for key in secondary {
-            refreshes.push(self.reload_secondary_source_control(&key));
+        for secondary_key in secondary {
+            refreshes.push(self.reload_secondary_source_control(&secondary_key));
         }
+        refreshes.push(self.refresh_git_after_mutation(&key, kind, reloaded_in_panel));
         ControlFlow::Continue(Task::batch(refreshes))
     }
 
@@ -747,18 +808,18 @@ impl Cagents {
         }
         entry.cancel = None;
         let dirty_during_read = entry.dirty;
-        let status = match result {
+        let snapshot = match result {
             Ok(SourceControlRead::Changed(model)) => {
                 let mut next = *model;
                 entry.model.carry_mutation_into(&mut next);
-                let status = next.source_snapshot().map(|s| s.status.clone());
+                let snapshot = next.source_snapshot().cloned();
                 entry.model = next;
-                status
+                snapshot
             }
             Ok(SourceControlRead::Unchanged { digest }) => {
                 entry.model.set_reloading(false);
                 entry.model.set_source_digest(digest);
-                entry.model.source_snapshot().map(|s| s.status.clone())
+                entry.model.source_snapshot().cloned()
             }
             Err(error) => {
                 let mut next = SourceControlModel::failed(key.clone(), error);
@@ -769,8 +830,8 @@ impl Cagents {
         };
         self.sidebar_state.retain_picked_changes(&entry.model);
         self.sidebar_state.adopt_operation_message(&entry.model);
-        if let Some(status) = status {
-            self.apply_worktree_status(&key, &status);
+        if let Some(snapshot) = snapshot {
+            self.apply_worktree_snapshot(&key, &snapshot);
         }
         let amended = self.load_amended_message(&key);
         let follow_up = if dirty_during_read {
@@ -1215,6 +1276,7 @@ mod tests {
             remote_heads: Vec::new(),
             operation: None,
             upstream_replaced: 0,
+            upstream_others: None,
             created_base: None,
         }
     }
@@ -1717,6 +1779,54 @@ mod tests {
         assert!(app.refresh_ui.source_cancel.is_none());
     }
 
+    /// The base branch shows its history in place of the Branch view it isn't
+    /// offered. An open inspector loads that as it does a chosen History,
+    /// rather than saying nobody has.
+    #[test]
+    fn a_clean_base_branch_loads_the_history_it_shows() {
+        use super::super::context_sections::{Section, WorkspaceView};
+
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().expect("fixture has a focused card");
+        app.sidebar_model = sidebar::test_support::panel_model();
+        app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+        app.context_sections.workspace_view = WorkspaceView::SourceControl;
+        app.context_sections.set_open(Section::Workspace, true);
+        drop(app.rebind_source_control());
+        let key = app.sidebar_state.active_worktree().cloned().expect("bound");
+        app.cancel_source_read();
+        let clean = |branch| {
+            let mut snapshot = snapshot();
+            snapshot.status.entries.clear();
+            let mut source = SourceControlModel::ready(key.clone(), &snapshot);
+            source.head_oid = Some("1".repeat(40).into());
+            source.branch_changes = branch;
+            source
+        };
+        app.sidebar_state.apply(&SidebarAction::SetChangesTab {
+            key: key.clone(),
+            tab: sidebar::ChangesTab::Branch,
+        });
+        app.sidebar_model.source_control = Some(clean(sidebar::BranchChanges::OnBase));
+        drop(app.rebind_source_control());
+        assert!(
+            !source(&app).history_requested(),
+            "nothing is loaded for a closed inspector"
+        );
+
+        drop(app.update(Message::TogglePaneInspector(card)));
+        app.settle_pane_inspectors();
+        drop(app.rebind_source_control());
+        assert!(source(&app).history_requested());
+
+        // A Branch view with something to say stays, and loads no history.
+        app.sidebar_model.source_control = Some(clean(sidebar::BranchChanges::Unavailable(
+            "Waiting for a branch read",
+        )));
+        drop(app.rebind_source_control());
+        assert!(!source(&app).history_requested());
+    }
+
     /// An unchanged answer stands as is for Changes. For Files it rebuilds
     /// from the kept snapshot with the ignored listing cleared, because the
     /// worker lists ignored folders again and the digest never covered
@@ -1802,6 +1912,31 @@ mod tests {
         assert!(needs_reload);
     }
 
+    /// The page a demoted model waits for is refused when it arrives, so the
+    /// inspector still showing it has to be free to ask again.
+    #[test]
+    fn demoting_a_model_forgets_the_history_page_it_waits_for() {
+        let mut sources = InspectorSources::default();
+        let key = ActiveWorktreeKey {
+            project_id: ProjectId::new(),
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: PathBuf::from("/repo/wt"),
+        };
+        let mut first = SourceControlModel::ready(key.clone(), &snapshot());
+        first.mark_history_requested();
+        sources.store_demoted(key.clone(), first);
+        let model = &sources.entries[&key].model;
+        assert!(!model.history_loading && !model.history_requested());
+
+        // A later page is asked for again by its button, not by itself.
+        let mut later = SourceControlModel::ready(key.clone(), &snapshot());
+        later.append_history(&[]);
+        later.mark_history_requested();
+        sources.store_demoted(key.clone(), later);
+        let model = &sources.entries[&key].model;
+        assert!(!model.history_loading && model.history_requested());
+    }
+
     #[test]
     fn watch_change_during_inflight_secondary_read_retriggers_snapshot() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -1835,5 +1970,213 @@ mod tests {
             entry.generation > req && entry.cancel.is_some(),
             "a dirty flag raised during an in-flight read must immediately start a fresh read"
         );
+    }
+
+    #[tokio::test]
+    async fn switched_away_mutation_refreshes_mutated_worktree_sidebar_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root_a = base.join("repo");
+        std::fs::create_dir_all(&root_a).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(cwd)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_INDEX_FILE")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&root_a, &["init", "-q", "-b", "main"]);
+        let file = root_a.join("example.txt");
+        std::fs::write(&file, "committed\n").unwrap();
+        git(&root_a, &["add", "example.txt"]);
+        git(&root_a, &["commit", "-qm", "Initial commit"]);
+        let root_b = base.join("wt-b");
+        git(
+            &root_a,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "other",
+                root_b.to_str().unwrap(),
+            ],
+        );
+        // Dirty worktree A so its sidebar row starts out dirty.
+        std::fs::write(&file, "edited\n").unwrap();
+
+        let service = RepositoryService::system("git");
+        let cancel = CancellationToken::default();
+        let repository = service.discover(&root_a, &cancel).unwrap();
+        let worktrees: Vec<(WorktreeRecord, Option<StatusSnapshot>)> = service
+            .list_worktrees(&repository.common_dir, &cancel)
+            .unwrap()
+            .into_iter()
+            .map(|record| {
+                let status = service
+                    .status_with_untracked(&record.path, false, &cancel)
+                    .unwrap();
+                (record, Some(status))
+            })
+            .collect();
+        let (record_a, status_a) = worktrees
+            .iter()
+            .find(|(record, _)| record.path == root_a)
+            .cloned()
+            .expect("worktree A");
+        let (record_b, status_b) = worktrees
+            .iter()
+            .find(|(record, _)| record.path == root_b)
+            .cloned()
+            .expect("worktree B");
+        assert!(status_a.as_ref().unwrap().dirty.is_dirty());
+        assert!(!status_b.as_ref().unwrap().dirty.is_dirty());
+
+        let project_id = ProjectId::new();
+        let generation = 1;
+        let key_a = ActiveWorktreeKey {
+            project_id,
+            worktree_id: record_a.id,
+            canonical_path: record_a.path.clone(),
+        };
+        let key_b = ActiveWorktreeKey {
+            project_id,
+            worktree_id: record_b.id,
+            canonical_path: record_b.path.clone(),
+        };
+
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.repository_load
+            .generations
+            .insert(project_id, generation);
+        app.sidebar_model = SidebarModel::ready(
+            sidebar::SidebarMode::Expanded,
+            vec![sidebar::SidebarProject::new(
+                project_id,
+                repository.id,
+                "Checkout".into(),
+                repository.common_dir.clone(),
+                vec![
+                    SidebarWorktree::from_repository(&record_a, status_a.as_ref()),
+                    SidebarWorktree::from_repository(&record_b, status_b.as_ref()),
+                ],
+                Vec::new(),
+            )],
+        )
+        .with_source_control(Some(SourceControlModel::loading(key_a.clone())));
+        let loaded = LoadedRepository {
+            project: ProjectState {
+                id: project_id,
+                generation,
+                name: "Checkout".into(),
+                repository: repository.common_dir.clone(),
+                kind: ProjectKind::Git,
+                existence: Existence::Open,
+            },
+            name_from_checkout: false,
+            repository: Some(repository),
+            primary: None,
+            worktrees,
+            canonical_paths: HashMap::new(),
+            github: GitHubAvailability::NotAssociated,
+            review_binding: None,
+            head_repositories: HashMap::new(),
+            default_remote: None,
+        };
+        app.observe_git_repository(&loaded, generation);
+        let Message::GitUi(initial_read) = task_message(app.start_git_reads()).await else {
+            panic!("expected initial git read");
+        };
+        drop(app.update_git(initial_read));
+        assert_eq!(app.start_git_reads().units(), 0);
+        assert!(
+            app.sidebar_model
+                .project(project_id)
+                .unwrap()
+                .worktrees
+                .iter()
+                .find(|row| row.id == key_a.worktree_id)
+                .unwrap()
+                .dirty
+                .as_ref()
+                .unwrap()
+                .is_dirty(),
+            "worktree A starts dirty in the sidebar"
+        );
+
+        // Start a commit in worktree A, finish the commit on disk, then switch
+        // away to worktree B (with no secondary inspector on A) before
+        // `source_control_mutated` settles.
+        let operation = app
+            .begin_mutation(&key_a, MutationKind::Commit, None)
+            .unwrap();
+        git(&root_a, &["add", "example.txt"]);
+        git(&root_a, &["commit", "-qm", "Commit worktree A"]);
+        app.sidebar_model.source_control = Some(SourceControlModel::loading(key_b.clone()));
+        assert!(app.inspector_sources.entries.is_empty());
+        assert!(!app.source_control_is_bound(&key_a));
+
+        let ControlFlow::Continue(task) =
+            app.source_control_mutated(key_a.clone(), operation, None, true)
+        else {
+            panic!("mutation settlement should continue");
+        };
+        let Message::GitUi(action) = task_message(task).await else {
+            panic!("switched-away mutation must schedule a sidebar git refresh");
+        };
+        assert!(matches!(
+            action,
+            git_ui::Action::Read {
+                project,
+                generation: read_gen,
+                ..
+            } if project == project_id && read_gen == generation
+        ));
+        drop(app.update_git(action));
+
+        let row_a = app
+            .sidebar_model
+            .project(project_id)
+            .unwrap()
+            .worktrees
+            .iter()
+            .find(|row| row.id == key_a.worktree_id)
+            .unwrap();
+        assert!(
+            !row_a.dirty.as_ref().unwrap().is_dirty(),
+            "worktree A's sidebar row must clear its dirty status after the off-screen commit"
+        );
+        assert!(app.source_control_is_bound(&key_b));
+
+        // Dropping a stash does not alter checkout status or refs, so it must
+        // not trigger a redundant sidebar git read when switched away.
+        app.sidebar_model.source_control = Some(SourceControlModel::loading(key_a.clone()));
+        let drop_op = app
+            .begin_mutation(&key_a, MutationKind::DropStash, None)
+            .unwrap();
+        app.sidebar_model.source_control = Some(SourceControlModel::loading(key_b.clone()));
+        let ControlFlow::Continue(drop_task) =
+            app.source_control_mutated(key_a, drop_op, None, false)
+        else {
+            panic!("drop stash settlement should continue");
+        };
+        assert_eq!(drop_task.units(), 0);
     }
 }

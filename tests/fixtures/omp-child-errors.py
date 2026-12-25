@@ -42,11 +42,14 @@ then sends the matching local-only `prompt_result`.
 each finish an independent turn while a legacy slash result stays pending.
 With `.config/fixture-omp-history-retry`, branching publishes a partial page
 whose cursor is refused as busy and then stale before the replacement loads.
+With `.config/fixture-omp-compacted`, the conversation was compacted: only its
+summary and last messages are paged, and its session file holds the rest.
 `--resume ID` reopens the conversation as ID; otherwise each process starts a
 new one.
 
 Run it through tests/fixtures/fixture-omp.sh, which checks that HOME is a
-marked fixture home. It writes nothing.
+marked fixture home. It writes nothing but the compacted conversation's session
+file, under that home's `.omp`.
 """
 
 import json
@@ -55,6 +58,7 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -116,6 +120,12 @@ def message(role, timestamp, text=None, error=None):
     return value
 
 
+def written(milliseconds):
+    """A time as Oh My Pi's session file has it."""
+    at = datetime.fromtimestamp(milliseconds / 1000, timezone.utc)
+    return at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 def same_timestamp_messages(timestamp):
     return [
         message("user", timestamp, "Please keep the first queued message."),
@@ -124,7 +134,7 @@ def same_timestamp_messages(timestamp):
 
 
 class Peer:
-    def __init__(self, session, large_history, stale_roster, saved_same_timestamp, history_retry, home):
+    def __init__(self, session, large_history, stale_roster, saved_same_timestamp, history_retry, compacted, home):
         self.session = session
         self.home = home
         self.output = threading.RLock()
@@ -162,6 +172,35 @@ class Peer:
             self.history.append(message("user", self.clock - 1, "same-timestamp"))
             self.history.extend(same_timestamp_messages(self.clock))
             self.history.append(message("assistant", self.clock + 1, "The queued messages were delivered."))
+        self.session_file = None
+        if compacted:
+            self.compacted_history()
+
+    def compacted_history(self):
+        """A long conversation reopened from the summary that replaced most of it."""
+        saved = [message("user", 1, "Survey the lighthouse before anything else."),
+                 message("assistant", 2, "The lighthouse is surveyed.")]
+        for step in range(2, 125):
+            saved.append(message("user", step * 2 - 1, f"Check part {step} of the harbour."))
+            saved.append(message("assistant", step * 2, f"Part {step} of the harbour is sound."))
+        self.clock = 1000
+        summary = "The lighthouse and the harbour were checked part by part."
+        lines = [{"type": "session", "id": self.session, "cwd": str(self.home / "project")}]
+        parent = None
+        for number, item in enumerate(saved):
+            entry = f"entry-{number}"
+            lines.append({"type": "message", "id": entry, "parentId": parent,
+                          "timestamp": written(item["timestamp"]), "message": item})
+            parent = entry
+        lines.append({"type": "compaction", "id": "compacted", "parentId": parent,
+                      "timestamp": written(self.clock), "summary": summary,
+                      "firstKeptEntryId": f"entry-{len(saved) - 6}", "tokensBefore": 100000})
+        sessions = self.home / ".omp/agent/sessions/fixture"
+        sessions.mkdir(parents=True, exist_ok=True)
+        self.session_file = sessions / f"{self.session}.jsonl"
+        self.session_file.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        self.history = [{"role": "compactionSummary", "timestamp": self.clock, "summary": summary},
+                        *saved[-6:]]
 
     def send(self, frame):
         with self.output:
@@ -213,6 +252,8 @@ class Peer:
         }
         if self.switched:
             state["sessionName"] = "OMP switched conversation"
+        if self.session_file is not None:
+            state["sessionFile"] = str(self.session_file)
         if self.modern:
             state["isSettled"] = self.held_turn is None and not self.busy_state
         return state
@@ -682,7 +723,8 @@ def main(arguments):
     peer = Peer(session, (config / "fixture-omp-large-history").is_file(),
                 (config / "fixture-omp-stale-roster").is_file(),
                 (config / "fixture-omp-same-timestamp").is_file(),
-                (config / "fixture-omp-history-retry").is_file(), home)
+                (config / "fixture-omp-history-retry").is_file(),
+                (config / "fixture-omp-compacted").is_file(), home)
     peer.send({"type": "ready"})
     for line in sys.stdin:
         line = line.strip()

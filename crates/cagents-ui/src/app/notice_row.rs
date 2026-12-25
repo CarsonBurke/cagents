@@ -204,6 +204,8 @@ pub enum Action {
     ToggleDetails(Source),
     /// Go to the pane a notice is about.
     OpenPane(CardId),
+    /// Reopen the closed chat a notice says kept its unsent message.
+    ReopenKept(CardId),
     /// Go to the page of Settings a notice speaks of.
     OpenSettings(SettingsCategory),
 }
@@ -295,6 +297,17 @@ impl Cagents {
         }
     }
 
+    /// Gives the pane in front the keyboard once the control that had it is
+    /// gone from the row.
+    pub(super) fn keyboard_after_answer(&self) -> Task<Message> {
+        match self.workspace.focused() {
+            Some(card) if self.card_holds_keyboard(card) => {
+                self.focus_unless_held_outside(self.card_keyboard_focus(card), None, None)
+            }
+            _ => Task::none(),
+        }
+    }
+
     pub(super) fn update_notice_row(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Attended(attended) => self.notice_row.attended = attended,
@@ -314,15 +327,8 @@ impl Cagents {
                 }
                 // The next one, if any, has its own control in the same
                 // place, for the pointer and the keyboard alike.
-                if self.standing_answers().is_empty()
-                    && let Some(card) = self.workspace.focused()
-                    && self.card_holds_keyboard(card)
-                {
-                    let target = self.card_keyboard_focus(card);
-                    return Task::batch([
-                        recorded,
-                        self.focus_unless_held_outside(target, None, None),
-                    ]);
+                if self.standing_answers().is_empty() {
+                    return Task::batch([recorded, self.keyboard_after_answer()]);
                 }
                 return recorded;
             }
@@ -332,6 +338,12 @@ impl Cagents {
                     self.chrome_ui.close();
                 }
                 return self.focus_attention_card(card);
+            }
+            Action::ReopenKept(card) => {
+                if self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices) {
+                    self.chrome_ui.close();
+                }
+                return self.reopen_closed_pane(card);
             }
             Action::OpenSettings(page) => {
                 if self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices) {
@@ -524,8 +536,24 @@ impl Cagents {
                 })
                 .collect(),
             Some(NoticeKey::PaneMoved) => self.moved_pane_action().into_iter().collect(),
+            Some(NoticeKey::KeptDraft(card)) if self.kept_chat_entry(*card).is_some() => {
+                vec![NoticeAction::new(
+                    "Reopen",
+                    "Reopen the chat with its unsent message",
+                    chrome_ui::notice_reopen_id(entry.id),
+                    Message::NoticeRow(Action::ReopenKept(*card)),
+                )]
+            }
             Some(NoticeKey::WorktreeRestore(offer)) => self
                 .worktree_restore_action(*offer, chrome_ui::notice_restore_id(entry.id))
+                .into_iter()
+                .collect(),
+            Some(NoticeKey::WorktreeCreate(creation)) => self
+                .worktree_creation_action(*creation, chrome_ui::notice_edit_creation_id(entry.id))
+                .into_iter()
+                .collect(),
+            Some(key @ (NoticeKey::SignIn(_) | NoticeKey::AccountSignIn(_))) => self
+                .sign_in_notice_action(key, chrome_ui::notice_sign_in_id(entry.id))
                 .into_iter()
                 .collect(),
             Some(NoticeKey::DiskNearlyFull) if self.offers_finished_worktrees() => {
@@ -536,6 +564,12 @@ impl Cagents {
                     Message::NoticeRow(Action::OpenSettings(SettingsCategory::Projects)),
                 )]
             }
+            Some(NoticeKey::WindowStillOpen(slot)) => vec![NoticeAction::new(
+                "Show it",
+                "Show the window that is still open",
+                chrome_ui::notice_show_window_id(entry.id),
+                Message::Device(device_ui::Action::ShowWindow(slot.clone())),
+            )],
             Some(NoticeKey::UpdateVerification(_)) => {
                 self.update_way_on(entry).into_iter().collect()
             }
@@ -597,7 +631,7 @@ impl Cagents {
 
     /// The status bar's answer, in what room its other contents leave. Always
     /// in place, so that a screen reader hears what comes to it, and apart from
-    /// it what a popover that opened by itself over the status bar asks.
+    /// it what the phone popover over the status bar comes to say.
     pub(super) fn notice_row(&self) -> Element<'_, Message> {
         let answer = self.answer();
         let announcement = answer.as_ref().map(announcement);
@@ -625,10 +659,7 @@ impl Cagents {
                 widget::container(content).width(Length::Fill).into(),
                 announcement,
             ),
-            crate::interaction::said(
-                widget::Id::new("phone.question"),
-                self.phone_question_that_came(),
-            ),
+            crate::interaction::said(widget::Id::new("phone.said"), self.phone_said()),
         ])
         .into()
     }

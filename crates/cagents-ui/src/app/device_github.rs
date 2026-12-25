@@ -26,6 +26,12 @@ struct Project {
     /// Something changed on GitHub while it was being read, such as a pull
     /// request this window created, so it is read again.
     again: bool,
+    /// The remote daemon returned while a read of this project was still in
+    /// flight, so a conditional re-read runs once that stale read settles.
+    reread_after_return: bool,
+    /// A read of this project lost its connection to the device, so it should
+    /// be read again once the remote daemon returns.
+    transport_lost: bool,
     /// Why this device can't read GitHub for the window, when it predates
     /// asking it to, and when it said so.
     outdated: Option<(String, Instant)>,
@@ -89,14 +95,30 @@ impl Cagents {
     }
 
     /// Lifts transient transport failure backoff on the current device's
-    /// polling scope (preserving active GitHub rate limits) and catches up
-    /// pull-request panes when the remote daemon returns after an outage.
+    /// polling scope (preserving active GitHub rate limits), catches up
+    /// pull-request panes, and re-reads device GitHub state for open projects
+    /// whose read was interrupted or failed while the remote daemon was away.
     pub(super) fn device_daemon_returned_pull_requests(&mut self) -> Task<Message> {
         let scope = Self::device_polling_scope();
         let mut hosts = std::collections::HashSet::new();
+        let mut in_flight = Vec::new();
+        let mut projects_to_reread = Vec::new();
         for project in &self.sidebar_model.projects {
             if let Some(host) = self.device_github_host(project.id) {
                 hosts.insert(host);
+            }
+            if project.kind != ProjectKind::Git || project.unreachable.is_some() {
+                continue;
+            }
+            let state = self.device_github.projects.get(&project.id);
+            let availability = self.repository_load.github_availability.get(&project.id);
+            if state.is_some_and(|state| state.reading) {
+                in_flight.push(project.id);
+            } else if state.is_some_and(|state| state.transport_lost)
+                || (availability.is_none() && state.is_some())
+                || availability.is_some_and(GitHubAvailability::is_out_of_reach)
+            {
+                projects_to_reread.push(project.id);
             }
         }
         for runtime in self.cards.values() {
@@ -106,12 +128,21 @@ impl Cagents {
                 hosts.insert(source.repository.authority());
             }
         }
+        for project_id in in_flight {
+            if let Some(state) = self.device_github.projects.get_mut(&project_id) {
+                state.reread_after_return = true;
+            }
+        }
         crate::github::polling::with_scope(&scope, || {
             for host in &hosts {
                 crate::github::polling::succeeded(host);
             }
         });
-        self.catch_up_pull_requests(None)
+        let mut tasks = vec![self.catch_up_pull_requests(None)];
+        for project_id in projects_to_reread {
+            tasks.push(self.read_device_github(project_id, true));
+        }
+        Task::batch(tasks)
     }
 
     /// Asks the device again for every project it was too old to read
@@ -237,16 +268,21 @@ impl Cagents {
         };
         state.reading = false;
         let again = std::mem::take(&mut state.again);
+        let reread_after_return = std::mem::take(&mut state.reread_after_return);
         if self.sidebar_model.project(project_id).is_none() {
             self.device_github.projects.remove(&project_id);
             return Task::none();
         }
+        let mut remotes = None;
         let availability = match result {
             Ok(read) => {
+                state.transport_lost = false;
                 state.heads = read.head_repositories.into_iter().collect();
+                remotes = read.remotes;
                 read.availability
             }
             Err(error) if cagents_source_control::predates_request(&error) => {
+                state.transport_lost = false;
                 let reason = outdated(crate::device::selected().map(|device| device.name.as_str()));
                 state.outdated = Some((reason.clone(), Instant::now()));
                 state.heads.clear();
@@ -265,7 +301,31 @@ impl Cagents {
                 self.show_device_github(project_id);
                 return self.open_pending_pull_requests(project_id);
             }
-            Err(detail) => GitHubAvailability::Failed { detail },
+            Err(detail) if crate::github::is_device_transport_failure(&detail) => {
+                state.transport_lost = true;
+                if matches!(
+                    self.repository_load.github_availability.get(&project_id),
+                    Some(GitHubAvailability::Ready { .. })
+                ) {
+                    tracing::debug!(
+                        project = %project_id,
+                        %detail,
+                        "device GitHub read lost its connection; keeping last known pull requests until reconnect"
+                    );
+                    return if again {
+                        self.read_device_github(project_id, false)
+                    } else if reread_after_return {
+                        self.read_device_github(project_id, true)
+                    } else {
+                        Task::none()
+                    };
+                }
+                GitHubAvailability::Failed { detail }
+            }
+            Err(detail) => {
+                state.transport_lost = false;
+                GitHubAvailability::Failed { detail }
+            }
         };
         let scope = Self::device_polling_scope();
         match &availability {
@@ -302,6 +362,11 @@ impl Cagents {
         {
             row.github_ready = availability.repository_key().is_some();
             row.github_refusal = availability.refusal();
+            if let Some(remotes) = remotes {
+                row.default_remote =
+                    crate::repository::preferred_remote_name(remotes.iter().map(String::as_str))
+                        .map(str::to_owned);
+            }
             if let GitHubAvailability::Ready {
                 pull_requests,
                 read,
@@ -335,6 +400,9 @@ impl Cagents {
         }
         self.show_listed_pull_requests(project_id, &availability);
         self.show_device_github(project_id);
+        let should_reread_after_return = reread_after_return
+            && (matches!(availability, GitHubAvailability::Ready { .. })
+                || availability.is_out_of_reach());
         self.repository_load
             .github_availability
             .insert(project_id, availability);
@@ -344,13 +412,16 @@ impl Cagents {
         if again {
             return Task::batch([avatar, pending, self.read_device_github(project_id, false)]);
         }
+        if should_reread_after_return {
+            return Task::batch([avatar, pending, self.read_device_github(project_id, true)]);
+        }
         Task::batch([avatar, pending])
     }
 
     /// Gives each of a project's checkout rows the repository its branch
     /// pushes to and the pull request of that branch, as the device last
     /// read them.
-    fn show_device_github(&mut self, project_id: ProjectId) {
+    pub(super) fn show_device_github(&mut self, project_id: ProjectId) {
         let Some(state) = self.device_github.projects.get(&project_id) else {
             return;
         };

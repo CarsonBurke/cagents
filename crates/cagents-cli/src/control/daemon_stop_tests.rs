@@ -223,6 +223,7 @@ fn stop_timeout_reports_accepted_shutdown_without_claiming_completion() {
     .err()
     .unwrap();
     assert_eq!(error.kind, "shutdown_timeout");
+    assert_eq!(error_exit_code(&error), ExitCode::from(3));
     assert_eq!(error.details.as_ref().unwrap()["outcome"], "accepted");
     assert_eq!(error.details.as_ref().unwrap()["stopped"], false);
     assert!(error.message.contains("may still be draining"));
@@ -287,4 +288,16 @@ fn pin_failure_still_requests_shutdown_without_claiming_completion() {
         }
         assert!(peer.child.try_wait().unwrap().is_none());
     }
+}
+
+#[test]
+fn stop_wait_notice_is_suppressed_under_json_even_on_a_terminal() {
+    let timeout = Duration::from_secs(30);
+    assert_eq!(stop_wait_notice(false, true, timeout), None);
+    assert_eq!(stop_wait_notice(false, false, timeout), None);
+    assert_eq!(stop_wait_notice(true, false, timeout), None);
+    assert_eq!(
+        stop_wait_notice(true, true, timeout).as_deref(),
+        Some("Shutdown accepted; waiting up to 30 seconds for the background service to exit…")
+    );
 }

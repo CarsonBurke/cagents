@@ -1,11 +1,11 @@
 #!/usr/bin/python3
 """Plan, run and report the Rust lanes GitHub CI covers, on hosted runners.
 
-  scripts/rust-ci plan LANE --event push
+  scripts/rust-ci plan LANE --event workflow_run
   scripts/rust-ci plan LANE --event workflow_dispatch --lanes LANE,... --sha SHA
-        print `true` when LANE has to run, else `false`. A push to main needs
-        every lane. A dispatch needs the lanes it names, and is refused unless
-        it runs on a branch at exactly SHA
+        print `true` when LANE has to run, else `false`. A commit of main that
+        compiled needs every lane. A dispatch needs the lanes it names, and is
+        refused unless it runs on a branch at exactly SHA
   scripts/rust-ci request NUMBER|BRANCH [--lanes LANE,...]
         start that dispatch, for the `ui` and `host` lanes unless --lanes says
         otherwise, and print the run's address. It tests the head the pull request or
@@ -13,7 +13,9 @@
         command's version of the workflow. A lane that already ran at that head,
         or is going to, is named and not started again. Requests for the
         branch's older heads that have not started are cancelled if this one
-        has all their lanes.
+        has all their lanes. Branches take turns on 12 of the account's 20
+        machines, so that main finds one; a lane that has to wait for that is
+        named with the number of jobs before it.
         Nothing that lands a pull request looks at a run, so read its verdict
   scripts/rust-ci hide-scripts LANE
         take the files under scripts/ that LANE is not known to use out of this
@@ -82,6 +84,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import random
 import re
 import resource
 import signal
@@ -108,13 +111,17 @@ RUST_STEPS = {"Build and lint", "Test"}
 FEATURES = {"ui": "cagents-ui/measurements,cagents-ui/browser-protocol-fixture", "host": "cagents-host/qualification"}
 # Compilers at once, for a lane whose largest crates would not fit in the
 # machine's memory together, one to a core.
-JOBS = {"ui": 3}
+JOBS = {"ui": 3, "host": 3}
 # What the build gate compiles through: the frontend of the workspace's crates on
 # several threads, and on one again after a crash.
 COMPILER = "scripts/cargo-incremental-retry.py"
 REPOSITORY = "CarsonBurke/cagents"
 # How GitHub calls a run or job that no runner has taken up.
 WAITING = ("queued", "pending", "requested", "waiting")
+# Branches' jobs run in this many concurrency groups, one at a time in each. GitHub
+# runs 20 jobs of the account at once and gives a free machine to any that waits, so
+# without them the lanes of main, up to eight at once, would wait among all of those.
+PLACES = tuple(f"place-{number}" for number in range(1, 13))
 # The step that decides whether a lane has to run, and refuses a bad request.
 PLAN_STEP = "Decide whether the lane has to run"
 # The longest, in seconds, that GitHub gets to answer, and to list a run it has started.
@@ -167,7 +174,7 @@ def dispatched_lanes(names, sha, environment):
 
 def needed(lane, event, names, sha, environment):
     """Whether the event calls for LANE."""
-    if event == "push":
+    if event == "workflow_run":
         return True
     if event == "workflow_dispatch":
         return lane in dispatched_lanes(names, sha, environment)
@@ -235,6 +242,8 @@ class Requests:
         One that was refused, or found nothing to do, has not run."""
         found = {}
         for run in self.runs(head_sha=sha):
+            if run["event"] == "workflow_run":
+                continue  # Listed at main's newest commit, whichever it tests.
             for lane, job in self.jobs(run).items():
                 passed = {step["name"] for step in job.get("steps") or [] if step["conclusion"] == "success"}
                 ran = passed >= RUST_STEPS if job["conclusion"] == "success" else PLAN_STEP in passed
@@ -255,10 +264,23 @@ class Requests:
     def unstarted(self, branch, sha, lanes):
         """BRANCH's requests for a commit other than SHA that no runner has
         taken up, where LANES has all they ask for."""
-        return [run for run in self.runs(event="workflow_dispatch", status="queued", branch=branch)
-                if run["head_branch"] == branch and run["head_sha"] != sha
+        return [run for run in self.runs(event="workflow_dispatch", branch=branch)
+                if run["status"] in WAITING and run["head_branch"] == branch and run["head_sha"] != sha
                 and (jobs := self.jobs(run)) and set(jobs) <= set(lanes)
                 and all(job["status"] in WAITING for job in jobs.values())]
+
+    def places(self, leaving):
+        """How many jobs run or wait in each place, but for those of the runs LEAVING."""
+        ahead = dict.fromkeys(PLACES, 0)
+        for run in self.runs(event="workflow_dispatch"):
+            taken = re.findall(r'"(\w+)": "([\w-]+)"', run["display_title"])
+            if not taken or run["status"] == "completed" or any(run["id"] == old["id"] for old in leaving):
+                continue
+            jobs = {} if run["status"] in WAITING else self.jobs(run)
+            for lane, place in taken:
+                if place in ahead and (lane not in jobs or jobs[lane]["status"] != "completed"):
+                    ahead[place] += 1
+        return ahead
 
 
 def request(root, target, names):
@@ -293,10 +315,28 @@ def request(root, target, names):
     if not wanted:
         return
     chosen = ",".join(wanted)
-    shown = ask.github("workflow", "run", "rust.yml", "-R", REPOSITORY, "--ref", branch, "-f", f"lanes={chosen}", "-f", f"sha={sha}")
+    try:
+        ahead = ask.places(older)
+    except Unread as error:
+        print(f"taking any place, as GitHub does not say which are free: {error}", file=sys.stderr)
+        ahead = dict.fromkeys(PLACES, 0)
+    # Among equals any, so that two requests made at once seldom take the same.
+    places = dict(zip(wanted, sorted(random.sample(PLACES, len(PLACES)), key=ahead.get)))
+    start = ("workflow", "run", "rust.yml", "-R", REPOSITORY, "--ref", branch, "-f", f"lanes={chosen}", "-f", f"sha={sha}")
+    try:
+        shown = ask.github(*start, "-f", f"places={json.dumps(places)}")
+    except Unread as error:
+        if "Unexpected inputs" not in str(error):
+            raise
+        print(f"{branch} has the workflow from before branches took turns; merge main into it", file=sys.stderr)
+        shown, places = ask.github(*start), {}
     # gh may follow the address with advice.
     run = next((line for line in shown.splitlines() if line.startswith("https://")), None)
     print(f"{chosen} at {sha} ({branch}): {run or f'started; see gh run list -R {REPOSITORY} --commit {sha}'}", flush=True)
+    for lane, place in places.items():
+        if ahead[place]:
+            print(f"{lane} starts after {ahead[place]} other job{'s' if ahead[place] > 1 else ''}: "
+                  f"branches take turns on {len(PLACES)} machines, so that main finds one")
     for old in older:
         what = f"{old['html_url']}, this branch's request at {old['head_sha'][:12]}"
         try:
@@ -650,7 +690,7 @@ def main(arguments=None):
         if options.command == "warm":
             print(warm_target.start(ROOT, ROOT / "target", out / "warm.json", options.lane,
                                     warm_target.GitHub(REPOSITORY, *([warm_target.COMPILE_WORKFLOW] if options.compile else [])),
-                                    renews=os.environ["GITHUB_EVENT_NAME"] == "push"))
+                                    renews=os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch"))
             return 0
         if options.command == "keep":
             print(warm_target.keep(ROOT / "target", out / "warm.json", options.directory, git(ROOT, "rev-parse", "HEAD").strip()))
@@ -690,7 +730,7 @@ def main(arguments=None):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as page:
                 page.write(summary(found))
         # Nothing else tests main in these lanes, so a check lost here is lost.
-        return int(bool(found["skipped_tests"]) and os.environ.get("GITHUB_EVENT_NAME") == "push")
+        return int(bool(found["skipped_tests"]) and os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch")
     except Refused as error:
         print(f"rust-ci: {error}", file=sys.stderr)
         return 2

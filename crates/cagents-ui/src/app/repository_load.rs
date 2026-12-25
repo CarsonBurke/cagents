@@ -167,6 +167,7 @@ pub(super) fn load_project(
         github: GitHubAvailability::NotAssociated,
         review_binding: None,
         head_repositories: HashMap::new(),
+        default_remote: None,
     })
 }
 
@@ -221,6 +222,12 @@ pub(super) fn discover_checkout_error(
     if let DiscoverError::GitDiscoveryFailed { diagnostic, .. } = &error
         && let Some(command) = trusting_command(path, diagnostic)
     {
+        if command.contains('*') {
+            // Not a command for exactly one folder. The cause repeats it.
+            return RepositoryLoadError::plain(format!(
+                "Another user owns {shown}, so Git won't read it. Open a copy that you own instead."
+            ));
+        }
         return RepositoryLoadError::with_cause(
             format!(
                 "Another user owns {shown}, so Git won't read it. If you trust it, run {command} in a terminal, then try again."
@@ -393,13 +400,25 @@ pub(super) fn load_repository_checkout(
         // The local Git worker reads status once the watcher is registered.
         .map(|worktree| (worktree, None))
         .collect::<Vec<_>>();
-    let head_repositories = worktrees
+    let branches = worktrees
         .iter()
         .filter_map(|(record, _)| {
             let branch = record.branch.as_deref()?.strip_prefix("refs/heads/")?;
-            let key = crate::github::worktree_head_repository(&record.path, branch, cancellation)?;
-            Some((record.id, key))
+            Some((record, branch))
         })
+        .collect::<Vec<_>>();
+    let head_repositories = crate::github::worktree_head_repositories(
+        &service,
+        &GitHubService::system("gh"),
+        branches
+            .iter()
+            .map(|(record, branch)| (record.path.as_path(), *branch)),
+        cancellation,
+    );
+    let head_repositories = branches
+        .iter()
+        .zip(head_repositories)
+        .filter_map(|((record, _), key)| Some((record.id, key?)))
         .collect();
     // A repository inside a checkout can still keep its files elsewhere.
     let named = match &primary {
@@ -423,6 +442,10 @@ pub(super) fn load_repository_checkout(
         .iter()
         .map(|(record, _)| (record.path.clone(), record.path.canonicalize().ok()))
         .collect();
+    let default_remote = service
+        .remotes(&repository.selected_path, cancellation)
+        .ok()
+        .and_then(|remotes| crate::repository::preferred_remote(&remotes).map(str::to_owned));
     Ok(LoadedRepository {
         project: ProjectState {
             kind: Default::default(),
@@ -440,6 +463,7 @@ pub(super) fn load_repository_checkout(
         github: GitHubAvailability::Loading { confirmed: None },
         review_binding: None,
         head_repositories,
+        default_remote,
     })
 }
 

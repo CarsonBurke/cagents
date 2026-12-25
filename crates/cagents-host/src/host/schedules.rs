@@ -8,7 +8,12 @@
 //! and stops whatever the reader asks at once, whatever the agent is doing.
 //! A recurring job that comes due while its conversation is busy runs once
 //! when it settles; one due while no session of its lineage runs moves on to
-//! its next time.
+//! its next time. While this computer has lost its network, or has none yet in
+//! the first ten minutes, what is due waits for it, as a wakeup spent on a turn
+//! that can't reach its provider would be the last of its loop. Where such a
+//! turn fails all the same, because its provider can't be reached or has no
+//! room, before the agent set its next wakeup, the one it ran is set again for
+//! a little later; see [`Loop`].
 //!
 //! A one-time job or wakeup never lapses (see [`Schedule::kept`]). One that
 //! comes due while its conversation is busy, or while cagents restarts its
@@ -21,16 +26,19 @@
 mod store;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::Path,
     sync::{Arc, Mutex, Weak},
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use self::store::Store;
 use super::{
     agent_execution,
+    model::Cause,
     state::{HostLock, SharedHost},
+    torture_fault,
     wake::Wake,
 };
 use crate::{
@@ -45,12 +53,18 @@ use crate::{
     model::TerminalId,
 };
 
-const FILE_NAME: &str = "schedules.sqlite3";
+pub(super) const FILE_NAME: &str = "schedules.sqlite3";
 /// How often it looks again with nothing due, in case a wake was missed.
 const IDLE_RECHECK: Duration = Duration::from_secs(60);
 /// How often it looks again while something due waits for its conversation,
-/// which wakes it as soon as it settles.
+/// which wakes it as soon as it settles, for a network, which doesn't, or for
+/// a schedule to be saved.
 const WAITING_RECHECK: Duration = Duration::from_secs(15);
+/// How long after the service started a computer without a network is taken for
+/// one that is still connecting, as after a restart.
+const CONNECTING: Duration = Duration::from_secs(10 * 60);
+/// How often it tries again to open the kept schedules.
+const REOPEN: Duration = Duration::from_secs(30);
 /// How long a conversation that refused a scheduled run or its schedule is
 /// left before it is asked again.
 const REFUSAL_BACKOFF_MS: u64 = 5_000;
@@ -79,43 +93,87 @@ pub(super) const EXITED: &str =
 const STOPPED_MEANWHILE: &str = "The reader stopped this scheduled run before it started.";
 
 pub(super) fn start(host: &SharedHost) -> Result<Scheduler, String> {
-    let directories =
-        crate::instance::project_dirs().ok_or("The application data directory is unavailable")?;
-    let started = start_at(host, &directories.data_dir().join(FILE_NAME));
-    host.services()
-        .set_schedules_failed(started.as_ref().err().cloned());
+    let started = crate::instance::project_dirs()
+        .ok_or_else(|| "The application data directory is unavailable".to_owned())
+        .and_then(|directories| start_at(host, &directories.data_dir().join(FILE_NAME)));
+    if let Err(error) = &started {
+        host.services().set_schedules_failed(Some(error.clone()));
+    }
     started
 }
 
-fn start_at(host: &SharedHost, path: &std::path::Path) -> Result<Scheduler, String> {
-    let handle = Handle::open(host, path)?;
-    let owner = handle.clone();
-    let thread = std::thread::Builder::new()
-        .name("schedules".into())
-        .spawn(move || owner.run())
-        .map_err(|error| error.to_string())?;
-    host.services().set_schedules(Some(handle.clone()));
-    Ok(Scheduler {
-        handle,
-        thread: Some(thread),
-    })
+/// Starts the service with the schedules kept at `path`. Where they can't be
+/// opened, as on a full disk, its thread tries again until they can.
+fn start_at(host: &SharedHost, path: &Path) -> Result<Scheduler, String> {
+    let wake = Arc::new(Wake::default());
+    let opened = Handle::open_with(Arc::downgrade(host), path, wake.clone());
+    match &opened {
+        Ok(handle) => handle.publish(host),
+        Err(error) => {
+            tracing::warn!(%error, "scheduled runs wait until their schedules can be opened");
+            host.services().set_schedules_failed(Some(error.clone()));
+        }
+    }
+    let mut scheduler = Scheduler {
+        host: Arc::downgrade(host),
+        wake: wake.clone(),
+        thread: None,
+    };
+    let weak = Arc::downgrade(host);
+    let path = path.to_owned();
+    // Should this fail, dropping the scheduler takes the service back.
+    scheduler.thread = Some(
+        std::thread::Builder::new()
+            .name("schedules".into())
+            .spawn(move || {
+                if let Some(handle) = opened.ok().or_else(|| open_later(&weak, &path, &wake)) {
+                    handle.run();
+                    handle.work().save_again();
+                }
+            })
+            .map_err(|error| error.to_string())?,
+    );
+    Ok(scheduler)
+}
+
+/// Opens the schedules at `path` once that works. `None` once the service or
+/// the host stops.
+fn open_later(host: &Weak<HostLock>, path: &Path, wake: &Arc<Wake>) -> Option<Handle> {
+    loop {
+        let observed = wake.generation()?;
+        if !wake.wait(observed, Some(REOPEN)) {
+            return None;
+        }
+        let owner = host.upgrade()?;
+        match Handle::open_with(host.clone(), path, wake.clone()) {
+            Ok(handle) => {
+                tracing::info!("the kept schedules could be opened again");
+                handle.publish(&owner);
+                return Some(handle);
+            }
+            Err(error) => owner.services().set_schedules_failed(Some(error)),
+        }
+    }
 }
 
 /// Owns the service's thread; dropping it stops the thread.
 pub(super) struct Scheduler {
-    handle: Handle,
+    host: Weak<HostLock>,
+    /// The one its handle has, which it may not have opened yet.
+    wake: Arc<Wake>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for Scheduler {
     fn drop(&mut self) {
-        if let Some(host) = self.handle.0.host.upgrade() {
-            host.services()
-                .clear_schedules_if(|handle| Arc::ptr_eq(&handle.0, &self.handle.0));
-        }
-        self.handle.0.wake.stop();
+        self.wake.stop();
+        // The thread may be opening the schedules, so it ends first.
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        if let Some(host) = self.host.upgrade() {
+            host.services()
+                .clear_schedules_if(|handle| Arc::ptr_eq(&handle.0.wake, &self.wake));
         }
     }
 }
@@ -129,13 +187,15 @@ struct Inner {
     /// Conversations the reader closed, whose schedule goes with them. Only
     /// ever locked alone, so the host may note one under its own lock.
     closed: Mutex<Vec<TerminalId>>,
-    wake: Wake,
+    wake: Arc<Wake>,
 }
 
 struct Work {
     store: Store,
     /// Each lineage's schedule; none is empty.
     schedules: BTreeMap<Lineage, Schedule>,
+    /// Lineages whose schedule, or its end, could not be saved yet.
+    unsaved: BTreeSet<Lineage>,
     /// What each live conversation was last shown, by the actor it was shown
     /// to: a new actor is shown its schedule again.
     shown: HashMap<TerminalId, (chat::runtime::Handle, Schedule)>,
@@ -150,6 +210,9 @@ struct Work {
     /// Lineages whose scheduled run was handed to their conversation, until
     /// it says the run's turn started; see [`Firing`].
     firing: HashMap<Lineage, Firing>,
+    /// The latest turn of each self-paced loop, while it may yet have to be
+    /// tried again.
+    loops: HashMap<Lineage, Loop>,
     /// What the reader stopped while its conversation's turn ran, which that
     /// turn may not schedule again: a loop the reader stops mid-turn would
     /// otherwise set its next wakeup as the turn ends.
@@ -157,16 +220,169 @@ struct Work {
     /// Lineages whose every live conversation's agent has exited, with no
     /// new one starting, since when.
     exited: HashMap<Lineage, u64>,
+    /// Whether this computer has had a network since the service started;
+    /// see [`Self::lost_network`].
+    had_network: bool,
+    /// Until when a network is expected on a computer that has had none.
+    network_by: Instant,
 }
 
 /// A scheduled run handed to its conversation, whose turn may not have
 /// started yet: a Stop meanwhile holds that turn too.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Firing {
     /// The conversation's [turn count](chat::runtime::Handle::turn_generation)
     /// before the run was handed to it.
     turn: u64,
     since: u64,
+    /// The item consumed from disk before handing this run to the provider.
+    /// Kept so a `stop()` while handover is in flight still holds the prompt
+    /// and prevents a refusal rollback from restoring it.
+    claimed: Option<Claimed>,
+    /// Whether the provider accepted the handover (`Fired::Ran`), so it can
+    /// no longer be rolled back by `Fired::Refused` even while `work.firing`
+    /// waits for its turn to start.
+    accepted: bool,
+    stopped: bool,
+}
+
+impl Firing {
+    fn matches(&self, stop: &Stop) -> bool {
+        self.claimed
+            .as_ref()
+            .is_some_and(|claimed| claimed.matches(stop))
+    }
+}
+
+/// What [`Handle::fire`] committed to `schedules.sqlite3` before asking the
+/// provider to run it, so a definitive refusal can put it back unless the
+/// reader stopped or deleted it meanwhile.
+#[derive(Debug, Clone)]
+enum Claimed {
+    Wakeup(Wakeup),
+    OneShot(ScheduledJob),
+    Recurring {
+        id: String,
+        previous_next_at: Option<u64>,
+        advanced_next_at: Option<u64>,
+        prompt: String,
+    },
+}
+
+impl Claimed {
+    fn of(before: &Schedule, after: &Schedule, item: &Item) -> Option<Self> {
+        match item {
+            Item::Wakeup(at) => before
+                .wakeup
+                .as_ref()
+                .filter(|wakeup| wakeup.at == *at)
+                .cloned()
+                .map(Self::Wakeup),
+            Item::Job(id) => {
+                let job = before.jobs.iter().find(|job| &job.id == id)?;
+                if job.recurring {
+                    let advanced_next_at = after
+                        .jobs
+                        .iter()
+                        .find(|after| &after.id == id)
+                        .and_then(|after| after.next_at);
+                    Some(Self::Recurring {
+                        id: job.id.clone(),
+                        previous_next_at: job.next_at,
+                        advanced_next_at,
+                        prompt: job.prompt.clone(),
+                    })
+                } else {
+                    Some(Self::OneShot(job.clone()))
+                }
+            }
+        }
+    }
+
+    fn wakeup(&self) -> Option<&Wakeup> {
+        match self {
+            Self::Wakeup(wakeup) => Some(wakeup),
+            Self::OneShot(_) | Self::Recurring { .. } => None,
+        }
+    }
+
+    fn matches(&self, stop: &Stop) -> bool {
+        match (self, stop) {
+            (_, Stop::All) => true,
+            (Self::Wakeup(_), Stop::Wakeup) => true,
+            (Self::OneShot(job), Stop::Job(id)) => &job.id == id,
+            (Self::Recurring { id: claimed, .. }, Stop::Job(id)) => claimed == id,
+            _ => false,
+        }
+    }
+
+    fn stopped_items(&self) -> StoppedItems {
+        match self {
+            Self::Wakeup(_) => StoppedItems {
+                wakeup: true,
+                jobs: Vec::new(),
+            },
+            Self::OneShot(job) => StoppedItems {
+                wakeup: false,
+                jobs: vec![job.prompt.clone()],
+            },
+            Self::Recurring { prompt, .. } => StoppedItems {
+                wakeup: false,
+                jobs: vec![prompt.clone()],
+            },
+        }
+    }
+
+    fn restore(self, schedule: &mut Schedule, now: u64) -> bool {
+        match self {
+            Self::Wakeup(wakeup) => {
+                if schedule.wakeup.is_some() {
+                    return false;
+                }
+                schedule.wakeup = Some(wakeup);
+                true
+            }
+            Self::OneShot(job) => {
+                if schedule.jobs.len() >= MAX_JOBS
+                    || schedule.jobs.iter().any(|existing| existing.id == job.id)
+                {
+                    return false;
+                }
+                schedule.jobs.push(job);
+                true
+            }
+            Self::Recurring {
+                id,
+                previous_next_at,
+                advanced_next_at,
+                ..
+            } => {
+                let Some(job) = schedule.jobs.iter_mut().find(|job| {
+                    job.id == id && job.next_at == advanced_next_at && job.pending(now, true)
+                }) else {
+                    return false;
+                };
+                job.next_at = previous_next_at;
+                true
+            }
+        }
+    }
+}
+
+/// A turn that a loop's wakeup started. The agent sets the next wakeup in that
+/// turn, so one that its provider cuts short would be the loop's last.
+#[derive(Debug, Clone)]
+struct Loop {
+    /// What the turn was started with.
+    wakeup: Wakeup,
+    /// The conversation's [turn count](chat::runtime::Handle::turn_generation)
+    /// before the wakeup was handed to it.
+    after: u64,
+    /// How many of the loop's turns in a row its provider cut short.
+    failures: u32,
+    /// When the wakeup was set for again, once the turn was cut short or its
+    /// conversation refused it.
+    again: Option<u64>,
 }
 
 /// What a turn may not schedule again; see [`Work::held`].
@@ -381,25 +597,48 @@ struct Due {
 impl Handle {
     /// The service for `host`, with the schedules kept at `path`, before its
     /// thread runs.
-    fn open(host: &SharedHost, path: &std::path::Path) -> Result<Self, String> {
-        let store = Store::open(path)?;
-        let schedules = store.load()?;
+    #[cfg(test)]
+    fn open(host: &SharedHost, path: &Path) -> Result<Self, String> {
+        Self::open_with(Arc::downgrade(host), path, Arc::default())
+    }
+
+    /// [`Self::open`] with the `wake` its thread waits on.
+    fn open_with(host: Weak<HostLock>, path: &Path, wake: Arc<Wake>) -> Result<Self, String> {
+        let (store, schedules) = super::damaged::open_or_repair(
+            path,
+            |_, _| Ok(()),
+            |path| {
+                let store = Store::open(path)?;
+                let schedules = store.load()?;
+                Ok::<_, String>((store, schedules))
+            },
+        )?;
         Ok(Self(Arc::new(Inner {
-            host: Arc::downgrade(host),
+            host,
             work: Mutex::new(Work {
                 store,
                 schedules,
+                unsaved: BTreeSet::new(),
                 shown: HashMap::new(),
                 run_refused: HashMap::new(),
                 show_refused: HashMap::new(),
                 lineages: HashMap::new(),
                 firing: HashMap::new(),
+                loops: HashMap::new(),
                 held: HashMap::new(),
                 exited: HashMap::new(),
+                had_network: false,
+                network_by: Instant::now() + CONNECTING,
             }),
             closed: Mutex::new(Vec::new()),
-            wake: Wake::default(),
+            wake,
         })))
+    }
+
+    /// Makes it `host`'s service.
+    fn publish(&self, host: &SharedHost) {
+        host.services().set_schedules(Some(self.clone()));
+        host.services().set_schedules_failed(None);
     }
 
     /// Tells the service a conversation started, settled or changed.
@@ -491,33 +730,45 @@ impl Handle {
     /// Actors are sent commands without the service's lock, which a Stop and
     /// an agent's tool call take: one slow actor holds up neither.
     fn tick(&self, host: &SharedHost) -> Result<Duration, String> {
+        self.look(host, agent_execution::continuation::network::may_connect())
+    }
+
+    /// As [`Self::tick`], while this computer `may_connect` or not.
+    fn look(&self, host: &SharedHost, may_connect: bool) -> Result<Duration, String> {
+        self.work().save_again();
+        let offline = self.work().lost_network(may_connect);
         // Taken before what is live: a close removes its conversation before
         // noting it, so no conversation noted here is still seen running.
         let closed = std::mem::take(&mut *self.0.closed.lock().unwrap_or_else(|p| p.into_inner()));
         let live = self.live(host).inspect_err(|_| self.reclose(&closed))?;
         let now = chat::now_ms().ok_or("The system clock is outside the supported range")?;
         self.forget_closed(host, &live, closed)?;
+        self.take_up_loops(host, &live, now);
         let due = self.settle(&live, now);
         for due in due {
             let chat = &live[due.chat];
-            let fired = self.fire(host, chat, &due, now);
+            let fired = if offline {
+                Fired::Waits
+            } else {
+                self.fire(host, chat, &due, now)
+            };
             if matches!(fired, Fired::Ran) {
                 refresh_turn_state(&chat.handle);
+                torture_fault::hit(torture_fault::SCHEDULE_AFTER_FIRE_BEFORE_SAVE);
             }
             let mut work = self.work();
             match fired {
                 Fired::Ran => {
-                    // What the reader stopped meanwhile stays stopped.
-                    if let Some(mut schedule) = work.schedules.get(&due.lineage).cloned() {
-                        ran(&mut schedule, &due.item, now);
-                        work.save(due.lineage, schedule);
-                    }
-                    if let Some(firing) = work.firing.get(&due.lineage).copied() {
+                    // The claim was already committed to disk before handing
+                    // the run to the provider, so a crash here cannot double it.
+                    if let Some(firing) = work.firing.get_mut(&due.lineage) {
+                        firing.accepted = true;
+                        let firing_turn = firing.turn;
                         let turn = chat.handle.turn_state();
-                        if turn.generation > firing.turn && turn.scheduled != Some(false) {
+                        if turn.generation > firing_turn && turn.scheduled != Some(false) {
                             work.firing.remove(&due.lineage);
                             if let Some(held) = work.held.get_mut(&due.lineage) {
-                                held.confirm_started(firing.turn, turn);
+                                held.confirm_started(firing_turn, turn);
                                 if held.is_empty() {
                                     work.held.remove(&due.lineage);
                                 }
@@ -528,14 +779,34 @@ impl Handle {
                 Fired::Waits | Fired::Stopped => {}
                 Fired::Refused { error, handed_over } => {
                     tracing::debug!(chat = %chat.id, %error, "a conversation refused a scheduled run");
-                    if handed_over
-                        && let Some(firing) = work.firing.remove(&due.lineage)
-                        && let Some(held) = work.held.get_mut(&due.lineage)
-                    {
-                        // A Stop meanwhile held the run's turn, which won't come.
-                        held.release_starting(firing.turn);
-                        if held.is_empty() {
-                            work.held.remove(&due.lineage);
+                    if handed_over && let Some(firing) = work.firing.remove(&due.lineage) {
+                        let mut restored = false;
+                        if !firing.stopped
+                            && let Some(claimed) = firing.claimed
+                        {
+                            let mut schedule = work
+                                .schedules
+                                .get(&due.lineage)
+                                .cloned()
+                                .unwrap_or_default();
+                            if claimed.restore(&mut schedule, chat::now_ms().unwrap_or(now)) {
+                                work.save(due.lineage, schedule);
+                                restored = true;
+                            }
+                        }
+                        if restored
+                            && let Item::Wakeup(at) = due.item
+                            && let Some(turn) = work.loops.get_mut(&due.lineage)
+                        {
+                            // Still set for when it was, and handed over again.
+                            turn.again = Some(at);
+                        }
+                        if let Some(held) = work.held.get_mut(&due.lineage) {
+                            // A Stop meanwhile held the run's turn, which won't come.
+                            held.release_starting(firing.turn);
+                            if held.is_empty() {
+                                work.held.remove(&due.lineage);
+                            }
                         }
                     }
                     work.run_refused.insert(chat.id, now + REFUSAL_BACKOFF_MS);
@@ -569,7 +840,7 @@ impl Handle {
         if !work.run_refused.is_empty() || !work.show_refused.is_empty() {
             next = next.min(Duration::from_millis(REFUSAL_BACKOFF_MS));
         }
-        if !work.firing.is_empty() {
+        if !work.firing.is_empty() || !work.unsaved.is_empty() {
             next = next.min(WAITING_RECHECK);
         }
         Ok(next)
@@ -607,8 +878,87 @@ impl Handle {
             work.save(lineage, Schedule::default());
             work.firing.remove(&lineage);
             work.held.remove(&lineage);
+            work.loops.remove(&lineage);
         }
         Ok(())
+    }
+
+    /// Sets the wakeup of each loop again whose turn its provider cut short
+    /// before the agent set the next one.
+    fn take_up_loops(&self, host: &SharedHost, live: &[Live], now: u64) {
+        if self.work().loops.is_empty() {
+            return;
+        }
+        // Read before the service's lock is taken, as in `fire`.
+        let presentation = host.chat_presentation();
+        let providers: HashMap<_, _> = live
+            .iter()
+            .filter_map(|chat| Some((chat.id, presentation.provider(chat.id)?)))
+            .collect();
+        let mut work = self.work();
+        let Work {
+            schedules,
+            firing,
+            loops,
+            ..
+        } = &mut *work;
+        let mut again = Vec::new();
+        loops.retain(|lineage, turn| {
+            let next = schedules
+                .get(lineage)
+                .and_then(|schedule| schedule.wakeup.as_ref());
+            if turn.again.is_some() {
+                // Waits to be handed over, which begins another turn.
+                return next.is_some_and(|wakeup| Some(wakeup.at) == turn.again);
+            }
+            let Some(chat) = live
+                .iter()
+                .find(|chat| chat.running && chat.lineage == *lineage)
+            else {
+                return false;
+            };
+            let state = chat.handle.turn_state();
+            if state.generation <= turn.after || state.scheduled == Some(false) {
+                return firing.contains_key(lineage);
+            }
+            // What a turn that went on met on its way is no reason to run it
+            // again: only its outcome says that it failed.
+            let failed = match state.outcome {
+                None => return true,
+                Some(outcome) => outcome == crate::notifications::Kind::Failed,
+            };
+            if !failed || next.is_some() {
+                return false;
+            }
+            // Its error can follow the rest of what ended it.
+            let Some(failure) = chat.handle.failure().filter(|_| !state.running) else {
+                return true;
+            };
+            turn.failures += 1;
+            let Some(wait) = providers
+                .get(&chat.id)
+                .and_then(|provider| Cause::of_failure(*provider, &failure))
+                .and_then(|cause| cause.tried_again_after(turn.failures))
+            else {
+                return false;
+            };
+            let at = now.saturating_add(wait);
+            tracing::info!(%lineage, failures = turn.failures, "a loop's turn was cut short; it is tried again");
+            turn.again = Some(at);
+            again.push((
+                *lineage,
+                Wakeup {
+                    at,
+                    ..turn.wakeup.clone()
+                },
+            ));
+            true
+        });
+        for (lineage, wakeup) in again {
+            let mut schedule = work.schedules.get(&lineage).cloned().unwrap_or_default();
+            schedule.wakeup = Some(wakeup);
+            work.save(lineage, schedule);
+        }
     }
 
     /// Notes `closed` again, for the next look.
@@ -796,7 +1146,13 @@ impl Handle {
         let mut refreshed = false;
         let mut work = loop {
             let work = self.work();
-            if refreshed || !work.held.contains_key(&lineage) {
+            let needs_refresh = work.held.contains_key(&lineage)
+                || (matches!(request, Request::Delete { .. } | Request::StopWakeup)
+                    && work
+                        .firing
+                        .get(&lineage)
+                        .is_some_and(|firing| !firing.stopped && !firing.accepted));
+            if refreshed || !needs_refresh {
                 break work;
             }
             drop(work);
@@ -813,7 +1169,51 @@ impl Handle {
         }
         let mut schedule = work.schedules.get(&lineage).cloned().unwrap_or_default();
         prune(&mut schedule, now);
-        let outcome = apply(&mut schedule, request, now)?;
+        let paces = matches!(request, Request::Wakeup { .. } | Request::StopWakeup);
+        let stops_claimed = match &request {
+            Request::Delete { id } => Some(Stop::Job(id.clone())),
+            Request::Wakeup { .. } | Request::StopWakeup => Some(Stop::Wakeup),
+            Request::Create { .. } | Request::List => None,
+        };
+        let in_handover = |firing: &Firing| {
+            !firing.stopped
+                && !firing.accepted
+                && (turn.generation <= firing.turn || turn.scheduled == Some(false))
+        };
+        let mut outcome = match apply(&mut schedule, request, now) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if let Some(stop @ Stop::Job(id)) = &stops_claimed
+                    && work
+                        .firing
+                        .get(&lineage)
+                        .is_some_and(|firing| in_handover(firing) && firing.matches(stop))
+                {
+                    Outcome::Deleted { id: id.clone() }
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+        if let Outcome::WakeupStopped { pending } = &mut outcome
+            && !*pending
+            && work
+                .firing
+                .get(&lineage)
+                .is_some_and(|firing| in_handover(firing) && firing.matches(&Stop::Wakeup))
+        {
+            *pending = true;
+        }
+        if let Some(stop) = stops_claimed
+            && let Some(firing) = work.firing.get_mut(&lineage)
+            && firing.matches(&stop)
+        {
+            firing.stopped = true;
+        }
+        if paces {
+            // The agent said how its loop goes on.
+            work.loops.remove(&lineage);
+        }
         work.save(lineage, schedule);
         drop(work);
         self.wake();
@@ -829,7 +1229,15 @@ impl Handle {
         }
         let mut work = self.work();
         let schedule = work.schedules.get(&lineage).cloned().unwrap_or_default();
-        let items = StoppedItems::of(stop, &schedule);
+        let mut items = StoppedItems::of(stop, &schedule);
+        if let Some(firing) = work.firing.get_mut(&lineage)
+            && !firing.stopped
+            && let Some(claimed) = &firing.claimed
+            && claimed.matches(stop)
+        {
+            firing.stopped = true;
+            items.add(claimed.stopped_items());
+        }
         if !items.is_empty() {
             let running = handle
                 .map(chat::runtime::Handle::turn_state)
@@ -845,6 +1253,9 @@ impl Handle {
                     held.add_starting(after, items);
                 }
             }
+        }
+        if matches!(stop, Stop::Wakeup | Stop::All) {
+            work.loops.remove(&lineage);
         }
         let mut stopped = schedule;
         if stop.apply(&mut stopped) {
@@ -896,7 +1307,7 @@ impl Handle {
         let Some(provider) = host.chat_presentation().provider(chat.id) else {
             return Fired::Waits;
         };
-        if agent_execution::usage_limited(provider, &chat.handle, now) {
+        if agent_execution::usage_limited(host, provider, &chat.handle, now) {
             return Fired::Waits;
         }
         // What the limit stopped comes first, once usage is back.
@@ -926,21 +1337,42 @@ impl Handle {
             wakeup: matches!(due.item, Item::Wakeup(_)),
         };
         let mut handed_over = false;
+        let mut stopped_meanwhile = false;
         let submitted = agent_execution::submit_work(Some(host), chat.id, &chat.handle, || {
             {
                 let mut work = self.work();
-                let scheduled = work
+                let Some(before) = work
                     .schedules
                     .get(&due.lineage)
-                    .and_then(|schedule| due.item.prompt(schedule))
-                    == Some(due.prompt.as_str());
-                if !scheduled {
+                    .cloned()
+                    .filter(|schedule| due.item.prompt(schedule) == Some(due.prompt.as_str()))
+                else {
+                    stopped_meanwhile = true;
                     return Err(chat::runtime::Rejection::Refused(STOPPED_MEANWHILE.into()));
-                }
+                };
+                let mut after = before.clone();
+                ran(&mut after, &due.item, now);
+                let claimed = Claimed::of(&before, &after, &due.item);
+                // Commit the consumed/advanced schedule before handing the
+                // command to the provider: a crash after delivery cannot then
+                // fire the same occurrence a second time.
+                work.commit(due.lineage, after).map_err(|error| {
+                    tracing::warn!(lineage = %due.lineage, %error, "a schedule claim could not be saved before firing");
+                    chat::runtime::Rejection::Refused(error)
+                })?;
                 let turn = chat.handle.turn_generation();
                 handed_over = true;
-                if let Some(previous) = work.firing.insert(due.lineage, Firing { turn, since: now })
-                    && let Some(held) = work.held.get_mut(&due.lineage)
+                work.loop_turn(due, turn, claimed.as_ref().and_then(Claimed::wakeup));
+                if let Some(previous) = work.firing.insert(
+                    due.lineage,
+                    Firing {
+                        turn,
+                        since: now,
+                        claimed,
+                        accepted: false,
+                        stopped: false,
+                    },
+                ) && let Some(held) = work.held.get_mut(&due.lineage)
                 {
                     // A fresh handover replaces any stale prior handover hold.
                     held.release_starting(previous.turn);
@@ -953,9 +1385,7 @@ impl Handle {
         });
         match submitted {
             Ok(()) => Fired::Ran,
-            Err(chat::runtime::Rejection::Refused(error)) if error == STOPPED_MEANWHILE => {
-                Fired::Stopped
-            }
+            Err(chat::runtime::Rejection::Refused(_)) if stopped_meanwhile => Fired::Stopped,
             Err(chat::runtime::Rejection::Refused(error)) => Fired::Refused { error, handed_over },
             Err(chat::runtime::Rejection::Unacknowledged(error)) => {
                 tracing::warn!(chat = %chat.id, %error, "a scheduled run may not have started");
@@ -966,25 +1396,102 @@ impl Handle {
 }
 
 impl Work {
+    /// Whether this computer lost the network it had, or may still be
+    /// connecting. One that never has any may run its agents on a model of its
+    /// own, which needs none.
+    fn lost_network(&mut self, may_connect: bool) -> bool {
+        self.had_network |= may_connect;
+        !may_connect && (self.had_network || Instant::now() < self.network_by)
+    }
+
+    /// Notes that `due` is handed over after turn `after` of its conversation;
+    /// see [`Self::loops`].
+    fn loop_turn(&mut self, due: &Due, after: u64, wakeup: Option<&Wakeup>) {
+        let Item::Wakeup(at) = due.item else {
+            // A job's turn between two of the loop's leaves what is set again.
+            self.loops
+                .retain(|lineage, turn| *lineage != due.lineage || turn.again.is_some());
+            return;
+        };
+        let last = self.loops.remove(&due.lineage);
+        let Some(wakeup) = wakeup.cloned() else {
+            return;
+        };
+        let failures = last
+            .filter(|last| last.again == Some(at))
+            .map_or(0, |last| last.failures);
+        self.loops.insert(
+            due.lineage,
+            Loop {
+                wakeup,
+                after,
+                failures,
+                again: None,
+            },
+        );
+    }
+
+    /// Commits `schedule` to `schedules.sqlite3` before updating in-memory
+    /// state. Leaves `self.schedules` unchanged on storage failure.
+    fn commit(&mut self, lineage: Lineage, mut schedule: Schedule) -> Result<(), String> {
+        schedule.kept = !schedule.is_empty();
+        let empty = Schedule::default();
+        if self.schedules.get(&lineage).unwrap_or(&empty) == &schedule {
+            return Ok(());
+        }
+        if schedule.is_empty() {
+            self.store.remove(lineage)?;
+            self.schedules.remove(&lineage);
+        } else {
+            self.store.save(lineage, &schedule)?;
+            self.schedules.insert(lineage, schedule);
+        }
+        self.unsaved.remove(&lineage);
+        Ok(())
+    }
+
     /// Keeps `schedule` as `lineage`'s and saves it if it changed. One that
-    /// cannot be saved is still kept, so a run never starts twice; it is
-    /// saved with the next change.
+    /// cannot be saved is still kept, so a run never starts twice; see
+    /// [`Self::save_again`].
     fn save(&mut self, lineage: Lineage, mut schedule: Schedule) {
         schedule.kept = !schedule.is_empty();
         let empty = Schedule::default();
         if self.schedules.get(&lineage).unwrap_or(&empty) == &schedule {
             return;
         }
-        let saved = if schedule.is_empty() {
+        if schedule.is_empty() {
             self.schedules.remove(&lineage);
-            self.store.remove(lineage)
         } else {
-            let saved = self.store.save(lineage, &schedule);
             self.schedules.insert(lineage, schedule);
-            saved
-        };
-        if let Err(error) = saved {
-            tracing::warn!(%lineage, %error, "a schedule could not be saved");
+        }
+        match self.write(lineage) {
+            Ok(()) => {
+                self.unsaved.remove(&lineage);
+            }
+            Err(error) => {
+                if self.unsaved.insert(lineage) {
+                    tracing::warn!(%lineage, %error, "a schedule could not be saved");
+                }
+            }
+        }
+    }
+
+    /// Saves what could not be saved before. Until then a restart would
+    /// bring back what was stopped, and run again what ran.
+    fn save_again(&mut self) {
+        for lineage in std::mem::take(&mut self.unsaved) {
+            if let Err(error) = self.write(lineage) {
+                tracing::debug!(%lineage, %error, "a schedule still can't be saved");
+                self.unsaved.insert(lineage);
+            }
+        }
+    }
+
+    /// Makes the store agree with what is kept for `lineage`.
+    fn write(&self, lineage: Lineage) -> Result<(), String> {
+        match self.schedules.get(&lineage) {
+            Some(schedule) => self.store.save(lineage, schedule),
+            None => self.store.remove(lineage),
         }
     }
 }
@@ -1028,7 +1535,7 @@ pub(super) fn stop(host: &SharedHost, chat: TerminalId, stop: &Stop) -> Result<(
 /// [`chat::runtime::Handle::turn_state`], so a turn started or settled in the
 /// helper is seen at once. No-op for local actors.
 fn refresh_turn_state(handle: &chat::runtime::Handle) {
-    let _ = handle.refresh_retained_state_until(std::time::Instant::now() + TURN_REFRESH_TIMEOUT);
+    let _ = handle.refresh_retained_state_until(Instant::now() + TURN_REFRESH_TIMEOUT);
 }
 
 /// Runs what the reader chose of what `chat`'s agent missed while it had
@@ -1052,8 +1559,8 @@ fn service(host: &SharedHost, what: &str) -> Result<Handle, String> {
     match host.services().schedules_state() {
         (Some(service), _) => Ok(service),
         (None, Some(error)) => Err(format!(
-            "{what} is unavailable: cagents could not open its schedules ({error}). Restarting \
-             cagents tries again."
+            "{what} is unavailable: cagents could not open its schedules ({error}). It keeps \
+             trying."
         )),
         (None, None) => Err(format!(
             "{what} is unavailable while cagents starts or stops."
@@ -1269,9 +1776,13 @@ fn apply(schedule: &mut Schedule, request: Request, now: u64) -> Result<Outcome,
                     format!("Cron expression {cron:?} matches no time in the future: {error}")
                 })?
                 .due_ms;
+            // A one-time job's cron would be worded as though it repeated.
+            let words = recurring
+                .then(|| crate::automations::schedule::cadence(&cron))
+                .flatten();
             let job = ScheduledJob {
                 id: new_id(schedule),
-                description: chat::schedule::describe(&cron),
+                description: words.unwrap_or_else(|| cron.clone()),
                 cron,
                 prompt,
                 recurring,

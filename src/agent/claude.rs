@@ -1,7 +1,8 @@
 use super::{Provider, ProviderAdapter};
-#[cfg(any(feature = "ui", feature = "host"))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 #[cfg(feature = "host")]
 pub mod attribution;
@@ -72,10 +73,28 @@ pub(crate) fn without_report_plugin<'a>(
     (!paths.is_empty()).then(|| Cow::Owned(std::ffi::OsString::from_vec(paths.join(&b':'))))
 }
 
+/// Whether `path` is the npm package's native executable, `bin/claude.exe` on
+/// every system. An update first renames the package's directory, so a Claude
+/// that is still running is in `.claude-code-` and up to eight characters.
+fn is_npm_program(path: &Path) -> bool {
+    let mut names = path.iter().rev();
+    names.next() == Some(OsStr::new("claude.exe"))
+        && names.next() == Some(OsStr::new("bin"))
+        && names.next().and_then(OsStr::to_str).is_some_and(|package| {
+            package == "claude-code"
+                || package.strip_prefix(".claude-code-").is_some_and(|hash| {
+                    matches!(hash.len(), 1..=8)
+                        && hash.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                })
+        })
+        && names.next() == Some(OsStr::new("@anthropic-ai"))
+}
+
 pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     provider: Provider::Claude,
     executable: "claude",
     aliases: &[],
+    packaged_program: is_npm_program,
     label: "Claude Code",
     recognizes_script: |path| match path.file_name().and_then(|name| name.to_str()) {
         Some("claude") => true,
@@ -517,27 +536,46 @@ pub fn stop_record(message: &serde_json::Value) -> bool {
 }
 
 #[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) fn root_input(value: &serde_json::Value) -> bool {
-    let origin = value.get("origin").filter(|origin| !origin.is_null());
-    if value["message"]["role"] != "user"
-        || stop_record(&value["message"])
-        || value["uuid"].as_str().is_none_or(str::is_empty)
-        || !value["parent_tool_use_id"].is_null()
-        || !value["sourceToolUseID"].is_null()
-        || value["teamName"]
-            .as_str()
-            .is_some_and(|name| !name.is_empty())
-        || origin.is_some_and(|origin| origin["kind"] != "human")
-        || [
-            "isMeta",
+/// Whether a user record is a message in the main conversation, whoever sent
+/// it, rather than a tool's, a subagent's, a replay or a summary.
+fn root_message(value: &serde_json::Value) -> bool {
+    value["message"]["role"] == "user"
+        && !stop_record(&value["message"])
+        && value["uuid"].as_str().is_some_and(|id| !id.is_empty())
+        && value["parent_tool_use_id"].is_null()
+        && value["sourceToolUseID"].is_null()
+        && value["teamName"].as_str().is_none_or(str::is_empty)
+        && ![
             "isSidechain",
-            "isSynthetic",
             "isReplay",
             "isCompactSummary",
             "isVisibleInTranscriptOnly",
         ]
         .iter()
         .any(|key| value[*key] == true)
+}
+
+#[cfg(feature = "host")]
+/// Whether a user record says it began a turn, whoever wrote it. Claude Code
+/// begins turns itself for a wakeup, a scheduled run, a background task that
+/// ended or another agent's message. The record that begins the turn names
+/// what did in `turnOrigin`, or only its sender in `origin`.
+pub(crate) fn begins_turn(value: &serde_json::Value) -> bool {
+    root_message(value)
+        && (value["turnOrigin"].is_string()
+            || matches!(
+                value["origin"]["kind"].as_str(),
+                Some("task-notification" | "peer")
+            ))
+}
+
+#[cfg(any(feature = "ui", feature = "host"))]
+pub(crate) fn root_input(value: &serde_json::Value) -> bool {
+    let origin = value.get("origin").filter(|origin| !origin.is_null());
+    if !root_message(value)
+        || value["isMeta"] == true
+        || value["isSynthetic"] == true
+        || origin.is_some_and(|origin| origin["kind"] != "human")
     {
         return false;
     }

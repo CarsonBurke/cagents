@@ -8,6 +8,7 @@ ROOT_DIR=$(dirname -- "$SCRIPT_DIR")
 DIST_DIR=${CAGENTS_DIST_DIR:-"$ROOT_DIR/dist"}
 REPOSITORY=CarsonBurke/cagents
 source "$SCRIPT_DIR/release-github-tags.sh"
+source "$SCRIPT_DIR/release-signatures.sh"
 TARGET=x86_64-unknown-linux-gnu
 VERSION=
 VERIFY_ONLY=false
@@ -185,6 +186,9 @@ MACOS_IMAGE=false
 ANDROID_APK=cagents-android-$VERSION.apk
 ANDROID_PAYLOADS=("$ANDROID_APK" cagents-android.apk SHA256SUMS-android)
 ANDROID=false
+# From 0.2.20 on, each platform also has the list of its archive's files and
+# their compressed pieces, from which installed builds update.
+FILE_LISTS=false
 # The signed metadata names every other asset with its size and digest. A
 # bundle holds it as release-metadata.json. Published, each trust generation
 # has its own name (src/update/feed.rs): a release carries its own metadata
@@ -215,6 +219,10 @@ define_assets() {
     if "$MACOS"; then SHIPPED+=("${MACOS_PAYLOADS[@]}"); fi
     if "$MACOS_IMAGE"; then SHIPPED+=("${MACOS_IMAGES[@]}"); fi
     if "$ANDROID"; then SHIPPED+=("${ANDROID_PAYLOADS[@]}"); fi
+    if "$FILE_LISTS"; then
+        SHIPPED+=("${FULL_ARCHIVE%.tar.gz}.files.json" "${FULL_ARCHIVE%.tar.gz}.pieces")
+        if "$MACOS"; then SHIPPED+=("${MACOS_ARCHIVE%.tar.gz}.files.json" "${MACOS_ARCHIVE%.tar.gz}.pieces"); fi
+    fi
     BUNDLE_ASSETS=("${SHIPPED[@]}" release-metadata.json release-metadata.json.sig)
     ASSETS=("${SHIPPED[@]}")
     for ((generation = 1; generation <= GENERATION; generation++)); do
@@ -259,6 +267,9 @@ select_platform_assets() {
 version_after() {
     [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1) == "$1" ]]
 }
+
+if ! version_after 0.2.20 "$VERSION"; then FILE_LISTS=true; fi
+if "$FILE_LISTS"; then command -v zstd >/dev/null 2>&1 || fail 'required command not found: zstd'; fi
 
 # Require both desktop sets from 0.2.5, including drafts created with older
 # tooling. Historical drafts and the local release path keep their contracts.
@@ -376,47 +387,6 @@ check_checksums() {
     elif "$MACOS"; then
         check_manifest "$1" SHA256SUMS-macos "$MACOS_ARCHIVE" install-macos.sh
     fi
-}
-
-# An allowed-signers file for the trusted key lines of a release-keys.pub.
-allowed_signers() {
-    sed -n 's/^[[:space:]]*\(ssh-ed25519\|sk-ssh-ed25519@openssh\.com\) \([A-Za-z0-9+/=]*\).*$/cagents-release namespaces="cagents-release" \1 \2/p' <<< "$1"
-}
-
-# The armored signatures in a signature file, one file each under DIRECTORY.
-# A file may hold several, as during a change of keys; the updater accepts
-# one by a key it trusts, and refuses any other text and more than four.
-split_signatures() {
-    local file=$1 directory=$2 line count=0 inside=false
-    mkdir -p -- "$directory"
-    while IFS= read -r line || [[ -n $line ]]; do
-        if ! "$inside"; then
-            [[ -z ${line//[[:space:]]/} ]] && continue
-            [[ $line == '-----BEGIN SSH SIGNATURE-----' ]] || return 1
-            ((count += 1))
-            ((count <= 4)) || return 1
-            inside=true
-        fi
-        printf '%s\n' "$line" >> "$directory/$count.sig"
-        [[ $line != '-----END SSH SIGNATURE-----' ]] || inside=false
-    done < "$file"
-    ! "$inside" && ((count > 0)) || return 1
-    printf '%s\n' "$count"
-}
-
-# Whether the signature file SIG holds a signature of METADATA by a key in
-# the allowed-signers file ALLOWED.
-verify_signature() {
-    local metadata=$1 sig=$2 allowed=$3 blocks block
-    rm -rf -- "$WORK_DIR/signatures"
-    blocks=$(split_signatures "$sig" "$WORK_DIR/signatures") || return 1
-    for ((block = 1; block <= blocks; block++)); do
-        if ssh-keygen -q -Y verify -f "$allowed" -I cagents-release -n cagents-release \
-                -s "$WORK_DIR/signatures/$block.sig" < "$metadata" >/dev/null 2>&1; then
-            return 0
-        fi
-    done
-    return 1
 }
 
 # The keys a tagged source trusts, as an allowed-signers file at PATH.
@@ -650,6 +620,17 @@ check_macos_archive() {
     done < "$WORK_DIR/macos-types"
 }
 
+# What an update fetches must give exactly the archives' files.
+check_file_lists() {
+    local directory=$1 protocol
+    local -a archives=("$directory/$FULL_ARCHIVE")
+    if "$MACOS"; then archives+=("$directory/$MACOS_ARCHIVE"); fi
+    protocol=$(jq -r .protocol "$directory/release-metadata.json")
+    "$ROOT_DIR/scripts/release-files" check --source-commit "$SOURCE_COMMIT" --protocol "$protocol" \
+        --files "$directory" "${archives[@]}" \
+        || fail 'the file lists and pieces do not match the archives'
+}
+
 # A bundle is checked before anything is made for it; promotion makes it
 # from the draft.
 if [[ -z $PROMOTE ]]; then
@@ -715,6 +696,7 @@ check_metadata "$DIST_DIR"
 check_archive "$DIST_DIR" "$FULL_ARCHIVE" cagents dev.cagents.Cagents
 check_archive "$DIST_DIR" "$EDITOR_ARCHIVE" ceditor io.github.cagents.ceditor
 if "$MACOS"; then check_macos_archive "$DIST_DIR"; fi
+if "$FILE_LISTS"; then check_file_lists "$DIST_DIR"; fi
 if "$ANDROID"; then
     "$ROOT_DIR/scripts/package-android" verify --dir "$DIST_DIR" --version "$VERSION"
 fi
@@ -841,12 +823,6 @@ BUNDLE_MARKER="<!-- source_commit=$SOURCE_COMMIT release-metadata.json=$BUNDLE_H
 NOTES=$WORK_DIR/release-notes.txt
 PLATFORMS='Windows and macOS builds are not provided.'
 if "$MACOS"; then PLATFORMS='Windows builds are not provided; macOS is below.'; fi
-# The release users update from. The first release after v0.2.4 carries its
-# upgrade guidance, whatever its number: v0.2.5 was tagged but never published.
-NEWEST_EARLIER=
-if ((${#EARLIER[@]})); then NEWEST_EARLIER=${EARLIER[-1]%% *}; fi
-LINUX_RESTART=' --restart-daemon'
-if [[ $NEWEST_EARLIER == v0.2.4 ]]; then LINUX_RESTART=; fi
 # The signed notes lead with the summary the tagged source had. The body
 # leads with SUMMARY instead, so it takes only their changes after it.
 if [[ -n $SUMMARY ]]; then
@@ -875,27 +851,6 @@ Git 2.36 or newer. $PLATFORMS
 Installed builds verify the release signature before offering an update.
 
 EOF
-    if [[ $NEWEST_EARLIER == v0.2.4 ]]; then
-        cat <<'EOF'
-If you installed the full Linux v0.2.4 build with `install.sh`, you can
-update in the app or use the stopped terminal procedure below.
-EOF
-        if "$MACOS"; then
-            cat <<'EOF'
-If you installed v0.2.4 with `install-macos.sh`, use the stopped terminal
-update below.
-EOF
-        fi
-        cat <<'EOF'
-
-Before a stopped update, save your work, finish or close every hosted
-session, and quit all cagents windows. Run
-`cagents --no-start daemon stop --require-empty` in a system terminal and
-confirm that `cagents --no-start daemon status` reports stopped before
-installing. If you used a custom `--prefix`, pass the same path when updating.
-
-EOF
-    fi
     if "$APPIMAGE"; then
         cat <<EOF
 Download [${APPIMAGE_PAYLOADS[0]}](https://github.com/$REPOSITORY/releases/download/$TAG/${APPIMAGE_PAYLOADS[0]}).
@@ -912,8 +867,12 @@ mkdir "cagents-$VERSION" &&
 cd "cagents-$VERSION" &&
 curl --disable --fail --fail-early --location --remote-name-all "\$base/$FULL_ARCHIVE" "\$base/SHA256SUMS" "\$base/install.sh" &&
 sha256sum --check --strict --ignore-missing SHA256SUMS &&
-CAGENTS_ARCHIVE="\$PWD/$FULL_ARCHIVE" CAGENTS_CHECKSUMS="\$PWD/SHA256SUMS" sh ./install.sh --version $VERSION$LINUX_RESTART
+CAGENTS_ARCHIVE="\$PWD/$FULL_ARCHIVE" CAGENTS_CHECKSUMS="\$PWD/SHA256SUMS" sh ./install.sh --version $VERSION
 \`\`\`
+
+If you are updating while cagents runs, your chats and terminals keep running
+and the background service stays on the earlier version. Run
+\`cagents daemon upgrade\` to update it too; it shows what that affects and asks first.
 
 EOF
     if ((BUNDLED_EDITOR)); then
@@ -921,9 +880,18 @@ EOF
     fi
     cat <<EOF
 The Debian package doesn't update in the app or through an APT repository:
-download each newer .deb and install it with apt. The standalone editor archive
-unpacks into \`~/.local\`:
-\`tar -xzf $EDITOR_ARCHIVE --strip-components=1 -C ~/.local\`.
+download each newer .deb and install it with apt.
+
+To use the editor without cagents, download \`$EDITOR_ARCHIVE\`,
+then unpack it and run it in place:
+
+\`\`\`sh
+tar -xzf $EDITOR_ARCHIVE
+./ceditor-$VERSION/bin/ceditor
+\`\`\`
+
+Keep its \`bin\` and \`lib\` directories together. This doesn't update a copy you
+unpacked into \`~/.local\` before.
 
 EOF
     if "$MACOS"; then

@@ -6,9 +6,15 @@
     reason = "the shared unit tests use only part of the window store's public interface"
 )]
 
+#[cfg(feature = "ui")]
+#[path = "../crates/cagents-window-store/src/persistence/carried.rs"]
+mod carried;
 #[cfg(any(feature = "ui", test))]
 #[path = "../crates/cagents-window-store/src/persistence/chat_terminal_handoff.rs"]
 mod chat_terminal_handoff;
+#[cfg(feature = "ui")]
+#[path = "../crates/cagents-window-store/src/persistence/damaged.rs"]
+mod damaged;
 #[path = "../crates/cagents-window-store/src/persistence/held_queue.rs"]
 mod held_queue;
 #[path = "../crates/cagents-window-store/src/persistence/load.rs"]

@@ -509,6 +509,88 @@ fn shutdown_settles_only_the_exact_predecessor_reads_already_accepted() {
 }
 
 #[test]
+fn shutdown_settles_every_notice_already_read() {
+    let root = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&root.path().join("attention.sqlite")).unwrap();
+    let mut notice = |key| {
+        journal
+            .record(attention_event(TerminalId::new(), key), false)
+            .unwrap()
+            .unwrap()
+            .id
+    };
+    let (in_batch, queued, unread) = (notice("batch"), notice("queued"), notice("unread"));
+    let (shared, _receiver) = shared();
+    let handle = Handle(shared.clone());
+    handle.acknowledge(in_batch);
+    let mut batch = take_pending(&shared);
+    handle.acknowledge(queued);
+    shared.pending.lock().unwrap().stopped = true;
+    assert!(settle_attention_at_shutdown(
+        &Arc::downgrade(&shared),
+        &mut journal,
+        &mut batch,
+    ));
+    let read: BTreeSet<_> = journal
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|notice| notice.acknowledged)
+        .map(|notice| notice.id)
+        .collect();
+    assert_eq!(read, BTreeSet::from([in_batch, queued]));
+    assert_eq!(journal.list().unwrap().len(), 3, "{unread} stays unread");
+}
+
+#[tokio::test]
+async fn a_read_the_journal_refused_is_written_on_the_next_pass() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("attention.sqlite3");
+    let id = Journal::open(&path)
+        .unwrap()
+        .record(attention_event(TerminalId::new(), "read"), false)
+        .unwrap()
+        .unwrap()
+        .id;
+    let (shared, receiver) = shared();
+    let handle = Handle(shared.clone());
+    let mut broker = std::pin::pin!(run(
+        Arc::downgrade(&shared),
+        Weak::new(),
+        receiver,
+        Default::default(),
+        Some(path.clone()),
+        || Ok(Preferences {
+            enabled: false,
+            ..Default::default()
+        }),
+        async |_, _, _| Err("Fixture desktop does not answer".into()),
+    ));
+    let acknowledged = || {
+        let snapshot = handle.snapshot();
+        let read = snapshot.notices.iter().find(|notice| notice.id == id);
+        read.expect("the notice stays listed").acknowledged
+    };
+    assert!(futures_util::poll!(broker.as_mut()).is_pending());
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_ack BEFORE UPDATE OF acknowledged ON notices
+             BEGIN SELECT raise(ABORT, 'temporarily cannot write'); END;",
+    )
+    .unwrap();
+    handle.acknowledge(id);
+    assert!(futures_util::poll!(broker.as_mut()).is_pending());
+    assert!(!acknowledged());
+
+    db.execute_batch("DROP TRIGGER refuse_ack").unwrap();
+    // Any wake retries it, so this does not wait for the broker's own timer.
+    handle.record(attention_event(TerminalId::new(), "later"));
+    assert!(futures_util::poll!(broker.as_mut()).is_pending());
+    assert!(acknowledged());
+}
+
+#[test]
 fn review_admission_counts_detached_and_deferred_updates() {
     use crate::notifications::review::{Census, MonitorUpdate};
     use review_monitor::tests::{point, repo};
@@ -1129,6 +1211,63 @@ fn an_automation_toast_is_withdrawn_again_after_acknowledgement_survives_restart
     assert_eq!(withdrawals.pop_first().unwrap().id(), desktop);
     assert_eq!(withdrawals.pop_first().unwrap().id(), notice.id);
     assert!(withdrawals.is_empty());
+}
+
+/// The news that the run failed stays unread; only what it said of its
+/// automation goes, with the toast that said it.
+#[test]
+fn a_run_notice_drops_a_pause_that_is_over_and_stays_unread() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention.sqlite3");
+    let mut journal = Journal::open(&path).unwrap();
+    let run = RunId::new();
+    let event = Event {
+        target: Target::AgentRun(run),
+        source_session: None,
+        provider: None,
+        directory: None,
+        destination: None,
+        evidence: crate::notifications::Evidence {
+            key: run.to_string(),
+            kind: Kind::Failed,
+        },
+        content: Some(crate::notifications::Content {
+            conversation: "Nightly".into(),
+            preview: format!(
+                "{} Check its folder.",
+                crate::host::model::ITS_AUTOMATION_IS_PAUSED
+            ),
+            request: None,
+        }),
+    };
+    let notice = journal.record(event, false).unwrap().unwrap();
+    journal.delivered(notice.id).unwrap();
+    let mut snapshot = Snapshot {
+        notices: journal.list().unwrap(),
+        ..Snapshot::default()
+    };
+    let before = snapshot.clone();
+    let mut withdrawals = Withdrawals::default();
+    drop_past_pauses(&mut journal, &mut snapshot, &mut withdrawals, |_| Ok(false)).unwrap();
+    assert_eq!(snapshot, before);
+    assert!(withdrawals.is_empty());
+
+    drop_past_pauses(&mut journal, &mut snapshot, &mut withdrawals, |asked| {
+        Ok(asked == run)
+    })
+    .unwrap();
+    assert!(withdrawals.contains(&batching::desktop_id(&notice.event.target)));
+    drop(journal);
+    let mut journal = Journal::open(&path).unwrap();
+    let kept = journal.list().unwrap();
+    assert_eq!(kept, snapshot.notices);
+    assert_eq!(kept.len(), 1);
+    assert!(!kept[0].acknowledged);
+    assert_eq!(kept[0].event.evidence.kind, Kind::Failed);
+    let content = kept[0].event.content.as_ref().unwrap();
+    assert_eq!(content.conversation, "Nightly");
+    assert_eq!(content.preview, "");
+    assert!(!journal.group_withdrawals().unwrap().is_empty());
 }
 
 #[test]
@@ -2189,6 +2328,7 @@ fn a_saved_request_waits_until_it_is_decided() {
     let mut deliver = || {
         let mut pending = take_pending(&shared);
         commit_waiting_clears(&mut journal, &pending.cleared_waiting, |_, _| {}).unwrap();
+        pending.flush_started_turns(&mut journal).unwrap();
         while let Some((event, commit)) = pending.next_event() {
             record_attention_committed(&mut journal, event, false, commit).unwrap();
         }
@@ -2217,6 +2357,12 @@ fn a_saved_request_waits_until_it_is_decided() {
         assert_eq!(kept.id, told.id, "told of once");
         assert!(!kept.acknowledged);
     }
+    handle.session_started_turn(session, BTreeSet::new());
+    assert!(!session_settlement_admitted(
+        &Arc::downgrade(&shared),
+        &told.event
+    ));
+    assert!(!deliver().acknowledged, "another turn decides nothing");
 
     handle.settle_saved_request(vec![session], Uuid::new_v4());
     assert!(!deliver().acknowledged, "another was decided");
@@ -2230,7 +2376,10 @@ fn a_saved_request_waits_until_it_is_decided() {
     let another = Uuid::new_v4();
     handle.record(asks(another));
     handle.record(attention_event(session, "finished at once"));
-    assert_eq!(deliver().event.evidence.kind, Kind::Waiting);
+    handle.session_started_turn(session, BTreeSet::new());
+    let queued = deliver();
+    assert_eq!(queued.event.evidence.kind, Kind::Waiting);
+    assert!(!queued.acknowledged);
     handle.record(of("broke".into(), Kind::Failed));
     handle.settle_saved_request(vec![session], another);
     let failed = deliver();
@@ -3433,4 +3582,158 @@ fn no_run_commit_privacy_and_exact_group_activation_survive_reopen() {
             "old exact ACK does not consume successor attention"
         );
     }
+}
+
+#[test]
+fn a_new_daemon_tells_once_of_what_the_last_one_put_on_no_desktop() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("attention.sqlite3");
+    let mut journal = Journal::open(&path).unwrap();
+    let mut record = |key: &str| {
+        journal
+            .record(attention_event(TerminalId::new(), key), false)
+            .unwrap()
+            .unwrap()
+    };
+    let untold = record("untold");
+    let read_meanwhile = record("read meanwhile");
+    let shown = record("shown");
+    let read = record("read");
+    journal.delivered(shown.id).unwrap();
+    journal.acknowledge(read.id).unwrap();
+    // The daemon is killed here.
+    drop(journal);
+
+    let mut journal = Journal::open(&path).unwrap();
+    let mut snapshot = Snapshot {
+        notices: journal.list().unwrap(),
+        ..Snapshot::default()
+    };
+    let (shared, _receiver) = shared();
+    let shared = Arc::downgrade(&shared);
+    let now = Instant::now();
+    let due = now + presenters::RETURN;
+    let mut catch_up = CatchUp::default();
+    assert_eq!(catch_up.deadline(), None);
+    catch_up.read(&journal, &shared, &mut snapshot, due);
+    assert_eq!(catch_up.deadline(), Some(due));
+    assert_eq!(catch_up.take_due(now), None, "its windows are coming back");
+
+    // One of them showed the person this one, and one is news of this daemon.
+    journal.acknowledge(read_meanwhile.id).unwrap();
+    journal
+        .record(attention_event(TerminalId::new(), "new"), false)
+        .unwrap();
+    snapshot.notices = journal.list().unwrap();
+    let found = catch_up.take_due(due).unwrap();
+    let mut delivery = BTreeMap::new();
+    let mut schedule = batching::Schedule::default();
+    queue_untold(&found, &snapshot, &mut delivery, &mut schedule, due);
+    assert_eq!(
+        delivery
+            .values()
+            .map(|notice| notice.id)
+            .collect::<Vec<_>>(),
+        [untold.id]
+    );
+    assert!(schedule.due(&untold.event.target).is_some());
+
+    // The journal opening again later finds nothing more.
+    catch_up.read(&journal, &shared, &mut snapshot, due);
+    assert_eq!(catch_up.deadline(), None);
+    assert_eq!(catch_up.take_due(due), None);
+}
+
+/// Otherwise the next daemon would tell of it.
+#[tokio::test]
+async fn a_notice_nobody_wants_on_the_desktop_any_more_counts_as_told() {
+    with_deaf_desktop(async |handle, _| {
+        handle.record(attention_event(TerminalId::new(), "finished"));
+        let delivered = || Some(handle.snapshot().notices.first()?.delivered);
+        assert!(!until(delivered).await, "the desktop doesn't answer");
+        handle.reload(Some(Preferences {
+            enabled: false,
+            ..Default::default()
+        }));
+        until(|| delivered().filter(|delivered| *delivered)).await;
+        assert!(!handle.snapshot().notices[0].acknowledged);
+    })
+    .await;
+}
+
+#[test]
+fn a_notice_that_unreadable_settings_held_back_is_left_to_the_next_daemon() {
+    let root = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&root.path().join("attention.sqlite3")).unwrap();
+    let event = attention_event(TerminalId::new(), "finished");
+    let notice = journal.record(event, false).unwrap().unwrap();
+    for settings_known in [false, true] {
+        let mut delivery = BTreeMap::from([(notice.event.target(), notice.clone())]);
+        drop_unwanted(&mut journal, &mut delivery, settings_known, |_| false).unwrap();
+        assert!(delivery.is_empty());
+        assert_eq!(journal.list().unwrap()[0].delivered, settings_known);
+    }
+}
+
+#[test]
+fn what_the_settings_no_longer_allow_leaves_the_desktop_and_stays_unread() {
+    let event = attention_event(TerminalId::new(), "finished");
+    let root = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&root.path().join("attention.sqlite3")).unwrap();
+    let notice = journal.record(event, false).unwrap().unwrap();
+    journal.delivered(notice.id).unwrap();
+    let snapshot = Snapshot {
+        notices: journal.list().unwrap(),
+        ..Snapshot::default()
+    };
+    let mut policy = Preferences::default();
+    let mut withdrawals = Withdrawals::default();
+    retract_refused(&policy, &snapshot, &mut withdrawals, |_| false);
+    assert!(withdrawals.is_empty());
+    policy.success = false;
+    retract_refused(&policy, &snapshot, &mut withdrawals, |_| false);
+    assert!(withdrawals.contains(&batching::desktop_id(&notice.event.target)));
+    assert!(!journal.list().unwrap()[0].acknowledged);
+}
+
+/// The last daemon ended between the decision and the notice's settlement.
+#[test]
+fn a_request_decided_before_a_restart_leaves_no_unread_notice() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("attention.sqlite3");
+    let mut journal = Journal::open(&path).unwrap();
+    let mut ask = || {
+        let request = Uuid::new_v4();
+        let mut event = attention_event(TerminalId::new(), "");
+        event.evidence = saved_request_evidence(request);
+        (request, journal.record(event, false).unwrap().unwrap())
+    };
+    let (_, decided) = ask();
+    let (waiting, undecided) = ask();
+    drop(journal);
+
+    let mut journal = Journal::open(&path).unwrap();
+    let mut snapshot = Snapshot {
+        notices: journal.list().unwrap(),
+        ..Snapshot::default()
+    };
+    let mut withdrawals = Withdrawals::default();
+    settle_decided_requests(&mut journal, &mut snapshot, &mut withdrawals, |request| {
+        Ok(request == waiting)
+    })
+    .unwrap();
+    assert!(withdrawals.contains(&batching::desktop_id(&decided.event.target)));
+    assert!(!withdrawals.contains(&batching::desktop_id(&undecided.event.target)));
+    let unread = |notices: &[Notice]| {
+        let unread = notices.iter().filter(|notice| !notice.acknowledged);
+        unread.map(|notice| notice.id).collect::<Vec<_>>()
+    };
+    assert_eq!(unread(&snapshot.notices), [undecided.id]);
+    assert_eq!(unread(&journal.list().unwrap()), [undecided.id]);
+
+    // The conversation has gone on in another session since it was told of.
+    let sessions = [TerminalId::new(), undecided.event.source_session.unwrap()];
+    let told = |request| journal.has_told(&sessions, &saved_request_evidence(request));
+    assert_eq!(told(waiting), Ok(true));
+    assert_eq!(told(Uuid::new_v4()), Ok(false));
 }

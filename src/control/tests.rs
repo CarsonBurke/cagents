@@ -2,6 +2,28 @@ use super::*;
 use crate::model::{BootId, HostIncarnation, HostSessionId, LaunchRecipe, TerminalContinuity};
 use std::{collections::BTreeMap, io::Write};
 
+/// The first part comes only after the device has read the whole file, however
+/// large it is; no later part has that to wait for.
+#[test]
+fn a_device_gets_time_to_hash_a_file_before_its_first_part() {
+    use crate::device_service::{Operation, file_download::PartRequest};
+    let part = |offset| {
+        device_operation_patience(&Operation::ReadFilePart(PartRequest {
+            download: uuid::Uuid::new_v4(),
+            root: "/".into(),
+            path: "/device/disk.img".into(),
+            offset,
+        }))
+    };
+    // 40 GB at the 40 MB/s of a memory card.
+    assert!(part(0) >= Duration::from_secs(40_000 / 40));
+    assert_eq!(part(1), DEVICE_OPERATION_DEADLINE);
+    assert_eq!(
+        device_operation_patience(&Operation::AccountsRead),
+        DEVICE_OPERATION_DEADLINE
+    );
+}
+
 /// A client reads an update source's frames as that source wrote them,
 /// and leaves its decode scope however the read ends.
 #[test]
@@ -83,6 +105,123 @@ fn a_reply_timeout_reads_as_the_budget_it_was_given() {
         timeout(Duration::from_millis(250)).to_string(),
         "the daemon did not answer within 0.2 s"
     );
+}
+
+/// Only a request the daemon may have read can have been carried out.
+#[test]
+fn a_request_without_an_answer_may_have_been_carried_out() {
+    use std::io::ErrorKind;
+    let frame = |kind: ErrorKind| super::FrameError::Io(kind.into());
+    for lost in [
+        ControlError::ReplyTimeout {
+            timeout: std::time::Duration::from_secs(30),
+            error: frame(ErrorKind::TimedOut),
+        },
+        ControlError::ConnectionClosed,
+        ControlError::Frame(frame(ErrorKind::ConnectionReset)),
+    ] {
+        assert!(lost.may_have_been_carried_out(), "{lost:?}");
+    }
+    for settled in [
+        ControlError::Connect(ErrorKind::ConnectionRefused.into()),
+        ControlError::NotSent(Box::new(ControlError::ConnectionClosed)),
+        ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            message: "no".into(),
+            retryable: false,
+        },
+    ] {
+        assert!(!settled.may_have_been_carried_out(), "{settled:?}");
+    }
+}
+
+#[test]
+fn timeout_classification_unwraps_unsent_requests() {
+    use std::{io::ErrorKind, time::Duration};
+    let reply_timeout = || ControlError::ReplyTimeout {
+        timeout: Duration::from_secs(5),
+        error: super::FrameError::Io(ErrorKind::TimedOut.into()),
+    };
+    let timed_out_frame = || ControlError::Frame(super::FrameError::Io(ErrorKind::TimedOut.into()));
+
+    for timeout in [
+        reply_timeout(),
+        ControlError::NotSent(Box::new(reply_timeout())),
+        ControlError::NotSent(Box::new(ControlError::NotSent(Box::new(reply_timeout())))),
+        ControlError::NotSent(Box::new(timed_out_frame())),
+        ControlError::WaitTimeout {
+            terminal_id: crate::model::TerminalId::new(),
+            text: "ready".into(),
+        },
+        ControlError::SnapshotTimeout {
+            phase: "reading",
+            budget: Duration::from_secs(5),
+        },
+        ControlError::TerminalListTimeout,
+        timed_out_frame(),
+    ] {
+        assert!(is_timeout_error(&timeout), "{timeout:?}");
+    }
+
+    for non_timeout in [
+        ControlError::ConnectionClosed,
+        ControlError::NotSent(Box::new(ControlError::ConnectionClosed)),
+        ControlError::Frame(super::FrameError::Io(ErrorKind::ConnectionReset.into())),
+        ControlError::NotSent(Box::new(ControlError::Frame(super::FrameError::Io(
+            ErrorKind::BrokenPipe.into(),
+        )))),
+    ] {
+        assert!(!is_timeout_error(&non_timeout), "{non_timeout:?}");
+    }
+}
+
+/// A poll that gives up before the wait it is part of ends that wait early,
+/// as one that ran its whole time. A read of its own must still end.
+#[test]
+fn a_poll_for_messages_lasts_as_long_as_the_wait_it_is_part_of() {
+    use crate::agent_execution::{
+        Operation,
+        mailbox::{Inbox, Receipt},
+    };
+    let peek = Operation::PeekInbox(Inbox {
+        all: false,
+        replies_to: None,
+    });
+    assert_eq!(super::agent_client::operation_budget(&peek, true), None);
+    assert_eq!(
+        super::agent_client::operation_budget(&peek, false),
+        Some(super::AGENT_SUBMIT_TIMEOUT)
+    );
+    // The messages have arrived by then; a late receipt only repeats them.
+    let receipt = Operation::AcknowledgeInbox(Receipt { ids: Vec::new() });
+    assert_eq!(
+        super::agent_client::operation_budget(&receipt, true),
+        Some(super::AGENT_SUBMIT_TIMEOUT)
+    );
+}
+
+/// The daemon waits for the provider to confirm an interrupt or an answer, for
+/// longer than an ordinary reply may take.
+#[test]
+fn an_interrupt_or_answer_has_as_long_as_a_prompt() {
+    use crate::agent_execution::{Control, Operation};
+    let agent = crate::model::AgentId::new();
+    for command in [
+        Control::Interrupt {
+            including_subagents: true,
+        },
+        Control::Answer {
+            request_id: "request".into(),
+            action: "allow".into(),
+            answers: Vec::new(),
+        },
+    ] {
+        let operation = Operation::Control { agent, command };
+        assert_eq!(
+            super::agent_client::operation_budget(&operation, false),
+            Some(super::AGENT_SUBMIT_TIMEOUT)
+        );
+    }
 }
 
 #[test]
@@ -1296,6 +1435,74 @@ fn check_spawn_replies(close_after_reply: bool) {
     drop(client);
     server.join().unwrap();
 }
+
+#[test]
+fn a_shared_terminal_may_take_as_long_to_start_as_a_spawned_one() {
+    let _budget = ordinary_budget::quick();
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let pinned = proof("slow-shared-start", "boot", "incarnation");
+    let recipe = LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: Vec::new(),
+        working_directory: "/".into(),
+        environment: BTreeMap::new(),
+        unset_environment: Default::default(),
+    };
+    let terminal = TerminalId::new();
+    let server = thread::spawn(move || {
+        let connect: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+        write_frame(
+            &mut peer,
+            &connected_envelope(connect.request_id, pinned.clone(), pinned.clone()),
+        )
+        .unwrap();
+        let complete: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+        // The terminal can take longer to start than an ordinary reply.
+        thread::sleep(ordinary_budget::QUICK + Duration::from_millis(100));
+        for (request_id, message) in [
+            (
+                Some(complete.request_id),
+                ServerMessage::Response {
+                    response: ServerResponse::Spawned {
+                        terminal: TerminalDescriptor::relaunchable(terminal, recipe, None),
+                    },
+                },
+            ),
+            (
+                None,
+                ServerMessage::Synchronized {
+                    terminal_id: terminal,
+                    generation: 0,
+                    event_sequence: 0,
+                },
+            ),
+        ] {
+            let sent = write_frame(
+                &mut peer,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id,
+                    proof: pinned.clone(),
+                    message,
+                },
+            );
+            // A client that gave up reads nothing more.
+            if sent.is_err() {
+                return;
+            }
+        }
+    });
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    let started = client.complete_pending_terminal(
+        crate::model::CardId::new(),
+        terminal,
+        TerminalSpawnOptions::default(),
+    );
+    drop(client);
+    server.join().unwrap();
+    assert_eq!(started.unwrap().session.id, terminal);
+}
+
 #[test]
 fn pending_save_failure_keeps_its_stream_legal_during_recovery_reads() {
     for foreign in [false, true] {
@@ -3886,5 +4093,282 @@ fn an_older_daemon_is_sent_no_file_to_open() {
         Err(ControlError::UnsupportedVersion { actual }) if actual == protocol
     ));
     drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_slow_device_proof_renewal_succeeds_within_its_outer_deadline() {
+    use crate::{
+        agent_execution::{Lineage, permission::StatedCeiling},
+        device_trust::{CAPABILITY_RENEWAL, Claim, SECRET_BYTES},
+    };
+
+    fn vouches(request: ClientRequest, _: Option<Instant>) -> Result<ServerResponse, ControlError> {
+        let ClientRequest::SignDeviceChallenge { nonce, .. } = request else {
+            panic!("expected SignDeviceChallenge, got {request:?}");
+        };
+        assert_eq!(nonce, [7; SECRET_BYTES]);
+        Ok(ServerResponse::DeviceProof {
+            peer: uuid::Uuid::nil(),
+            claim: Claim {
+                lineage: Lineage(TerminalId::new()),
+                ceiling: StatedCeiling {
+                    provider: None,
+                    mode: None,
+                },
+            },
+            proof: [8; SECRET_BYTES],
+        })
+    }
+
+    let terminal_id = TerminalId::new();
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let pinned = proof("device", "boot", "incarnation");
+    let delay = ordinary_budget::QUICK + Duration::from_millis(250);
+    let server = thread::spawn(move || {
+        let connect: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+        write_frame(
+            &mut server_stream,
+            &connected_envelope(connect.request_id, pinned.clone(), pinned.clone()),
+        )
+        .unwrap();
+
+        let challenge: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+        assert_eq!(challenge.request, ClientRequest::PeerChallenge);
+        // Slower than one ordinary I/O budget, still within the caller's outer deadline.
+        thread::sleep(delay);
+        write_frame(
+            &mut server_stream,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: None,
+                proof: pinned.clone(),
+                message: ServerMessage::Event {
+                    terminal_id,
+                    sequence: 1,
+                    event: crate::terminal::ipc::WireTerminalEvent::Bell,
+                },
+            },
+        )
+        .unwrap();
+        write_frame(
+            &mut server_stream,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(challenge.request_id),
+                proof: pinned.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::PeerChallenge {
+                        nonce: [7; SECRET_BYTES],
+                    },
+                },
+            },
+        )
+        .unwrap();
+
+        let authenticate: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+        assert!(matches!(
+            authenticate.request,
+            ClientRequest::PeerAuthenticate { .. }
+        ));
+        write_frame(
+            &mut server_stream,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(authenticate.request_id),
+                proof: pinned,
+                message: ServerMessage::Response {
+                    response: ServerResponse::PeerAuthenticated {
+                        authority: Authority::session("peer-slow-renewed".into()),
+                    },
+                },
+            },
+        )
+        .unwrap();
+    });
+
+    crate::test_timing::returns("a slow bounded device proof renewal", move || {
+        let _budget = ordinary_budget::quick();
+        let mut client = ControlClient::from_stream(client_stream).unwrap();
+        client.terminal_streams.insert(terminal_id);
+        client.device_peer = Some(DevicePeer {
+            capability: Authority::session("peer-first".into()),
+            proved: Instant::now().checked_sub(CAPABILITY_RENEWAL).unwrap(),
+            session: Authority::session("own-session".into()),
+            device: "devx".into(),
+        });
+        let deadline = Instant::now() + ordinary_budget::QUICK * 4;
+        let request = client
+            .for_device_with(ClientRequest::List, vouches, Some(deadline))
+            .unwrap();
+        assert_eq!(request, ClientRequest::List);
+        assert_eq!(
+            client.device_peer.as_ref().unwrap().capability,
+            Authority::session("peer-slow-renewed".into())
+        );
+        assert_eq!(client.stream.read_timeout().unwrap(), Some(io_timeout()));
+        assert_eq!(client.stream.write_timeout().unwrap(), Some(io_timeout()));
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn an_expired_device_proof_deadline_reports_a_reply_timeout_not_terminal_list() {
+    use crate::device_trust::CAPABILITY_RENEWAL;
+
+    let budget = Duration::from_millis(250);
+    for via_request in [false, true] {
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let pinned = proof("device", "boot", "incarnation");
+        let (finished, observed) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let connect: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+            write_frame(
+                &mut server_stream,
+                &connected_envelope(connect.request_id, pinned.clone(), pinned),
+            )
+            .unwrap();
+            let challenge: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+            assert_eq!(challenge.request, ClientRequest::PeerChallenge);
+            // Hold the challenge unanswered until the client's deadline fires.
+            observed
+                .recv_timeout(crate::test_timing::EVENTUALLY)
+                .unwrap();
+        });
+
+        let error = crate::test_timing::returns("an expired device proof renewal", move || {
+            let mut client = ControlClient::from_stream(client_stream).unwrap();
+            client.device_peer = Some(DevicePeer {
+                capability: Authority::session("peer-first".into()),
+                proved: Instant::now().checked_sub(CAPABILITY_RENEWAL).unwrap(),
+                session: Authority::session("own-session".into()),
+                device: "devx".into(),
+            });
+            let deadline = Instant::now() + budget;
+            let error = if via_request {
+                client
+                    .request_with_deadline(ClientRequest::List, deadline)
+                    .unwrap_err()
+            } else {
+                client
+                    .for_device_with(ClientRequest::List, sign_here, Some(deadline))
+                    .unwrap_err()
+            };
+            assert!(client.device_peer.is_none());
+            assert_eq!(client.stream.read_timeout().unwrap(), Some(io_timeout()));
+            assert_eq!(client.stream.write_timeout().unwrap(), Some(io_timeout()));
+            error
+        });
+        finished.send(()).unwrap();
+        server.join().unwrap();
+
+        assert!(
+            matches!(&error, ControlError::ReplyTimeout { timeout, .. } if *timeout <= budget),
+            "via_request={via_request}: expected ReplyTimeout within {budget:?}, got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            !message.contains("list of terminals"),
+            "via_request={via_request}: misleading terminal list error: {message}"
+        );
+    }
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn a_timed_out_bounded_device_proof_does_not_mark_daemon_unresponsive() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_PROOF_HEALTH";
+
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::Builder::new().prefix("dp-").tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let selector = thread::current().name().unwrap().to_owned();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &selector, "--nocapture"])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("CAGENTS_NO_START", "1")
+            .env("HOME", &root)
+            .env("XDG_RUNTIME_DIR", &root)
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && output.contains("1 passed"),
+            "{output}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+
+    let socket = crate::terminal::ipc::daemon_socket_path().unwrap();
+    fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = crate::descriptor::bind(&socket).unwrap();
+    let pinned = proof("device", "boot", "incarnation");
+    let (finished, observed) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        // First connection: leave PeerChallenge unanswered until the proof deadline expires.
+        let (mut first, _) = listener.accept().unwrap();
+        let connect: ClientEnvelope = read_frame(&mut first).unwrap().unwrap();
+        write_frame(
+            &mut first,
+            &connected_envelope(connect.request_id, pinned.clone(), pinned.clone()),
+        )
+        .unwrap();
+        let challenge: ClientEnvelope = read_frame(&mut first).unwrap().unwrap();
+        assert_eq!(challenge.request, ClientRequest::PeerChallenge);
+        observed
+            .recv_timeout(crate::test_timing::EVENTUALLY)
+            .unwrap();
+        drop(first);
+
+        // Second connection: drop before replying so non-timeout proof failures still register.
+        let (mut second, _) = listener.accept().unwrap();
+        let connect: ClientEnvelope = read_frame(&mut second).unwrap().unwrap();
+        write_frame(
+            &mut second,
+            &connected_envelope(connect.request_id, pinned.clone(), pinned),
+        )
+        .unwrap();
+        let challenge: ClientEnvelope = read_frame(&mut second).unwrap().unwrap();
+        assert_eq!(challenge.request, ClientRequest::PeerChallenge);
+    });
+
+    let budget = Duration::from_millis(200);
+    let mut client = ControlClient::connect(&socket).unwrap();
+    let error = client
+        .device_proof_request(ClientRequest::PeerChallenge, Some(Instant::now() + budget))
+        .unwrap_err();
+    assert!(
+        matches!(&error, ControlError::ReplyTimeout { timeout, .. } if *timeout <= budget),
+        "expected ReplyTimeout within {budget:?}, got {error:?}"
+    );
+    assert_eq!(
+        crate::daemon_health::current(),
+        crate::daemon_health::State::Responsive
+    );
+    finished.send(()).unwrap();
+    drop(client);
+
+    let mut second = ControlClient::connect(&socket).unwrap();
+    let closed = second
+        .device_proof_request(
+            ClientRequest::PeerChallenge,
+            Some(Instant::now() + Duration::from_secs(2)),
+        )
+        .unwrap_err();
+    assert!(
+        closed.is_connection_closed(),
+        "expected a closed proof connection, got {closed:?}"
+    );
+    assert!(
+        matches!(
+            crate::daemon_health::current(),
+            crate::daemon_health::State::Unreachable { .. }
+        ),
+        "expected Unreachable after closed proof connection, got {:?}",
+        crate::daemon_health::current()
+    );
+    drop(second);
     server.join().unwrap();
 }

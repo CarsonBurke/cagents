@@ -286,12 +286,10 @@ impl Cagents {
         {
             self.refresh_ui.forget_project(project_id);
         } else {
-            self.refresh_ui.finished(
-                project_id,
-                result
-                    .as_ref()
-                    .is_ok_and(|loaded| loaded.github.refresh_succeeded()),
-            );
+            match &result {
+                Ok(loaded) => self.refresh_ui.finished_github(project_id, &loaded.github),
+                Err(_) => self.refresh_ui.finished(project_id, false),
+            }
         }
         let mut task = Task::none();
         match result {
@@ -395,6 +393,7 @@ impl Cagents {
                         .get(&existing.id)
                         .is_some_and(|&latest| latest > generation);
                     let mut found = None;
+                    let refreshed_remote = (!superseded).then(|| loaded.default_remote.clone());
                     let listed = if superseded {
                         &[][..]
                     } else {
@@ -421,6 +420,7 @@ impl Cagents {
                         // the row it landed on no longer holds.
                         existing.unreachable = None;
                         existing.reloading = false;
+                        existing.default_remote.clone_from(&loaded.default_remote);
                         if loaded.name_from_checkout
                             && existing.repository == loaded.project.repository
                             && existing.name != loaded.project.name
@@ -474,6 +474,9 @@ impl Cagents {
                             &existing.repository,
                         );
                         task = self.defer_repository_reconciliation(repository);
+                    }
+                    if let Some(remote) = refreshed_remote {
+                        self.refresh_ui.git.note_default_remote(existing_id, remote);
                     }
                     self.teardown_project_runtime(project_id);
                     self.sync_review_request_tracking();
@@ -577,6 +580,9 @@ impl Cagents {
                 )
                 .with_kind(loaded.project.kind);
                 sidebar_project.primary.clone_from(&loaded.primary);
+                sidebar_project
+                    .default_remote
+                    .clone_from(&loaded.default_remote);
                 sidebar_project.github_ready = loaded.github.repository_key().is_some();
                 sidebar_project.github_refusal = match &loaded.github {
                     // GitHub hasn't answered this load yet, so the last
@@ -892,7 +898,7 @@ mod tests {
             Some("main".into()),
         );
         let (session, _) = SessionRuntime::open(
-            &root.join("window.sqlite3"),
+            root.join("window.sqlite3"),
             crate::model::BootId::new("separate-main-checkout"),
         )
         .unwrap();

@@ -45,6 +45,7 @@ impl Cagents {
             return Task::batch([history, self.load_deferred_files(), secondary]);
         }
         self.cancel_source_read();
+        crate::ui_trace::forget("changes shown");
         self.reset_device_source_poll();
         self.cancel_branch_changes();
         self.history_ui.cancel();
@@ -86,6 +87,9 @@ impl Cagents {
                     &mut source,
                 );
                 self.sidebar_model.source_control = Some(source);
+                if !self.folder_scope(&key) {
+                    crate::ui_trace::asked("changes shown");
+                }
                 self.source_control_snapshot_task(key)
             };
         let secondary = self.sync_inspector_sources();
@@ -94,17 +98,22 @@ impl Cagents {
 
     /// Asks for the first page of history once, and only once the `History`
     /// tab is showing: a page is a `git log` walk, and a view nobody opened is
-    /// not worth one. Covers both the primary bound worktree and any open
-    /// secondary inspector's Git worktree.
+    /// not worth one. The base branch shows it in place of its Branch view,
+    /// which nobody chose, so that also waits for an open inspector. Covers
+    /// both the primary bound worktree and any open secondary inspector's Git
+    /// worktree.
     pub(super) fn load_pending_history(&mut self) -> Task<Message> {
-        if self.sidebar_state.changes_tab() != sidebar::ChangesTab::History {
-            return Task::none();
+        match self.sidebar_state.changes_tab() {
+            sidebar::ChangesTab::History => {}
+            sidebar::ChangesTab::Branch if self.workspace_shown() => {}
+            _ => return Task::none(),
         }
         let mut tasks = Vec::new();
         if !self.active_folder_scope()
             && let Some(source) = self.sidebar_model.source_control.as_mut()
             && source.wants_history()
             && !source.history_requested()
+            && self.sidebar_state.shows_history(source)
         {
             source.mark_history_requested();
             let key = source.key.clone();
@@ -123,6 +132,7 @@ impl Cagents {
                 !self.folder_scope(key)
                     && entry.model.wants_history()
                     && !entry.model.history_requested()
+                    && self.sidebar_state.shows_history(&entry.model)
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -331,6 +341,7 @@ impl Cagents {
             return self.reveal_repository_pane(card);
         }
         let path = path.as_path().to_path_buf();
+        crate::ui_trace::asked("file shown");
         match self.repository_panel_destination(&key.canonical_path, &path, opener) {
             Some(card) => {
                 self.pending_panel_open = Some(PendingPanelOpen {
@@ -405,6 +416,27 @@ impl Cagents {
             .source_control
             .as_ref()
             .is_some_and(|source| source.key == *key)
+    }
+
+    /// Returns the source-control model for `worktree` from either the primary
+    /// bound panel or any open secondary inspector.
+    pub(super) fn source_control_for_worktree(
+        &self,
+        worktree: &Path,
+    ) -> Option<&SourceControlModel> {
+        if let Some(primary) = self
+            .sidebar_model
+            .source_control
+            .as_ref()
+            .filter(|source| source.key.canonical_path == worktree)
+        {
+            return Some(primary);
+        }
+        self.inspector_sources
+            .entries
+            .values()
+            .map(|entry| &entry.model)
+            .find(|source| source.key.canonical_path == worktree)
     }
 
     /// A new page or filter of `key`'s files opens at its start: the
@@ -830,27 +862,20 @@ impl Cagents {
     pub(super) fn staging_worktree(
         &mut self,
         card: CardId,
-        stage: bool,
+        refused: &str,
     ) -> Option<ActiveWorktreeKey> {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return None;
         };
         let worktree = &runtime.descriptor.worktree;
         let key = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| source.key.canonical_path == *worktree)
+            .source_control_for_worktree(worktree)
             .map(|source| source.key.clone())
             .or_else(|| self.sidebar_model.worktree_at(worktree));
         if key.is_none() {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                if stage {
-                    "The change wasn’t staged: its worktree isn’t in an open project."
-                } else {
-                    "The change wasn’t unstaged: its worktree isn’t in an open project."
-                },
+                format!("{refused}: its worktree isn’t in an open project."),
             ));
         }
         key
@@ -885,7 +910,9 @@ impl Cagents {
         commit_revision: Option<u64>,
     ) -> Option<uuid::Uuid> {
         let reachable = match kind {
-            MutationKind::Stage | MutationKind::Unstage => self.stages_from_open(key),
+            MutationKind::Stage | MutationKind::Unstage | MutationKind::ResolveConflict => {
+                self.stages_from_open(key)
+            }
             _ => self.source_control_is_active(key),
         };
         if !reachable
@@ -903,11 +930,16 @@ impl Cagents {
             return None;
         }
         let id = uuid::Uuid::new_v4();
+        let during = self
+            .source_control_model(key)
+            .and_then(|source| source.operation.as_ref())
+            .map(|operation| operation.kind);
         self.source_control_mutations.insert(
             key.canonical_path.clone(),
             SourceControlMutation {
                 id,
                 kind,
+                during,
                 commit_revision,
                 cancellation: CancellationToken::default(),
                 wait: sidebar::MutationWait::Brief,
@@ -916,6 +948,9 @@ impl Cagents {
         );
         if let Some(source) = self.source_control_model_mut(key) {
             source.set_error(None);
+        }
+        if matches!(kind, MutationKind::Stage | MutationKind::Unstage) {
+            self.resolve_notice(NoticeKey::GitIndex(key.clone()));
         }
         self.show_mutation(&key.canonical_path);
         // Their comparisons are stale until the completion refreshes them.
@@ -1081,6 +1116,33 @@ impl Cagents {
                 key,
                 operation,
                 report: mutation_report(MutationOperation::Discard, outcome),
+                undo: undo.map_err(Box::new),
+            }
+        })
+    }
+
+    /// Keeps one side of a conflict, and reports what it saved for undo.
+    pub(super) fn resolve_conflict_task(
+        &mut self,
+        key: ActiveWorktreeKey,
+        request: crate::repository::ResolveConflictRequest,
+    ) -> Task<Message> {
+        let Some(operation) = self.begin_mutation(&key, MutationKind::ResolveConflict, None) else {
+            return Task::none();
+        };
+        let cancellation = self.mutation_cancellation(&key, operation);
+        cosmic::task::future(async move {
+            let selected = HashSet::from([request.path.clone()]);
+            let (outcome, undo) = take_undoably(
+                RepositoryRequest::ResolveConflict(request),
+                selected,
+                |request| ask_repository(request, cancellation.clone()),
+            )
+            .await;
+            Message::SourceControlDiscarded {
+                key,
+                operation,
+                report: mutation_report(MutationOperation::ResolveConflict, outcome),
                 undo: undo.map_err(Box::new),
             }
         })
@@ -1279,8 +1341,7 @@ fn saved_discards(worktree: &Path) -> RepositoryRequest {
 }
 
 /// Discards what `request` names by asking `ask`, and says what can be put
-/// back. The answer may be lost after the files are gone, so what is saved is
-/// read first: only what was not there before is this discard's.
+/// back.
 async fn discard_undoably<Answer>(
     request: crate::repository::DiscardRequest,
     ask: impl Fn(RepositoryRequest) -> Answer,
@@ -1291,7 +1352,31 @@ async fn discard_undoably<Answer>(
 where
     Answer: Future<Output = Result<RepositoryReply, String>>,
 {
-    let before = match ask(saved_discards(&request.worktree))
+    let selected = request
+        .tracked
+        .iter()
+        .flat_map(|entry| entry.old_path.iter().chain([&entry.path]))
+        .chain(&request.untracked)
+        .cloned()
+        .collect();
+    take_undoably(RepositoryRequest::DiscardUndoably(request), selected, ask).await
+}
+
+/// Runs `request`, which replaces or takes away the `selected` files and saves
+/// them. The answer may be lost after the files are gone, so what is saved is
+/// read first: only what was not there before is this request's.
+async fn take_undoably<Answer>(
+    request: RepositoryRequest,
+    selected: HashSet<RepoPath>,
+    ask: impl Fn(RepositoryRequest) -> Answer,
+) -> (
+    Result<crate::repository::MutationOutcome, String>,
+    Result<Option<SavedDiscard>, LostDiscard>,
+)
+where
+    Answer: Future<Output = Result<RepositoryReply, String>>,
+{
+    let before = match ask(saved_discards(request.worktree()))
         .await
         .and_then(RepositoryReply::into_saved_discards)
     {
@@ -1303,17 +1388,7 @@ where
         // Then nothing saved later can be told from what already was.
         Err(_) => None,
     };
-    let selected = request
-        .tracked
-        .iter()
-        .flat_map(|entry| entry.old_path.iter().chain([&entry.path]))
-        .chain(&request.untracked)
-        .cloned()
-        .collect();
-    match ask(RepositoryRequest::DiscardUndoably(request))
-        .await
-        .and_then(RepositoryReply::into_discarded)
-    {
+    match ask(request).await.and_then(RepositoryReply::into_discarded) {
         Ok(discarded) => {
             let undo = discarded.saved();
             (Ok(discarded.outcome), Ok(undo))
@@ -1355,6 +1430,15 @@ impl LostDiscard {
                 !known(saved) && saved.paths.iter().all(|path| self.selected.contains(path))
             })
             .cloned()
+    }
+}
+
+/// What didn't happen, for [`Cagents::staging_worktree`].
+pub(super) fn stage_refused(stage: bool) -> &'static str {
+    if stage {
+        "The change wasn’t staged"
+    } else {
+        "The change wasn’t unstaged"
     }
 }
 

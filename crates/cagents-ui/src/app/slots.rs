@@ -82,6 +82,13 @@ pub(super) struct Slots {
     entered_from: Option<EnteredFrom>,
 }
 
+impl Slots {
+    /// Has the window open without them. They keep their panes.
+    pub(super) fn hide(&mut self) {
+        self.active = false;
+    }
+}
+
 /// A channel, or a worktree or folder outside every channel, that the window
 /// showed.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -796,10 +803,7 @@ impl Cagents {
         // Going to the pane waits for the focused repository's save, as
         // any open does.
         if self.focused_repository_is_saving() {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                "The focused repository is saving. Choose again when the save finishes.",
-            ));
+            self.report_command_awaits_save();
             return true;
         }
         false
@@ -1017,10 +1021,15 @@ impl Cagents {
             self.workspace.viewport_width(),
             self.panes_side_by_side(),
         );
-        if let Some(card) = arrived
-            .or(target)
-            .or_else(|| self.workspace.focused())
-            .filter(|card| self.slots_ui.slots.contains(*card))
+        if let Some(card) = [
+            arrived,
+            target,
+            self.workspace.focused(),
+            self.durable.focused,
+        ]
+        .into_iter()
+        .flatten()
+        .find(|card| self.slots_ui.slots.contains(*card))
         {
             let _ = strip.focus(card);
         }
@@ -1092,6 +1101,20 @@ impl Cagents {
         }
     }
 
+    /// Records where leaving the workspace returns when a restored workspace
+    /// has none yet, as one saved while the experiment was off does.
+    pub(super) fn ensure_slots_entered_from(&mut self) -> Task<Message> {
+        if self.slots_ui.slots.entered_from.is_none() {
+            self.slots_ui.slots.entered_from = Some(EnteredFrom {
+                channel: self.durable.active_channel,
+                path: self.active_workspace.clone(),
+            });
+            self.save_window_view_soon()
+        } else {
+            Task::none()
+        }
+    }
+
     /// Brings the strip in line with the mode: shows the workspace while it
     /// is on, shows the place the window returns to once it is off (the
     /// person left it, or turned the experiment off), and otherwise follows
@@ -1118,15 +1141,7 @@ impl Cagents {
                 // window leaves it for the workspace.
                 self.snapshot_workspace_scope();
                 // Back on after the experiment was off: entered from here.
-                let save = if self.slots_ui.slots.entered_from.is_none() {
-                    self.slots_ui.slots.entered_from = Some(EnteredFrom {
-                        channel: self.durable.active_channel,
-                        path: self.active_workspace.clone(),
-                    });
-                    self.save_window_view_soon()
-                } else {
-                    Task::none()
-                };
+                let save = self.ensure_slots_entered_from();
                 Task::batch([self.install_slots(), save])
             } else if self.slots_enabled() {
                 self.slots_ui.arrival = None;

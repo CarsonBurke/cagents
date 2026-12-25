@@ -38,6 +38,8 @@ struct FakeStore {
     rebases: Arc<AtomicUsize>,
     /// Counts the clean shutdowns the lane recorded.
     shutdowns: Arc<AtomicUsize>,
+    /// Counts how often the lane synced what it had written.
+    syncs: Arc<AtomicUsize>,
     /// Counts every write the lane offered, whatever its outcome.
     attempts: Arc<AtomicUsize>,
     shutdown_failure: bool,
@@ -50,6 +52,7 @@ impl FakeStore {
             exhausted: FakeWrite::Succeed,
             rebases: Arc::new(AtomicUsize::new(0)),
             shutdowns: Arc::new(AtomicUsize::new(0)),
+            syncs: Arc::new(AtomicUsize::new(0)),
             attempts: Arc::new(AtomicUsize::new(0)),
             shutdown_failure: false,
         }
@@ -61,6 +64,7 @@ impl FakeStore {
             exhausted: write,
             rebases: Arc::new(AtomicUsize::new(0)),
             shutdowns: Arc::new(AtomicUsize::new(0)),
+            syncs: Arc::new(AtomicUsize::new(0)),
             attempts: Arc::new(AtomicUsize::new(0)),
             shutdown_failure: false,
         }
@@ -178,6 +182,10 @@ impl SessionStore for FakeStore {
         Ok(None)
     }
 
+    fn sync_log(&self) {
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn shutdown(&self) -> Result<(), StoreError> {
         self.shutdowns.fetch_add(1, Ordering::Relaxed);
         if self.shutdown_failure {
@@ -198,6 +206,8 @@ fn fast_persistence_config(max_automatic_attempts: u32) -> PersistenceConfig {
         retry_initial: Duration::from_millis(1),
         retry_max: Duration::from_millis(1),
         max_automatic_attempts,
+        // Far longer than a test waits, so only one that shortens it sees it.
+        exhausted_retry: Duration::from_secs(3600),
         shutdown_flush_budget: Duration::from_millis(20),
     }
 }
@@ -222,6 +232,7 @@ fn workspace() -> WorkspaceState {
         schema_version: 1,
         id: WorkspaceId::new(),
         generation: 0,
+        carried: None,
         existence: Existence::Open,
         focused: None,
         active_worktree: None,
@@ -804,6 +815,46 @@ fn health_category_tracks_the_current_batch_deterministically() {
     );
 }
 
+/// A message goes out once its window is told that storage no longer has it as
+/// waiting, which has to hold after a power loss too.
+#[test]
+fn what_a_checkpoint_vouches_for_is_on_the_disk() {
+    let (response, receiver) = std::sync::mpsc::sync_channel(1);
+    let queue = Arc::new((
+        Mutex::new(QueueState {
+            latest: Some(Arc::new(workspace())),
+            checkpoints: vec![Checkpoint::Window(response)],
+            ..QueueState::default()
+        }),
+        Condvar::new(),
+    ));
+    let store = FakeStore::new([FakeWrite::Succeed]);
+    let syncs = Arc::clone(&store.syncs);
+    let (health_tx, _health_rx) = async_channel::unbounded();
+    let worker_queue = Arc::clone(&queue);
+    let worker = thread::spawn(move || {
+        run_persistence_worker(
+            store,
+            PendingWrites::restored(0, BTreeMap::new(), HashMap::new(), HashMap::new()),
+            worker_queue,
+            Arc::new(Mutex::new(None)),
+            HealthPublisher::new(health_tx),
+            fast_persistence_config(2),
+        );
+    });
+
+    receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the checkpoint is answered")
+        .expect("the write succeeded");
+    assert_eq!(syncs.load(Ordering::Relaxed), 1);
+
+    let (lock, changed) = &*queue;
+    lock.lock().unwrap().shutdown = true;
+    changed.notify_one();
+    worker.join().unwrap();
+}
+
 #[test]
 fn a_refused_checkpoint_names_the_cause_without_the_store_error() {
     let (response, receiver) = std::sync::mpsc::sync_channel(1);
@@ -927,6 +978,103 @@ fn health_contract_reports_failure_exhaustion_retry_and_recovery() {
     lock.lock().unwrap().shutdown = true;
     changed.notify_one();
     worker.join().unwrap();
+}
+
+/// Runs the lane over `store` until it reports `RetryExhausted`, trying again
+/// by itself a millisecond after each failure from then on.
+fn exhausted_lane(
+    store: FakeStore,
+) -> (
+    Arc<(Mutex<QueueState>, Condvar)>,
+    async_channel::Receiver<SessionSaveHealthEvent>,
+    thread::JoinHandle<()>,
+) {
+    let queue = Arc::new((
+        Mutex::new(QueueState {
+            latest: Some(Arc::new(workspace())),
+            ..QueueState::default()
+        }),
+        Condvar::new(),
+    ));
+    let (health_tx, health_rx) = async_channel::unbounded();
+    let health = HealthPublisher::new(health_tx);
+    let worker_queue = Arc::clone(&queue);
+    let worker = thread::spawn(move || {
+        run_persistence_worker(
+            store,
+            PendingWrites::restored(0, BTreeMap::new(), HashMap::new(), HashMap::new()),
+            worker_queue,
+            Arc::new(Mutex::new(None)),
+            health,
+            PersistenceConfig {
+                exhausted_retry: Duration::from_millis(1),
+                ..fast_persistence_config(2)
+            },
+        );
+    });
+    while !matches!(
+        next_health(&health_rx).health,
+        SessionSaveHealth::RetryExhausted { .. }
+    ) {}
+    (queue, health_rx, worker)
+}
+
+fn end_lane(queue: &(Mutex<QueueState>, Condvar), worker: thread::JoinHandle<()>) {
+    let (lock, changed) = queue;
+    lock.lock().unwrap().shutdown = true;
+    changed.notify_one();
+    worker.join().unwrap();
+}
+
+#[test]
+fn saving_resumes_by_itself_once_a_full_disk_has_space() {
+    let store = FakeStore::new([FakeWrite::FailDiskFull; 6]);
+    let attempts = Arc::clone(&store.attempts);
+    let (queue, health, worker) = exhausted_lane(store);
+
+    // The attempts in between end the same way and are not reported again.
+    assert!(matches!(
+        next_health(&health).health,
+        SessionSaveHealth::Recovered { .. }
+    ));
+    assert_eq!(attempts.load(Ordering::Relaxed), 7);
+    end_lane(&queue, worker);
+}
+
+#[test]
+fn a_new_cause_is_reported_while_the_lane_keeps_trying() {
+    let (queue, health, worker) = exhausted_lane(FakeStore::new([
+        FakeWrite::FailDiskFull,
+        FakeWrite::FailDiskFull,
+        FakeWrite::FailDiskFull,
+        FakeWrite::Fail,
+    ]));
+
+    assert!(matches!(
+        next_health(&health).health,
+        SessionSaveHealth::RetryExhausted {
+            category: SaveFailureCategory::PermissionDenied,
+            ..
+        }
+    ));
+    assert!(matches!(
+        next_health(&health).health,
+        SessionSaveHealth::Recovered { .. }
+    ));
+    end_lane(&queue, worker);
+}
+
+#[test]
+fn a_conflict_waits_for_the_reader() {
+    let store = FakeStore::always(FakeWrite::FailStale);
+    let attempts = Arc::clone(&store.attempts);
+    let (queue, health, worker) = exhausted_lane(store);
+
+    let tried = attempts.load(Ordering::Relaxed);
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(attempts.load(Ordering::Relaxed), tried);
+    assert!(health.try_recv().is_err());
+    end_lane(&queue, worker);
 }
 
 #[test]
@@ -1421,6 +1569,7 @@ fn queue_only_runtime(
         restored_worktrees: Vec::new(),
         restore_warnings: Vec::new(),
         unread_device_layouts: 0,
+        damaged_copy: None,
         operation_store: store,
     }
 }
@@ -2503,6 +2652,166 @@ fn chat_recovery_reports_busy_and_permanent_failures_without_a_later_retry() {
         );
         assert!(writes.chat_rebindings.is_empty());
     }
+}
+
+type Answer<E> = std::sync::mpsc::Receiver<std::result::Result<(), E>>;
+
+/// Queues a snapshot, then a chat's change of conversation, then a copy of a
+/// chat's text, each answered to the receipt returned for it.
+fn requests_behind_a_snapshot() -> (PendingWrites, Answer<ChatRebindError>, Answer<String>) {
+    let state = workspace();
+    let source = staged_chat(&state);
+    let mut replacement = source.clone();
+    replacement.id = TerminalId::new();
+    let mut copied = state.cards[0].clone();
+    copied.id = CardId::new();
+    copied.kind = CardKind::Chat(source.clone());
+    let copy = crate::persistence::RetainedChatCopy {
+        workspace: state.id,
+        source_card: state.cards[0].id,
+        source: source.clone(),
+        copy: copied,
+        draft: "Keep exact retry bytes".into(),
+        attachments: Vec::new(),
+        draft_model: None,
+        scope: None,
+        channel: None,
+    };
+    let (rebind_reply, rebound) = std::sync::mpsc::sync_channel(1);
+    let (copy_reply, copied) = std::sync::mpsc::sync_channel(1);
+    let mut writes = empty_writes();
+    writes.conversions.extend([
+        ConversionCheckpoint::Snapshot(Arc::new(state)),
+        ConversionCheckpoint::ChatRecovery(Box::new(ChatRecoveryWrite {
+            kind: ChatRecoveryKind::Account,
+            card: CardId::new(),
+            source,
+            replacement,
+            reply: rebind_reply,
+        })),
+        ConversionCheckpoint::RetainedChatCopy {
+            copy: Box::new(copy),
+            reply: Some(copy_reply),
+        },
+    ]);
+    (writes, rebound, copied)
+}
+
+/// A chat waits for its answer before it does anything else, so a write that
+/// fails ahead of its change has to answer it too.
+#[test]
+fn a_failed_write_answers_the_requests_queued_behind_it() {
+    for failure in [FakeWrite::FailDiskFull, FakeWrite::Busy] {
+        let (mut writes, rebound, copied) = requests_behind_a_snapshot();
+        let store = FakeStore::always(failure);
+        let mut rebases = PERSIST_REBASES_PER_BATCH;
+        assert!(writes.awaits_answer());
+        assert_eq!(
+            flush_rebasing_stale_bases(&mut writes, &store, &mut rebases).len(),
+            1
+        );
+        assert!(matches!(
+            (failure, rebound.try_recv().unwrap()),
+            (FakeWrite::Busy, Err(ChatRebindError::Busy(_)))
+                | (FakeWrite::FailDiskFull, Err(ChatRebindError::Failed(_)))
+        ));
+        assert!(copied.try_recv().unwrap().is_err());
+        assert!(!writes.awaits_answer());
+        assert!(
+            matches!(
+                writes.conversions.make_contiguous(),
+                [
+                    ConversionCheckpoint::Snapshot(_),
+                    ConversionCheckpoint::RetainedChatCopy { reply: None, .. }
+                ]
+            ),
+            "the refused change is gone, and the text is still to be saved: {:?}",
+            writes.conversions
+        );
+    }
+}
+
+#[test]
+fn a_rebased_write_carries_the_requests_queued_behind_it() {
+    let (mut writes, rebound, copied) = requests_behind_a_snapshot();
+    let store = FakeStore::new([FakeWrite::FailStale]);
+    let mut rebases = PERSIST_REBASES_PER_BATCH;
+    let errors = flush_rebasing_stale_bases(&mut writes, &store, &mut rebases);
+    assert!(errors.is_empty(), "{errors:?}");
+    rebound.try_recv().unwrap().unwrap();
+    copied.try_recv().unwrap().unwrap();
+    assert!(writes.is_settled());
+}
+
+/// Rebinds a chat through a writer loop over `store`, once the loop has given
+/// up on an earlier write if `exhausted`, and returns the answer if one comes.
+fn rebind_through_the_writer_loop(
+    store: FakeStore,
+    config: PersistenceConfig,
+    exhausted: bool,
+) -> Option<std::result::Result<(), ChatRebindError>> {
+    let directory = tempdir().unwrap();
+    let state = Arc::new(workspace());
+    let runtime = queue_only_runtime(&directory, &state, false);
+    if !exhausted {
+        runtime.queue.0.lock().unwrap().latest = None;
+    }
+    let queue = runtime.queue.clone();
+    let (health_tx, health) = async_channel::unbounded();
+    let worker = thread::spawn(move || {
+        persistence_loop(
+            store,
+            empty_writes(),
+            queue,
+            Arc::new(Mutex::new(None)),
+            &mut HealthPublisher::new(health_tx),
+            config,
+        )
+    });
+    if exhausted {
+        health_until(&health, |event| {
+            matches!(event.health, SessionSaveHealth::RetryExhausted { .. })
+        });
+    }
+    let source = staged_chat(&state);
+    let mut replacement = source.clone();
+    replacement.id = TerminalId::new();
+    let answer = runtime
+        .rebind_chat_account(state.cards[0].id, source, replacement)
+        .unwrap()
+        .recv_timeout(Duration::from_secs(5))
+        .ok();
+    runtime.queue.0.lock().unwrap().shutdown = true;
+    runtime.queue.1.notify_one();
+    assert!(matches!(worker.join().unwrap(), WriterExit::Shutdown(_)));
+    answer
+}
+
+#[test]
+fn a_chat_is_answered_after_the_automatic_attempts_are_spent() {
+    let answer = rebind_through_the_writer_loop(
+        FakeStore::always(FakeWrite::FailDiskFull),
+        fast_persistence_config(2),
+        true,
+    );
+    assert!(
+        matches!(answer, Some(Err(ChatRebindError::Failed(_)))),
+        "{answer:?}"
+    );
+}
+
+#[test]
+fn a_chat_does_not_wait_out_the_debounce_for_its_answer() {
+    let answer = rebind_through_the_writer_loop(
+        FakeStore::new([]),
+        PersistenceConfig {
+            debounce: Duration::from_secs(60),
+            max_delay: Duration::from_secs(120),
+            ..PersistenceConfig::default()
+        },
+        false,
+    );
+    assert!(matches!(answer, Some(Ok(()))), "{answer:?}");
 }
 
 #[test]
@@ -3651,12 +3960,19 @@ fn a_closed_pane_offered_open_again_stays_closed_and_fails_no_barrier() {
     state.cards.push(other.clone());
     runtime.snapshot(Arc::new(state.clone()));
     runtime.flush(timeout).unwrap();
-    let closed_card = state.cards.remove(0);
+    let closed_card = state.cards[0].clone();
+    state.cards.get_mut(0).unwrap().existence = Existence::Closed {
+        tombstone: crate::model::Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 1,
+            reason: Some("closed by user".into()),
+        },
+    };
     runtime.snapshot(Arc::new(state.clone()));
     runtime.flush(timeout).unwrap();
 
     let resurrected = closed_card.id;
-    state.cards.insert(0, closed_card);
+    state.cards.replace(0, closed_card);
     state.cards[1].title = "renamed beside it".into();
     // Even focused, as a pane back in view would be.
     state.focused = Some(resurrected);
@@ -4056,7 +4372,8 @@ fn an_earlier_io_failure_rejects_queued_recovery_but_retains_its_current_work() 
             recovery,
             reply,
         });
-    assert!(!writes.flush(&store).is_empty());
+    let mut rebases = PERSIST_REBASES_PER_BATCH;
+    assert!(!flush_rebasing_stale_bases(&mut writes, &store, &mut rebases).is_empty());
     assert!(
         receipt
             .recv_timeout(Duration::from_secs(1))
@@ -5072,5 +5389,232 @@ fn every_reason_the_writer_gives_is_a_complete_sentence() {
 
     for reason in reasons {
         assert!(reads_as_sentences(&reason), "{reason:?}");
+    }
+}
+
+/// A database with one saved window and `notes` further rows, closed.
+fn saved_window(path: &Path, notes: usize) -> WorkspaceState {
+    let state = workspace();
+    let (mut runtime, _) = SessionRuntime::open(path, BootId::new("saved")).unwrap();
+    runtime.snapshot(Arc::new(state.clone()));
+    runtime.shutdown();
+    let mut connection = Connection::open(path).unwrap();
+    let transaction = connection.transaction().unwrap();
+    for note in 0..notes {
+        transaction
+            .execute(
+                "INSERT INTO metadata (key, value) VALUES (?1, ?2)",
+                [
+                    format!("note-{note:04}"),
+                    format!("text-{note:04} {}", "x".repeat(200)),
+                ],
+            )
+            .unwrap();
+    }
+    transaction.commit().unwrap();
+    connection
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    state
+}
+
+/// Overwrites the start of the page `at` is in, as a bad sector would.
+fn damage_page(path: &Path, at: usize) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let page = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+    let start = at / page * page;
+    bytes[start..start + 512].fill(0xff);
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn first_page_of(path: &Path, table: &str) -> usize {
+    let connection = Connection::open(path).unwrap();
+    let root = connection
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    let page = connection
+        .query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))
+        .unwrap();
+    usize::try_from((root - 1) * page).unwrap()
+}
+
+fn note(path: &Path, note: usize) -> Option<String> {
+    Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [format!("note-{note:04}")],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap()
+}
+
+/// Losing one table's page costs what was on it, never the window: it opens,
+/// its panes are there if their own rows are, and it saves again.
+#[test]
+fn a_window_opens_and_saves_after_a_page_of_any_table_is_damaged() {
+    for table in [
+        "metadata",
+        "projects",
+        "worktrees",
+        "workspaces",
+        "cards",
+        "terminal_recipes",
+        "pending_operations",
+    ] {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("sessions.sqlite3");
+        let saved = saved_window(&path, 0);
+        damage_page(&path, first_page_of(&path, table));
+        let damaged = std::fs::read(&path).unwrap();
+        // As a save that met the page would leave it.
+        std::fs::write(directory.path().join("sessions.sqlite3.damage-noted"), "").unwrap();
+
+        let boot = BootId::new("saved");
+        let (mut runtime, restored) = SessionRuntime::open_or_repair(&path, boot.clone()).unwrap();
+        let kept = runtime.damaged_copy().unwrap().to_owned();
+        assert_eq!(kept, directory.path().join("sessions.sqlite3.damaged"));
+        assert_eq!(std::fs::read(&kept).unwrap(), damaged, "{table}");
+        let cards = restored.as_ref().map_or(0, |state| state.cards.len());
+        if matches!(table, "cards" | "terminal_recipes") {
+            assert_eq!(cards, 0, "{table}");
+        } else {
+            assert_eq!(cards, saved.cards.len(), "{table}");
+        }
+        let mut next = restored.unwrap_or_else(workspace);
+        for card in &mut next.cards {
+            card.title = "Again".into();
+        }
+        runtime.snapshot(Arc::new(next));
+        runtime.flush(Duration::from_secs(10)).unwrap();
+        runtime.shutdown();
+
+        let (mut reopened, _) = SessionRuntime::open_or_repair(&path, boot).unwrap();
+        assert_eq!(reopened.damaged_copy(), None, "{table}");
+        reopened.shutdown();
+    }
+}
+
+/// What stands before and after a damaged page is kept, and only an ordinary
+/// start replaces the file.
+#[test]
+fn only_the_rows_on_a_damaged_page_are_lost() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    saved_window(&path, 400);
+    let bytes = std::fs::read(&path).unwrap();
+    let at = bytes
+        .windows(9)
+        .position(|text| text == b"text-0200")
+        .unwrap();
+    damage_page(&path, at);
+    // Damage inside a value, which SQLite doesn't notice.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes
+        .windows(9)
+        .position(|text| text == b"text-0300")
+        .unwrap();
+    bytes[at] = 0xff;
+    std::fs::write(&path, bytes).unwrap();
+    let boot = BootId::new("saved");
+
+    // No page a start reads is damaged, so only a save can find it.
+    let (runtime, _) = SessionRuntime::open_or_repair(&path, boot.clone()).unwrap();
+    assert_eq!(runtime.damaged_copy(), None);
+    runtime.operation_store().note_damage();
+    drop(runtime);
+
+    let (runtime, restored) = SessionRuntime::open_or_repair(&path, boot).unwrap();
+    assert!(runtime.damaged_copy().is_some());
+    assert_eq!(restored.unwrap().cards.len(), workspace().cards.len());
+    drop(runtime);
+    for kept in [0, 150, 250, 399] {
+        assert!(note(&path, kept).is_some(), "{kept}");
+    }
+    for lost in [200, 300] {
+        assert_eq!(note(&path, lost), None, "{lost}");
+    }
+    assert!(
+        !directory
+            .path()
+            .join("sessions.sqlite3.damage-noted")
+            .exists()
+    );
+}
+
+/// One value that can't be read hides every pane of a window, so the panes come
+/// back without it.
+#[test]
+fn a_bad_value_beside_the_damage_costs_no_pane() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    let saved = saved_window(&path, 0);
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?1, '{')",
+            [format!(
+                "workspace:{}:navigation:pending_chat_admissions",
+                saved.id
+            )],
+        )
+        .unwrap();
+    damage_page(&path, first_page_of(&path, "projects"));
+    std::fs::write(directory.path().join("sessions.sqlite3.damage-noted"), "").unwrap();
+
+    let (runtime, restored) = SessionRuntime::open_or_repair(&path, BootId::new("saved")).unwrap();
+    assert!(runtime.damaged_copy().is_some());
+    assert_eq!(restored.unwrap().cards.len(), saved.cards.len());
+}
+
+/// Stopped just before the new file got the name, the old one has lost its log
+/// there. It isn't read again without it.
+#[test]
+fn a_replacement_cut_short_is_finished() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    let kept = directory.path().join("sessions.sqlite3.damaged");
+    let saved = saved_window(&path, 0);
+    std::fs::rename(&path, directory.path().join("sessions.sqlite3.replacement")).unwrap();
+    std::fs::write(&path, "not an SQLite database").unwrap();
+    std::fs::hard_link(&path, &kept).unwrap();
+    let kept_log = directory.path().join("sessions.sqlite3.damaged-wal");
+    std::fs::write(&kept_log, "its log").unwrap();
+
+    let (runtime, restored) = SessionRuntime::open_or_repair(&path, BootId::new("saved")).unwrap();
+    assert_eq!(runtime.damaged_copy(), Some(&*kept));
+    assert_eq!(restored.unwrap().cards.len(), saved.cards.len());
+    assert_eq!(
+        std::fs::read_to_string(&kept).unwrap(),
+        "not an SQLite database"
+    );
+    assert_eq!(std::fs::read_to_string(&kept_log).unwrap(), "its log");
+}
+
+#[test]
+fn a_file_with_nothing_to_read_is_kept_and_the_window_starts_anew() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    let text = "not an SQLite database".repeat(400);
+    for copy in ["sessions.sqlite3.damaged", "sessions.sqlite3.damaged-2"] {
+        std::fs::write(&path, &text).unwrap();
+        let refused = SessionRuntime::open(&path, BootId::new("strict"));
+        assert!(refused.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        let (mut runtime, restored) =
+            SessionRuntime::open_or_repair(&path, BootId::new("anew")).unwrap();
+        assert_eq!(restored, None);
+        let kept = directory.path().join(copy);
+        assert_eq!(runtime.damaged_copy(), Some(&*kept));
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), text);
+        runtime.snapshot(Arc::new(workspace()));
+        runtime.flush(Duration::from_secs(10)).unwrap();
+        runtime.shutdown();
     }
 }
