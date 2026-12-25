@@ -581,6 +581,7 @@ impl Application for Editor {
                         }
                     };
                     let path = opened.file.as_ref().map(|file| opened.root.join(file));
+                    let from = self.here();
                     let task = self.add(opened, epoch == self.selection_epoch);
                     if epoch != self.selection_epoch {
                         return task;
@@ -609,6 +610,11 @@ impl Application for Editor {
                                     Task::none()
                                 }
                             });
+                    // A heading is reached only once the preview is drawn, so
+                    // the link counts as a jump wherever it leads.
+                    if visible && let Some(from) = from {
+                        self.history.depart(from, None);
+                    }
                     Task::batch([task, navigation])
                 }
                 Message::Chosen(_, Ok(None)) => Task::none(),
@@ -2438,6 +2444,7 @@ impl Application for Editor {
                         );
                         return Task::none();
                     }
+                    let from = self.here();
                     // From Preview or Diff, the jump shows the buffer first:
                     // the reader clicked to see the line.
                     let Some(shown) = self
@@ -2446,6 +2453,7 @@ impl Application for Editor {
                     else {
                         return Task::none();
                     };
+                    self.left(from);
                     self.reconcile_completion_intent(id);
                     repository_task(shown)
                 }

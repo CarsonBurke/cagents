@@ -720,12 +720,14 @@ impl Editor {
             },
         };
         if let Some(owner) = owner {
+            let from = self.here();
             let select = if owner == card {
                 Task::none()
             } else {
                 self.select_tab(owner)
             };
             let go = self.go_to_line_when_open(owner, &resolved.canonical, target);
+            self.left(from);
             return Task::batch([select, go, self.focus_active_editor()]);
         }
         let worktree = self

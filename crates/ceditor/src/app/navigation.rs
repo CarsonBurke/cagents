@@ -1,5 +1,6 @@
 use super::*;
 use cagents::repository::ChangeArea;
+use cagents_ui_kit::repository_widget::RevealRefusal;
 const HISTORY_LIMIT: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +15,29 @@ pub(super) struct Location {
     path: Option<PathBuf>,
     editor: Option<EditorNavigation>,
     change: Option<ChangeArea>,
+    /// How far down its Markdown preview, where that is what showed.
+    preview: Option<f32>,
+}
+
+impl Location {
+    fn same_file(&self, other: &Self) -> bool {
+        self.card == other.card && self.path == other.path
+    }
+
+    /// Whether nothing lies between the two to go back over: the same line
+    /// of the same file, the same part of its preview, or its changes.
+    fn same_place(&self, other: &Self) -> bool {
+        self.same_file(other)
+            && self.change.is_some() == other.change.is_some()
+            && match (self.preview, other.preview) {
+                (Some(a), Some(b)) => (a - b).abs() < 1.0,
+                (None, None) => {
+                    let line = |place: &Self| place.editor.map(|editor| editor.caret.line);
+                    self.change.is_some() || line(self) == line(other)
+                }
+                _ => false,
+            }
+    }
 }
 
 impl Tab {
@@ -118,6 +142,10 @@ impl Tab {
         Location {
             card: self.id,
             change: self.working_change(),
+            preview: self
+                .runtime
+                .preview_surface_visible()
+                .then(|| self.runtime.preview_scroll().unwrap_or(0.0)),
             editor: navigation.as_ref().and_then(|nav| nav.editor),
             path: navigation.and_then(|nav| nav.selected_file).or_else(|| {
                 self.pending_file
@@ -126,6 +154,29 @@ impl Tab {
                     .map(|file| file.path.clone())
             }),
         }
+    }
+
+    /// Shows `place`, which is in the file already open here, leaving what
+    /// was typed since as it is.
+    fn return_to(&mut self, place: &Location) -> Result<Task<Message>, RevealRefusal> {
+        let id = self.id;
+        if let Some(scroll) = place.preview {
+            if self.runtime.line_count().is_none() {
+                return Err(RevealRefusal::NotInBuffer);
+            }
+            return Ok(repository_task(self.runtime.preview_at(id, scroll)));
+        }
+        let editor = place.editor.ok_or(RevealRefusal::NotInBuffer)?;
+        let task = repository_task(self.runtime.return_to_editor(id, editor)?);
+        if place.change.is_none() {
+            return Ok(task);
+        }
+        // The changes are shown around the line the buffer is on.
+        let changes = self.runtime.update(RepositoryAction::ApplySourceSurface {
+            card: id,
+            diff: true,
+        });
+        Ok(Task::batch([task, repository_task(changes)]))
     }
 }
 
@@ -155,7 +206,7 @@ impl History {
     pub(super) fn forget(&mut self, card: CardId) {
         for stack in [&mut self.back, &mut self.forward] {
             stack.retain(|place| place.card != card);
-            stack.dedup_by(|a, b| a.card == b.card && a.path == b.path);
+            stack.dedup_by(|a, b| a.same_place(b));
         }
     }
 
@@ -172,10 +223,19 @@ impl History {
                 (None, &mut self.back)
             }
         };
-        if stack.len() == HISTORY_LIMIT {
-            stack.remove(0);
+        if !stack.last().is_some_and(|last| last.same_place(&from)) {
+            if stack.len() == HISTORY_LIMIT {
+                // Many jumps within one file leave the others reachable, here
+                // and among Quick open's recent files.
+                let repeated = (0..stack.len()).find(|&index| {
+                    stack[index + 1..]
+                        .iter()
+                        .any(|later| later.same_file(&stack[index]))
+                });
+                stack.remove(repeated.unwrap_or(0));
+            }
+            stack.push(from);
         }
-        stack.push(from);
         destination.and_then(|place| place.editor)
     }
 
@@ -189,10 +249,7 @@ impl History {
     pub(super) fn prune_current(&mut self, tab: &Tab) {
         let current = tab.location();
         for stack in [&mut self.back, &mut self.forward] {
-            while stack
-                .last()
-                .is_some_and(|place| place.card == current.card && place.path == current.path)
-            {
+            while stack.last().is_some_and(|place| place.same_place(&current)) {
                 stack.pop();
             }
         }
@@ -212,6 +269,23 @@ impl Editor {
         self.active = Some(id);
     }
 
+    /// Where the reader is, for [`Self::left`] once a jump has moved them.
+    pub(super) fn here(&self) -> Option<Location> {
+        self.current().map(Tab::location)
+    }
+
+    /// Records that a jump within the tab on screen left `from`, unless it
+    /// went nowhere. One that changed tabs was recorded by the change.
+    pub(super) fn left(&mut self, from: Option<Location>) {
+        if let Some(from) = from
+            && self
+                .here()
+                .is_some_and(|now| now.card == from.card && !now.same_place(&from))
+        {
+            self.history.depart(from, None);
+        }
+    }
+
     pub(super) fn navigation_button(&self, direction: Direction) -> Element<'_, Message> {
         let (icon, title, shortcut) = match direction {
             Direction::Back => (Icon::ChevronLeft, "Go back", EditorShortcut::Back),
@@ -227,6 +301,13 @@ impl Editor {
     }
 
     pub(super) fn navigate(&mut self, direction: Direction) -> Task<Message> {
+        let here = self.here();
+        // The place on screen gives way to the one beyond it.
+        while let (Some(here), Some(place)) = (&here, self.history.stack(direction).last())
+            && here.same_place(place)
+        {
+            self.history.discard(direction);
+        }
         let Some(target) = self.history.stack(direction).last().cloned() else {
             return Task::none();
         };
@@ -269,14 +350,35 @@ impl Editor {
             }
             return task;
         }
-        let Some(from) = self.current().map(Tab::location) else {
+        let Some(from) = here else {
             return Task::none();
         };
+        let shown = self.active == Some(id);
+        let mut moved = Task::none();
+        if !current.same_place(&target) {
+            // Another file, or this one's text, is on the way. The place
+            // waits for it, as one passed over by a held key would be lost.
+            if shown && (tab.pending_file.is_some() || tab.runtime.document_opening()) {
+                return Task::none();
+            }
+            match self.tab_mut(id).unwrap().return_to(&target) {
+                Ok(task) => moved = task,
+                // A tab still comes forward, as it was left.
+                Err(_) if !shown => {}
+                // A save or a comparison with the disk holds the view.
+                Err(RevealRefusal::Busy) => return Task::none(),
+                Err(RevealRefusal::NotInBuffer) => {
+                    self.history.discard(direction);
+                    return self.navigate(direction);
+                }
+            }
+            self.reconcile_completion_intent(id);
+        }
         self.history.depart(from, Some(direction));
         // The visit already moved between stacks. Skip recording it again.
         self.active = Some(id);
         let select = self.select_tab(id);
-        Task::batch([select, self.focus_active_editor()])
+        Task::batch([select, moved, self.focus_active_editor()])
     }
 
     /// Whether a step to `tab`'s folder still waits for its file's save.

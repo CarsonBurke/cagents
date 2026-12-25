@@ -1795,6 +1795,148 @@ fn navigation_restores_a_replaced_file_and_its_caret_without_losing_edits() {
     assert!(app.tab(id).unwrap().runtime.is_dirty());
 }
 
+/// A folder tab showing `file`, with other files beside it to go to.
+fn navigable(file: &str) -> (tempfile::TempDir, PathBuf, Editor, CardId) {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    for name in ["a.txt", "b.txt", "notes.md", "z.txt"] {
+        std::fs::write(root.join(name), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    }
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some(file));
+    assert_eq!(caret(&app, id), Some((1, 1)));
+    (directory, root, app, id)
+}
+
+fn go_to(app: &mut Editor, line: usize) {
+    drop(app.update(Message::GoToLine));
+    drop(app.update(Message::QuickOpenQueryChanged(format!(":{line}"))));
+    drop(app.update(Message::QuickOpenActivate));
+    assert!(app.quick_open.is_none());
+}
+
+/// Steps through the history, and answers with the file and line it led to.
+fn step(app: &mut Editor, direction: Direction) -> (String, usize) {
+    let task = app.update(Message::Navigate(direction));
+    run_tasks(app, task);
+    let id = app.active.unwrap();
+    (
+        app.tab(id).unwrap().title.clone(),
+        caret(app, id).unwrap().0,
+    )
+}
+
+#[test]
+fn back_and_forward_undo_a_jump_within_an_edited_file() {
+    let (_directory, _root, mut app, id) = navigable("a.txt");
+    paste(&mut app, id, "typed ");
+    let typed = caret(&app, id);
+    assert_eq!(typed, Some((1, 7)));
+    go_to(&mut app, 4);
+    // Moving along the line is nothing to go back over.
+    go_to(&mut app, 4);
+    assert_eq!(step(&mut app, Direction::Back), ("a.txt".into(), 1));
+    assert_eq!(caret(&app, id), typed);
+    assert_eq!(step(&mut app, Direction::Forward), ("a.txt".into(), 4));
+
+    // Moving the caret by hand leaves no place behind, and a new jump ends
+    // what was forward.
+    let runtime = &mut app.tab_mut(id).unwrap().runtime;
+    assert!(runtime.move_cursor_to(LspPosition::new(1, 0)));
+    go_to(&mut app, 5);
+    assert_eq!(step(&mut app, Direction::Forward), ("a.txt".into(), 5));
+    assert_eq!(step(&mut app, Direction::Back), ("a.txt".into(), 2));
+    assert_eq!(step(&mut app, Direction::Back), ("a.txt".into(), 1));
+
+    assert_eq!(app.tabs.len(), 1);
+    assert!(app.tab(id).unwrap().runtime.is_dirty());
+    assert!(app.notices_text().is_none(), "{:?}", app.notices_text());
+}
+
+#[test]
+fn back_undoes_a_definition_in_the_same_file() {
+    use cagents_ui_kit::lsp::LspCoordinates;
+    // One is gone to at once, the other after its file is found.
+    for coordinates in [LspCoordinates::Scalar, LspCoordinates::Utf16] {
+        let (_directory, root, mut app, id) = navigable("a.txt");
+        paste(&mut app, id, "typed ");
+        go_to(&mut app, 2);
+        let mut definition = location_at(&root.join("a.txt"), 3, 1);
+        definition.coordinates = coordinates;
+        let open = app.update(Message::OpenLocation(id, definition));
+        run_tasks(&mut app, open);
+        assert_eq!(caret(&app, id), Some((4, 2)));
+        assert_eq!(step(&mut app, Direction::Back), ("a.txt".into(), 2));
+        assert_eq!(step(&mut app, Direction::Back), ("a.txt".into(), 1));
+        assert_eq!(step(&mut app, Direction::Forward), ("a.txt".into(), 2));
+        assert_eq!(step(&mut app, Direction::Forward), ("a.txt".into(), 4));
+        assert_eq!(caret(&app, id), Some((4, 2)));
+        assert!(app.tab(id).unwrap().runtime.is_dirty());
+    }
+}
+
+#[test]
+fn back_and_forward_pass_each_jump_across_files_and_tabs() {
+    let (_directory, root, mut app, id) = navigable("a.txt");
+    go_to(&mut app, 3);
+    let open = app.request_file(id, "b.txt".into());
+    run_tasks(&mut app, open);
+    go_to(&mut app, 2);
+    let places = [("a.txt", 1), ("a.txt", 3), ("b.txt", 1), ("b.txt", 2)];
+    let place = |index: usize| (places[index].0.to_owned(), places[index].1);
+    for index in [2, 1, 0] {
+        assert_eq!(step(&mut app, Direction::Back), place(index));
+    }
+    for index in [1, 2, 3] {
+        assert_eq!(step(&mut app, Direction::Forward), place(index));
+    }
+
+    // Another tab, closed again, takes none of them along.
+    let other = open_real_folder(&mut app, &root, Some("z.txt"));
+    assert_ne!(other, id);
+    go_to(&mut app, 5);
+    drop(app.update(Message::CloseTab(other)));
+    assert_eq!(app.active, Some(id));
+    for index in [2, 1, 0] {
+        assert_eq!(step(&mut app, Direction::Back), place(index));
+    }
+}
+
+#[test]
+fn back_returns_to_the_preview_a_line_was_gone_to_from() {
+    let (_directory, _root, mut app, id) = navigable("notes.md");
+    drop(
+        app.update(Message::Repository(RepositoryAction::ApplyMarkdownMode {
+            card: id,
+            preview: true,
+        })),
+    );
+    let previewed = |app: &Editor| app.tab(id).unwrap().runtime.preview_surface_visible();
+    assert!(previewed(&app));
+    go_to(&mut app, 3);
+    assert!(!previewed(&app));
+    drop(app.update(Message::Navigate(Direction::Back)));
+    assert!(previewed(&app));
+    drop(app.update(Message::Navigate(Direction::Forward)));
+    assert!(!previewed(&app));
+    assert_eq!(caret(&app, id), Some((3, 1)));
+}
+
+#[test]
+fn many_jumps_in_one_file_leave_the_others_among_the_recent() {
+    let (_directory, _root, mut app, id) = navigable("z.txt");
+    let open = app.request_file(id, "b.txt".into());
+    run_tasks(&mut app, open);
+    for _ in 0..100 {
+        go_to(&mut app, 5);
+        go_to(&mut app, 1);
+    }
+    let listed = app.update(Message::QuickOpen);
+    run_tasks(&mut app, listed);
+    let palette = app.quick_open.as_ref().unwrap();
+    assert_eq!(palette.path(0), Some(Path::new("z.txt")));
+}
+
 #[test]
 fn navigation_round_trips_the_folder_listing() {
     let mut app = editor();

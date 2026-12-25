@@ -389,7 +389,16 @@ impl RepositoryRuntime {
                 iced::widget::operation::focus(preview_focus_id(card)),
             ]));
         }
-        let editor = editor.ok_or(RevealRefusal::NotInBuffer)?;
+        self.return_to_editor(card, editor.ok_or(RevealRefusal::NotInBuffer)?)
+    }
+
+    /// Puts the caret and view of the open buffer back where `editor` has
+    /// them, showing the buffer first and keeping what was typed since.
+    pub fn return_to_editor(
+        &mut self,
+        card: CardId,
+        editor: EditorNavigation,
+    ) -> Result<Task<RepositoryAction>, RevealRefusal> {
         let shown = self.show_buffer_for_jump(card)?;
         let DocumentState::Editable(document) = &mut self.document else {
             return Err(RevealRefusal::NotInBuffer);
