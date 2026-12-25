@@ -8768,11 +8768,13 @@ fn try_command_rejects_input_after_pty_writer_failure() {
         handle.mouse(MouseInput {
             action: MouseAction::Press,
             button: Some(MouseButton::Left),
-            column: 1,
-            row: 1,
-            x_px: 0,
-            y_px: 0,
             modifiers: KeyModifiers::default(),
+            x: 0.0,
+            y: 0.0,
+            screen_width: 80,
+            screen_height: 24,
+            cell_width: 1,
+            cell_height: 1,
             any_button_pressed: false,
         }),
         Err(TerminalSendError::Closed)

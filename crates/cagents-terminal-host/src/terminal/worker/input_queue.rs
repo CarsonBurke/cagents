@@ -1215,11 +1215,13 @@ mod tests {
         let mouse_up = MouseInput {
             action: MouseAction::Release,
             button: Some(MouseButton::Left),
-            column: 1,
-            row: 1,
-            x_px: 0,
-            y_px: 0,
             modifiers: KeyModifiers::default(),
+            x: 0.0,
+            y: 0.0,
+            screen_width: 80,
+            screen_height: 24,
+            cell_width: 1,
+            cell_height: 1,
             any_button_pressed: false,
         };
         assert!(queue.admit_mouse(&mouse_up, b"\x1b[<0;1;1m", None, None));
