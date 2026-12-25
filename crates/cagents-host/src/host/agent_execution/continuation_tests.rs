@@ -1424,6 +1424,7 @@ fn a_conversation_the_person_went_on_with_after_a_reboot_is_not_limited() {
     }
     let mut chat = Limited::waiting_over_a_reboot(&[]);
     chat.open_again();
+    chat.show(chat.chat.id);
     chat.courier = None;
     chat.prompt(chat.chat.id, "something else");
     let handle = chat.handle(chat.chat.id);
