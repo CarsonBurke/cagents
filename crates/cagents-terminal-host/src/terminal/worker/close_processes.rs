@@ -2127,6 +2127,11 @@ fn process_family(
 fn session_is_held(targets: &[FrozenProcess], session: libc::pid_t) -> bool {
     targets.iter().skip(1).any(|target| {
         target.identity.session == session
+            // One that runs on can have left the session since.
+            && (!target.unstoppable
+                || read_process(target.identity.pid).is_ok_and(|now| {
+                    now.start == target.identity.start && now.session == session
+                }))
             && !target.exited_on_stop
             && !target.pidfd.exited().unwrap_or(true)
             && matches!(target.pidfd.reaped(), Ok(false))
@@ -3063,6 +3068,25 @@ mod tests {
         );
         assert_eq!(family.targets.len(), 1);
         assert!(!family.has_jobs());
+    }
+
+    #[test]
+    fn a_member_that_runs_on_holds_only_the_session_it_is_still_in() {
+        let child = isolated_child("exec sleep 60");
+        let process = read_process(child.0.id() as libc::pid_t).unwrap();
+        let member = |identity: CloseProcess| FrozenProcess {
+            pidfd: open_target(&process).unwrap(),
+            identity,
+            resume: false,
+            exited_on_stop: false,
+            unstoppable: true,
+        };
+        let mut before = process.clone();
+        before.session = process.session + 1;
+        let targets = [member(process.clone()), member(before.clone())];
+        assert!(!session_is_held(&targets, before.session), "it left");
+        let targets = [member(before), member(process.clone())];
+        assert!(session_is_held(&targets, process.session));
     }
 
     /// `sudo` runs its command as root, which refuses this user's signals.
