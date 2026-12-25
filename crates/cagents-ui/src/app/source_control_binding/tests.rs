@@ -185,3 +185,129 @@ fn a_lost_answer_offers_only_what_that_discard_saved() {
     assert_eq!(undo, Ok(None));
     assert_eq!(asked, 2);
 }
+
+/// Aborting with edits beyond the operation offers a Restore action on the
+/// post-abort notice, keeps the offer if restoring fails, and clears it once
+/// restoring succeeds.
+#[test]
+fn aborting_with_saved_changes_offers_restore_in_the_notice() {
+    use crate::repository::{MutationFailure, OperationKind};
+    use crate::worktree_content::Snapshot;
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.sidebar_model = sidebar::test_support::panel_model();
+    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+    let key = app.sidebar_state.active_worktree().unwrap().clone();
+    app.active_workspace = Some(key.canonical_path.clone());
+    app.notices.clear();
+
+    let operation = app.begin_mutation(&key, MutationKind::Abort, None).unwrap();
+    let snapshot = Snapshot {
+        refname: "refs/cagents/snapshots/1000-abcdef123456".into(),
+        oid: "1".repeat(40),
+    };
+    drop(app.update(Message::SourceControlAborted {
+        key: key.clone(),
+        operation,
+        kind: OperationKind::Rebase,
+        report: None,
+        snapshot: Some(snapshot.clone()),
+        restorable_files: 2,
+    }));
+
+    let (message, actions, _) = app.notice_row_says().expect("post-abort notice");
+    assert!(message.contains("Aborted the rebase"), "{message}");
+    assert!(message.contains("2 files"), "{message}");
+    assert_eq!(actions, vec!["Restore".to_owned()]);
+    let entry = app.notices.recent().next().expect("logged abort notice");
+    assert!(
+        entry
+            .notice
+            .details
+            .as_deref()
+            .is_some_and(|details| details.contains(&snapshot.refname)),
+        "{:?}",
+        entry.notice.details
+    );
+    let Some(NoticeKey::AbortRestore(offer)) = entry.notice.key else {
+        panic!(
+            "expected AbortRestore notice key, got {:?}",
+            entry.notice.key
+        );
+    };
+    let offered = app
+        .abort_restores
+        .get(&offer)
+        .expect("abort restore offer registered")
+        .clone();
+    assert_eq!(offered.snapshot, snapshot);
+
+    // Pressing Restore takes the offer off the map while restoring is in flight.
+    drop(app.update(Message::RestoreAbortSnapshot(offer)));
+    assert!(!app.abort_restores.contains_key(&offer));
+
+    // A refused restore keeps the offer available so the person can try again.
+    drop(app.update(Message::AbortSnapshotRestored {
+        offer,
+        data: Box::new(offered.clone()),
+        result: Ok(MutationOutcome::NotApplied {
+            failure: MutationFailure::Rejected {
+                reason: "a conflict stands in the way".into(),
+            },
+        }),
+    }));
+    assert!(app.abort_restores.contains_key(&offer));
+    let (failed_message, failed_actions, _) = app.notice_row_says().expect("failure notice");
+    assert!(
+        failed_message.contains("Couldn't restore"),
+        "{failed_message}"
+    );
+    assert_eq!(failed_actions, vec!["Restore".to_owned()]);
+
+    // A clean restore settles the notice and drops the Restore action.
+    drop(app.update(Message::RestoreAbortSnapshot(offer)));
+    drop(app.update(Message::AbortSnapshotRestored {
+        offer,
+        data: Box::new(offered),
+        result: Ok(MutationOutcome::Applied {
+            paths: vec![path("a.rs")],
+        }),
+    }));
+    assert!(!app.abort_restores.contains_key(&offer));
+    let (done_message, done_actions, _) = app.notice_row_says().expect("success notice");
+    assert!(done_message.contains("Restored"), "{done_message}");
+    assert!(done_actions.is_empty(), "{done_actions:?}");
+}
+
+/// Aborting with no edits beyond the operation's own keeps the plain abort
+/// confirmation notice without an empty Restore button.
+#[test]
+fn aborting_without_extra_changes_omits_restore_action() {
+    use crate::repository::OperationKind;
+    use crate::worktree_content::Snapshot;
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.sidebar_model = sidebar::test_support::panel_model();
+    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+    let key = app.sidebar_state.active_worktree().unwrap().clone();
+    app.active_workspace = Some(key.canonical_path.clone());
+    app.notices.clear();
+
+    let operation = app.begin_mutation(&key, MutationKind::Abort, None).unwrap();
+    drop(app.update(Message::SourceControlAborted {
+        key,
+        operation,
+        kind: OperationKind::Merge,
+        report: None,
+        snapshot: Some(Snapshot {
+            refname: "refs/cagents/snapshots/1001-abcdef123456".into(),
+            oid: "2".repeat(40),
+        }),
+        restorable_files: 0,
+    }));
+
+    let (message, actions, _) = app.notice_row_says().expect("post-abort notice");
+    assert!(message.contains("Aborted the merge"), "{message}");
+    assert!(actions.is_empty(), "{actions:?}");
+    assert!(app.abort_restores.is_empty());
+}

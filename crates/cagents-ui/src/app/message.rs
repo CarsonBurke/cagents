@@ -115,6 +115,25 @@ pub enum Message {
         recovery: String,
         outcome: Result<Box<crate::repository::Discarded>, String>,
     },
+    /// Aborting an in-progress operation finished, with the pre-abort snapshot
+    /// when the abort ran.
+    SourceControlAborted {
+        key: ActiveWorktreeKey,
+        operation: uuid::Uuid,
+        kind: crate::repository::OperationKind,
+        report: Option<sidebar::MutationReport>,
+        snapshot: Option<crate::worktree_content::Snapshot>,
+        restorable_files: u32,
+    },
+    /// Restores the uncommitted changes saved in the pre-abort snapshot named
+    /// by this notice offer.
+    RestoreAbortSnapshot(uuid::Uuid),
+    /// Restoring a pre-abort snapshot finished.
+    AbortSnapshotRestored {
+        offer: uuid::Uuid,
+        data: Box<source_control_binding::AbortRestoreOffer>,
+        result: Result<crate::repository::MutationOutcome, String>,
+    },
     /// A stage Git was not asked to run, because conflicted paths in it still
     /// hold conflict markers. The mutation ends as if it reported nothing,
     /// and the user is asked whether to mark them resolved regardless.

@@ -893,3 +893,267 @@ fn going_on_does_not_ask_about_the_folder_that_the_stopped_step_would_replace() 
         assert!(work.join("lib/.git").exists());
     }
 }
+
+/// Sets up a checkout stopped at a conflict in `conflict.txt`, with an
+/// auto-merged `auto.txt` and clean unrelated files outside the conflict.
+fn conflicted_checkout(kind: OperationKind, begin: &[&str]) -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    let work = directory.path();
+    git(work, &["init", "--quiet", "-b", "main"]);
+    for (name, content) in [
+        ("conflict.txt", "base\n"),
+        ("auto.txt", "base\n"),
+        ("staged.txt", "base\n"),
+        ("unstaged.txt", "base\n"),
+        ("staged_del.txt", "base\n"),
+        ("unstaged_del.txt", "base\n"),
+    ] {
+        fs::write(work.join(name), content).unwrap();
+    }
+    git(work, &["add", "--all"]);
+    git(work, &["commit", "--quiet", "-m", "base"]);
+
+    git(work, &["checkout", "--quiet", "-b", "side"]);
+    fs::write(work.join("conflict.txt"), "side\n").unwrap();
+    fs::write(work.join("auto.txt"), "side auto\n").unwrap();
+    git(work, &["add", "--all"]);
+    git(work, &["commit", "--quiet", "-m", "side"]);
+
+    git(work, &["checkout", "--quiet", "main"]);
+    fs::write(work.join("conflict.txt"), "main\n").unwrap();
+    fs::write(work.join("main_only.txt"), "main only\n").unwrap();
+    git(work, &["add", "--all"]);
+    git(work, &["commit", "--quiet", "-m", "main"]);
+
+    let svc = service();
+    let stopped = svc
+        .run(
+            &svc.git_read(work, begin.iter().copied()),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(!stopped.success, "{kind:?} ({begin:?}) stops at a conflict");
+    assert_eq!(
+        svc.operation_kind(work, &CancellationToken::new()).unwrap(),
+        Some(kind)
+    );
+    directory
+}
+
+/// Aborting a rebase, merge, or cherry-pick saves a `refs/cagents/snapshots/`
+/// snapshot first, and restoring it brings back staged and unstaged edits to
+/// files outside the conflict without re-introducing the aborted operation.
+#[test]
+fn aborting_rebase_merge_and_cherry_pick_restores_staged_and_unstaged_edits() {
+    let cases: [(OperationKind, &[&str]); 4] = [
+        (OperationKind::Rebase, &["rebase", "--merge", "side"]),
+        (OperationKind::Rebase, &["rebase", "--apply", "side"]),
+        (OperationKind::Merge, &["merge", "--no-edit", "side"]),
+        (OperationKind::CherryPick, &["cherry-pick", "side"]),
+    ];
+    for (kind, begin) in cases {
+        let directory = conflicted_checkout(kind, begin);
+        let work = directory.path();
+        fs::write(work.join("staged.txt"), "user staged\n").unwrap();
+        git(work, &["add", "staged.txt"]);
+        fs::write(work.join("unstaged.txt"), "user unstaged\n").unwrap();
+        fs::write(work.join("staged_new.txt"), "user staged new\n").unwrap();
+        git(work, &["add", "staged_new.txt"]);
+        git(work, &["rm", "--quiet", "staged_del.txt"]);
+        fs::remove_file(work.join("unstaged_del.txt")).unwrap();
+        fs::write(work.join("untracked.txt"), "user untracked\n").unwrap();
+
+        let svc = service();
+        let history = HistoryMutations::new(&svc);
+        let cancel = CancellationToken::new();
+        let aborted = history
+            .abort_operation_with_snapshot(work, kind, &cancel)
+            .unwrap();
+        assert!(
+            matches!(aborted.outcome, MutationOutcome::Applied { .. }),
+            "{kind:?}: {:?}",
+            aborted.outcome
+        );
+        let snapshot = aborted.snapshot.expect("abort saves a snapshot");
+        assert!(
+            snapshot
+                .refname
+                .starts_with(cagents::worktree_content::SNAPSHOT_REFS),
+            "{kind:?}: {}",
+            snapshot.refname
+        );
+        assert_eq!(aborted.restorable_files, 5, "{kind:?}");
+        assert_eq!(svc.operation_kind(work, &cancel).unwrap(), None);
+        // Confirm Git's abort threw away the staged edits before restore runs.
+        assert_eq!(
+            fs::read_to_string(work.join("staged.txt")).unwrap(),
+            "base\n"
+        );
+        assert!(!work.join("staged_new.txt").exists());
+        if kind == OperationKind::Rebase {
+            assert_eq!(
+                fs::read_to_string(work.join("unstaged.txt")).unwrap(),
+                "base\n"
+            );
+        }
+
+        let restored = history
+            .restore_abort_snapshot(work, &snapshot.refname, &cancel)
+            .unwrap();
+        assert!(
+            matches!(restored, MutationOutcome::Applied { .. }),
+            "{kind:?}: {restored:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(work.join("staged.txt")).unwrap(),
+            "user staged\n"
+        );
+        assert_eq!(git_output(work, &["show", ":staged.txt"]), b"user staged\n");
+        assert_eq!(
+            fs::read_to_string(work.join("unstaged.txt")).unwrap(),
+            "user unstaged\n"
+        );
+        assert_eq!(git_output(work, &["show", ":unstaged.txt"]), b"base\n");
+        assert_eq!(
+            fs::read_to_string(work.join("staged_new.txt")).unwrap(),
+            "user staged new\n"
+        );
+        assert_eq!(
+            git_output(work, &["show", ":staged_new.txt"]),
+            b"user staged new\n"
+        );
+        assert!(!work.join("staged_del.txt").exists());
+        assert!(!work.join("unstaged_del.txt").exists());
+        assert_eq!(git_output(work, &["show", ":unstaged_del.txt"]), b"base\n");
+        assert_eq!(
+            fs::read_to_string(work.join("untracked.txt")).unwrap(),
+            "user untracked\n"
+        );
+        // The aborted operation's own files stay cleanly reverted.
+        assert_eq!(
+            fs::read_to_string(work.join("conflict.txt")).unwrap(),
+            "main\n"
+        );
+        assert_eq!(fs::read_to_string(work.join("auto.txt")).unwrap(), "base\n");
+    }
+}
+
+/// When saving the pre-abort snapshot fails, aborting refuses and leaves the
+/// operation, HEAD, index, and working files completely untouched.
+#[test]
+fn aborting_changes_nothing_when_the_snapshot_fails() {
+    let cases: [(OperationKind, &[&str]); 3] = [
+        (OperationKind::Rebase, &["rebase", "--merge", "side"]),
+        (OperationKind::Merge, &["merge", "--no-edit", "side"]),
+        (OperationKind::CherryPick, &["cherry-pick", "side"]),
+    ];
+    for (kind, begin) in cases {
+        let directory = conflicted_checkout(kind, begin);
+        let work = directory.path();
+        fs::write(work.join("staged.txt"), "user staged\n").unwrap();
+        git(work, &["add", "staged.txt"]);
+        fs::write(work.join("unstaged.txt"), "user unstaged\n").unwrap();
+
+        // A file at `refs/cagents/snapshots` blocks creating any ref beneath it.
+        let refs_cagents = work.join(".git/refs/cagents");
+        fs::create_dir_all(&refs_cagents).unwrap();
+        fs::write(refs_cagents.join("snapshots"), "").unwrap();
+
+        let head_before = git_output(work, &["rev-parse", "HEAD"]);
+        let svc = service();
+        let cancel = CancellationToken::new();
+        let aborted = HistoryMutations::new(&svc)
+            .abort_operation_with_snapshot(work, kind, &cancel)
+            .unwrap();
+        let MutationOutcome::NotApplied {
+            failure: MutationFailure::Rejected { reason },
+        } = aborted.outcome
+        else {
+            panic!("{kind:?}: expected rejection, got {:?}", aborted.outcome);
+        };
+        assert!(reason.contains("snapshot"), "{kind:?}: {reason}");
+        assert!(reason.contains("nothing was changed"), "{kind:?}: {reason}");
+        assert!(aborted.snapshot.is_none());
+        assert_eq!(svc.operation_kind(work, &cancel).unwrap(), Some(kind));
+        assert_eq!(git_output(work, &["rev-parse", "HEAD"]), head_before);
+        assert_eq!(
+            fs::read_to_string(work.join("staged.txt")).unwrap(),
+            "user staged\n"
+        );
+        assert_eq!(git_output(work, &["show", ":staged.txt"]), b"user staged\n");
+        assert_eq!(
+            fs::read_to_string(work.join("unstaged.txt")).unwrap(),
+            "user unstaged\n"
+        );
+    }
+}
+
+/// `in_progress_operation` counts only files touched beyond the operation's
+/// own stopped state, not auto-merged or unmodified conflicted files.
+#[test]
+fn in_progress_operation_counts_changes_beyond_the_operation_s_own() {
+    let cases: [(OperationKind, &[&str]); 3] = [
+        (OperationKind::Rebase, &["rebase", "--merge", "side"]),
+        (OperationKind::Merge, &["merge", "--no-edit", "side"]),
+        (OperationKind::CherryPick, &["cherry-pick", "side"]),
+    ];
+    for (kind, begin) in cases {
+        let directory = conflicted_checkout(kind, begin);
+        let work = directory.path();
+        let svc = service();
+        let cancel = CancellationToken::new();
+
+        let operation = svc.in_progress_operation(work, &cancel).unwrap().unwrap();
+        assert_eq!(operation.extra_changed_files, 0, "{kind:?}");
+
+        fs::write(work.join("staged.txt"), "user staged\n").unwrap();
+        git(work, &["add", "staged.txt"]);
+        fs::write(work.join("unstaged.txt"), "user unstaged\n").unwrap();
+
+        let operation = svc.in_progress_operation(work, &cancel).unwrap().unwrap();
+        assert_eq!(operation.extra_changed_files, 2, "{kind:?}");
+    }
+}
+
+/// Restoring an abort snapshot leaves conflicting edits made after the abort
+/// untouched while still restoring every non-conflicting file.
+#[test]
+fn restoring_an_abort_snapshot_does_not_overwrite_edits_made_since() {
+    let directory = conflicted_checkout(OperationKind::Rebase, &["rebase", "--merge", "side"]);
+    let work = directory.path();
+    fs::write(work.join("staged.txt"), "user staged\n").unwrap();
+    git(work, &["add", "staged.txt"]);
+    fs::write(work.join("unstaged.txt"), "user unstaged\n").unwrap();
+
+    let svc = service();
+    let history = HistoryMutations::new(&svc);
+    let cancel = CancellationToken::new();
+    let aborted = history
+        .abort_operation_with_snapshot(work, OperationKind::Rebase, &cancel)
+        .unwrap();
+    let snapshot = aborted.snapshot.expect("abort saves a snapshot");
+
+    fs::write(work.join("unstaged.txt"), "post-abort edit\n").unwrap();
+
+    let outcome = history
+        .restore_abort_snapshot(work, &snapshot.refname, &cancel)
+        .unwrap();
+    let MutationOutcome::PartiallyApplied { paths, failures } = outcome else {
+        panic!("expected partial restore, got {outcome:?}");
+    };
+    assert_eq!(
+        paths,
+        vec![cagents::repository::RepoPath::parse("staged.txt").unwrap()]
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("staged.txt")).unwrap(),
+        "user staged\n"
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("unstaged.txt")).unwrap(),
+        "post-abort edit\n"
+    );
+    let detail = failures[0].to_string();
+    assert!(detail.contains("unstaged.txt"), "{detail}");
+    assert!(detail.contains(&snapshot.refname), "{detail}");
+}

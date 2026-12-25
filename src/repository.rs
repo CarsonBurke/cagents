@@ -119,8 +119,8 @@ mod request;
 mod review;
 pub use crate::git_lock::GitFileLock;
 pub use request::{
-    Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, Stash,
-    UNREADABLE_REQUEST, predates_request,
+    AbortedOperation, Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard,
+    Stash, UNREADABLE_REQUEST, predates_request,
 };
 pub use review::{PictureBytes, PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
 mod pr_checkout;
@@ -1524,6 +1524,10 @@ pub struct InProgressOperation {
     /// step: `MERGE_MSG` without its comment lines for a merge, cherry-pick
     /// or revert, and the stopped commit's message for a rebase.
     pub message: Option<String>,
+    /// Distinct files with staged or unstaged edits beyond the operation's
+    /// own stopped tree (`AUTO_MERGE`, or `HEAD` when no `AUTO_MERGE` exists).
+    #[serde(default)]
+    pub extra_changed_files: u32,
 }
 
 /// The longest `MERGE_MSG` adopted as a commit draft. Git writes the message

@@ -209,6 +209,7 @@ fn a_commit_and_a_continue_say_what_the_panel_showed() {
         subject: None,
         progress: Some((2, 5)),
         message: None,
+        extra_changed_files: 0,
     });
     let RepositoryRequest::Commit { shown, amends, .. } =
         app.commit_request(&key, "Subject".into(), false)

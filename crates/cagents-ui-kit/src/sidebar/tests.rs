@@ -19303,6 +19303,7 @@ fn going_back_to_a_worktree_finds_its_panel_as_it_was_left() {
         SidebarAction::RequestAbortOperation {
             key: key.clone(),
             kind: OperationKind::Rebase,
+            extra_changed_files: 0,
         },
     ] {
         state.apply(&action);
@@ -21178,6 +21179,7 @@ fn merge_in_progress(message: Option<&str>) -> crate::repository::InProgressOper
         subject: None,
         progress: None,
         message: message.map(str::to_owned),
+        extra_changed_files: 0,
     }
 }
 
@@ -21256,6 +21258,7 @@ fn committing_and_continuing_wait_for_every_conflict() {
         subject: Some("side".into()),
         progress: Some((2, 5)),
         message: Some("theirs".into()),
+        extra_changed_files: 0,
     });
     let (model, mut state) = operation_panel(&snapshot);
     state.adopt_operation_message(model.source_control.as_ref().unwrap());
@@ -21381,6 +21384,7 @@ fn a_git_confirmation_runs_what_it_describes() {
     state.apply(&SidebarAction::RequestAbortOperation {
         key: main_key(),
         kind: OperationKind::Rebase,
+        extra_changed_files: 0,
     });
     let confirm = state.pending_git_confirmation().unwrap().confirm_action();
     state.apply(&confirm);
@@ -21397,6 +21401,7 @@ fn a_git_confirmation_stays_with_its_worktree() {
     state.apply(&SidebarAction::RequestAbortOperation {
         key: fix_key(),
         kind: OperationKind::Merge,
+        extra_changed_files: 0,
     });
     assert!(
         state.pending_git_confirmation().is_none(),
@@ -21474,6 +21479,7 @@ fn accepts_confirmation_requires_an_exact_mounted_dialog_match() {
     state.apply(&SidebarAction::RequestAbortOperation {
         key: key.clone(),
         kind: OperationKind::Rebase,
+        extra_changed_files: 0,
     });
     assert!(state.accepts_confirmation(&forged_abort));
     assert!(
@@ -21492,6 +21498,7 @@ fn picking(kind: OperationKind) -> crate::repository::InProgressOperation {
         subject: Some("theirs".into()),
         progress: None,
         message: Some("theirs".into()),
+        extra_changed_files: 0,
     }
 }
 
@@ -21635,6 +21642,7 @@ fn a_rebase_step_is_committed_by_continuing_from_the_commit_box() {
         subject: Some("side".into()),
         progress: Some((2, 5)),
         message: Some("theirs\n\nThe body.".into()),
+        extra_changed_files: 0,
     });
     let (model, mut state) = operation_panel(&snapshot);
     let source = model.source_control.as_ref().unwrap();
@@ -21692,6 +21700,7 @@ fn a_rebase_with_nothing_staged_continues_without_a_message() {
         subject: Some("side".into()),
         progress: Some((2, 5)),
         message: None,
+        extra_changed_files: 0,
     };
     let mut snapshot = snapshot();
     snapshot.status.entries.clear();
@@ -24281,4 +24290,67 @@ fn escape_clears_files_filter_when_non_empty_and_propagates_when_empty() {
             "modal_open Escape should propagate: {messages:?}"
         );
     }
+}
+
+/// The Abort button passes `extra_changed_files` to the confirmation dialog,
+/// which reports how many files extra changes touch and notes that a snapshot
+/// is saved first.
+#[test]
+fn abort_confirmation_reports_extra_changed_files_and_snapshot() {
+    let mut snapshot = snapshot();
+    snapshot.operation = Some(crate::repository::InProgressOperation {
+        extra_changed_files: 3,
+        ..merge_in_progress(None)
+    });
+    let (model, state) = operation_panel(&snapshot);
+    let actions = frame_enter_presses(
+        &headless_renderer(),
+        git_panel(&model, &state, 380.0, false),
+    );
+    assert!(
+        actions.iter().any(|action| matches!(
+            action,
+            SidebarAction::RequestAbortOperation {
+                kind: OperationKind::Merge,
+                extra_changed_files: 3,
+                ..
+            }
+        )),
+        "{actions:?}"
+    );
+
+    let dialog_text = |extra_changed_files: u32| {
+        let pending = GitConfirmation::AbortOperation {
+            key: main_key(),
+            kind: OperationKind::Rebase,
+            extra_changed_files,
+        };
+        let texts: Vec<String> = laid_out_texts(
+            git_confirmation_dialog(&pending, model.source_control.as_ref(), Id::new("abort")),
+            Size::new(600.0, 400.0),
+        )
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect();
+        texts.join(" ")
+    };
+
+    let none = dialog_text(0);
+    assert!(!none.contains("Changes beyond"), "{none}");
+    assert!(none.contains("snapshot"), "{none}");
+    assert!(!none.contains("There is no undo"), "{none}");
+
+    let one = dialog_text(1);
+    assert!(
+        one.contains("Changes beyond the rebase touch 1 file"),
+        "{one}"
+    );
+    assert!(one.contains("snapshot"), "{one}");
+
+    let many = dialog_text(3);
+    assert!(
+        many.contains("Changes beyond the rebase touch 3 files"),
+        "{many}"
+    );
+    assert!(many.contains("snapshot"), "{many}");
 }

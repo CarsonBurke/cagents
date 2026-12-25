@@ -2572,6 +2572,7 @@ fn operation_banner<'a>(
             SidebarAction::RequestAbortOperation {
                 key: key.clone(),
                 kind: operation.kind,
+                extra_changed_files: operation.extra_changed_files,
             },
             gate,
         ));
@@ -5432,15 +5433,30 @@ pub fn git_confirmation_dialog<'a>(
                 "Mark resolved",
             )
         }
-        GitConfirmation::AbortOperation { kind, .. } => {
+        GitConfirmation::AbortOperation {
+            kind,
+            extra_changed_files,
+            ..
+        } => {
             let noun = kind.noun();
+            let body = match *extra_changed_files {
+                0 => format!(
+                    "The {noun} ends unfinished. Conflicts you resolved and changes \
+                     you staged for it are discarded."
+                ),
+                1 => format!(
+                    "The {noun} ends unfinished. Changes beyond the {noun} touch 1 file, \
+                     and aborting can discard them."
+                ),
+                count => format!(
+                    "The {noun} ends unfinished. Changes beyond the {noun} touch {count} files, \
+                     and aborting can discard them."
+                ),
+            };
             (
                 format!("Abort the {noun} in {worktree}?"),
-                format!(
-                    "The {noun} ends unfinished. Conflicts you resolved and changes \
-                     you staged for it can be lost."
-                ),
-                "There is no undo for this.",
+                body,
+                "A snapshot of the worktree is saved first so you can restore it afterwards.",
                 "Abort",
             )
         }

@@ -976,17 +976,7 @@ impl Cagents {
                 let Some(operation) = self.begin_mutation(&key, MutationKind::Abort, None) else {
                     return ControlFlow::Break(Task::none());
                 };
-                let request = RepositoryRequest::Abort {
-                    worktree: key.canonical_path.clone(),
-                    kind,
-                };
-                let action = MutationOperation::Abort(Some(kind));
-                self.mutation_task(key, operation, action, request, move |reply| {
-                    (
-                        mutation_report(action, reply.and_then(RepositoryReply::into_mutation)),
-                        false,
-                    )
-                })
+                self.abort_operation_task(key, operation, kind)
             }
             SidebarAction::Stash { key } => {
                 let Some(message) = self
