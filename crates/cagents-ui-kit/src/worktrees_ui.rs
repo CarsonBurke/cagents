@@ -274,7 +274,7 @@ fn shown_sessions(sessions: &[Session]) -> usize {
     }
 }
 
-/// Whose actions menu is open.
+/// Which menu is open: a row's actions, or the pull request filter's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Menu {
     Project(ProjectId),
@@ -282,6 +282,8 @@ pub enum Menu {
     /// row rather than from the heading above it.
     Folder(ProjectId),
     Worktree(ProjectId, WorktreeId),
+    /// The pull request filter's choices, in the header.
+    PullRequests,
 }
 
 impl Menu {
@@ -303,7 +305,7 @@ impl Menu {
 pub enum Action {
     /// The filter; [`SearchEvent::Open`] is also Find in pane.
     Filter(SearchEvent),
-    /// Opens a row's actions from its actions control, or closes them.
+    /// Opens a menu from its control, or closes the open one.
     Menu(Option<Menu>),
     /// Opens a row's actions from a right click on the row itself.
     RowMenu(Menu),
@@ -315,8 +317,6 @@ pub enum Action {
     Sidebar(SidebarAction),
     /// Goes to an open pane, in whichever channel holds it.
     FocusPane(CardId),
-    /// Opens or closes the pull request filter's menu.
-    PullRequestMenu(bool),
     /// Lists only the checkouts with, or without, a pull request.
     PullRequests(PullRequestFilter),
     /// Opens the page of the candidate filed from a checkout.
@@ -334,10 +334,7 @@ impl Action {
     /// Whether this only closes the open menu, which nothing ever needs to
     /// refuse.
     pub fn closes_menu(&self) -> bool {
-        matches!(
-            self,
-            Self::Menu(None) | Self::Dismiss(_) | Self::PullRequestMenu(false)
-        )
+        matches!(self, Self::Menu(None) | Self::Dismiss(_))
     }
 }
 
@@ -430,7 +427,6 @@ pub struct State {
     /// were listed from.
     listed: Option<(u64, String, PullRequestFilter)>,
     pull_requests: PullRequestFilter,
-    pull_request_menu: bool,
     /// The open candidate filed from each checkout, by its path.
     candidates: HashMap<std::path::PathBuf, std::sync::Arc<Candidate>>,
     agents: Agents,
@@ -481,7 +477,6 @@ impl State {
     pub fn reset(&mut self) {
         self.filter = SearchToggle::default();
         self.menu = None;
-        self.pull_request_menu = false;
         self.entries.clear();
         self.listed = None;
         self.agents.clear();
@@ -583,7 +578,12 @@ impl State {
         &self.agents
     }
 
+    /// Whether what `menu` opens from is still shown.
     fn lists(&self, menu: Menu) -> bool {
+        // The filter stands in the header, whatever is listed.
+        if menu == Menu::PullRequests {
+            return true;
+        }
         self.entries.iter().any(|entry| match (entry, menu) {
             (Entry::Project { id, .. }, Menu::Project(project))
             | (Entry::Folder { id, .. }, Menu::Folder(project)) => *id == project,
@@ -600,7 +600,7 @@ impl State {
     pub fn update(&mut self, action: Action) -> Option<Effect> {
         match action {
             Action::Filter(event) => {
-                // Opening or typing in the filter takes over from a row's
+                // Opening or typing in the filter takes over from any open
                 // menu. Leaving the field does not: a press anywhere outside
                 // it blurs it, including one inside the open menu.
                 if matches!(event, SearchEvent::Open | SearchEvent::Input(_)) {
@@ -630,15 +630,8 @@ impl State {
             }
             Action::FocusPane(card) => Some(Effect::FocusPane(card)),
             Action::DeletionReasonShown(worktree) => Some(Effect::DeletionReasonShown(worktree)),
-            Action::PullRequestMenu(open) => {
-                self.pull_request_menu = open;
-                if open {
-                    self.menu = None;
-                }
-                None
-            }
             Action::PullRequests(filter) => {
-                self.pull_request_menu = false;
+                self.menu = None;
                 // Listed again by the next projection, which follows this
                 // update.
                 (self.pull_requests != filter).then(|| {
@@ -925,7 +918,8 @@ impl<'a> View<'a> {
     /// menu button showing the choice.
     fn pull_request_picker(&self) -> Element<'a, Action> {
         let current = self.state.pull_requests;
-        let open = self.state.pull_request_menu;
+        let menu = Menu::PullRequests;
+        let open = self.state.menu == Some(menu);
         let label = match current {
             PullRequestFilter::Any => "Any PR",
             PullRequestFilter::With => "With PR",
@@ -953,7 +947,7 @@ impl<'a> View<'a> {
             None,
         ))
         .padding([space::XS, space::S])
-        .on_press_maybe(self.gated(Action::PullRequestMenu(!open)));
+        .on_press_maybe(self.gated(Action::Menu((!open).then_some(menu))));
         let content = (open && !self.modal_open).then(|| {
             pointer_moves_focus(
                 widget::column::with_children(
@@ -984,7 +978,7 @@ impl<'a> View<'a> {
             content,
             widget::popover::Position::Bottom,
             Close::new(
-                Action::PullRequestMenu(false),
+                Action::Menu(None),
                 widget::Id::new(PULL_REQUESTS_CONTROL_ID),
                 Action::Dismiss,
             ),

@@ -1112,6 +1112,49 @@ fn dismissing_a_row_menu_returns_to_what_opened_it() {
     }
 }
 
+/// The pull request filter's menu is one of the pane's menus: Escape closes
+/// it, it stays while the projects under it change, and opening another menu
+/// or the text filter takes over from it.
+#[test]
+fn escape_closes_the_pull_request_filters_menu_which_outlives_a_new_listing() {
+    let mut projects = vec![project(
+        "cagents",
+        vec![
+            worktree("/src/cagents", "main", 0),
+            worktree("/src/cagents-fix", "fix", 1),
+        ],
+    )];
+    let row = Menu::Worktree(projects[0].id, projects[0].worktrees[0].id);
+    let mut state = State::default();
+    state.refresh(1, &projects);
+
+    drop(state.update(Action::Menu(Some(Menu::PullRequests))));
+    projects[0].worktrees.pop();
+    state.refresh(2, &projects);
+    assert_eq!(
+        state.menu,
+        Some(Menu::PullRequests),
+        "a new listing leaves it open"
+    );
+    let opener = widget::Id::new(PULL_REQUESTS_CONTROL_ID);
+    assert!(matches!(
+        state.update(Action::Dismiss(opener.clone())),
+        Some(Effect::ReturnFocus(to)) if to == opener
+    ));
+    assert_eq!(state.menu, None);
+
+    for (takes_over, menu) in [
+        (Action::Menu(Some(row)), Some(row)),
+        (Action::RowMenu(row), Some(row)),
+        (Action::Filter(SearchEvent::Open), None),
+        (Action::PullRequests(PullRequestFilter::With), None),
+    ] {
+        drop(state.update(Action::Menu(Some(Menu::PullRequests))));
+        drop(state.update(takes_over));
+        assert_eq!(state.menu, menu);
+    }
+}
+
 /// A folder project's row has its own actions control, as a checkout's row
 /// does, so the keyboard reaches its menu from the row. Its menu and the
 /// heading's are apart: opening either opens only that one, and Escape
