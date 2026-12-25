@@ -1416,6 +1416,116 @@ fn an_offer_to_undo_that_leaves_hands_on_the_keyboard() {
     );
 }
 
+/// The offer before the one dismissed takes its place under the keyboard, so
+/// holding Enter must not dismiss that one as well.
+#[test]
+fn one_press_of_enter_dismisses_one_offer() {
+    use crate::ui_controls::accessibility_probe::{control_bounds, headless_renderer};
+    use cosmic::iced::advanced::{
+        clipboard, mouse,
+        widget::{Operation, operation::Focusable},
+    };
+    use cosmic::iced::keyboard::{self, Key, key::Named};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+
+    /// Focuses the control at a point.
+    struct FocusAt(iced::Point);
+    impl Operation for FocusAt {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            _: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            state: &mut dyn Focusable,
+        ) {
+            if bounds.contains(self.0) {
+                state.focus();
+            }
+        }
+    }
+
+    let mut state = ready();
+    read_discussion(&mut state, pending_comment());
+    for action in [
+        Action::Begin(anchor()),
+        Action::Reply("thread".into()),
+        Action::Edit("comment".into()),
+    ] {
+        drop(state.update_discussion(action));
+        write_draft(&mut state, "Why twice?");
+        drop(state.update_discussion(Action::Cancel));
+    }
+    assert_eq!(state.discussion.cancelled.len(), 3);
+
+    let (_, dismiss) = control_bounds(state.notice(false), 900.0)
+        .into_iter()
+        .find(|(name, _)| name == "Dismiss")
+        .expect("the offer can be dismissed");
+    let mut focus = Some(FocusAt(dismiss.center()));
+    let mut renderer = headless_renderer();
+    let mut cache = Cache::default();
+    for (repeat, left) in [(false, 2), (true, 2), (true, 2), (false, 1), (true, 1)] {
+        let mut ui = UserInterface::build(
+            state.notice(false),
+            iced::Size::new(900.0, 2000.0),
+            cache,
+            &mut renderer,
+        );
+        if let Some(mut focus) = focus.take() {
+            ui.operate(&renderer, &mut focus);
+        }
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Enter),
+                modified_key: Key::Named(Named::Enter),
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat,
+            })],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        cache = ui.into_cache();
+        for message in messages {
+            drop(state.update_inner(message));
+        }
+        assert_eq!(state.discussion.cancelled.len(), left);
+    }
+}
+
+/// "Dismiss" and "Retry saving draft" leave with their rows. The keyboard goes
+/// to the comment being written, or else back to the diff.
+#[test]
+fn a_notice_that_leaves_hands_on_the_keyboard() {
+    use super::super::Action as ReviewAction;
+    let mut state = ready();
+    let composer = state.question_ids.composer.clone();
+    for place in [None, Some(composer)] {
+        if place.is_some() {
+            drop(state.update_discussion(Action::Begin(anchor())));
+        }
+        drop(state.take_effects());
+        state.notice = Some("Could not mark file.rs as viewed.".into());
+        drop(state.update_inner(ReviewAction::DismissNotice));
+        assert_eq!(
+            state.take_effects(),
+            [Effect::ReturnKeyboard(place.clone())]
+        );
+        drop(state.update_inner(ReviewAction::DismissNotice));
+        assert!(state.take_effects().is_empty(), "nothing was said");
+        state.cache_save_error = Some("Disk full".into());
+        drop(state.update_inner(ReviewAction::RetryCacheSave));
+        assert_eq!(state.take_effects(), [Effect::ReturnKeyboard(place)]);
+    }
+}
+
 /// A comment on a line that was removed is drawn beneath it, too.
 #[test]
 fn a_cancelled_comment_on_a_removed_line_is_shown_again() {

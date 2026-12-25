@@ -2011,6 +2011,9 @@ impl State {
                 self.cache_dirty = true;
                 self.cache_save_error = None;
                 self.drop_unsaved_notice();
+                // The button leaves with what it answered.
+                self.effects
+                    .push(Effect::ReturnKeyboard(self.open_composer()));
                 ActionTask::none()
             }
             Action::BrowserFenced { generation, action } => {
@@ -2465,7 +2468,10 @@ impl State {
             }
             Action::ExistingCheckout(action) => self.update_existing_checkout(action),
             Action::DismissNotice => {
-                self.notice = None;
+                if self.notice.take().is_some() {
+                    self.effects
+                        .push(Effect::ReturnKeyboard(self.open_composer()));
+                }
                 ActionTask::none()
             }
         }

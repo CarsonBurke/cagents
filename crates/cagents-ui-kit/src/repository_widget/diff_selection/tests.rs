@@ -784,6 +784,8 @@ fn staging_change_after_change_keeps_a_caret() {
         pane.runtime.set_keyboard(true);
         pane.runtime.select(Some(caret_on(&model, mode, first)));
         for index in staged {
+            pane.runtime.index_mutation_started();
+            pane.runtime.index_mutation_finished();
             pane.runtime.set_diff_state(
                 DiffBasis::IndexToWorktree,
                 DiffState::ready(super::super::tests::staged_text_diff(build_diff(
@@ -1330,6 +1332,83 @@ fn lines_that_changed_under_a_selection_are_neither_staged_nor_reverted() {
     assert!(!pane.runtime.selection_altered());
 }
 
+/// An agent's edit to the line under the caret is no step the person took, so
+/// the caret stays by it and the view where it is.
+#[test]
+fn an_agents_edit_under_the_caret_leaves_it_there() {
+    let before = "a\nb\nc\nd\n";
+    for split in [false, true] {
+        let mut pane = Pane::new(before, "A\nb\nc\nD\n");
+        if split {
+            pane = pane.split();
+        }
+        let mode = pane.runtime.diff_mode;
+        let model = pane.runtime.diff_model().unwrap().clone();
+        let last = model.row_count(mode) - 1;
+        pane.runtime.set_keyboard(true);
+        pane.runtime.select(Some(caret_on(&model, mode, last)));
+        show(&mut pane.runtime, before, "AA\nb\nc\nDD\n");
+        assert_eq!(pane.runtime.selection().unwrap().head.row, last, "{split}");
+        assert!(!pane.runtime.take_reveal());
+    }
+}
+
+/// Reverting the first of two added blank lines selects neither the other,
+/// which takes its place, nor anything else, so a second Delete does nothing.
+#[test]
+fn reverting_one_of_two_lines_that_say_the_same_leaves_the_other() {
+    let before = "a\nb\n";
+    for split in [false, true] {
+        let mut pane = Pane::new(before, "a\n\n\nb\n");
+        if split {
+            pane = pane.split();
+        }
+        let side = if split { NEW } else { UNIFIED };
+        let (from, to) = (pane.at(side, 1, 0.0), pane.at(side, 2, 0.0));
+        pane.drag(from, to);
+        assert_eq!(pane.runtime.selection().unwrap().rows(), 1..2);
+        let delete = |pane: &mut Pane| {
+            let key = keyboard::Key::Named(Named::Delete);
+            pane.pressed(key, keyboard::Modifiers::empty(), false)
+        };
+        let action = delete(&mut pane).pop().expect("Delete reverts");
+        drop(pane.runtime.update(action));
+        let left = "a\n\nb\n";
+        assert_eq!(pane.runtime.editor_text().unwrap(), left);
+        assert!(delete(&mut pane).is_empty(), "before it is compared again");
+
+        show(&mut pane.runtime, before, left);
+        pane.frame();
+        let caret = pane.runtime.selection().expect("a caret to go on from");
+        assert!(caret.is_empty());
+        assert_eq!(caret.head.row, 1, "on the line that is left");
+        assert!(delete(&mut pane).is_empty());
+        assert_eq!(pane.runtime.editor_text().unwrap(), left);
+    }
+}
+
+/// The menu shows Space and Delete beside what they would do, which is
+/// nothing while there is only a caret.
+#[test]
+fn the_menu_shows_the_keys_of_selected_lines_only() {
+    let pane = Pane::new("a\nb\n", "a\n1\n2\nb\n");
+    // An entry is as wide as its name and its key.
+    let widths = |byte| {
+        pane.runtime.select(Some(Selection {
+            side: UNIFIED,
+            anchor: At { row: 1, byte: 0 },
+            head: At { row: 1, byte },
+        }));
+        let entries = pane.runtime.change_entries();
+        assert_eq!(entries[0].0, "Stage 1 added line");
+        assert_eq!(entries[1].0, "Revert 1 added line");
+        let menu = pane.runtime.diff_text_menu(pane.card, None);
+        [0, 1].map(|entry| menu[entry].preferred_width())
+    };
+    let (caret, selected) = (widths(0), widths(1));
+    assert!(caret[0] < selected[0] && caret[1] < selected[1]);
+}
+
 /// Once the selected lines are staged, the keyboard goes on with what is left
 /// of the change they were in.
 #[test]
@@ -1337,6 +1416,8 @@ fn the_caret_goes_on_from_where_staged_lines_were() {
     let mut pane = Pane::new(BEFORE, AFTER);
     let (from, to) = (pane.at(UNIFIED, 4, 0.0), pane.at(UNIFIED, 4, 8.0));
     pane.drag(from, to);
+    pane.runtime.index_mutation_started();
+    pane.runtime.index_mutation_finished();
     let model = build_diff(
         &BEFORE.replace("    print(old);\n", "    print(new);\n"),
         AFTER,
@@ -1377,6 +1458,8 @@ fn staging_some_lines_goes_on_below_them() {
                     byte: 1,
                 },
             }));
+            pane.runtime.index_mutation_started();
+            pane.runtime.index_mutation_finished();
             show(&mut pane.runtime, index, after);
             let caret = pane.runtime.selection().expect("a caret to go on from");
             assert!(caret.is_empty());
@@ -1426,5 +1509,20 @@ fn the_menu_offers_a_change_beside_some_of_its_lines() {
     assert_eq!(
         pane.runtime.take_reverted().as_deref(),
         Some("2 added lines")
+    );
+    let mut pane = Pane::new("a\nb\nc\n", "a\nB\nc\n");
+    pane.runtime.select(Some(Selection {
+        side: UNIFIED,
+        anchor: At { row: 1, byte: 0 },
+        head: At { row: 2, byte: 1 },
+    }));
+    assert_eq!(pane.runtime.change_entries()[1].0, "Revert this change");
+    let action = pane
+        .runtime
+        .text_action(pane.card, DiffTextCommand::RevertLines);
+    drop(pane.runtime.update(action));
+    assert_eq!(
+        pane.runtime.take_reverted().as_deref(),
+        Some("the change at line 2")
     );
 }

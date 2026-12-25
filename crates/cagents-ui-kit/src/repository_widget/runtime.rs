@@ -13,6 +13,11 @@ fn patch_target(stage: bool) -> PatchTarget {
 /// Why nothing can be taken from a comparison that isn't the current one.
 const STILL_READING: &str = "The changes are still being read";
 
+/// A whole change, as what was reverted is named.
+fn change_at(hunk: &crate::diff_view::DiffHunk) -> String {
+    format!("the change at line {}", hunk.after.start + 1)
+}
+
 impl RepositoryRuntime {
     pub(super) fn protect_editor_worktree(&mut self, directory: &Path) -> std::io::Result<()> {
         // A device's worktree is not this computer's to lease.
@@ -4080,15 +4085,13 @@ impl RepositoryRuntime {
         }
     }
 
-    /// Whether the comparison on screen describes the buffer as it is now.
-    /// A live comparison lags typing by its debounce; a hunk taken from a
-    /// superseded one would name lines that have since moved.
     /// Records that a Git mutation of this worktree was admitted. Hunk
     /// actions stand down until the host reports it finished and the refresh
     /// after it lands: reverting a hunk the mutation is staging would
     /// otherwise leave the index and the file disagreeing.
     pub fn index_mutation_started(&mut self) {
         self.index_mutation_in_flight = true;
+        self.expect_own_change();
     }
 
     /// Records that the admitted Git mutation finished, whatever it did. The
@@ -4097,6 +4100,9 @@ impl RepositoryRuntime {
         self.index_mutation_in_flight = false;
     }
 
+    /// Whether the comparison on screen describes the buffer as it is now.
+    /// A live comparison lags typing by its debounce; a hunk taken from a
+    /// superseded one would name lines that have since moved.
     pub(super) fn hunks_current(&self) -> bool {
         !self.index_mutation_in_flight
             && !self.mutation_refresh_pending
@@ -4280,7 +4286,7 @@ impl RepositoryRuntime {
             Some((span, restored.to_owned()))
         });
         reversal.map_or_else(Task::none, |(span, restored)| {
-            let what = format!("the change at line {}", hunk.hunk.after.start + 1);
+            let what = change_at(&hunk.hunk);
             self.revert(card, span, &restored, what)
         })
     }
@@ -4296,7 +4302,12 @@ impl RepositoryRuntime {
         }
         let reversal = self.current_diff_model().and_then(|model| {
             let lines = lines.of(model)?;
-            Some((self.reverted_lines(&lines).ok()?, lines.count()?))
+            // Named as the menu names them.
+            let what = match lines.change() {
+                Some((index, true)) => change_at(&model.hunks[index]),
+                _ => lines.count()?,
+            };
+            Some((self.reverted_lines(&lines).ok()?, what))
         });
         reversal.map_or_else(Task::none, |((span, restored), what)| {
             self.revert(card, span, &restored, what)
@@ -4334,6 +4345,8 @@ impl RepositoryRuntime {
         if let Applied::Changed(protocol) = document.restore(start, end, restored) {
             self.push_lsp_change(protocol);
             self.reverted = Some(what);
+            self.unselect_reverted();
+            self.expect_own_change();
         }
         Task::batch([self.markdown_task(card), self.working_diff_task(card)])
     }

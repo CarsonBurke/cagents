@@ -1397,11 +1397,9 @@ impl State {
             Action::Forget => {
                 if let Some(cancelled) = self.discussion.cancelled.pop() {
                     // The button leaves with the last offer.
-                    let back = if self.discussion.composer.is_some() {
-                        Some(self.question_ids.composer.clone())
-                    } else {
-                        self.opener_of(&cancelled.composer.destination)
-                    };
+                    let back = self
+                        .open_composer()
+                        .or_else(|| self.opener_of(&cancelled.composer.destination));
                     self.effects.push(Effect::ReturnKeyboard(back));
                 }
             }
@@ -2477,6 +2475,12 @@ impl State {
         self.opener_of(&self.discussion.composer.as_ref()?.destination)
     }
 
+    /// The comment being written, if there is one.
+    pub(super) fn open_composer(&self) -> Option<widget::Id> {
+        let composer = self.discussion.composer.as_ref();
+        composer.map(|_| self.question_ids.composer.clone())
+    }
+
     /// The control that opens a comment at `destination`. None opens one on
     /// lines, which the diff's own keys begin.
     fn opener_of(&self, destination: &Destination) -> Option<widget::Id> {
@@ -2615,9 +2619,10 @@ impl State {
             crate::ui_controls::button::quiet("Undo")
                 .on_press_maybe(ready(Action::Undo).filter(|_| self.can_discard_draft()))
                 .into(),
-            icon_button(Icon::Close, "Dismiss")
-                .on_press_maybe(ready(Action::Forget))
-                .into(),
+            // The offer before this one takes its place, with the keyboard.
+            crate::interaction::presses_once(
+                icon_button(Icon::Close, "Dismiss").on_press_maybe(ready(Action::Forget)),
+            ),
         ])
         .spacing(space::XS)
         .align_y(Alignment::Center)

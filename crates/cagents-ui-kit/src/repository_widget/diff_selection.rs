@@ -21,6 +21,9 @@ pub(super) struct DiffTextState {
     keyboard: bool,
     /// The caret was put somewhere the reader asked to see.
     reveal: bool,
+    /// The person staged or reverted something here, which the comparison is
+    /// still to show.
+    own_change: bool,
     /// The text left the screen with the keyboard in it.
     adrift: Option<Adrift>,
 }
@@ -231,18 +234,19 @@ fn has_change(model: &DiffModel, mode: DiffMode, selection: Selection) -> bool {
 }
 
 /// Where the keyboard goes on from when the lines of `selection`, made in
-/// `from`, are gone from `to`, or are no change there any more: the first
-/// changed line from where the two begin to differ, as after staging some
-/// lines or a whole change, or else the last change. A selection without a
-/// change goes on from the line nearest to it.
+/// `from`, are gone from `to`, or are no change there any more. Once the
+/// person is `done` with them, having staged or reverted some lines or a whole
+/// change, it is the first changed line from where the two begin to differ, or
+/// else the last change. Otherwise it is the line nearest to them.
 fn resumed(
     from: &DiffModel,
     to: &DiffModel,
     mode: DiffMode,
     selection: Selection,
+    done: bool,
 ) -> Option<Selection> {
     let rows = to.row_count(mode);
-    let row = if has_change(from, mode, selection) {
+    let row = if done {
         let alike = (0..rows.min(from.row_count(mode)))
             .take_while(|row| same_rows(from, *row..row + 1, to, *row..row + 1, mode))
             .count();
@@ -348,8 +352,8 @@ fn relaid(model: &DiffModel, from: DiffMode, selection: Selection) -> Option<Sel
 impl RepositoryRuntime {
     /// Moves the selection to the rows of `model`, which replaces the
     /// comparison on screen. While the keyboard is in the text its caret stays
-    /// there, and goes on to the next change once its own is staged or
-    /// reverted.
+    /// there, and goes on to the next change once the person staged or
+    /// reverted its own.
     pub(super) fn carry_diff_selection(&self, previous: &DiffModel, model: &DiffModel) {
         let mut state = self.diff_text.borrow_mut();
         let Some(held) = &state.held else {
@@ -360,11 +364,15 @@ impl RepositoryRuntime {
             return;
         }
         let altered = held.altered;
-        let kept = carried(previous, model, mode, selection).filter(|kept| {
-            !(state.keyboard
-                && has_change(previous, mode, selection)
-                && !has_change(model, mode, *kept))
-        });
+        // What Git is still doing comes with a later comparison.
+        let own = if self.index_mutation_in_flight {
+            state.own_change
+        } else {
+            std::mem::take(&mut state.own_change)
+        };
+        let done = own && has_change(previous, mode, selection);
+        let kept = carried(previous, model, mode, selection)
+            .filter(|kept| !(state.keyboard && done && !has_change(model, mode, *kept)));
         state.held = if let Some(kept) = kept {
             let altered =
                 altered || !same_rows(previous, selection.rows(), model, kept.rows(), mode);
@@ -373,12 +381,43 @@ impl RepositoryRuntime {
                 ..Held::new(model, mode, kept)
             })
         } else if state.keyboard {
-            let next = resumed(previous, model, mode, selection);
-            state.reveal |= next.is_some_and(|next| has_change(model, mode, next));
+            let next = resumed(previous, model, mode, selection, done);
+            state.reveal |= done && next.is_some_and(|next| has_change(model, mode, next));
             next.map(|next| Held::new(model, mode, next))
         } else {
             None
         };
+    }
+
+    /// The next comparison shows what the person did here, unless they select
+    /// something else first.
+    pub(super) fn expect_own_change(&self) {
+        self.diff_text.borrow_mut().own_change = true;
+    }
+
+    /// Leaves a caret where lines were reverted, on the first change that was
+    /// selected, for [`Self::carry_diff_selection`] to go on from. Lines that
+    /// say the same may follow, and a second press must not take those too.
+    pub(super) fn unselect_reverted(&self) {
+        let (Some(model), Some(selection)) = (self.diff_model(), self.selection()) else {
+            return;
+        };
+        if selection.is_empty() {
+            return;
+        }
+        let mode = self.diff_mode;
+        let caret = selection
+            .rows()
+            .find(|row| Lines::new(model, mode, *row..row + 1).has_change())
+            .map_or_else(
+                || Selection::caret(selection.side, selection.head),
+                |row| caret_on(model, mode, row),
+            );
+        self.select(Some(caret));
+        // A press beside another change leaves the view there.
+        if self.has_keyboard() && !crate::interaction::pointer_pressed_last() {
+            self.reveal_diff_caret();
+        }
     }
 
     /// Moves the selection to layout `mode` of the comparison on screen.
@@ -769,7 +808,10 @@ impl RepositoryRuntime {
             ],
         ];
         groups.retain(|group| !group.is_empty());
-        text_menu(groups, &|command| match (command, &comment) {
+        let selected = self
+            .selection()
+            .is_some_and(|selection| !selection.is_empty());
+        text_menu(groups, selected, &|command| match (command, &comment) {
             (DiffTextCommand::Comment, Some(comment)) => comment.clone(),
             _ => self.text_action(card, command),
         })
@@ -993,7 +1035,9 @@ impl Document for RepositoryRuntime {
 
     fn select(&self, selection: Option<Selection>) {
         let model = self.diff_model();
-        self.diff_text.borrow_mut().held = model
+        let mut state = self.diff_text.borrow_mut();
+        state.own_change = false;
+        state.held = model
             .zip(selection)
             .map(|(model, selection)| Held::new(model, self.diff_mode, selection));
     }

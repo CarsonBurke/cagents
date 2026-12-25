@@ -1708,6 +1708,21 @@ pub fn space_presses<'a, Message: 'a>(
     .into()
 }
 
+/// Presses a button inside `content` once however long Enter is held on it,
+/// for one whose press puts another like it in its place. The window keeps a
+/// held Space from pressing again: see [`window_input`].
+pub fn presses_once<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::PressesOnce,
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
 /// Whether Tab within a scope stops on a control. Selectable text registers
 /// as focusable without an id; it is for the pointer to copy from, not a stop
 /// on the way between a dialog's choices. A disabled button is no stop either,
@@ -3148,6 +3163,8 @@ enum Kind {
         form: bool,
     },
     SpacePresses,
+    /// See [`presses_once`].
+    PressesOnce,
     NotesInput {
         /// The popover this is the surface of, by its opener.
         popover: Option<Id>,
@@ -3383,6 +3400,7 @@ struct DialogNode {
 struct KeyboardModalTag;
 struct FocusScopeTag;
 struct SpacePressesTag;
+struct PressesOnceTag;
 struct ContextMenuTag;
 struct RevealWidthTag;
 struct NotesInputTag;
@@ -3888,6 +3906,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::Dialog => tree::Tag::of::<DialogTag>(),
             Kind::FocusScope { .. } => tree::Tag::of::<FocusScopeTag>(),
             Kind::SpacePresses => tree::Tag::of::<SpacePressesTag>(),
+            Kind::PressesOnce => tree::Tag::of::<PressesOnceTag>(),
             Kind::ContextMenu => tree::Tag::of::<ContextMenuTag>(),
             Kind::RevealWidth { .. } => tree::Tag::of::<RevealWidthTag>(),
             Kind::NotesInput { .. } | Kind::WindowInput { .. } => tree::Tag::of::<NotesInputTag>(),
@@ -4299,6 +4318,13 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         if matches!(self.kind, Kind::FocusScope { form: false }) && is_held_activation(event) {
             // A held Enter or Space would answer every question it meets,
             // including the next one a queue of closes opens.
+            shell.capture_event();
+            return;
+        }
+        if matches!(self.kind, Kind::PressesOnce)
+            && is_held_activation(event)
+            && self.focused_inside(tree, layout, renderer).is_some()
+        {
             shell.capture_event();
             return;
         }
