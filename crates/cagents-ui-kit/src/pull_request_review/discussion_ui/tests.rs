@@ -2956,6 +2956,7 @@ fn a_file_comment_opens_above_the_diff_of_the_selected_file_only() {
     assert!(!state.has_annotation("file.rs", Some(1), Some(1), false));
 
     // One draft at a time: a line comment cannot replace it.
+    write_draft(&mut state, "Rename this");
     drop(state.update_discussion(Action::Begin(anchor())));
     assert!(matches!(
         state.discussion.composer.as_ref().unwrap().destination,
