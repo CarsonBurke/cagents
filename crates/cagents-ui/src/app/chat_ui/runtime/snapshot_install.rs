@@ -205,6 +205,7 @@ impl Runtime {
             && self.connected()
             && self.start_blocked.is_none()
             && !self.capacity_refused()
+            && !self.missing_cli_failed()
             && !self.identity_refused()
     }
 
@@ -270,7 +271,7 @@ impl Runtime {
         let plan_was_pinned = self.observe_plan(&snapshot);
         let page_requested = self.page_request.is_some();
         if snapshot.history.unfetched != self.snapshot.history.unfetched {
-            self.earlier_page_failed = false;
+            self.earlier_page_failed = None;
         }
         self.scroll_memory.latest_source(
             self.page_request

@@ -127,6 +127,15 @@ pub fn current_change(runtime: &RepositoryRuntime) -> usize {
     runtime.diff_change
 }
 
+/// The diff font size and laid-out row height currently applied to `runtime`.
+pub fn diff_font_and_row_height(runtime: &RepositoryRuntime) -> (f32, f32) {
+    let typography = runtime.diff_typography();
+    let row_height = runtime
+        .diff_layout()
+        .map_or(typography.line_height, |layout| layout.row_height());
+    (typography.size, row_height)
+}
+
 #[derive(Debug)]
 pub struct LoadCompletion {
     pub action: &'static str,

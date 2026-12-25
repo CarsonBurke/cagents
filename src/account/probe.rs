@@ -1096,6 +1096,9 @@ async fn shell_path_in_mode(shell: &Path, mode: &str, timeout: Duration) -> Opti
     let mut command = Command::new(shell);
     command.args([mode, "-c", SHELL_PATH_COMMAND]);
     scrub(&mut command, SHELL_SCRUBBED_ENVIRONMENT);
+    for name in login_path::TERMINAL_INTEGRATION_ENVIRONMENT {
+        command.env_remove(name);
+    }
     if let Some(home) = std::env::var_os("HOME") {
         command.current_dir(home);
     }
@@ -1177,6 +1180,18 @@ pub fn find_executable(name: &str, search_path: Option<&OsStr>) -> Option<PathBu
         .filter(|directory| directory.is_absolute())
         .map(|directory| directory.join(name))
         .find(|candidate| is_executable(candidate))
+}
+
+/// Whether `provider`'s CLI is where a terminal here finds it, as far as the
+/// shell has said, or on this process's own `PATH`.
+#[cfg(feature = "host")]
+pub fn finds_cli(provider: Provider) -> bool {
+    let found = |path: Option<OsString>| {
+        provider
+            .programs()
+            .any(|program| find_executable(program, path.as_deref()).is_some())
+    };
+    found(current_search_path()) || found(std::env::var_os("PATH"))
 }
 
 /// CLI availability from the search path on the machine that will launch it.

@@ -1088,57 +1088,61 @@ fn wait_on_agent_rechecks_a_live_turn_after_its_standing_run_settled() {
 
 #[test]
 fn agent_wait_reports_input_needed_ahead_of_an_unsent_prompt() {
-    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
-    let (_, response) = running();
-    let ObservedStatus { agent, mut run, .. } = status_reply(response).unwrap();
-    run.state = State::Accepted;
-    let target = WaitTarget::Agent {
-        agent: agent.id,
-        run: run.id,
-    };
-    let run_id = run.id;
-    let server = thread::spawn(move || {
-        answer(&mut server_stream, |_| true, connected());
-        answer(
-            &mut server_stream,
-            |request| matches!(request, ClientRequest::Agent { operation: Operation::Run(id), .. } if *id == run_id),
-            ServerResponse::Agent(Reply::Status {
-                agent: agent.clone(),
-                run,
-            }),
-        );
-        answer(
-            &mut server_stream,
-            |request| {
-                matches!(
-                    request,
-                    ClientRequest::Agent {
-                        operation: Operation::List,
-                        ..
-                    }
-                )
-            },
-            ServerResponse::Agent(Reply::Listed(vec![Summary {
-                agent,
-                run: run_id,
-                state: State::Waiting,
-            }])),
-        );
-    });
-    let mut client = ControlClient::from_stream(client_stream).unwrap();
-    let waited = client
-        .wait_agents(
-            Authority::default(),
-            &[target],
-            false,
-            false,
-            Duration::from_secs(3),
-        )
-        .unwrap();
-    assert_eq!(waited.ended_by(), "runs");
-    assert_eq!(waited.statuses[0].run.state, State::Accepted);
-    assert_eq!(waited.statuses[0].state, State::Waiting);
-    server.join().unwrap();
+    // Whether another prompt was queued behind it since the wait began.
+    for queued_since in [false, true] {
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let (_, response) = running();
+        let ObservedStatus { agent, mut run, .. } = status_reply(response).unwrap();
+        run.state = State::Accepted;
+        let target = WaitTarget::Agent {
+            agent: agent.id,
+            run: run.id,
+        };
+        let run_id = run.id;
+        let newest = if queued_since { RunId::new() } else { run_id };
+        let server = thread::spawn(move || {
+            answer(&mut server_stream, |_| true, connected());
+            answer(
+                &mut server_stream,
+                |request| matches!(request, ClientRequest::Agent { operation: Operation::Run(id), .. } if *id == run_id),
+                ServerResponse::Agent(Reply::Status {
+                    agent: agent.clone(),
+                    run,
+                }),
+            );
+            answer(
+                &mut server_stream,
+                |request| {
+                    matches!(
+                        request,
+                        ClientRequest::Agent {
+                            operation: Operation::List,
+                            ..
+                        }
+                    )
+                },
+                ServerResponse::Agent(Reply::Listed(vec![Summary {
+                    agent,
+                    run: newest,
+                    state: State::Waiting,
+                }])),
+            );
+        });
+        let mut client = ControlClient::from_stream(client_stream).unwrap();
+        let waited = client
+            .wait_agents(
+                Authority::default(),
+                &[target],
+                false,
+                false,
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        assert_eq!(waited.ended_by(), "runs");
+        assert_eq!(waited.statuses[0].run.state, State::Accepted);
+        assert_eq!(waited.statuses[0].state, State::Waiting);
+        server.join().unwrap();
+    }
 }
 
 #[test]
@@ -1401,7 +1405,7 @@ fn requests_say_what_each_action_does() {
     );
     let text = requests_lines(agent, &[claude], Handles::default());
     assert!(
-        text.contains("  --field Which crash report?=…  Report\n"),
+        text.contains("  --field Report=…  Which crash report?\n"),
         "{text}"
     );
 
@@ -1466,6 +1470,131 @@ fn requests_say_what_each_action_does() {
     );
 }
 
+#[test]
+fn requests_shell_quote_multi_word_field_keys_and_prefer_unique_headers() {
+    use cagents::chat::{Choice, Field, Request, RequestKind};
+    let choice = |id: &str| Choice {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+    };
+    let question = |id: &str, label: &str, description: &str, choices: Vec<Choice>| Field {
+        id: id.into(),
+        label: label.into(),
+        description: description.into(),
+        choices,
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only: false,
+    };
+    let base = Request {
+        kind: RequestKind::Question,
+        id: "fw-qreq-1".into(),
+        title: "Claude questions".into(),
+        description: cagents::chat::CLAUDE_QUESTION_WAITING.into(),
+        fields: Vec::new(),
+        actions: vec![choice("allow"), choice("deny")],
+        subject: None,
+    };
+    let agent = AgentId::new();
+
+    // Unique short header is shown unquoted; multi-word unique header is quoted;
+    // simple single-word IDs stay unquoted.
+    let single = Request {
+        fields: vec![
+            question(
+                "Which style should the How to run it section use?",
+                "Style",
+                "Which style should the How to run it section use?",
+                vec![choice("Brief"), choice("Detailed")],
+            ),
+            question(
+                "Which rate limiting algorithm should we implement?",
+                "Rate limit",
+                "Which rate limiting algorithm should we implement?",
+                vec![choice("Token bucket"), choice("Sliding window")],
+            ),
+            question("engine", "Engine", "Pick one.", vec![choice("pg")]),
+        ],
+        ..base.clone()
+    };
+    let text = requests_lines(agent, &[single], Handles::default());
+    assert!(
+        text.contains(
+            "  --field Style=…  Which style should the How to run it section use? (one of Brief, Detailed, or an answer of your own)\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "  --field 'Rate limit=…'  Which rate limiting algorithm should we implement? (one of Token bucket, Sliding window, or an answer of your own)\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "  --field engine=…  Engine Pick one. (one of pg, or an answer of your own)\n"
+        ),
+        "{text}"
+    );
+
+    // Ambiguous duplicate headers, unlabeled multi-word keys, apostrophes, shell
+    // metacharacters, hyphen-prefixed keys, '=' in IDs, and headers that collide
+    // with another field's ID all format as valid, pasteable `--field` flags.
+    let quoted = Request {
+        fields: vec![
+            question(
+                "Which header style?",
+                "Style",
+                "Which header style?",
+                vec![],
+            ),
+            question(
+                "Which footer style?",
+                "Style",
+                "Which footer style?",
+                vec![],
+            ),
+            question("What's the target?", "", "What's the target?", vec![]),
+            question("foo$bar", "", "", vec![]),
+            question("-foo", "", "", vec![]),
+            question("- Which option?", "", "- Which option?", vec![]),
+            question("a=b", "Equation", "Set a=b", vec![]),
+            question("mode", "Mode", "", vec![]),
+            question(
+                "Which mode should it use?",
+                "Mode",
+                "Which mode should it use?",
+                vec![],
+            ),
+        ],
+        ..base
+    };
+    let text = requests_lines(agent, &[quoted], Handles::default());
+    assert!(
+        text.contains("  --field 'Which header style?=…'  Style\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  --field 'Which footer style?=…'  Style\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  --field 'What'\\''s the target?=…'\n"),
+        "{text}"
+    );
+    assert!(text.contains("  --field 'foo$bar=…'\n"), "{text}");
+    assert!(text.contains("  --field=-foo=…\n"), "{text}");
+    assert!(text.contains("  --field='- Which option?=…'\n"), "{text}");
+    assert!(text.contains("  --field Equation=…  Set a=b\n"), "{text}");
+    assert!(text.contains("  --field mode=…  Mode\n"), "{text}");
+    assert!(
+        text.contains("  --field 'Which mode should it use?=…'  Mode\n"),
+        "{text}"
+    );
+}
+
 fn parse(arguments: &[&str]) -> AgentCommand {
     let cli = Cli::try_parse_from(["cagents", "agent"].iter().chain(arguments)).unwrap();
     let TopCommand::Agent { command } = cli.command else {
@@ -1514,6 +1643,12 @@ fn prompt_and_message_files_share_bounded_reads_and_keep_path_errors() {
     assert_eq!(
         read_text(None, Some(path.clone()), "prompt", "", 4).unwrap(),
         "éé"
+    );
+    let dashed = directory.path().join("dashed.txt");
+    std::fs::write(&dashed, "--not-a-flag\n- item").unwrap();
+    assert_eq!(
+        read_text(None, Some(dashed), "message", "", 64).unwrap(),
+        "--not-a-flag\n- item"
     );
     let error = read_text(None, Some(path.clone()), "message", "", 3).unwrap_err();
     assert!(error.message.contains("exceeds 3 bytes"));
@@ -1626,14 +1761,24 @@ fn spawn_needs_only_a_prompt_and_keys_each_attempt() {
         .is_err(),
         "one placement"
     );
+    for refused in [
+        &["spawn", "--provider", "claude", "--fake-flag"][..],
+        &["spawn", "--flag-like", "--wait"],
+        &["spawn", "-z"],
+        &["send", "1a2b", "--bogus-flag"],
+        &["send", "1a2b", "-z"],
+    ] {
+        let error = Cli::try_parse_from(["cagents", "agent"].iter().chain(refused)).unwrap_err();
+        assert_eq!(error.exit_code(), 2, "{refused:?}");
+    }
     let AgentCommand::Spawn { prompt, wait, .. } =
-        parse(&["spawn", "--wait", "- fix the parser\n- add tests"])
+        parse(&["spawn", "--wait", "--", "- fix the parser\n- add tests"])
     else {
         panic!("agent spawn")
     };
     assert_eq!(read(prompt).unwrap(), "- fix the parser\n- add tests");
     assert!(wait.wait);
-    let AgentCommand::Spawn { prompt, wait, .. } = parse(&["spawn", "--flag-like", "--wait"])
+    let AgentCommand::Spawn { prompt, wait, .. } = parse(&["spawn", "--wait", "--", "--flag-like"])
     else {
         panic!("agent spawn")
     };
@@ -2514,7 +2659,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
     let human = with_standing(status.into(), found, super::super::sessions::now_ms());
     assert_eq!(
         human,
-        "agent 1234 (claude) run 5678 Failed\nStopped by a usage limit: Claude weekly limit reached, resets 3pm\nAccount claude/system: allowance unknown\n\nActual result"
+        "agent 1234 (claude) run 5678 Failed\nStopped by a usage limit: Claude weekly limit reached, resets 3pm\nAccount claude/system: usage limit unknown\n\nActual result"
     );
     {
         let run = read_run(&human).unwrap();
@@ -3083,6 +3228,158 @@ fn a_person_is_told_that_problems_go_back_to_the_agent_they_handed_work() {
 }
 
 #[test]
+fn has_pull_request_remote_filters_local_and_other_forge_remotes() {
+    let remote =
+        |name: &str, fetch: Option<&str>, push: Option<&str>| cagents::repository::RemoteRecord {
+            name: name.into(),
+            fetch_url: fetch.map(str::to_owned),
+            push_url: push.map(str::to_owned),
+            gh_resolved: None,
+        };
+    assert!(!has_pull_request_remote(&[]));
+    for rejected in [
+        remote("origin", Some("/tmp/bare.git"), None),
+        remote("origin", Some("file:///tmp/bare.git"), None),
+        remote("origin", Some("https://gitlab.com/org/repo.git"), None),
+        remote("origin", Some("git@gitlab.com:org/repo.git"), None),
+        remote(
+            "origin",
+            Some("ssh://git@altssh.gitlab.com:443/org/repo.git"),
+            None,
+        ),
+        remote("origin", Some("https://bitbucket.org/org/repo.git"), None),
+        remote("origin", Some("https://codeberg.org/org/repo.git"), None),
+    ] {
+        assert!(
+            !has_pull_request_remote(std::slice::from_ref(&rejected)),
+            "{rejected:?}"
+        );
+    }
+    for accepted in [
+        remote("origin", Some("https://github.com/org/repo.git"), None),
+        remote("origin", Some("git@github.com:org/repo.git"), None),
+        remote("origin", Some("https://github.acme.com/org/repo.git"), None),
+        remote(
+            "origin",
+            Some("/tmp/local-mirror"),
+            Some("git@github.com:org/repo.git"),
+        ),
+    ] {
+        assert!(
+            has_pull_request_remote(std::slice::from_ref(&accepted)),
+            "{accepted:?}"
+        );
+    }
+    assert!(has_pull_request_remote(&[
+        remote("local", Some("/tmp/bare.git"), None),
+        remote("upstream", Some("https://github.com/org/repo.git"), None),
+    ]));
+}
+
+#[test]
+fn pull_request_send_back_notice_requires_a_git_repository_with_a_pr_remote() {
+    use cagents::agent_execution::Origin;
+    use std::process::{Command, Stdio};
+
+    let plain = "Accepted agent 1a2b3c4d run 5e6f7a8b\nNext: wait";
+    let told = "Accepted agent 1a2b3c4d run 5e6f7a8b\nIf its pull request conflicts or a check fails, the agent is told and carries on.\nNext: wait";
+    let spawn_human = |repository: &Path, origin: Origin, surface: Surface, setting_on: bool| {
+        let output = CommandOutput {
+            command: "agent.spawn",
+            data: json!({
+                "agent": {
+                    "origin": origin,
+                    "spec": {
+                        "surface": surface,
+                        "target": {
+                            "repository": repository,
+                            "directory": repository,
+                        }
+                    }
+                }
+            }),
+            human: plain.into(),
+        };
+        with_problems_sent_back_for_workspace(output, setting_on).human
+    };
+
+    // A plain folder has no Git repository and must not print PR boilerplate.
+    let plain_folder = tempfile::tempdir().unwrap();
+    assert_eq!(
+        spawn_human(plain_folder.path(), Origin::User, Surface::Chat, true),
+        plain
+    );
+
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let mut command = Command::new("git");
+        for (name, _) in std::env::vars_os() {
+            if name.as_encoded_bytes().starts_with(b"GIT_") {
+                command.env_remove(name);
+            }
+        }
+        command
+            .args(args)
+            .current_dir(repo.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    };
+    if !git(&["init", "--quiet"]).is_ok_and(|status| status.success()) {
+        return;
+    }
+    let git_dir = repo.path().join(".git");
+
+    // A local-only Git repository has no remote and must not print PR boilerplate.
+    for target in [repo.path(), git_dir.as_path()] {
+        assert_eq!(
+            spawn_human(target, Origin::User, Surface::Chat, true),
+            plain
+        );
+    }
+
+    // Local filesystem and non-GitHub remotes do not host GitHub pull requests.
+    assert!(
+        git(&["remote", "add", "local", "/tmp/bare.git"])
+            .unwrap()
+            .success()
+    );
+    assert!(
+        git(&["remote", "add", "gitlab", "https://gitlab.com/org/repo.git"])
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        spawn_human(&git_dir, Origin::User, Surface::Chat, true),
+        plain
+    );
+
+    // Once a GitHub remote exists, the notice is printed for the person's chat agent.
+    assert!(
+        git(&["remote", "add", "origin", "https://github.com/org/repo.git"])
+            .unwrap()
+            .success()
+    );
+    for target in [repo.path(), git_dir.as_path()] {
+        assert_eq!(spawn_human(target, Origin::User, Surface::Chat, true), told);
+    }
+    assert_eq!(
+        spawn_human(&git_dir, Origin::User, Surface::Chat, false),
+        plain
+    );
+    let parent = cagents::agent_execution::Lineage(cagents::model::TerminalId::new());
+    for (origin, surface) in [
+        (Origin::User, Surface::Terminal),
+        (Origin::Child { parent }, Surface::Chat),
+    ] {
+        assert_eq!(spawn_human(&git_dir, origin, surface, true), plain);
+    }
+}
+
+#[test]
 fn an_agent_placed_elsewhere_names_its_channel_after_the_receipt() {
     let channel = ChannelId::new();
     let accepted = |human: &str| CommandOutput {
@@ -3398,4 +3695,327 @@ fn a_results_end_still_names_the_pictures_before_it() {
         tail.result("Done\n\n![After](/a/after.png)\nNot checked: the phone"),
         "… 2 earlier lines (--full for all)\n![After](/a/after.png)\nNot checked: the phone"
     );
+}
+
+fn serve_spawn_target_model(model: WorkspaceModel) -> (Session, thread::JoinHandle<()>) {
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    server_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let server = thread::spawn(move || {
+        answer(
+            &mut server_stream,
+            |request| matches!(request, ClientRequest::Connect { .. }),
+            connected(),
+        );
+        while let Some(request) = read_frame::<ClientEnvelope>(&mut server_stream).unwrap() {
+            let response = match request.request {
+                ClientRequest::ReadWorkspaceModel => ServerResponse::WorkspaceModel {
+                    model: model.clone(),
+                },
+                ClientRequest::Agent {
+                    operation: Operation::Context { scope, .. },
+                    ..
+                } => {
+                    let resolved = match scope {
+                        Scope::Containing(path) => {
+                            match cagents::project_location::place_among(&path, &model.projects)
+                                .project
+                            {
+                                Some(project) => Scope::Project(project),
+                                None => Scope::All,
+                            }
+                        }
+                        Scope::Project(path) => {
+                            let found = model
+                                .projects
+                                .iter()
+                                .find(|project| {
+                                    project.repository == path
+                                        || primary_checkout(&project.repository) == path
+                                        || project.name == path.to_string_lossy()
+                                })
+                                .map(|project| project.repository.clone())
+                                .or_else(|| {
+                                    cagents::project_location::place_among(&path, &model.projects)
+                                        .project
+                                });
+                            match found {
+                                Some(project) => Scope::Project(project),
+                                None => Scope::All,
+                            }
+                        }
+                        Scope::All => Scope::All,
+                    };
+                    ServerResponse::Agent(Reply::Context(directory::Context {
+                        sessions: directory::Sessions {
+                            caller: None,
+                            scope: resolved,
+                            sessions: Vec::new(),
+                        },
+                        lineage_channel: None,
+                    }))
+                }
+                other => panic!("unexpected spawn target request: {other:?}"),
+            };
+            write_frame(
+                &mut server_stream,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(request.request_id),
+                    proof: proof(),
+                    message: ServerMessage::Response { response },
+                },
+            )
+            .unwrap();
+        }
+    });
+    let mut session = Session::new(&ServiceRequestContext {
+        authority: Authority::default(),
+        person_in_shell: Some(false),
+    });
+    session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+    (session, server)
+}
+
+fn spawn_target_fixture(
+    checkout: &cagents::workspace_model::CheckoutFixture,
+    other: &cagents::workspace_model::CheckoutFixture,
+) -> (WorkspaceModel, ChannelId) {
+    let channel_id = ChannelId::new();
+    let model = WorkspaceModel {
+        identity: uuid::Uuid::new_v4(),
+        sequence: 1,
+        projects: vec![
+            ModelProject {
+                repository: checkout.repository.clone(),
+                name: "atlas".into(),
+                kind: cagents::model::ProjectKind::Git,
+                ordinal: 0,
+            },
+            ModelProject {
+                repository: other.repository.clone(),
+                name: "docs".into(),
+                kind: cagents::model::ProjectKind::Git,
+                ordinal: 1,
+            },
+        ],
+        channels: vec![ModelChannel {
+            id: channel_id,
+            repository: checkout.repository.clone(),
+            title: "Auth middleware".into(),
+            title_source: Default::default(),
+            ordinal: 1,
+            checkout: Some(checkout.linked.clone()),
+            internal: false,
+            agent_title: None,
+        }],
+        ..WorkspaceModel::default()
+    };
+    (model, channel_id)
+}
+
+#[test]
+fn agent_spawn_in_channel_with_bound_checkout_starts_in_worktree() {
+    use cagents::control::grammar::Handle as GrammarHandle;
+    let checkout = cagents::workspace_model::CheckoutFixture::new();
+    let other = cagents::workspace_model::CheckoutFixture::new();
+    let outside = tempfile::tempdir().unwrap();
+    let (model, channel_id) = spawn_target_fixture(&checkout, &other);
+    let (mut session, server) = serve_spawn_target_model(model);
+
+    // Invoked from main checkout, outside any project, or another project:
+    // `--channel` without `--directory` starts in the channel's bound worktree.
+    for (handle, cwd) in [
+        (GrammarHandle::Id(channel_id), checkout.main.clone()),
+        (
+            GrammarHandle::Named("Auth middleware".into()),
+            outside.path().to_path_buf(),
+        ),
+        (GrammarHandle::Id(channel_id), other.main.clone()),
+    ] {
+        let target =
+            resolve_spawn_target(&mut session, None, None, Some(handle), None, false, || {
+                Ok(cwd)
+            })
+            .unwrap();
+        assert_eq!(target.repository, checkout.repository);
+        assert_eq!(target.directory, checkout.linked);
+        assert_eq!(target.placement, Some(Placement::Channel(channel_id)));
+    }
+
+    // Naming the channel's own project without `--directory` still uses the
+    // channel's bound worktree.
+    let same_project = resolve_spawn_target(
+        &mut session,
+        Some(checkout.main.clone()),
+        None,
+        Some(GrammarHandle::Id(channel_id)),
+        None,
+        false,
+        || Ok(checkout.main.clone()),
+    )
+    .unwrap();
+    assert_eq!(same_project.repository, checkout.repository);
+    assert_eq!(same_project.directory, checkout.linked);
+    assert_eq!(same_project.placement, Some(Placement::Channel(channel_id)));
+
+    // Naming a different project preserves cross-project placement rather than
+    // forcing the channel's own worktree.
+    let cross_project = resolve_spawn_target(
+        &mut session,
+        Some(other.main.clone()),
+        None,
+        Some(GrammarHandle::Id(channel_id)),
+        None,
+        false,
+        || Ok(checkout.main.clone()),
+    )
+    .unwrap();
+    assert_eq!(cross_project.repository, other.repository);
+    assert_eq!(cross_project.directory, other.main);
+    assert_eq!(
+        cross_project.placement,
+        Some(Placement::Channel(channel_id))
+    );
+
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn agent_spawn_with_explicit_directory_overrides_channel_checkout() {
+    use cagents::control::grammar::Handle as GrammarHandle;
+    let checkout = cagents::workspace_model::CheckoutFixture::new();
+    let other = cagents::workspace_model::CheckoutFixture::new();
+    let (model, channel_id) = spawn_target_fixture(&checkout, &other);
+    let (mut session, server) = serve_spawn_target_model(model);
+
+    for handle in [
+        GrammarHandle::Id(channel_id),
+        GrammarHandle::Named("Auth middleware".into()),
+    ] {
+        let target = resolve_spawn_target(
+            &mut session,
+            None,
+            Some(checkout.main.clone()),
+            Some(handle),
+            None,
+            false,
+            || Ok(checkout.linked.clone()),
+        )
+        .unwrap();
+        assert_eq!(target.repository, checkout.repository);
+        assert_eq!(target.directory, checkout.main);
+        assert_eq!(target.placement, Some(Placement::Channel(channel_id)));
+    }
+
+    // Even after the channel's bound worktree is deleted, an explicit
+    // `--directory` still wins.
+    std::fs::remove_dir_all(&checkout.linked).unwrap();
+    let target = resolve_spawn_target(
+        &mut session,
+        None,
+        Some(checkout.main.clone()),
+        Some(GrammarHandle::Id(channel_id)),
+        None,
+        false,
+        || Ok(checkout.main.clone()),
+    )
+    .unwrap();
+    assert_eq!(target.repository, checkout.repository);
+    assert_eq!(target.directory, checkout.main);
+    assert_eq!(target.placement, Some(Placement::Channel(channel_id)));
+
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn agent_spawn_in_channel_with_deleted_checkout_refuses_without_falling_back_to_main() {
+    use cagents::control::grammar::Handle as GrammarHandle;
+    let checkout = cagents::workspace_model::CheckoutFixture::new();
+    let other = cagents::workspace_model::CheckoutFixture::new();
+    let (model, channel_id) = spawn_target_fixture(&checkout, &other);
+    std::fs::remove_dir_all(&checkout.linked).unwrap();
+    let (mut session, server) = serve_spawn_target_model(model);
+
+    for repository in [None, Some(checkout.main.clone())] {
+        let error = resolve_spawn_target(
+            &mut session,
+            repository,
+            None,
+            Some(GrammarHandle::Id(channel_id)),
+            None,
+            false,
+            || Ok(checkout.main.clone()),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind, "target");
+        assert!(
+            error.message.contains("no longer available") && error.message.contains("--directory"),
+            "{}",
+            error.message
+        );
+    }
+
+    // Recreating a plain non-worktree directory at the old path is also refused.
+    std::fs::create_dir(&checkout.linked).unwrap();
+    let error = resolve_spawn_target(
+        &mut session,
+        None,
+        None,
+        Some(GrammarHandle::Id(channel_id)),
+        None,
+        false,
+        || Ok(checkout.main.clone()),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind, "target");
+    assert!(
+        error.message.contains("no longer available"),
+        "{}",
+        error.message
+    );
+    std::fs::remove_dir(&checkout.linked).unwrap();
+
+    // A keyed retry preserves the channel's checkout path so the daemon can
+    // match an earlier acceptance (or reject a fresh key itself).
+    let keyed = resolve_spawn_target(
+        &mut session,
+        None,
+        None,
+        Some(GrammarHandle::Id(channel_id)),
+        None,
+        true,
+        || Ok(checkout.main.clone()),
+    )
+    .unwrap();
+    assert_eq!(keyed.repository, checkout.repository);
+    assert_eq!(keyed.directory, checkout.linked);
+    assert_eq!(keyed.placement, Some(Placement::Channel(channel_id)));
+
+    drop(session);
+    server.join().unwrap();
+}
+
+#[test]
+fn agent_spawn_without_channel_keeps_cwd_or_directory() {
+    let checkout = cagents::workspace_model::CheckoutFixture::new();
+    let other = cagents::workspace_model::CheckoutFixture::new();
+    let (model, _) = spawn_target_fixture(&checkout, &other);
+    let (mut session, server) = serve_spawn_target_model(model);
+
+    let target = resolve_spawn_target(&mut session, None, None, None, None, false, || {
+        Ok(checkout.main.clone())
+    })
+    .unwrap();
+    assert_eq!(target.repository, checkout.repository);
+    assert_eq!(target.directory, checkout.main);
+    assert_eq!(target.placement, None);
+
+    drop(session);
+    server.join().unwrap();
 }

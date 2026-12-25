@@ -1189,6 +1189,10 @@ pub(super) fn start_terminal_view_owned_reserved(
         return Ok((descriptor.resolve_transcript(), redraw_handle));
     }
 
+    super::super::torture_fault::hit_if(
+        !adopting,
+        super::super::torture_fault::TERMINAL_SPAWN_AFTER_HOLDER_BEFORE_PUBLISH,
+    );
     let descriptor = match publish_installed_terminal(
         shared,
         subscriber,
@@ -1277,13 +1281,19 @@ pub(super) fn publish_installed_terminal(
         return Err(not_found(id));
     }
     let mut canonical = state.descriptor_as(false, id)?.session;
-    if expected.was_adopted()
-        && canonical.resume_hint.is_none()
-        && let Some(sql) = &sql
-        && let Some(hint) = sql
-            .saved_terminal_resume_hint(&canonical)
-            .map_err(model_unavailable)?
-    {
+    // A holder that was never told its conversation leaves what its pane last
+    // recorded, and before that what its launch names.
+    let mut adopted_hint = None;
+    if expected.was_adopted() && canonical.resume_hint.is_none() {
+        if let Some(sql) = &sql {
+            adopted_hint = sql
+                .saved_terminal_resume_hint(&canonical)
+                .map_err(model_unavailable)?;
+        }
+        adopted_hint = adopted_hint
+            .or_else(|| crate::model::agent_recovery::observed_hint_from_launch(&canonical.launch));
+    }
+    if let Some(hint) = adopted_hint {
         canonical.resume_hint = Some(hint.clone());
         if let Some(record) = state.terminals.get_mut(&id)
             && record.handle.same_worker(expected)

@@ -7115,6 +7115,36 @@ fn a_seek_uses_the_history_extent_after_an_in_flight_provider_page() {
     assert!(runtime.commands.in_flight().unwrap().seeks());
 }
 
+/// Asking again can only fail again, until a message resumes the chat.
+#[test]
+fn history_a_paused_chat_lacks_says_why_instead_of_offering_a_retry() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = reader_waiting_at_the_start(&mut app);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.exited = true;
+        snapshot.provider_parked = true;
+    });
+    let refusal = chat::failure::HISTORY_NOT_KEPT_PAUSED;
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .scroll_memory
+        .request_edge(None, scroll::Edge::Start);
+    settle(&mut app, card, Err(refusal.into()));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.failed_history_seek(), Some(view::Sought::Start));
+    assert_eq!(runtime.history_kept_back(), Some(refusal));
+    // It is said where they look, and not beneath the message box as well.
+    assert_ne!(runtime.composer_note(), Some(refusal));
+
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.exited = false;
+        snapshot.provider_parked = false;
+    });
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.failed_history_seek(), Some(view::Sought::Start));
+    assert_eq!(runtime.history_kept_back(), None);
+}
+
 #[test]
 fn a_failed_page_pauses_a_history_seek_until_the_reader_retries() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -9401,11 +9431,13 @@ fn listed_candidate() -> (Cagents, CardId, Target, crate::model::TerminalId) {
         generation,
         board::Watch::Board {
             version: board::BoardVersion {
-                daemon: Arc::new(crate::model::HostSessionProof {
-                    host_session_id: crate::model::HostSessionId::new("host"),
-                    boot_id: crate::model::BootId::new("boot"),
-                    host_incarnation: crate::model::HostIncarnation::new("one"),
-                }),
+                daemon: Arc::new(crate::model::DaemonRun::from(
+                    crate::model::HostSessionProof {
+                        host_session_id: crate::model::HostSessionId::new("host"),
+                        boot_id: crate::model::BootId::new("boot"),
+                        host_incarnation: crate::model::HostIncarnation::new("one"),
+                    },
+                )),
                 revision: 1,
             },
             board: Arc::new(crate::work::Board {
@@ -21139,11 +21171,11 @@ impl PullRequestSurfaces {
                     generation,
                     crate::work_ui::Watch::Board {
                         version: crate::work_ui::BoardVersion {
-                            daemon: Arc::new(HostSessionProof {
+                            daemon: Arc::new(crate::model::DaemonRun::from(HostSessionProof {
                                 host_session_id: crate::model::HostSessionId::new("host"),
                                 boot_id: crate::model::BootId::new("boot"),
                                 host_incarnation: crate::model::HostIncarnation::new("one"),
-                            }),
+                            })),
                             revision: self.revision,
                         },
                         board: Arc::new(crate::work::Board {
@@ -42338,7 +42370,7 @@ fn a_draft_whose_provider_is_missing_names_one_to_choose_instead() {
     assert_eq!(
         runtime.error.as_deref(),
         Some(
-            "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex there."
+            "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex."
         )
     );
     // The composer doesn't say it a second time.
@@ -42358,6 +42390,10 @@ fn a_draft_whose_provider_is_missing_names_one_to_choose_instead() {
     assert_eq!(
         chat_runtime(&app, card).error.as_deref(),
         Some(report.as_str())
+    );
+    assert_eq!(
+        chat_runtime(&app, card).missing_cli_provider(),
+        Some(Provider::Codex)
     );
 }
 
@@ -42413,7 +42449,7 @@ fn shared_draft_keeps_its_provider_when_the_blank_window_discovers_it_missing() 
     assert_eq!(
         host.draft_provider_note(card).as_deref(),
         Some(
-            "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex there."
+            "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex."
         )
     );
 }
@@ -42423,7 +42459,7 @@ fn shared_draft_keeps_its_provider_when_the_blank_window_discovers_it_missing() 
 /// first send, while it is typed in, until the provider is found (#4413).
 #[test]
 fn a_touched_draft_on_a_missing_provider_says_so_and_stays() {
-    let note = "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex there.";
+    let note = "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex.";
     for typed in [true, false] {
         let (mut app, card, target) = draft_app_for(Provider::Codex);
         let runtime = chat_runtime_mut(&mut app, card);
@@ -42464,8 +42500,166 @@ fn a_touched_draft_on_a_missing_provider_says_so_and_stays() {
     );
     assert_eq!(
         app.draft_provider_note(card).as_deref(),
-        Some("Codex isn't installed on this computer. Install it there to start this chat.")
+        Some("Codex isn't installed on this computer. Install it to start this chat.")
     );
+}
+
+#[test]
+fn missing_provider_note_uses_local_or_remote_phrasing() {
+    use super::lifecycle::format_missing_provider_note;
+
+    assert_eq!(
+        format_missing_provider_note("Claude Code", None, None, false),
+        "Claude Code isn't installed on this computer. Install it to start this chat."
+    );
+    assert_eq!(
+        format_missing_provider_note("Claude Code", None, None, true),
+        "Claude Code isn't installed on this computer. Install it, then try again."
+    );
+    assert_eq!(
+        format_missing_provider_note("Codex", None, Some("Claude"), false),
+        "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex."
+    );
+    assert_eq!(
+        format_missing_provider_note("Claude Code", Some("fw16"), None, false),
+        "Claude Code isn't installed on fw16. Install it there to start this chat."
+    );
+    assert_eq!(
+        format_missing_provider_note("Claude Code", Some("fw16"), None, true),
+        "Claude Code isn't installed on fw16. Install it there, then try again."
+    );
+    assert_eq!(
+        format_missing_provider_note("Codex", Some("fw16"), Some("Claude"), false),
+        "Codex isn't installed on fw16. Choose a model under Claude in the model menu, or install Codex there."
+    );
+}
+
+#[test]
+fn missing_cli_start_failure_on_draft_offers_install_and_try_again() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    for provider in Provider::ALL {
+        app.account_ui.set_cli_for_test(provider, false);
+    }
+    let (card, target) = starting_chat_for_provider(&mut app, Provider::Claude);
+    answer_start(
+        &mut app,
+        target,
+        Err(chat::StartFailure::retry(
+            chat::failure::provider_not_installed("claude"),
+        )),
+    );
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.is_draft());
+    assert_eq!(runtime.missing_cli_provider(), Some(Provider::Claude));
+    assert_eq!(
+        runtime.error.as_deref(),
+        Some("Claude Code isn't installed on this computer. Install it, then try again.")
+    );
+    let labels = recovery_labels(app.card_view(card, true, false));
+    assert!(
+        labels.iter().any(|label| label
+            == "Claude Code isn't installed on this computer. Install it, then try again."),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label == "Install Claude Code"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label == "Try again"),
+        "{labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .all(|label| !label.contains("isn't connected") && label != "Reconnect"),
+        "{labels:?}"
+    );
+
+    // Once Accounts sees the CLI installed, Try again stays available without
+    // offering Install again.
+    app.account_ui.set_cli_for_test(Provider::Claude, true);
+    let labels = recovery_labels(app.card_view(card, true, false));
+    assert!(
+        labels.iter().any(|label| label == "Try again"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().all(|label| label != "Install Claude Code"),
+        "{labels:?}"
+    );
+}
+
+#[test]
+fn missing_cli_start_failure_on_existing_chat_does_not_enter_reconnect_loop() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    for provider in Provider::ALL {
+        app.account_ui.set_cli_for_test(provider, false);
+    }
+    let card = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
+    let session = chat_runtime(&app, card).session.clone();
+    drop(app.start_chat(card, session, chat::Intent::RetryStart, None, false));
+    let target = chat_runtime_attempt(&app, card);
+    answer_start(
+        &mut app,
+        target,
+        Err(chat::StartFailure::retry(
+            chat::failure::provider_not_installed("claude"),
+        )),
+    );
+
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.is_draft());
+    assert!(runtime.disconnected);
+    assert_eq!(runtime.missing_cli_provider(), Some(Provider::Claude));
+    assert!(!runtime.connection_offer_stands());
+    assert!(!runtime.says_reconnecting());
+    assert!(!runtime.sends_by_reconnecting());
+    assert_eq!(runtime.readiness(false, false), stopped::Readiness::Cannot);
+    assert_eq!(
+        runtime.way_back("send", false).as_deref(),
+        Some("Install Claude Code, press Try again above, then send.")
+    );
+
+    let labels = recovery_labels(app.card_view(card, true, false));
+    assert!(
+        labels.iter().any(|label| label
+            == "Claude Code isn't installed on this computer. Install it, then try again."),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label == "Install Claude Code"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label == "Try again"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().all(|label| {
+            !label.contains("isn't connected")
+                && !label.contains("didn't connect")
+                && label != "Reconnect"
+        }),
+        "{labels:?}"
+    );
+
+    // Once Accounts sees the CLI installed, Try again stays available without
+    // offering Install again.
+    app.account_ui.set_cli_for_test(Provider::Claude, true);
+    let labels = recovery_labels(app.card_view(card, true, false));
+    assert!(
+        labels.iter().any(|label| label == "Try again"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().all(|label| label != "Install Claude Code"),
+        "{labels:?}"
+    );
+
+    // A later unrelated error replaces the missing-CLI recovery.
+    chat_runtime_mut(&mut app, card).error = Some("Daemon disconnected".into());
+    assert_eq!(chat_runtime(&app, card).missing_cli_provider(), None);
 }
 
 /// A draft opened on a provider Accounts already found missing, as one
@@ -47746,6 +47940,62 @@ fn stale_pagination_edge_error_from_older_daemon_clears_state_without_showing_an
         Some("Provider history request failed")
     );
     assert_eq!(runtime.page_request, None);
+}
+
+/// What a chat kept as it ended may not be all of it. Going to the rest is no
+/// failure of the chat, which shows its result all the same.
+#[test]
+fn messages_an_ended_chat_did_not_keep_leave_no_failure_on_it() {
+    let (mut app, card, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_later = true;
+        snapshot.history.after = 200;
+    });
+    let ask = |app: &mut Cagents, command, result| {
+        drop(app.chat_send(target, command, false));
+        settle(app, card, result);
+    };
+    let unmarked = |app: &Cagents| {
+        let runtime = chat_runtime(app, card);
+        assert_eq!(runtime.error, None);
+        assert!(runtime.failures.is_empty() && runtime.unplaced_failures.is_empty());
+        assert!(runtime.failure_ui.incidents.is_empty());
+        assert_eq!((runtime.page_request, runtime.sought), (None, None));
+    };
+
+    for refusal in [
+        chat::failure::HISTORY_NOT_KEPT,
+        chat::failure::HISTORY_NOT_KEPT_PAUSED,
+    ] {
+        // Scrolling through the space that stands for them.
+        for index in [200, 230] {
+            ask(&mut app, Command::Seek { index }, Err(refusal.into()));
+            unmarked(&app);
+            assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        }
+        // Home and End are answered, until something else is shown.
+        for (edge, command) in [
+            (scroll::Edge::Start, Command::Seek { index: 0 }),
+            (scroll::Edge::Latest, Command::Refresh),
+        ] {
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .scroll_memory
+                .request_edge(None, edge);
+            ask(&mut app, command, Err(refusal.into()));
+            unmarked(&app);
+            assert_eq!(chat_runtime(&app, card).composer_note(), Some(refusal));
+            ask(&mut app, Command::Seek { index: 300 }, Ok(()));
+            assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        }
+    }
+
+    // Any other reason is a failure.
+    let failure = "The conversation can't be read";
+    ask(&mut app, Command::Seek { index: 200 }, Err(failure.into()));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.error.as_deref(), Some(failure));
+    assert_eq!(runtime.unplaced_failures, [failure]);
 }
 
 #[test]

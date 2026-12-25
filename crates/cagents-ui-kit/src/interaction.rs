@@ -1309,11 +1309,11 @@ impl<'a> DisabledReason<'a> {
     }
 }
 
-/// `content` in the tooltip wrapper a [`disabled_tooltip`] puts it in, with
-/// no tip. A control that wraps itself in one only while disabled takes this
-/// while it can be pressed, so its widget tree keeps one shape and the
-/// keyboard stays on it when it greys out.
-pub(crate) fn tipless_tooltip<'a, Message: 'a>(
+/// `content` in the tooltip wrapper a [`tooltip`] or [`disabled_tooltip`] puts
+/// it in, with no tip. A control that carries a tooltip only in some states
+/// takes this otherwise, so its widget tree keeps one shape and hover/keyboard
+/// focus stays on it across transitions.
+pub fn tipless_tooltip<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     Effect {
@@ -2685,6 +2685,26 @@ pub fn focus_holding_layer<'a, Message: 'a>(
     Element::new(Layers {
         children: [base, front],
         front_exclusive: false,
+        base_shows: true,
+        front_holds_focus: holds_focus,
+    })
+}
+
+/// As [`focus_holding_layer`], and while `front_exclusive` the front owns
+/// input, keyboard traversal, accessibility and drag destinations as
+/// [`covering_layer`] does while keeping `base` drawn beneath it.
+///
+/// Keeping one [`Layers`] node whether `front_exclusive` is set or not
+/// preserves retained widget state in both layers across the transition.
+pub fn focus_holding_covering_layer<'a, Message: 'a>(
+    base: Element<'a, Message>,
+    front: Element<'a, Message>,
+    holds_focus: bool,
+    front_exclusive: bool,
+) -> Element<'a, Message> {
+    Element::new(Layers {
+        children: [base, front],
+        front_exclusive,
         base_shows: true,
         front_holds_focus: holds_focus,
     })

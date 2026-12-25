@@ -375,7 +375,10 @@ fn adoption_checkpoint_prevents_ring_overflow_on_valid_history_double_crash() {
     // Emit 450 KiB (below CHECKPOINT_INTERVAL = 512 KiB), so origin remains 0.
     let mut pre_crash = vec![b'a'; 450 << 10];
     pre_crash.extend_from_slice(b"\r\nPRE_CRASH\r\n");
-    emit(&mut recorder, &mut parser, &pipe, &pre_crash);
+    // More than a pipe holds at once.
+    for part in pre_crash.chunks(4096) {
+        emit(&mut recorder, &mut parser, &pipe, part);
+    }
     assert_eq!(holder.origin(), 0);
     assert_eq!(holder.available(), Some(pre_crash.len()));
     drop(recorder);
