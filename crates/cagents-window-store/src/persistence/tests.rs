@@ -2451,6 +2451,7 @@ fn kept_chat_drafts_survive_a_restart() {
         closed_at_unix_ms: at,
         returned_terminal: None,
         unconfirmed: Vec::new(),
+        unsent_attachments: false,
     };
     let returned = KeptChatDraft {
         returned_terminal: Some(returned_terminal),
@@ -3178,6 +3179,7 @@ fn waiting_messages_are_saved_for_open_chats_and_absent_keys_read_empty() {
         }),
         messages: vec![message],
         stopped: false,
+        returning: vec!["asked back".into()],
         restored: None,
     };
     workspace.chat_waiting_messages.insert(chat, queue.clone());

@@ -16,6 +16,58 @@ pub(super) fn has_diagnostic(reason: &str) -> bool {
         .is_empty()
 }
 
+/// The answer to whoever wrote a message OMP didn't take, which gives them
+/// the message back.
+pub(super) fn refused_prompt(request: &str, reason: &str) -> PromptAcknowledgement {
+    let message = crate::chat::failure::OMP_PROMPT_REFUSED;
+    let reason = reason[..reason.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)].trim();
+    PromptAcknowledgement::Settled {
+        request: request.into(),
+        result: Err(if reason.is_empty() {
+            message.into()
+        } else {
+            format!("{message} {reason}")
+        }),
+    }
+}
+
+/// Which of the reader's messages in `handed` each of `entries` is, which the
+/// Stop `stop` took back from one queue. OMP held those `held` before the Stop,
+/// and `cut` entries are missing at the end.
+pub(super) fn match_returned(
+    entries: &[Value],
+    handed: &VecDeque<Handed>,
+    held: &[usize],
+    cut: bool,
+    stop: u64,
+) -> Vec<Option<usize>> {
+    // OMP reads them in order, so it returns the last ones it held, though
+    // perhaps in words of its own.
+    if !cut
+        && handed.iter().all(|message| message.stop.is_none())
+        && let Some(read) = held.len().checked_sub(entries.len())
+        && held[read..].iter().zip(entries).all(|(at, entry)| {
+            handed[*at].may_be_rewritten() || handed[*at].says(text(entry, "text"))
+        })
+    {
+        return held[read..].iter().copied().map(Some).collect();
+    }
+    let mut matched = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let said = text(entry, "text");
+        let free = |at: &usize| !matched.contains(&Some(*at)) && handed[*at].says(said);
+        let at = held.iter().copied().find(free).or_else(|| {
+            (0..handed.len())
+                // The Stop it names may be a later one, sent before this
+                // one's answer.
+                .filter(|at| handed[*at].stop.is_some() && handed[*at].sequence < stop)
+                .find(free)
+        });
+        matched.push(at);
+    }
+    matched
+}
+
 pub(super) fn prompt_failure_notice(reason: &str, refused: bool) -> Item {
     const REASON_PREVIEW_BYTES: usize = 160;
     let heading = if refused {
@@ -62,9 +114,15 @@ pub(super) fn prompt_failure_reason<'a>(
 
 /// `reason` for a prompt whose conversation the pane has since left. The notice
 /// carries the pane's name and opens it, so it says the failure isn't that of
-/// the chat now there.
-pub(super) fn earlier_chat_failure(reason: &str) -> String {
-    format!("An earlier chat in this pane failed: {reason}")
+/// the chat now there, and which it was where `chat` names it.
+pub(super) fn earlier_chat_failure(chat: Option<&str>, reason: &str) -> String {
+    match chat {
+        Some(chat) => {
+            let chat = crate::notifications::presentation::title(chat);
+            format!("“{chat}”, an earlier chat in this pane, failed: {reason}")
+        }
+        None => format!("An earlier chat in this pane failed: {reason}"),
+    }
 }
 
 pub(super) fn publish_detached_failure(request: &str, reason: &str, step: &mut Step) {

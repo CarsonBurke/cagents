@@ -358,15 +358,27 @@ fn a_cancelled_file_copy_hangs_up_while_the_device_reads_the_file() {
     finished(worker);
 }
 
-/// Cancelling ends whatever a copy, or the look at the device's file after
-/// it, waits for: a device that doesn't greet as much as one that doesn't
-/// answer. The device isn't taken for one that went away. Runs in a process
-/// of its own, whose daemon socket is this test's.
+/// Cancelling ends whatever a copy, the look at the device's file after it, or
+/// the check of what deleting a worktree would lose waits for: a device that
+/// doesn't greet as much as one that doesn't answer. The device isn't taken for
+/// one that went away. Runs in a process of its own, whose daemon socket is
+/// this test's.
 #[cfg(feature = "ui")]
 #[test]
-fn a_cancelled_copy_or_look_ends_before_and_after_the_device_greets() {
-    use super::{file_download, request_observed_unless};
-    use crate::{daemon_health, process::CancellationToken};
+fn a_cancelled_copy_look_or_check_ends_before_and_after_the_device_greets() {
+    use super::{
+        file_download, request_observed_unless, request_worktree_deletion_unless,
+        request_worktree_removal_check,
+    };
+    use crate::{
+        daemon_health,
+        process::CancellationToken,
+        terminal_ipc::{
+            FrameCodec, MAX_FRAME_BYTES,
+            capabilities::{Capabilities, Capability},
+            named::Frame,
+        },
+    };
     const CHILD: &str = "CAGENTS_TEST_CANCELLED_DEVICE_READ";
 
     if std::env::var_os(CHILD).is_none() {
@@ -374,7 +386,7 @@ fn a_cancelled_copy_or_look_ends_before_and_after_the_device_greets() {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "device_service::request_tests::a_cancelled_copy_or_look_ends_before_and_after_the_device_greets",
+                "device_service::request_tests::a_cancelled_copy_look_or_check_ends_before_and_after_the_device_greets",
                 "--nocapture",
             ])
             .env_clear()
@@ -404,9 +416,28 @@ fn a_cancelled_copy_or_look_ends_before_and_after_the_device_greets() {
     let look = |cancel: &CancellationToken| {
         request_observed_unless("/device".as_ref(), "video.mkv".as_ref(), cancel).is_err()
     };
-    let reads: [(&str, &dyn Fn(&CancellationToken) -> bool); 2] =
-        [("copy", &copy), ("look", &look)];
-    for (name, read) in reads {
+    let check = |cancel: &CancellationToken| {
+        let request = crate::worktree_deletion::Request::Review {
+            repository: "/device/.git".into(),
+            path: "/device/.worktrees/feature".into(),
+        };
+        request_worktree_deletion_unless(request, cancel).is_err()
+    };
+    let older_check = |cancel: &CancellationToken| {
+        request_worktree_removal_check("/device".into(), "feature".into(), cancel).is_err()
+    };
+    let none = Capabilities::default();
+    let reads: [(&str, Capabilities, &dyn Fn(&CancellationToken) -> bool); 4] = [
+        ("copy", none, &copy),
+        ("look", none, &look),
+        (
+            "check",
+            Capabilities::only(Capability::WorktreeDeletion),
+            &check,
+        ),
+        ("older check", none, &older_check),
+    ];
+    for (name, capabilities, read) in reads {
         for greets in [false, true] {
             let cancel = CancellationToken::new();
             thread::scope(|scope| {
@@ -414,23 +445,33 @@ fn a_cancelled_copy_or_look_ends_before_and_after_the_device_greets() {
                     let mut peer = connected(&listener);
                     let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
                     if greets {
-                        reply(
-                            &mut peer,
-                            &hello,
-                            ServerMessage::Response {
+                        let welcome = ServerEnvelope {
+                            version: PROTOCOL_VERSION,
+                            request_id: Some(hello.request_id),
+                            proof: proof(),
+                            message: ServerMessage::Response {
                                 response: ServerResponse::Connected {
                                     proof: proof(),
                                     resumed: vec![],
                                 },
                             },
-                        );
+                        };
+                        write_frame(&mut peer, &capabilities.with_frame(welcome)).unwrap();
                         let auth = authenticate(&mut peer, &Authority::default());
                         accepted(&mut peer, &auth);
-                        let asked: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
-                        assert!(matches!(
-                            asked.request,
-                            ClientRequest::DeviceOperation { .. }
-                        ));
+                        let asked = FrameCodec::new(MAX_FRAME_BYTES)
+                            .read_decoding(&mut peer, Frame::<ClientEnvelope>::decode)
+                            .unwrap()
+                            .unwrap();
+                        match asked {
+                            Frame::Baseline(asked) => assert!(matches!(
+                                asked.request,
+                                ClientRequest::DeviceOperation { .. }
+                            )),
+                            Frame::Named(asked) => {
+                                assert_eq!(asked.capability(), Some(Capability::WorktreeDeletion));
+                            }
+                        }
                     }
                     cancel.cancel();
                     assert!(
