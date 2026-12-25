@@ -728,6 +728,19 @@ pub(super) fn card_restore_notice(
     .with_key(NoticeKey::CardRestore(warning.card))
 }
 
+/// This window's saved data was damaged, and a new file has what could still
+/// be read of it. The damaged one is `kept`.
+pub(super) fn damaged_window_notice(kept: &std::path::Path) -> TransientNotice {
+    TransientNotice::warning(
+        Raised::Background,
+        "This window's saved data was damaged. What could still be read is back.",
+    )
+    .with_details(format!(
+        "Your chats and terminals are not affected, but panes, or messages you hadn't sent, can be missing. The damaged file is kept at {}.",
+        kept.display()
+    ))
+}
+
 /// Says that panes this window showed of other devices are missing from it,
 /// if `unread` layouts of theirs could not be restored. Not a count of
 /// devices: a damaged value may have held any number of them.
@@ -1302,7 +1315,7 @@ pub(super) fn save_lane_view(
         _,
         String,
         String,
-        &'static str,
+        Cow<'static, str>,
         Option<Element<'_, Message>>,
     ) = match &health.health {
         SessionSaveHealth::Healthy => return None,
@@ -1320,7 +1333,7 @@ pub(super) fn save_lane_view(
                 "Database: {path}\nFirst failure: {} · Attempts: {attempts}\nLast saved: {last_success}",
                 unix_time_label(*first_failed_at_unix_ms),
             ),
-            "Automatic retries are still running; cagents remains usable.",
+            "Automatic retries are still running; cagents remains usable.".into(),
             None,
         ),
         SessionSaveHealth::RetryExhausted {
@@ -1331,7 +1344,15 @@ pub(super) fn save_lane_view(
             // A requested retry keeps its button, busy, so the notice
             // doesn't jump while the writer works, and the button says
             // the retry is under way.
-            let guidance = category.guidance();
+            let guidance = if category.clears_by_itself() {
+                format!(
+                    "{} cagents also keeps trying on its own.",
+                    category.guidance()
+                )
+                .into()
+            } else {
+                category.guidance().into()
+            };
             let action = Some(notice_surface_busy_action(
                 "Retry save",
                 "Retrying save…",
@@ -1363,7 +1384,7 @@ pub(super) fn save_lane_view(
                 "Database: {path}\nRecovered: {}\nLast saved: {last_success}",
                 unix_time_label(*recovered_at_unix_ms),
             ),
-            "Changes are being saved again.",
+            "Changes are being saved again.".into(),
             Some(
                 crate::ui_controls::icon_button(Icon::Close, "Dismiss")
                     .id(widget::Id::new("session-save.acknowledge-recovery"))
@@ -1376,7 +1397,8 @@ pub(super) fn save_lane_view(
             NoticeSeverity::Error,
             "Changes in this window can't be saved".to_owned(),
             format!("Database: {path}\nLast saved: {last_success}"),
-            "Keep cagents open if you need the running terminals, then restart it to save again.",
+            "Keep cagents open if you need the running terminals, then restart it to save again."
+                .into(),
             None,
         ),
     };

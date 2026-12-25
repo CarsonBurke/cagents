@@ -188,6 +188,40 @@ pub fn typed_text(event: &cosmic::iced::keyboard::Event) -> Option<&str> {
     }
 }
 
+/// Whether `event` would type into, edit or send what is behind an open menu.
+/// The menu takes such a key or does nothing with it, so what the reader
+/// types never lands in a field the menu covers. A chord ([`is_chord`]) goes
+/// on, as the window's shortcuts do, and so do the keys that move the
+/// keyboard, such as Tab.
+pub(crate) fn types(event: &cosmic::iced::Event) -> bool {
+    use cosmic::iced::{
+        Event,
+        advanced::input_method,
+        keyboard::{self, Key, key::Named},
+    };
+    match event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            text,
+            modifiers,
+            ..
+        }) => {
+            !is_chord(*modifiers)
+                && (matches!(
+                    key,
+                    Key::Named(Named::Enter | Named::Backspace | Named::Delete)
+                ) || text
+                    .as_ref()
+                    .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control)))
+        }
+        Event::InputMethod(event) => matches!(
+            event,
+            input_method::Event::Preedit(..) | input_method::Event::Commit(_)
+        ),
+        _ => false,
+    }
+}
+
 /// A picker's result rows, on which typing goes on searching: a letter typed
 /// while a row has focus becomes `on_type(letter)`, for the picker to add to
 /// its search field's query, as a palette does. Keep the field itself outside
@@ -1258,6 +1292,8 @@ thread_local! {
     /// Whether the last press a [`notes_input`] surface saw was the
     /// pointer's or a finger's rather than a key's.
     static POINTER_PRESSED_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`pointer_presses`].
+    static POINTER_PRESSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Whether the pointer pressed or moved since the last key: see
     /// [`pointer_used_last`].
     static POINTER_USED_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1275,6 +1311,9 @@ thread_local! {
     /// Whether the Space held down pressed a control, whose repeats then
     /// type nothing where the press took the keyboard.
     static SPACE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The keys held down whose presses a menu took: see [`follows_menu_key`].
+    static MENU_KEYS: RefCell<Vec<cosmic::iced::keyboard::key::Physical>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 /// Whether a Space pressed a control since [`take_space_press`] last asked.
@@ -1318,6 +1357,54 @@ fn repeats_space_press(event: &Event) -> bool {
             Event::Keyboard(keyboard::Event::KeyPressed { key, repeat: true, .. })
                 if *key == keyboard::Key::Character(" ".into())
         )
+}
+
+/// Notes that an open menu took `event`, when it is a key's press. A repeat is
+/// no press of its own: a key held since before the menu opened is let go of
+/// where its press went.
+pub(crate) fn note_menu_key(event: &Event) {
+    use cosmic::iced::keyboard;
+    if let Event::Keyboard(keyboard::Event::KeyPressed {
+        physical_key,
+        repeat: false,
+        ..
+    }) = event
+    {
+        MENU_KEYS.with_borrow_mut(|keys| {
+            if !keys.contains(physical_key) {
+                keys.push(*physical_key);
+            }
+        });
+    }
+}
+
+/// Whether `event` is what is left of a press a menu took: a repeat, or the
+/// key let go of. The press may have closed the menu, and what is behind it
+/// has no use for the rest.
+pub(crate) fn follows_menu_key(event: &Event) -> bool {
+    use cosmic::iced::keyboard;
+    MENU_KEYS.with_borrow_mut(|keys| match event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            physical_key,
+            repeat: true,
+            ..
+        }) => keys.contains(physical_key),
+        Event::Keyboard(
+            keyboard::Event::KeyPressed { physical_key, .. }
+            | keyboard::Event::KeyReleased { physical_key, .. },
+        ) => {
+            let before = keys.len();
+            keys.retain(|key| key != physical_key);
+            keys.len() != before
+                && matches!(event, Event::Keyboard(keyboard::Event::KeyReleased { .. }))
+        }
+        // Another window may have its release.
+        Event::Window(window::Event::Unfocused) => {
+            keys.clear();
+            false
+        }
+        _ => false,
+    })
 }
 
 /// `content`, noting whether the reader's last press there was a key or the
@@ -1431,6 +1518,12 @@ pub fn pointer_pressed_last() -> bool {
     POINTER_PRESSED_LAST.get()
 }
 
+/// A count that every press of the pointer's or a finger's moves on, so that
+/// one kept from earlier tells whether there has been a press since.
+pub fn pointer_presses() -> u64 {
+    POINTER_PRESSES.get()
+}
+
 /// Whether the pointer has pressed or moved since the last key a
 /// [`notes_input`] surface saw, so that focus arriving now is the pointer's
 /// doing: a press, or its motion into a pane that focus follows it to.
@@ -1442,6 +1535,7 @@ pub fn pointer_used_last() -> bool {
 /// outside still means the reader has the pointer in hand.
 fn note_pointer_press() {
     POINTER_PRESSED_LAST.set(true);
+    POINTER_PRESSES.set(POINTER_PRESSES.get().wrapping_add(1));
     POINTER_USED_LAST.set(true);
     KEY_PRESSED_CONTROL.set(None);
     FOCUS_STEPPED_LAST.set(false);
@@ -3860,7 +3954,8 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 }
                 _ => {}
             }
-            if repeats_space_press(event) {
+            let follows_menu_key = follows_menu_key(event);
+            if repeats_space_press(event) || follows_menu_key {
                 shell.capture_event();
                 return;
             }

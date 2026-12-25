@@ -812,6 +812,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -840,6 +841,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -5072,6 +5074,7 @@ impl Adapter for Echo {
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
+            prompt_queued: false,
             follow_ups: Vec::new(),
             held_prompt: None,
             notification_preview: None,
@@ -5093,6 +5096,7 @@ impl Adapter for Echo {
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
+            prompt_queued: false,
             follow_ups: Vec::new(),
             held_prompt: None,
             notification_preview: None,
@@ -5111,6 +5115,7 @@ impl Adapter for Echo {
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
+            prompt_queued: false,
             follow_ups: Vec::new(),
             held_prompt: None,
             notification_preview: None,
@@ -5971,6 +5976,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -5992,6 +5998,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -6157,6 +6164,7 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -6183,6 +6191,7 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -6302,6 +6311,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -6324,6 +6334,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -6499,6 +6510,7 @@ impl Adapter for WebSocketFixture {
                 execution_without_usage: None,
                 execution_capture: None,
                 prompt_acknowledgement: None,
+                prompt_queued: false,
                 follow_ups: Vec::new(),
                 held_prompt: None,
                 notification_preview: None,
@@ -6873,6 +6885,195 @@ fn unix_websocket_rejects_oversized_frame_before_receiving_its_payload() {
     );
     release.send(()).unwrap();
     server.join().unwrap();
+}
+
+/// A provider that starts its next turn by itself, as Codex does for a goal,
+/// and with `asks` is asked for something whenever a turn ends.
+#[derive(Default)]
+struct TurnAfterTurn {
+    asks: bool,
+    running: Option<u64>,
+    interrupted: Option<u64>,
+}
+
+impl Adapter for TurnAfterTurn {
+    fn initialize(&mut self) -> Result<Step, String> {
+        Ok(Step {
+            writes: vec![json!("hello")],
+            ..Step::default()
+        })
+    }
+
+    fn command(&mut self, command: Command) -> Result<Step, String> {
+        if command != Command::Interrupt {
+            return Err("fixture only stops turns".into());
+        }
+        self.interrupted = self.running;
+        Ok(Step {
+            writes: vec![json!({"interrupt": self.running})],
+            ..Step::default()
+        })
+    }
+
+    fn unstopped_turn_runs(&self) -> bool {
+        self.running.is_some() && self.running != self.interrupted
+    }
+
+    fn receive(&mut self, frame: Value) -> Result<Step, String> {
+        self.running = frame["turn"].as_u64();
+        let writes = match self.running {
+            None if self.asks => vec![json!("suggest")],
+            _ => Vec::new(),
+        };
+        Ok(Step {
+            writes,
+            events: vec![Event::Status {
+                busy: self.running.is_some(),
+                detail: String::new(),
+            }],
+            ..Step::default()
+        })
+    }
+}
+
+/// Closes the chat during its first turn. Returns how closing failed, as it
+/// does when its time is up with a turn that nothing interrupted.
+fn close_in_the_first_turn(spec: ProcessSpec, asks: bool) -> Option<String> {
+    let mut adapter: Box<dyn Adapter> = Box::new(TurnAfterTurn {
+        asks,
+        ..TurnAfterTurn::default()
+    });
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| snapshot.busy);
+    handle.close().unwrap();
+    handle.failure()
+}
+
+#[test]
+fn closing_interrupts_a_turn_that_starts_in_the_read_that_ends_another() {
+    let peer = r#"
+import json, sys
+def expect(wanted):
+    asked = json.loads(sys.stdin.readline())
+    if asked != wanted:
+        sys.exit(f"{asked} instead of {wanted}")
+def send(*turns):
+    sys.stdout.write("".join(json.dumps({"turn": turn}) + "\n" for turn in turns))
+    sys.stdout.flush()
+expect("hello")
+send(1)
+expect({"interrupt": 1})
+send(None, 2)
+expect("suggest")
+expect({"interrupt": 2})
+send(None)
+sys.stdin.read()
+"#;
+    let spec = json_lines_spec(
+        vec!["-I".into(), "-c".into(), peer.into()],
+        "/usr/bin/python3",
+    );
+    assert_eq!(close_in_the_first_turn(spec, true), None);
+}
+
+/// As [`close_in_the_first_turn`], over a WebSocket. The server answers each
+/// expected request with the turns that then run, and `ends` the connection.
+fn close_a_websocket_in_the_first_turn(
+    asks: bool,
+    exchanges: Vec<(Value, Vec<Option<u64>>)>,
+    ends: impl FnOnce(tungstenite::WebSocket<UnixStream>) + Send + 'static,
+) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    use tungstenite::Message;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("turns.sock");
+    let listener = crate::descriptor::bind(&path).unwrap();
+    let metadata = std::fs::metadata(&path).unwrap();
+    let server = thread::spawn(move || {
+        let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        for (wanted, turns) in exchanges {
+            let asked = socket.read().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(asked.to_text().unwrap()).unwrap(),
+                wanted
+            );
+            // Flushed together, so one read can bring them all.
+            for turn in turns {
+                let frame = json!({"turn": turn}).to_string();
+                socket.write(Message::Text(frame.into())).unwrap();
+            }
+            socket.flush().unwrap();
+        }
+        ends(socket);
+    });
+    let spec = ProcessSpec {
+        transport: TransportSpec::UnixWebSocket {
+            socket: path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
+        ..json_lines_spec(Vec::new(), "/nonexistent/codex-websocket-fixture")
+    };
+    let failure = close_in_the_first_turn(spec, asks);
+    server.join().unwrap();
+    failure
+}
+
+#[test]
+fn closing_a_websocket_interrupts_a_turn_that_starts_as_another_ends() {
+    let asked = (json!("suggest"), Vec::new());
+    for asks in [true, false] {
+        let mut exchanges = vec![
+            (json!("hello"), vec![Some(1)]),
+            (json!({"interrupt": 1}), vec![None, Some(2)]),
+        ];
+        exchanges.extend(asks.then(|| asked.clone()));
+        exchanges.push((json!({"interrupt": 2}), vec![None]));
+        exchanges.extend(asks.then(|| asked.clone()));
+        let failure = close_a_websocket_in_the_first_turn(asks, exchanges, |mut socket| {
+            assert!(matches!(
+                socket.read().unwrap(),
+                tungstenite::Message::Close(_)
+            ));
+        });
+        assert_eq!(failure, None, "asks: {asks}");
+    }
+}
+
+#[test]
+fn a_turn_that_starts_after_the_websockets_close_frame_fails_nothing() {
+    let exchanges = vec![
+        (json!("hello"), vec![Some(1)]),
+        (json!({"interrupt": 1}), vec![None]),
+    ];
+    let failure = close_a_websocket_in_the_first_turn(false, exchanges, |mut socket| {
+        assert!(matches!(
+            socket.read().unwrap(),
+            tungstenite::Message::Close(_)
+        ));
+        // Already on its way. Tungstenite sends no text after a close.
+        let start = br#"{"turn":2}"#;
+        let mut frame = vec![0x81, start.len() as u8];
+        frame.extend_from_slice(start);
+        socket.get_mut().write_all(&frame).unwrap();
+    });
+    assert_eq!(failure, None);
+}
+
+#[test]
+fn a_websocket_lost_before_the_interrupted_turn_ends_fails_the_close() {
+    let exchanges = vec![
+        (json!("hello"), vec![Some(1)]),
+        (json!({"interrupt": 1}), Vec::new()),
+    ];
+    assert!(close_a_websocket_in_the_first_turn(false, exchanges, drop).is_some());
 }
 
 // Use the real Claude adapter with a private synthetic executable. The
@@ -11838,6 +12039,7 @@ fn repeated_failed_verifications_keep_only_bounded_latest_detail_and_history() {
 /// also behind another, while the conversation goes on taking commands.
 #[test]
 fn each_message_the_provider_answers_later_is_answered_by_itself() {
+    use crate::chat::failure::delivery::LOST_DELIVERY_OUTCOME;
     struct Answers(crossbeam_channel::Sender<()>);
     impl Adapter for Answers {
         fn initialize(&mut self) -> Result<Step, String> {
@@ -11862,18 +12064,19 @@ fn each_message_the_provider_answers_later_is_answered_by_itself() {
                         ..Step::default()
                     }
                 }
-                // The provider's answer to the message `model` names.
-                Command::SetModel { model, .. } => Step {
-                    prompt_acknowledgement: Some(PromptAcknowledgement::Settled {
-                        result: if model.starts_with("refused") {
-                            Err(format!("fixture refuses {model}"))
-                        } else {
-                            Ok(())
-                        },
-                        request: model,
-                    }),
-                    ..Step::default()
-                },
+                // The provider's answer to each message `model` names.
+                Command::SetModel { model, .. } => {
+                    let mut step = Step::default();
+                    for message in model.split('+') {
+                        let result = match message {
+                            "refused" => Err(format!("fixture refuses {message}")),
+                            "unconfirmed" => Err(LOST_DELIVERY_OUTCOME.into()),
+                            _ => Ok(()),
+                        };
+                        step.settle_prompt(message.into(), result);
+                    }
+                    step
+                }
                 _ => return Err("unsupported fixture command".into()),
             })
         }
@@ -11932,6 +12135,15 @@ fn each_message_the_provider_answers_later_is_answered_by_itself() {
         assert_eq!(
             refused.join().unwrap(),
             Err(Rejection::Refused("fixture refuses refused".into()))
+        );
+        // One frame can answer for several, and not know what became of one.
+        let unconfirmed = send("unconfirmed");
+        let kept = send("kept");
+        answer("unconfirmed+kept");
+        assert_eq!(kept.join().unwrap(), Ok(()));
+        assert_eq!(
+            unconfirmed.join().unwrap(),
+            Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into()))
         );
     }
     // One the provider never answers may have been taken.
@@ -12165,7 +12377,8 @@ fn a_message_sent_while_a_stop_is_unconfirmed_waits_in_the_queue() {
 /// not until asked, so the chat waits for the provider to say that it works.
 #[test]
 fn a_message_an_idle_provider_queues_does_not_make_the_chat_look_at_work() {
-    struct Queues(crossbeam_channel::Sender<()>);
+    use super::super::PromptMode;
+    struct Queues(crossbeam_channel::Sender<PromptMode>);
     impl Adapter for Queues {
         fn initialize(&mut self) -> Result<Step, String> {
             Ok(Step::default())
@@ -12173,24 +12386,34 @@ fn a_message_an_idle_provider_queues_does_not_make_the_chat_look_at_work() {
         fn command(&mut self, command: Command) -> Result<Step, String> {
             Ok(match command {
                 Command::Compact => Step {
-                    events: vec![Event::Ready(true)],
+                    events: vec![
+                        Event::Ready(true),
+                        Event::Capabilities(super::super::Capabilities {
+                            queue: true,
+                            ..Default::default()
+                        }),
+                    ],
                     ..Step::default()
                 },
-                Command::Prompt { text, .. } => {
-                    self.0.send(()).unwrap();
+                Command::Prompt { text, mode, .. } => {
+                    self.0.send(mode).unwrap();
                     Step {
+                        // With nothing ahead of it, a message to queue starts
+                        // the turn itself.
+                        prompt_queued: mode == PromptMode::Queue && text != "alone",
                         prompt_acknowledgement: Some(PromptAcknowledgement::Pending(text)),
                         ..Step::default()
                     }
                 }
-                // The provider's answer to the message.
-                _ => Step {
+                // The provider's answer to the message `model` names.
+                Command::SetModel { model, .. } => Step {
                     prompt_acknowledgement: Some(PromptAcknowledgement::Settled {
-                        request: "message".into(),
+                        request: model,
                         result: Ok(()),
                     }),
                     ..Step::default()
                 },
+                _ => return Err("unsupported fixture command".into()),
             })
         }
         fn receive(&mut self, _: Value) -> Result<Step, String> {
@@ -12215,26 +12438,41 @@ fn a_message_an_idle_provider_queues_does_not_make_the_chat_look_at_work() {
     let handle =
         LocalHandle::start(spec, Box::new(Queues(taken)), initial, store, None, |_| {}).unwrap();
     handle.command(Command::Compact).unwrap();
-    for (mode, busy) in [
-        (super::super::PromptMode::Queue, false),
-        // One that starts the turn is at work before the provider says so.
-        (super::super::PromptMode::Send, true),
-    ] {
-        let sender = thread::spawn({
-            let handle = handle.clone();
-            move || {
-                handle.try_command(Command::Prompt {
-                    text: "message".into(),
-                    attachments: Vec::new(),
-                    mode,
-                })
-            }
+    let send = |text: &'static str, mode| {
+        let handle = handle.clone();
+        let sender = thread::spawn(move || {
+            handle.try_command(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode,
+            })
         });
-        submitted.recv_timeout(Duration::from_secs(5)).unwrap();
-        handle.command(Command::Refresh).unwrap();
-        assert_eq!(sender.join().unwrap(), Ok(()));
-        assert_eq!(handle.snapshot(None).unwrap().busy, busy);
-    }
+        let went = submitted.recv_timeout(Duration::from_secs(5)).unwrap();
+        (sender, went)
+    };
+    let answer = |message: &str| {
+        handle
+            .command(Command::SetModel {
+                model: message.into(),
+                reasoning: None,
+            })
+            .unwrap();
+    };
+    let (behind, _) = send("behind", PromptMode::Queue);
+    answer("behind");
+    assert_eq!(behind.join().unwrap(), Ok(()));
+    assert!(!handle.snapshot(None).unwrap().busy);
+    // One that starts the turn is at work before the provider says so, and
+    // what is sent meanwhile waits for the next.
+    let (alone, _) = send("alone", PromptMode::Queue);
+    let (next, went) = send("next", PromptMode::Send);
+    assert_eq!(went, PromptMode::Queue);
+    assert!(!alone.is_finished(), "its answer is still to come");
+    assert!(handle.snapshot(None).unwrap().busy);
+    answer("alone");
+    answer("next");
+    assert_eq!(alone.join().unwrap(), Ok(()));
+    assert_eq!(next.join().unwrap(), Ok(()));
     handle.close().unwrap();
 }
 

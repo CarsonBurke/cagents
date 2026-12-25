@@ -3724,7 +3724,52 @@ fn shared_removal_scope_preserves_nested_folders_and_linked_git_worktrees() {
         "removing a child still owns its scope beneath another project's root"
     );
     let mut missing = model;
-    missing.projects[1].repository = root.join("missing.git");
+    let gone = folder.join("gone");
+    missing.projects[1].repository = gone.join(".git");
+    let scope = shared_project_session_scope(
+        std::slice::from_ref(&folder),
+        &folder,
+        &missing.projects,
+        list_worktree_paths,
+    )
+    .expect("a project whose folder is gone doesn't stop another's removal");
+    assert!(scope.contains(&folder.join("owned")));
+    assert!(!scope.contains(&gone.join("work")));
+    assert!(!scope.contains(&child.join("work")));
+
+    // Its worktrees elsewhere say which repository they belong to.
+    let away = root.join("away");
+    std::fs::rename(&git_root, &away).unwrap();
+    missing.projects[1].repository = git_root.join(".git");
+    let scope = |folder: &Path| {
+        shared_project_session_scope(
+            &[folder.to_path_buf()],
+            folder,
+            &missing.projects,
+            list_worktree_paths,
+        )
+        .unwrap()
+    };
+    std::fs::create_dir(linked.join("work")).unwrap();
+    assert!(!scope(&folder).contains(&linked));
+    assert!(!scope(&folder).contains(&linked.join("work")));
+    assert!(scope(&folder).contains(&folder.join("owned")));
+    let mut told = scope(&folder);
+    let silent = std::fs::read(linked.join(".git")).unwrap();
+    told.protect_worktrees_of_missing([linked.join("work").as_path()]);
+    std::fs::remove_file(linked.join(".git")).unwrap();
+    assert!(
+        !told.contains(&linked.join("work")),
+        "a window that can't read the worktree is told of it"
+    );
+    std::fs::write(linked.join(".git"), silent).unwrap();
+    std::fs::rename(&away, &git_root).unwrap();
+
+    // One that is there but can't be read may own any worktree.
+    git(&root, &["init", "-b", "main", "unreadable"]);
+    let unreadable = root.join("unreadable/.git");
+    std::fs::write(unreadable.join("HEAD"), "broken\n").unwrap();
+    missing.projects[1].repository = unreadable;
     assert!(
         shared_project_session_scope(
             std::slice::from_ref(&folder),

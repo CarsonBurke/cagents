@@ -1709,6 +1709,10 @@ def report_incident(directory, github_repository, name, title, opening, recovery
                     incident.update(error=detail, reported=False)
                     incident.pop("recovered", None)
                     save(path, incident)
+                # Nor is a recovery that may have been posted before it the next one.
+                if incident.get("comment_sent", {}).get("body") == recovery:
+                    del incident["comment_sent"]
+                    save(path, incident)
             # An issue an earlier sentinel opened has had what is found by now.
             failing_at = {same: entry["sha"] for same, entry in (found or {}).items()}
             if found is not None and incident.get("reported") and "seen" not in incident:
