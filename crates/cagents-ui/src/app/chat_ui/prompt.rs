@@ -310,10 +310,16 @@ impl Prepared {
 /// has at most 8000 UTF-8 bytes and the line count is bounded as well.
 /// A collapsed first-12-line preview removes at most twelve CR characters;
 /// 2024 source characters therefore contain its first 2000 output characters.
+///
+/// Values that end a saved command's or an automation's instructions, such as
+/// a pull request's description, are always more to show.
 pub(super) fn preview(body: &str) -> (String, bool) {
+    let told = crate::prompt_data::instructions(body);
+    let carries_data = told.is_some();
+    let body = told.unwrap_or(body);
     let long = body.chars().take(2001).count() > 2000 || body.lines().take(13).count() > 12;
     if !long {
-        return (body.to_owned(), false);
+        return (body.to_owned(), carries_data);
     }
     let bounded: String = body.chars().take(2024).collect();
     let preview = bounded
@@ -355,6 +361,19 @@ mod tests {
         let plain = Prepared::new("Just words", &never).unwrap();
         assert!(!plain.long && !plain.only_quotes());
         assert_eq!(&*plain.shown(false).plain(), "Just words");
+    }
+
+    /// What a saved command read for the agent waits behind "Show more".
+    #[test]
+    fn a_commands_message_opens_on_its_instructions() {
+        let never = AtomicBool::new(false);
+        let mut asked = crate::prompt_data::Prompt::new("Review this pull request.");
+        asked.data([("title", "Fix a typo".into())]);
+        let asked = asked.finish();
+        let prompt = Prepared::new(&asked, &never).unwrap();
+        assert!(prompt.long);
+        assert_eq!(&*prompt.shown(false).plain(), "Review this pull request.");
+        assert_eq!(&*prompt.shown(true).plain(), &*asked);
     }
 
     #[test]
