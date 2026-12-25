@@ -131,6 +131,28 @@ pub(super) struct ScopeRow {
     pub(super) available: bool,
 }
 
+impl ScopeRow {
+    /// What is written under the row's name among `rows`, searched for
+    /// `query`. A project's folder is left out where it would only repeat the
+    /// name: it tells projects of one name apart, says where one named
+    /// otherwise is, and shows why a search found it.
+    pub(super) fn shown_detail(&self, rows: &[ScopeRow], query: &str) -> Option<&str> {
+        let detail = self.detail.as_deref()?;
+        let name = self.label.to_lowercase();
+        let repeats = matches!(self.choice, ScopeChoice::Project(_))
+            && self.available
+            && Path::new(detail)
+                .file_name()
+                .is_some_and(|folder| folder == self.label.as_str())
+            && rows.iter().filter(|row| row.label == self.label).count() == 1
+            && query
+                .to_lowercase()
+                .split_whitespace()
+                .all(|word| name.contains(word));
+        (!repeats).then_some(detail)
+    }
+}
+
 /// What the row above a new chat's composer shows.
 #[derive(Debug, Clone)]
 pub(super) struct NewChatScope {
