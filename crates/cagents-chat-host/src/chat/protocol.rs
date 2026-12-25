@@ -1203,6 +1203,16 @@ pub trait Adapter: Send {
     fn held_stop(&self) -> HeldStop {
         HeldStop::None
     }
+    /// Whether the turn the last [`Command::Interrupt`] was for has ended. A
+    /// provider that begins turns by itself may be in another by then.
+    fn interrupted_turn_ended(&self) -> bool {
+        false
+    }
+    /// Whether the provider, idle now, is about to begin another turn by itself.
+    /// True only for a moment, so one that never does holds nothing up.
+    fn next_turn_due(&self) -> bool {
+        false
+    }
     /// Whether a turn is under way that no interrupt was sent for. A provider
     /// that starts turns by itself can start one as the turn that closing
     /// interrupted ends, and closing then interrupts that one too.
