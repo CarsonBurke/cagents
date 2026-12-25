@@ -7,17 +7,17 @@ use cagents::{
         sent::{Became, Question},
     },
     control::ControlClient,
-    model::HostSessionProof,
+    model::DaemonRun,
 };
 use cagents_mobile_api as api;
 
 use super::{bad_request, work};
 
-/// Names the daemon behind the bridge for [`api::Welcome::service`]: only the
-/// one a message was sent to can say that it never came. It means something
-/// to a bridge alone.
-pub fn service(proof: &HostSessionProof) -> Option<String> {
-    serde_json::to_string(proof).ok()
+/// Names this run of the daemon behind the bridge for
+/// [`api::Welcome::service`]: only the one a message was sent to can say that
+/// it never came. It means something to a bridge alone.
+pub fn service(run: &DaemonRun) -> Option<String> {
+    serde_json::to_string(run).ok()
 }
 
 /// The key a message goes under, if the phone gave one.
@@ -62,16 +62,17 @@ mod tests {
 
     #[test]
     fn a_later_connection_names_the_daemon_a_message_was_sent_to() {
-        let proof: HostSessionProof = serde_json::from_value(serde_json::json!({
+        let run: DaemonRun = serde_json::from_value(serde_json::json!({
             "host_session_id": "host",
             "boot_id": "boot",
             "host_incarnation": "first",
+            "turn": 4,
         }))
         .unwrap();
         let sent = DeliveryKey::new_v4();
-        let question = question(&sent.to_string(), &service(&proof).unwrap()).unwrap();
+        let question = question(&sent.to_string(), &service(&run).unwrap()).unwrap();
         assert_eq!(question.key, sent);
-        assert_eq!(question.service, proof);
+        assert_eq!(question.service, run);
     }
 
     #[test]

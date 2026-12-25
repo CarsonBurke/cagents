@@ -212,12 +212,14 @@ pub(super) fn sent(
         client_id,
         &ClientRequest::AcknowledgeNotification { id: question.key },
     )?;
-    let became = host
-        .services()
-        .chat_deliveries()
-        .map_or(crate::chat::sent::Became::Unknown, |deliveries| {
-            deliveries.became(question.key, question.service == *proof)
-        });
+    let became = host.services().chat_deliveries().map_or(
+        crate::chat::sent::Became::Unknown,
+        |deliveries| {
+            // One who names no turn may ask about an earlier run of this
+            // service, which could have taken the message.
+            deliveries.became(question.key, question.service == host.run())
+        },
+    );
     reply::<ChatSent>(frame, proof, ChatSentReply(became), Vec::new())
 }
 
@@ -244,6 +246,30 @@ pub(super) fn find(
     }
     let found = crate::host::chat::find(host, client_id, &request)?;
     reply::<ChatFind>(frame, proof, ChatFindReply(found), Vec::new())
+}
+
+/// Read as the window that readers of the chat share is.
+pub(super) fn own_window(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ChatOwnWindow(ask) = payload::<ChatOwnWindow>(frame)?;
+    {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        admit_shared_request(
+            host,
+            client_id,
+            &ClientRequest::ChatRead {
+                chat_id: ask.chat,
+                after_generation: ask.after,
+            },
+        )?;
+    }
+    let window = crate::host::chat::own_window(host, client_id, &ask)?;
+    reply::<ChatOwnWindow>(frame, proof, window, Vec::new())
 }
 
 pub(super) fn stop(

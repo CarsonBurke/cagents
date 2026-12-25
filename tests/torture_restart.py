@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -207,6 +208,88 @@ class TortureInvariantEvaluatorTests(unittest.TestCase):
         self.assertEqual(stats["median_ms"], 300.0)
         self.assertEqual(stats["worst_ms"], 1000.0)
 
+    def test_fifo_sequence_and_prompt_gone_error(self):
+        self.assertEqual(torture.check_fifo_sequence(["a", "b", "c"], ["a", "b", "c"]), [])
+        self.assertIn("fifo_out_of_order:b@2->c@1", torture.check_fifo_sequence(["a", "c", "b"], ["a", "b", "c"]))
+        self.assertIn("fifo_missing:c", torture.check_fifo_sequence(["a", "b"], ["a", "b", "c"]))
+        self.assertIn("fifo_doubled:b:2", torture.check_fifo_sequence(["a", "b", "b"], ["a", "b"]))
+
+        good_err = json.dumps({
+            "ok": False,
+            "error": {
+                "kind": "protocol",
+                "message": "That prompt is no longer waiting: it was answered.",
+                "details": {"code": "invalid_request", "retryable": False},
+            },
+        })
+        good_err_2 = json.dumps({
+            "ok": False,
+            "error": {
+                "kind": "protocol",
+                "message": "No pending request req-bash-123",
+                "details": {"code": "invalid_request", "retryable": False},
+            },
+        })
+        self.assertEqual(torture.is_prompt_gone_error(1, good_err), (True, ""))
+        self.assertEqual(torture.is_prompt_gone_error(1, good_err_2), (True, ""))
+        self.assertFalse(torture.is_prompt_gone_error(0, good_err)[0])
+        self.assertFalse(torture.is_prompt_gone_error(1, "{}")[0])
+
+    def test_verify_workspace_sqlite_and_kill_at_receipt(self):
+        with tempfile.TemporaryDirectory(prefix="tsql", dir="/var/tmp") as tmp:
+            base = Path(tmp)
+            db = base / "workspace-model.sqlite3"
+            conn = sqlite3.connect(db)
+            conn.executescript("""
+                CREATE TABLE channels (id TEXT PRIMARY KEY, title TEXT, title_source INTEGER, repository TEXT);
+                CREATE TABLE navigation_orders (repository TEXT PRIMARY KEY, items TEXT);
+                CREATE TABLE panes (id TEXT PRIMARY KEY, title TEXT, user_title TEXT, width_fraction REAL);
+                INSERT INTO channels VALUES ('c1', 'Renamed', 2, '/repo');
+                INSERT INTO navigation_orders VALUES ('/repo', '[{"Channel":"c1"},{"Channel":"c0"}]');
+                INSERT INTO panes VALUES ('p1', 'Auto', 'Pinned', 0.5);
+            """)
+            conn.commit()
+            conn.close()
+
+            self.assertEqual(
+                torture.verify_workspace_sqlite(
+                    db,
+                    {"c1": {"title": "Renamed"}},
+                    {"/repo": ["c1"]},
+                    {"p1": {"user_title": "Pinned", "width_fraction": 0.5}},
+                ),
+                [],
+            )
+            bad = torture.verify_workspace_sqlite(
+                db,
+                {"c1": {"title": "Wrong"}},
+                {"/repo": ["c0"]},
+                {"p1": {"user_title": "Other", "width_fraction": 0.8}},
+            )
+            self.assertEqual(len(bad), 4)
+
+            arm = base / "arm"
+            receipt = base / "arm.fired"
+            receipt.write_text(json.dumps({"instant": "schedule_after_fire_before_save", "pid": 4242}))
+            self.assertEqual(
+                torture.verify_kill_at_receipt(receipt, arm, "schedule_after_fire_before_save", 4242),
+                [],
+            )
+            arm.touch()
+            self.assertTrue(
+                torture.verify_kill_at_receipt(receipt, arm, "wrong", 1)
+            )
+            arm.unlink()
+            receipt.write_text("null")
+            self.assertTrue(
+                any("kill_at_receipt_unreadable" in x for x in torture.verify_kill_at_receipt(receipt, arm, "x", 1))
+            )
+            bad_db = base / "corrupt.sqlite3"
+            bad_db.write_bytes(b"not a sqlite database")
+            self.assertTrue(
+                any("workspace_db_error" in x for x in torture.verify_workspace_sqlite(bad_db, {"c1": {"title": "x"}}, {}, {}))
+            )
+
 
 class TortureProviderHookTests(unittest.TestCase):
     def test_work_hook_refuses_unmarked_claude_config_dir(self):
@@ -271,6 +354,120 @@ class TortureProviderHookTests(unittest.TestCase):
             ledger = [json.loads(line) for line in (root / "ledger.jsonl").read_text().splitlines() if line.strip()]
             self.assertEqual([row["event"] for row in ledger], ["prompt_start", "prompt_done"])
             self.assertEqual([row["token"] for row in ledger], ["tok-42", "tok-42"])
+
+    def test_work_hook_approval_roundtrip_and_cron_create(self):
+        with tempfile.TemporaryDirectory(prefix="tw", dir="/var/tmp") as tmp:
+            root = Path(tmp)
+            (root / fixture_home.FIXTURE_ROOT_MARKER).touch()
+            cfg = root / "home/.claude"
+            rt = root / "rt"
+            cfg.mkdir(parents=True)
+            rt.mkdir(parents=True)
+            (root / "ledger.jsonl").touch()
+            base_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(root / "home"),
+                "XDG_RUNTIME_DIR": str(rt),
+                "CLAUDE_CONFIG_DIR": str(cfg),
+            }
+            appr_prompt = "Ask [torture-prompt: tok-a1 steps=1 sleep=0 approve=question]"
+            step1 = subprocess.run(
+                [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), "_work", str(cfg / "s.jsonl"), "1", "1"],
+                input=appr_prompt,
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(step1.returncode, 0, step1.stderr)
+            frames1 = [json.loads(l) for l in step1.stdout.splitlines() if l.strip()]
+            self.assertEqual(frames1[0]["type"], "control_request")
+            self.assertEqual(frames1[-1], {"_sleep": 0.4})
+
+            answer = json.dumps({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": frames1[0]["request_id"],
+                    "response": {"behavior": "allow"},
+                },
+            })
+            step2 = subprocess.run(
+                [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), "_work", str(cfg / "s.jsonl"), "1", "2"],
+                input=appr_prompt,
+                env={**base_env, "FIXTURE_ANSWER": answer},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(step2.returncode, 0, step2.stderr)
+            frames2 = [json.loads(l) for l in step2.stdout.splitlines() if l.strip()]
+            self.assertEqual(frames2[-1], {"_end": True})
+
+            cron_step = subprocess.run(
+                [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), "_work", str(cfg / "s.jsonl"), "2", "1"],
+                input="Schedule [torture-prompt: tok-c1 steps=1 sleep=0 cron-create=cc-1]",
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(cron_step.returncode, 0, cron_step.stderr)
+            cframes = [json.loads(l) for l in cron_step.stdout.splitlines() if l.strip()]
+            self.assertEqual(cframes[0]["message"]["content"][0]["name"], "mcp__cagents__CronCreate")
+
+    def test_find_matching_approval_request_supports_raw_and_opaque_ids(self):
+        legacy = {
+            "id": "req-question-appr-chat-1-0001-1",
+            "kind": "Question",
+            "fields": [{"id": "q1", "label": "Other text"}],
+        }
+        opaque_q = {
+            "id": "0195f2e0-opaque-question-id",
+            "kind": "Question",
+            "fields": [{"id": "q1", "label": "Proceed with torture step appr-chat-2-0002?"}],
+        }
+        opaque_bash = {
+            "id": "0195f2e0-opaque-bash-id",
+            "kind": "Approval",
+            "description": "Run torture command for appr-chat-3-0003",
+            "subject": {"command": "echo approved-appr-chat-3-0003"},
+        }
+        empty_id = {
+            "id": "",
+            "kind": "Approval",
+            "description": "Run torture command for appr-chat-4-0004",
+        }
+        reqs = [legacy, opaque_q, opaque_bash, empty_id]
+
+        self.assertIs(
+            torture.find_matching_approval_request(
+                reqs, "req-question-appr-chat-1-0001-", "appr-chat-1-0001"
+            ),
+            legacy,
+        )
+        self.assertIs(
+            torture.find_matching_approval_request(
+                reqs, "req-question-appr-chat-2-0002-", "appr-chat-2-0002"
+            ),
+            opaque_q,
+        )
+        self.assertIs(
+            torture.find_matching_approval_request(
+                reqs, "req-bash-appr-chat-3-0003-", "appr-chat-3-0003"
+            ),
+            opaque_bash,
+        )
+        self.assertIsNone(
+            torture.find_matching_approval_request(
+                reqs, "req-bash-appr-chat-4-0004-", "appr-chat-4-0004"
+            )
+        )
+        self.assertIsNone(
+            torture.find_matching_approval_request(
+                reqs, "req-bash-missing-", "missing-token"
+            )
+        )
 
 
 if __name__ == "__main__":

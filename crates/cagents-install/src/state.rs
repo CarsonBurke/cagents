@@ -1,0 +1,542 @@
+//! What an installation remembers beyond its links: `state.json`.
+//!
+//! Every part is optional and read on its own. A part this version does not
+//! know, or knows in another shape, it leaves as it is. Inside a part it keeps
+//! only what it knows, so a later version that has more to remember gives it
+//! a part of its own. A damaged file is an empty one: all of it can be found
+//! out again.
+
+use crate::{At, Install, Lock, Result, Tree, layout::read_bounded};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
+use std::{
+    io::ErrorKind,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const STATE: &str = "state.json";
+const LIMIT: u64 = 1 << 20;
+/// Only the newest matter: older versions are not offered again anyway.
+const MAX_FAILED: usize = 16;
+/// Another computer repeats a press for days at most.
+const MAX_PRESSES: usize = 16;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct State {
+    /// The version being fetched or waiting to be tried out.
+    pub staged: Option<Staged>,
+    /// The version somebody wants this computer to run, also before the feed
+    /// offers it. It stays until that version is selected, or refused for good.
+    pub wanted: Option<Wanted>,
+    /// The presses that were counted already.
+    pub presses: Vec<String>,
+    /// Versions that did not work here, or that somebody went back from.
+    pub failed: Vec<Failed>,
+    /// Versions their publisher took back.
+    pub withdrawn: Vec<Withdrawn>,
+    /// The version that is offered only to those who want it early.
+    pub candidate: Option<String>,
+    /// The highest number of a signed status seen, so that an old one
+    /// cannot be passed off as new.
+    pub status_number: u64,
+    /// The last look at the feed.
+    pub checked: Option<Checked>,
+    /// What another version keeps here.
+    other: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Staged {
+    /// Its folder's name.
+    pub tree: String,
+    pub version: String,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub tried: bool,
+    /// Somebody asked for this very version, so it stays also if it is not
+    /// offered to everybody, or not any more.
+    #[serde(default)]
+    pub asked: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wanted {
+    pub version: String,
+    /// Who asked, such as another computer's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// The one press of a button this comes from, which may arrive here
+    /// several times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub press: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failed {
+    /// Its folder's name.
+    pub tree: String,
+    pub version: String,
+    /// One sentence a person can read.
+    pub reason: String,
+    /// Seconds since 1970.
+    pub at: u64,
+    /// When it may be offered again without anybody asking for it, in seconds
+    /// since 1970; never without this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<u64>,
+}
+
+/// Only what concerns this computer: one that was taken back for others is
+/// not here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Withdrawn {
+    pub version: String,
+    pub reason: String,
+    /// Whether whoever runs it should go back, not just stay where they are.
+    #[serde(default)]
+    pub go_back: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checked {
+    /// Seconds since 1970.
+    pub at: u64,
+    /// The newest version offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Why there is no answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl State {
+    /// Whether `tree` did not work here, or somebody went back from it. When
+    /// it may be offered again makes no difference.
+    pub(crate) fn has_failed(&self, tree: &str) -> bool {
+        self.failed.iter().any(|failed| failed.tree == tree)
+    }
+
+    /// Whether `tree` was tried here and did not work, or its version was
+    /// taken back, so that it is not offered.
+    pub fn refuses(&self, tree: &str, version: &str) -> bool {
+        // One from the future was written while the clock was wrong, and says
+        // nothing about how long it has been.
+        let now = now().as_secs();
+        self.failed.iter().any(|failed| {
+            failed.tree == tree
+                && failed
+                    .retry
+                    .is_none_or(|retry| (failed.at..retry).contains(&now))
+        }) || self.withdrawn.iter().any(|it| it.version == version)
+    }
+
+    /// Somebody asks for a version, even if it did not work here before.
+    /// Returns false, and changes nothing, for a press that was counted
+    /// already: whatever came of it stands.
+    pub fn want(&mut self, wanted: Wanted) -> bool {
+        if let Some(press) = &wanted.press
+            && !self.count(press.clone())
+        {
+            return false;
+        }
+        self.failed
+            .retain(|failed| failed.version != wanted.version);
+        self.wanted = Some(wanted);
+        true
+    }
+
+    /// Remembers that `press` was heard. Returns false if it was before.
+    pub(crate) fn count(&mut self, press: String) -> bool {
+        let new = !self.presses.contains(&press);
+        if new {
+            self.presses.push(press);
+        }
+        new
+    }
+
+    /// `tree` is selected, also if it did not work here on another day.
+    pub(crate) fn worked(&mut self, tree: &Tree) {
+        self.settled(tree.version());
+        self.failed.retain(|failed| failed.tree != tree.name());
+    }
+
+    /// `version` is selected, or refused: nobody waits for it any more.
+    pub(crate) fn settled(&mut self, version: &str) {
+        self.wanted.take_if(|wanted| wanted.version == version);
+    }
+
+    fn read(bytes: &[u8]) -> Self {
+        let mut fields: Map<String, Value> = serde_json::from_slice(bytes).unwrap_or_default();
+        Self {
+            staged: take(&mut fields, "staged"),
+            wanted: take(&mut fields, "wanted"),
+            presses: take(&mut fields, "presses").unwrap_or_default(),
+            failed: take_each(&mut fields, "failed"),
+            withdrawn: take_each(&mut fields, "withdrawn"),
+            candidate: take(&mut fields, "candidate"),
+            status_number: take(&mut fields, "status_number").unwrap_or_default(),
+            checked: take(&mut fields, "checked"),
+            other: fields,
+        }
+    }
+
+    fn write(&self) -> Vec<u8> {
+        let mut fields = self.other.clone();
+        let mut put = |name: &str, value: Value| {
+            let empty = value.is_null() || value.as_array().is_some_and(Vec::is_empty);
+            if !empty && value != 0 {
+                fields.insert(name.to_owned(), value);
+            }
+        };
+        put("staged", json(&self.staged));
+        put("wanted", json(&self.wanted));
+        let old = self.presses.len().saturating_sub(MAX_PRESSES);
+        put("presses", json(&self.presses[old..]));
+        let old = self.failed.len().saturating_sub(MAX_FAILED);
+        put("failed", json(&self.failed[old..]));
+        put("withdrawn", json(&self.withdrawn));
+        put("candidate", json(&self.candidate));
+        put("status_number", json(&self.status_number));
+        put("checked", json(&self.checked));
+        let mut bytes = serde_json::to_vec_pretty(&fields).expect("JSON values are JSON");
+        bytes.push(b'\n');
+        bytes
+    }
+}
+
+fn json<T: Serialize + ?Sized>(value: &T) -> Value {
+    serde_json::to_value(value).expect("plain fields are JSON")
+}
+
+/// Takes a field out, unless it has another shape than this version's.
+fn take<T: DeserializeOwned>(fields: &mut Map<String, Value>, name: &str) -> Option<T> {
+    let value = T::deserialize(fields.get(name)?).ok()?;
+    fields.remove(name);
+    Some(value)
+}
+
+/// One unreadable entry does not hide the others.
+fn take_each<T: DeserializeOwned>(fields: &mut Map<String, Value>, name: &str) -> Vec<T> {
+    take::<Vec<Value>>(fields, name)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(entry).ok())
+        .collect()
+}
+
+/// The time since 1970.
+pub(crate) fn now() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+impl Install {
+    /// What is remembered; nothing if the file is missing or damaged.
+    pub fn state(&self) -> State {
+        self.read_state().unwrap_or_else(|error| {
+            tracing::warn!(%error, "unreadable install state");
+            State::default()
+        })
+    }
+
+    /// The same, but an error when the file cannot be read just now.
+    pub(crate) fn read_state(&self) -> Result<State> {
+        let path = self.prefix().join(STATE);
+        match read_bounded(&path, LIMIT) {
+            Ok(bytes) => Ok(State::read(&bytes)),
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {
+                Ok(State::default())
+            }
+            Err(error) => Err(error).at(&path),
+        }
+    }
+
+    /// Remembers that `tree` is not to be offered, for a while or until
+    /// somebody asks for it. Whoever wants it already gets it after the while.
+    pub fn refuse(
+        &self,
+        lock: &Lock,
+        tree: &Tree,
+        reason: &str,
+        pause: Option<Duration>,
+    ) -> Result<()> {
+        self.refuse_named(lock, tree.name(), tree.version(), reason, pause)
+    }
+
+    /// The same for one that is not here, or not completely: `tree` is the
+    /// name its folder would have.
+    pub fn refuse_named(
+        &self,
+        lock: &Lock,
+        tree: &str,
+        version: &str,
+        reason: &str,
+        pause: Option<Duration>,
+    ) -> Result<()> {
+        self.check(lock)?;
+        let unset = self.unset_next(tree);
+        let at = now().as_secs();
+        self.update_state(lock, |state| {
+            if pause.is_none() {
+                state.settled(version);
+            }
+            state.failed.retain(|failed| failed.tree != tree);
+            state.failed.push(Failed {
+                tree: tree.to_owned(),
+                version: version.to_owned(),
+                reason: reason.to_owned(),
+                at,
+                retry: pause.map(|pause| at.saturating_add(pause.as_secs())),
+            });
+        })?;
+        unset
+    }
+
+    /// Changes what is remembered, in one step.
+    ///
+    /// # Errors
+    ///
+    /// Also when it cannot be read just now, which is no reason to forget it.
+    pub fn update_state(&self, lock: &Lock, change: impl FnOnce(&mut State)) -> Result<State> {
+        self.check(lock)?;
+        let before = self.read_state()?;
+        let mut state = before.clone();
+        change(&mut state);
+        if state != before {
+            self.replace(STATE, &state.write(), 0o600)?;
+        }
+        Ok(state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::tests::Fixture;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn the_parts_another_version_wrote_are_kept() {
+        let (fixture, _) = Fixture::new(&["0.2.20"]);
+        let path = fixture.install.prefix().join(STATE);
+        fs::write(
+            &path,
+            r#"{"later":{"a":1},"wanted":{"version":"0.2.21","urgent":true},
+                "failed":[{"nonsense":1},{"tree":"t","version":"0.2.19","reason":"r","at":5}],
+                "checked":"not a record"}"#,
+        )
+        .unwrap();
+        let state = fixture.install.state();
+        assert_eq!(state.wanted.as_ref().unwrap().version, "0.2.21");
+        assert_eq!(state.failed.len(), 1);
+        assert_eq!(state.checked, None);
+        assert!(state.refuses("t", "0.2.19"));
+        assert!(!state.refuses("other build", "0.2.19"));
+        fixture
+            .install
+            .update_state(&fixture.lock(), |state| state.wanted = None)
+            .unwrap();
+        let written: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written["later"]["a"], 1);
+        assert_eq!(written["checked"], "not a record");
+        assert!(written.get("wanted").is_none());
+        assert_eq!(fixture.install.state().failed.len(), 1);
+        // Until this version has something to say about it itself.
+        let checked = Checked {
+            at: 5,
+            version: None,
+            error: None,
+        };
+        fixture
+            .install
+            .update_state(&fixture.lock(), |state| {
+                state.checked = Some(checked.clone());
+            })
+            .unwrap();
+        assert_eq!(fixture.install.state().checked, Some(checked));
+    }
+
+    #[test]
+    fn everything_is_remembered() {
+        let (fixture, _) = Fixture::new(&["0.2.20"]);
+        let all = State {
+            staged: Some(Staged {
+                tree: "0.2.22-0123456789ab".into(),
+                version: "0.2.22".into(),
+                verified: true,
+                tried: true,
+                asked: true,
+            }),
+            wanted: Some(Wanted {
+                version: "0.2.22".into(),
+                by: Some("a laptop".into()),
+                press: Some("a".into()),
+            }),
+            presses: vec!["a".into()],
+            failed: vec![Failed {
+                tree: "0.2.21-0123456789ab".into(),
+                version: "0.2.21".into(),
+                reason: "it did not open".into(),
+                at: 5,
+                retry: Some(6),
+            }],
+            withdrawn: vec![Withdrawn {
+                version: "0.2.19".into(),
+                reason: "it is slow".into(),
+                go_back: true,
+            }],
+            candidate: Some("0.2.23".into()),
+            status_number: 7,
+            checked: Some(Checked {
+                at: 8,
+                version: Some("0.2.22".into()),
+                error: Some("offline".into()),
+            }),
+            other: Map::new(),
+        };
+        fixture
+            .install
+            .update_state(&fixture.lock(), |state| *state = all.clone())
+            .unwrap();
+        assert_eq!(fixture.install.state(), all);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_just_now_is_not_forgotten() {
+        let (fixture, _) = Fixture::new(&["0.2.20"]);
+        let path = fixture.install.prefix().join(STATE);
+        let text = r#"{"status_number":7}"#;
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&path).is_ok() {
+            // Root reads everything.
+            return;
+        }
+        let change = |state: &mut State| state.withdrawn.clear();
+        assert!(
+            fixture
+                .install
+                .update_state(&fixture.lock(), change)
+                .is_err()
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn a_damaged_file_is_an_empty_one() {
+        let (fixture, _) = Fixture::new(&["0.2.20"]);
+        for damage in [&b"{"[..], b"", b"[]", b"\xff\x00"] {
+            fs::write(fixture.install.prefix().join(STATE), damage).unwrap();
+            assert_eq!(fixture.install.state(), State::default());
+            let withdrawn = Withdrawn {
+                version: "0.2.21".into(),
+                reason: "it lost messages".into(),
+                go_back: true,
+            };
+            let state = fixture
+                .install
+                .update_state(&fixture.lock(), |state| {
+                    state.withdrawn = vec![withdrawn.clone()];
+                    state.status_number = 7;
+                })
+                .unwrap();
+            assert!(state.refuses("any", "0.2.21"));
+            assert_eq!(fixture.install.state(), state);
+        }
+    }
+
+    #[test]
+    fn a_version_that_failed_is_offered_again_after_its_pause() {
+        let (fixture, trees) = Fixture::new(&["0.2.20", "0.2.21"]);
+        let (install, lock) = (&fixture.install, fixture.lock());
+        let refused = |pause| {
+            install.set_next(&lock, Some(&trees[1])).unwrap();
+            install
+                .refuse(&lock, &trees[1], "it did not open", pause)
+                .unwrap();
+            assert!(install.next().unwrap().is_none());
+            assert_eq!(install.state().failed.len(), 1);
+            install.state().refuses(trees[1].name(), "0.2.21")
+        };
+        assert!(refused(Some(Duration::from_secs(24 * 60 * 60))));
+        assert!(!refused(Some(Duration::ZERO)));
+        assert!(refused(Some(Duration::MAX)));
+        // Written while the clock was a year ahead.
+        let ahead = install.update_state(&lock, |state| state.failed[0].at += 365 * 24 * 60 * 60);
+        assert!(!ahead.unwrap().refuses(trees[1].name(), "0.2.21"));
+        assert!(refused(None));
+        // Unless somebody asks for it.
+        let want = |press: Option<&str>| {
+            let mut counted = false;
+            let state = install.update_state(&lock, |state| {
+                counted = state.want(Wanted {
+                    version: "0.2.21".into(),
+                    by: None,
+                    press: press.map(Into::into),
+                });
+            });
+            let refused = state.unwrap().refuses(trees[1].name(), "0.2.21");
+            (counted, refused)
+        };
+        assert_eq!(want(None), (true, false));
+        assert!(refused(Some(Duration::from_secs(60 * 60))));
+        assert!(install.state().wanted.is_some());
+        assert!(refused(None));
+        assert_eq!(install.state().wanted, None);
+        // A press counts once, however often it arrives.
+        assert_eq!(want(Some("a")), (true, false));
+        assert!(refused(None));
+        assert_eq!(want(Some("a")), (false, true));
+        assert_eq!(install.state().wanted, None);
+        assert_eq!(want(Some("b")), (true, false));
+        install.keep(&lock, &trees[1]).unwrap();
+        assert_eq!(install.state().wanted, None);
+        assert_eq!(install.state().presses, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_version_that_is_not_here_can_be_refused() {
+        let (fixture, trees) = Fixture::new(&["0.2.20", "0.2.21"]);
+        let (install, lock) = (&fixture.install, fixture.lock());
+        install.set_next(&lock, Some(&trees[1])).unwrap();
+        let tree = "0.2.22-0123456789ab";
+        for _ in 0..2 {
+            install
+                .refuse_named(&lock, tree, "0.2.22", "it needs more space", None)
+                .unwrap();
+        }
+        assert!(install.state().refuses(tree, "0.2.22"));
+        assert_eq!(install.state().failed.len(), 1);
+        // The one that waits is another one.
+        assert!(install.next().unwrap().is_some());
+    }
+
+    #[test]
+    fn only_the_newest_failures_are_kept() {
+        let (fixture, _) = Fixture::new(&["0.2.20"]);
+        fixture
+            .install
+            .update_state(&fixture.lock(), |state| {
+                state.presses = (0..40).map(|number| number.to_string()).collect();
+                state.failed = (0..40)
+                    .map(|number| Failed {
+                        tree: number.to_string(),
+                        version: "1".into(),
+                        reason: String::new(),
+                        at: number,
+                        retry: None,
+                    })
+                    .collect();
+            })
+            .unwrap();
+        let failed = fixture.install.state().failed;
+        assert_eq!(failed.len(), MAX_FAILED);
+        assert_eq!(failed.last().unwrap().at, 39);
+        let presses = fixture.install.state().presses;
+        assert_eq!(presses.len(), MAX_PRESSES);
+        assert_eq!(presses.last().unwrap(), "39");
+    }
+}

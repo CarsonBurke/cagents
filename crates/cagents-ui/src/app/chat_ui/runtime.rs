@@ -2457,7 +2457,7 @@ impl Runtime {
             subagent_scroll: HashMap::new(),
             page_request: None,
             deferred_page: None,
-            earlier_page_failed: false,
+            earlier_page_failed: None,
             unseen_activity: false,
             earlier_asked: None,
             later_asked: None,
@@ -2497,7 +2497,7 @@ impl Runtime {
         self.subagent_scroll.clear();
         self.page_request = None;
         self.deferred_page = None;
-        self.earlier_page_failed = false;
+        self.earlier_page_failed = None;
         self.scroll = view::Scroll::default();
         self.history_estimate.take();
         self.sought = None;
@@ -3517,16 +3517,10 @@ impl Runtime {
         if self.start_blocked.is_some() {
             return None;
         }
-        let provider = if let Some((provider, message)) = &self.missing_cli_failure
-            && self.error.as_deref() == Some(message.as_str())
-        {
-            Some(*provider)
-        } else {
-            self.error
-                .as_deref()
-                .and_then(chat::failure::not_installed_provider)
-        };
-        provider.filter(|provider| *provider == self.session.launch.provider)
+        let (provider, message) = self.missing_cli_failure.as_ref()?;
+        (self.error.as_deref() == Some(message.as_str())
+            && *provider == self.session.launch.provider)
+            .then_some(*provider)
     }
 
     /// Whether this pane currently reports a missing-CLI start failure.

@@ -153,6 +153,7 @@ pub(in crate::app) use background_close::shares_conversation;
 mod agents;
 #[cfg(test)]
 pub(in crate::app) mod blocked_recovery_tests;
+pub(in crate::app) mod carried_look;
 mod changes;
 pub(in crate::app) use changes::Follow as FollowChanges;
 mod close_refusal;
@@ -1355,6 +1356,14 @@ pub(super) struct State {
     filed_turn: filed_turn::State,
     /// The session links being looked for, by the ID or start of one in them.
     session_links_sought: HashSet<String>,
+    /// The chat this window opened for a pull request when no open chat worked
+    /// on it, so further quotes and questions for that pull request return to
+    /// the same chat while it stays open and accepts messages.
+    pull_request_chats: HashMap<ask_about_pull_request::PullRequestChatKey, CardId>,
+    /// Saved conversation to resume the ordinary way when an attach to an
+    /// open agent whose unconfirmed pane was closed finds that the same
+    /// background service no longer hosts that chat.
+    agent_attach_fallbacks: HashMap<Target, crate::persistence::SavedConversation>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -1441,6 +1450,8 @@ impl Default for State {
             dictation: dictation::Shared::default(),
             filed_turn: filed_turn::State::default(),
             session_links_sought: HashSet::new(),
+            pull_request_chats: HashMap::new(),
+            agent_attach_fallbacks: HashMap::new(),
         }
     }
 }
@@ -1519,6 +1530,8 @@ impl State {
             move_notes,
             start_first,
             choosing_continue,
+            pull_request_chats,
+            agent_attach_fallbacks,
             // Handled by `chat_forget`, `forget_saved_chat_draft`, and the
             // phase/abandonment transition in `chat_discard`:
             phases: _,
@@ -1611,6 +1624,8 @@ impl State {
         move_notes.remove(&card);
         start_first.remove(&card);
         choosing_continue.remove(&card);
+        pull_request_chats.retain(|_, remembered| *remembered != card);
+        agent_attach_fallbacks.retain(|target, _| target.card != card);
     }
 
     #[cfg(test)]
@@ -3607,7 +3622,7 @@ fn is_stale_pagination_edge_error(page: Option<view::Page>, error: &str) -> bool
     let trimmed = error.trim();
     match page {
         Some(view::Page::Newer) => trimmed == "No newer cached transcript is available",
-        Some(view::Page::Earlier) => trimmed == "No earlier transcript is available",
+        Some(view::Page::Earlier) => trimmed == chat::failure::NO_EARLIER_TRANSCRIPT,
         _ => false,
     }
 }
@@ -5024,8 +5039,9 @@ pub(super) struct Runtime {
     subagent_scroll: HashMap<String, view::Scroll>,
     page_request: Option<(view::Page, u64)>,
     deferred_page: Option<HistoryNavigation>,
-    /// Pause automatic navigation into unfetched history until an explicit retry.
-    earlier_page_failed: bool,
+    /// Why a page of unfetched history didn't come. Pauses automatic
+    /// navigation into it until an explicit retry.
+    earlier_page_failed: Option<String>,
     unseen_activity: bool,
     /// The loaded transcript's height when a page of history was last asked
     /// for from that end, and `None` while the reader is not at that end.

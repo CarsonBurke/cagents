@@ -571,7 +571,18 @@ pub(in crate::host) fn validate_edit(
         ModelEdit::SeedView { panes, .. } => panes.iter().collect(),
         _ => return Ok(()),
     };
+    let seeds = matches!(edit, ModelEdit::SeedView { .. });
     for pane in desired {
+        // Only the pane's own view: routine pane edits never read the whole model.
+        let view = registry.pane_view(pane.id).map_err(unavailable)?;
+        let current = view
+            .as_ref()
+            .and_then(|view| view.panes.iter().find(|current| current.id == pane.id));
+        // A seed only adds panes. What runs in one a view already lists can't
+        // hold the others back.
+        if seeds && current.is_some() {
+            continue;
+        }
         let binding = registry.pane_chat_start(pane.id).map_err(unavailable)?;
         let desired_id = match &pane.kind {
             CardKind::Chat(session) => Some(session.id),
@@ -584,11 +595,6 @@ pub(in crate::host) fn validate_edit(
         {
             return Err(error(PANE_EDIT_BUSY));
         }
-        // Only the pane's own view: routine pane edits never read the whole model.
-        let view = registry.pane_view(pane.id).map_err(unavailable)?;
-        let current = view
-            .as_ref()
-            .and_then(|view| view.panes.iter().find(|current| current.id == pane.id));
         let (claimed, resident) = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             let claimed = state
