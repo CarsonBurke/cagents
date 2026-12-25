@@ -449,6 +449,31 @@ fn an_agent_still_starting_keeps_the_worktree_and_its_sessions() {
     });
 }
 
+/// The dialog and the plan name the open candidate, so whoever confirms has
+/// decided: the worktree goes, and the candidate stays open to read.
+#[test]
+fn a_confirmed_deletion_takes_a_worktree_an_open_candidate_uses() {
+    use crate::host::candidates::tests::file;
+    isolated(|fixture| {
+        file(
+            &fixture.host,
+            &fixture.root,
+            &fixture.worktree,
+            "Use a cache",
+        );
+        fixture.deleted(&fixture.confirm(&fixture.review()));
+        assert!(!fixture.worktree.exists());
+
+        let candidates = fixture.host.services().candidates().unwrap();
+        let page = candidates
+            .list_filtered(&fixture.host, Default::default(), None, 10)
+            .unwrap();
+        let candidate = &page.rows[0].candidate;
+        assert_eq!(candidate.state, crate::candidates::State::Open);
+        assert!(candidate.worktree_gone);
+    });
+}
+
 /// A precheck has no session to confirm, so nothing closes for it.
 #[test]
 fn an_automation_check_keeps_the_worktree_and_its_sessions() {

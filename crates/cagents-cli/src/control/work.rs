@@ -649,13 +649,30 @@ fn remove(
     let scope = daemon.scope(arguments.project)?;
     let item = item_argument(arguments.item.expect("clap requires one without --landed"));
     let (plan, judgement) = daemon.removal_plan(&scope, &item, arguments.fetch)?;
+    // Something to know, not to stop for, so a daemon that can't say leaves
+    // it out.
+    let open_candidates = daemon
+        .client
+        .open_candidates()
+        .ok()
+        .flatten()
+        .map(|open| filed_from(open, &plan.inspection.path));
     // The removal, which reads the worktree again, asks on a connection of its own.
     drop(daemon);
-    let described = plan_human(&plan, judgement.as_ref());
+    let described = plan_human(
+        &plan,
+        judgement.as_ref(),
+        open_candidates.as_deref().unwrap_or_default(),
+    );
     if arguments.dry_run {
         return Ok(CommandOutput {
             command: "work.rm",
-            data: json!({ "plan": plan, "judgement": judgement, "removed": null }),
+            data: json!({
+                "plan": plan,
+                "judgement": judgement,
+                "open_candidates": open_candidates,
+                "removed": null,
+            }),
             human: described,
         });
     }
@@ -710,7 +727,12 @@ fn remove(
     Ok(CommandOutput {
         command: "work.rm",
         human: removed_human(&removed, &plan.inspection.verdict, judgement.as_ref()),
-        data: json!({ "plan": plan, "judgement": judgement, "removed": removed }),
+        data: json!({
+            "plan": plan,
+            "judgement": judgement,
+            "open_candidates": open_candidates,
+            "removed": removed,
+        }),
     })
 }
 
@@ -785,9 +807,21 @@ fn snapshots_output(
     }
 }
 
-/// The plan's verdict and what the daemon's judgement adds, then what it
-/// counted and what removal deletes.
-fn plan_human(plan: &RemovalPlan, judgement: Option<&Judgement>) -> String {
+/// The titles of the candidates in `open` that were filed from `worktree`.
+fn filed_from(open: Vec<cagents::candidates::Candidate>, worktree: &Path) -> Vec<String> {
+    open.into_iter()
+        .filter(|candidate| candidate.worktree.starts_with(worktree))
+        .map(|candidate| candidate.title)
+        .collect()
+}
+
+/// The plan's verdict and what the daemon's judgement adds, then the open
+/// candidates filed from the worktree, what it counted and what removal deletes.
+fn plan_human(
+    plan: &RemovalPlan,
+    judgement: Option<&Judgement>,
+    open_candidates: &[String],
+) -> String {
     let inspection = &plan.inspection;
     let mut lines = vec![
         format!(
@@ -816,6 +850,10 @@ fn plan_human(plan: &RemovalPlan, judgement: Option<&Judgement>) -> String {
         None => lines.push(UNJUDGED.into()),
     }
     lines.extend(judgement.and_then(Judgement::undo_lost));
+    lines.extend(
+        cagents::candidates::losing_checkout(open_candidates)
+            .map(|told| super::format::visible(&told)),
+    );
     if let Some(number) = plan.merged_pull_request {
         lines.push(format!("Pull request #{number} merged at this commit."));
     }

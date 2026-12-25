@@ -1,5 +1,5 @@
 use super::github_avatar::{self as avatar, OwnerKey};
-use super::worktree_deletion::{self, Answer, Checks, Consent, Done, Failure, Subject};
+use super::worktree_deletion::{self, Answer, Cause, Checks, Consent, Done, Failure, Subject};
 use super::*;
 use crate::persistence::add_saved_owners;
 use crate::project_sessions::{
@@ -165,6 +165,8 @@ struct Deletion {
     started_at: Instant,
     /// What the person confirmed, which a retry runs on again.
     consent: Consent,
+    /// What led to it, which a retry keeps too.
+    cause: Cause,
     /// What they said themselves about the branch, for another look.
     branch_choice: Option<BranchChoice>,
     /// Why the last attempt failed; `None` while one is running.
@@ -337,6 +339,7 @@ impl State {
                 target: target.clone(),
                 started_at: Instant::now(),
                 consent: Consent::Device(None),
+                cause: Cause::Chosen,
                 branch_choice: None,
                 failure: None,
             },
@@ -359,7 +362,7 @@ impl State {
     pub(super) fn answer_deletion_check(&mut self, worktree: WorktreeId, answer: Answer) {
         self.let_deletion_question_be_read();
         let check = self.deletion_checks.ask(worktree);
-        self.deletion_checks.answered(worktree, check, answer);
+        self.deletion_checks.answered(worktree, check, answer, None);
     }
 
     /// Records that deleting `worktree` of `project` failed and may be
@@ -383,6 +386,7 @@ impl State {
                 },
                 started_at: Instant::now(),
                 consent: Consent::Device(None),
+                cause: Cause::Chosen,
                 branch_choice: None,
                 failure: Some(Failure::retry("failed")),
             },
@@ -485,6 +489,7 @@ struct Costs {
 #[derive(Debug, Clone)]
 struct Dialog {
     target: Target,
+    cause: Cause,
     /// A pre-flight refusal: deletion cannot proceed, so the confirm button
     /// stays disabled until the user resolves it outside the dialog.
     blocker: Option<String>,
@@ -632,6 +637,8 @@ pub enum Action {
         check: u64,
         worktree: WorktreeId,
         answer: Answer,
+        /// What the person should know of the open candidates filed from it.
+        candidates: Option<String>,
     },
     /// Asks again after the open confirmation's question failed.
     CheckDeletionAgain,
@@ -972,32 +979,44 @@ impl Cagents {
         })
     }
 
+    /// Why `worktree` stays when its candidate is dismissed, as its last
+    /// review says it.
+    pub(super) fn worktree_kept(&self, worktree: WorktreeId) -> Option<&str> {
+        match self.project_ui.deletion_checks.answer(worktree)? {
+            Answer::Kept(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
     /// Asks the daemon afresh what deleting each worktree would lose.
     pub(super) fn check_worktree_deletions(
         &mut self,
         worktrees: impl IntoIterator<Item = (ProjectId, WorktreeId)>,
+        cause: &Cause,
     ) -> Task<Message> {
         let tasks = worktrees
             .into_iter()
             .filter_map(|(project, worktree)| {
                 let target = self.project_target(project, Some(worktree))?;
-                self.check_worktree_deletion(&target)
+                self.check_worktree_deletion(&target, cause)
             })
             .collect::<Vec<_>>();
         Task::batch(tasks)
     }
 
-    fn check_worktree_deletion(&mut self, target: &Target) -> Option<Task<Message>> {
+    fn check_worktree_deletion(&mut self, target: &Target, cause: &Cause) -> Option<Task<Message>> {
         let worktree = target.worktree?;
         let subject = self.deletion_subject(target)?;
         let check = self.project_ui.deletion_checks.ask(worktree);
         let creations = self.session.as_ref().map(SessionRuntime::operation_store);
+        let cause = cause.clone();
         Some(cosmic::task::future(async move {
-            let answer = worktree_deletion::reviewed(subject, creations).await;
+            let (answer, candidates) = worktree_deletion::reviewed(subject, creations, cause).await;
             Message::ProjectUi(Action::DeletionChecked {
                 check,
                 worktree,
                 answer,
+                candidates,
             })
         }))
     }
@@ -1017,6 +1036,7 @@ impl Cagents {
         project: ProjectId,
         worktree: WorktreeId,
         consent: Consent,
+        cause: Cause,
     ) -> Task<Message> {
         if let Some(reason) = self.selected_worktree_deletion_blocker(project, worktree) {
             self.status = Some(TransientNotice::warning(Raised::Asked, reason));
@@ -1025,7 +1045,27 @@ impl Cagents {
         let Some(target) = self.project_target(project, Some(worktree)) else {
             return Task::none();
         };
-        self.start_worktree_deletion(target, consent, None)
+        self.start_worktree_deletion(target, consent, cause, None)
+    }
+
+    /// Asks to delete the worktree a candidate was just dismissed from, as
+    /// its row's own command does. Another open candidate keeps it.
+    pub(super) fn ask_dismissed_worktree_deletion(
+        &mut self,
+        project: ProjectId,
+        worktree: WorktreeId,
+    ) -> Task<Message> {
+        if self.modal_is_open() || self.refuse_project_elsewhere(project) {
+            return Task::none();
+        }
+        let Some(target) = self.project_target(project, Some(worktree)) else {
+            return Task::none();
+        };
+        if self.project_ui.is_deleting(worktree) || self.project_ui.deleting_directory(&target.path)
+        {
+            return Task::none();
+        }
+        self.ask_worktree_deletion(target, Cause::Dismissal(Vec::new()))
     }
 
     /// Apply a daemon-owned project close in every window. Channels use their
@@ -1952,7 +1992,7 @@ impl Cagents {
                         );
                     }
                     ProjectCommand::Delete => {
-                        return self.ask_worktree_deletion(target);
+                        return self.ask_worktree_deletion(target, Cause::Chosen);
                     }
                     ProjectCommand::Remove => {
                         return self.remove_project(project_id, self.asks(REMOVAL));
@@ -2216,21 +2256,22 @@ impl Cagents {
                 check,
                 worktree,
                 answer,
+                candidates,
             } => {
                 if self
                     .project_ui
                     .deletion_checks
-                    .answered(worktree, check, answer)
+                    .answered(worktree, check, answer, candidates)
                 {
                     return self.settle_deletion_press(worktree, check);
                 }
             }
             Action::CheckDeletionAgain => {
-                if let Some(target) = self
+                if let Some((target, cause)) = self
                     .project_ui
                     .dialog
                     .as_ref()
-                    .map(|dialog| dialog.target.clone())
+                    .map(|dialog| (dialog.target.clone(), dialog.cause.clone()))
                 {
                     let blocker = self.worktree_deletion_blocker(&target);
                     let blocked = blocker.is_some();
@@ -2243,7 +2284,7 @@ impl Cagents {
                     // The button pressed goes away until the answer is in.
                     let focus =
                         iced::widget::operation::focus(delete_cancel_id()).map(cosmic::Action::App);
-                    let check = self.check_worktree_deletion(&target);
+                    let check = self.check_worktree_deletion(&target, &cause);
                     return Task::batch([focus, check.unwrap_or_else(Task::none)]);
                 }
             }
@@ -2271,7 +2312,7 @@ impl Cagents {
                 if dialog.just_opened() {
                     return Task::none();
                 }
-                let target = dialog.target.clone();
+                let (target, cause) = (dialog.target.clone(), dialog.cause.clone());
                 // Git here would remove this computer's checkout at that path.
                 if self.refuse_project_elsewhere(target.project) {
                     self.project_ui.dialog = None;
@@ -2308,7 +2349,7 @@ impl Cagents {
                     .dialog
                     .take()
                     .and_then(|dialog| dialog.branch_choice);
-                let deletion = self.start_worktree_deletion(target, consent, choice);
+                let deletion = self.start_worktree_deletion(target, consent, cause, choice);
                 return Task::batch([deletion, self.project_dialog_closed()]);
             }
             Action::RetryDelete(id) => {
@@ -2321,7 +2362,7 @@ impl Cagents {
                 // The consent binds what the worktree holds, not what speaks for
                 // its branch, which may be new.
                 let ask = failure.reconfirm || deletion.consent.deletes_branch();
-                let consent = deletion.consent.clone();
+                let (consent, cause) = (deletion.consent.clone(), deletion.cause.clone());
                 let choice = deletion.branch_choice.clone();
                 let project = deletion.target.project;
                 if self.refuse_project_elsewhere(project) {
@@ -2334,7 +2375,7 @@ impl Cagents {
                     return Task::none();
                 };
                 if ask {
-                    return self.ask_worktree_deletion(target);
+                    return self.ask_worktree_deletion(target, cause);
                 }
                 if let Some(blocker) = self.worktree_deletion_blocker(&target) {
                     let failure = Failure::retry(blocker);
@@ -2345,7 +2386,7 @@ impl Cagents {
                     self.sync_worktree_operation_rows();
                     return Task::none();
                 }
-                return self.start_worktree_deletion(target, consent, choice);
+                return self.start_worktree_deletion(target, consent, cause, choice);
             }
             Action::Deleted {
                 target,
@@ -2585,18 +2626,21 @@ impl Cagents {
     }
 
     /// Every route to a single worktree's confirmation comes here.
-    fn ask_worktree_deletion(&mut self, target: Target) -> Task<Message> {
+    fn ask_worktree_deletion(&mut self, target: Target, cause: Cause) -> Task<Message> {
         if let Some(reason) = self.unreadable_deletion_blocker(target.project) {
             self.status = Some(TransientNotice::warning(Raised::Asked, reason));
             return Task::none();
         }
         let blocker = self.worktree_deletion_blocker(&target);
-        let failure = target
+        let failed = target
             .worktree
             .and_then(|id| self.project_ui.deletions.get(&id))
-            .and_then(|deletion| deletion.failure.as_ref());
-        let changed = failure.is_some_and(|failure| failure.reconfirm);
-        let failure = failure.map(|failure| failure.reason.clone());
+            .and_then(|deletion| Some((&deletion.cause, deletion.failure.as_ref()?)));
+        let changed = failed.is_some_and(|(_, failure)| failure.reconfirm);
+        // What kept it from a dismissal doesn't keep it from the person.
+        let failure = failed
+            .filter(|(earlier, _)| **earlier == cause)
+            .map(|(_, failure)| failure.reason.clone());
         // Confirming again keeps what they said about the branch. A tick that
         // was there by default they never said.
         let branch_choice = target
@@ -2604,12 +2648,13 @@ impl Cagents {
             .and_then(|id| self.project_ui.deletions.get(&id))
             .and_then(|deletion| deletion.branch_choice.clone());
         let check = if blocker.is_none() {
-            self.check_worktree_deletion(&target)
+            self.check_worktree_deletion(&target, &cause)
         } else {
             None
         };
         self.project_ui.dialog = Some(Dialog {
             target,
+            cause,
             blocker,
             failure,
             changed,
@@ -2632,6 +2677,7 @@ impl Cagents {
         &mut self,
         target: Target,
         consent: Consent,
+        cause: Cause,
         branch_choice: Option<BranchChoice>,
     ) -> Task<Message> {
         let Some(id) = target.worktree else {
@@ -2654,6 +2700,7 @@ impl Cagents {
                 target: target.clone(),
                 started_at: Instant::now(),
                 consent,
+                cause,
                 branch_choice,
                 failure: None,
             },
@@ -2704,10 +2751,10 @@ impl Cagents {
                 Message::ProjectUi(Action::AwaitSessions(target, Box::new(capture)))
             });
         }
-        let Some(consent) = target
+        let Some((consent, cause)) = target
             .worktree
             .and_then(|id| self.project_ui.deletions.get(&id))
-            .map(|deletion| deletion.consent.clone())
+            .map(|deletion| (deletion.consent.clone(), deletion.cause.clone()))
         else {
             return Task::none();
         };
@@ -2743,7 +2790,7 @@ impl Cagents {
                 }
             };
             let result = match subject {
-                Some(subject) => worktree_deletion::deleted(subject, consent, release).await,
+                Some(subject) => worktree_deletion::deleted(subject, consent, cause, release).await,
                 None => Err(Failure::retry("The project is no longer open.")),
             };
             Message::ProjectUi(Action::Deleted {
@@ -3268,13 +3315,19 @@ impl Cagents {
             .filter_map(|answer| answer.review())
             .collect::<Vec<_>>();
         let paths = worktrees.iter().map(|(_, path)| *path).collect::<Vec<_>>();
-        let (reviewed, place) = match reviews.as_slice() {
+        let mut shared = worktrees
+            .iter()
+            .filter_map(|(id, _)| self.project_ui.deletion_checks.candidates(*id))
+            .collect::<Vec<_>>();
+        // One is named; several are counted.
+        let named = (worktrees.len() == 1).then(|| shared.pop()).flatten();
+        let (mut reviewed, place) = match reviews.as_slice() {
             [review] if worktrees.len() == 1 => (
                 worktree_deletion::consequences(review, telling),
                 "this worktree",
             ),
             reviews => (
-                worktree_deletion::group_consequences(reviews.iter().copied()),
+                worktree_deletion::group_consequences(reviews.iter().copied(), shared.len()),
                 if worktrees.len() == 1 {
                     "this worktree"
                 } else {
@@ -3282,6 +3335,7 @@ impl Cagents {
                 },
             ),
         };
+        reviewed.lost.extend(named.map(str::to_owned));
         let mut lost = Vec::new();
         if answers
             .iter()
@@ -3473,15 +3527,18 @@ impl Cagents {
     /// What deleting `worktree` saves and loses, for its place in a group's
     /// list. One that can't go with the group still says why it can't.
     fn group_member_consequences(&self, worktree: WorktreeId) -> worktree_deletion::Consequences {
-        self.project_ui
-            .deletion_checks
+        let checks = &self.project_ui.deletion_checks;
+        let mut said = checks
             .answer(worktree)
             .and_then(Answer::review)
             .filter(|review| review.refusal().is_none())
             .map(|review| {
                 worktree_deletion::consequences(review, worktree_deletion::Telling::Listed)
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        said.lost
+            .extend(checks.candidates(worktree).map(str::to_owned));
+        said
     }
 
     /// A worktree in a group's list: `name`, then why it can't go with the

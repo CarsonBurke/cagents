@@ -657,6 +657,15 @@ impl Handle {
             if !matches!(actor, Actor::User) {
                 self::actor(host, authority)?;
             }
+            // Whoever asked for the removal was not told of this candidate.
+            super::worktree_removal::ensure_outside(host, &checkout.worktree).map_err(|error| {
+                ProtocolError {
+                    message:
+                        "This worktree is being removed, so no candidate can be filed from it."
+                            .into(),
+                    ..error
+                }
+            })?;
             self.store()
                 .create(
                     Candidate {

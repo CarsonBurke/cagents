@@ -779,11 +779,7 @@ impl Cagents {
                 });
                 match found {
                     Some((project_id, worktree_id)) => {
-                        self.dispatch(Message::Sidebar(SidebarAction::ProjectCommand {
-                            project_id,
-                            worktree_id: Some(worktree_id),
-                            command: sidebar::ProjectCommand::Delete,
-                        }))
+                        self.ask_dismissed_worktree_deletion(project_id, worktree_id)
                     }
                     None => {
                         self.status = Some(TransientNotice::warning(

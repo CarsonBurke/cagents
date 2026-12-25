@@ -1013,7 +1013,7 @@ fn a_plan_says_what_speaks_for_the_branch() {
         merged_pull_request: None,
     };
     let said = |plan: &RemovalPlan, judgement: Option<&Judgement>| {
-        let human = plan_human(plan, judgement);
+        let human = plan_human(plan, judgement, &[]);
         human.lines().skip(2).map(str::to_owned).collect::<Vec<_>>()
     };
     assert_eq!(
@@ -1082,6 +1082,77 @@ fn a_removal_repeats_what_spoke_for_the_branch() {
     );
     assert!(said(None, None).is_empty());
     assert_eq!(said(Some("fix/login"), None), [DELETED, UNJUDGED]);
+}
+
+/// The plan names the open candidates filed from the worktree it would remove,
+/// and says nothing where there are none.
+#[test]
+fn a_removal_plan_names_the_open_candidates_of_its_worktree() {
+    use cagents::{
+        candidates::{Candidate, CandidateId, State},
+        worktree_content::{Inspection, Verdict},
+    };
+    let plan = RemovalPlan {
+        project: "/repo/.git".into(),
+        project_name: "repo".into(),
+        item: "login".into(),
+        inspection: Inspection {
+            path: "/repo/.worktrees/login".into(),
+            branch: Some("login".into()),
+            head: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            verdict: Verdict::CommitsKept,
+            landed_in: None,
+            staged: 0,
+            modified: 0,
+            untracked: 0,
+            untracked_bytes: 0,
+            filtered: Vec::new(),
+            nested: Vec::new(),
+            ignored: Vec::new(),
+            ignored_total: 0,
+            token: Some("token".into()),
+        },
+        merged_pull_request: None,
+    };
+    let candidate = |title: &str, worktree: &str| Candidate {
+        id: CandidateId::new_v4(),
+        title: title.into(),
+        description: String::new(),
+        project: "/repo/.git".into(),
+        worktree: worktree.into(),
+        branch: "login".into(),
+        base_branch: "refs/heads/main".into(),
+        author: None,
+        created_ms: NOW,
+        updated_ms: NOW,
+        state: State::Open,
+        channel: None,
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    };
+    let open = vec![
+        candidate("Fix the login", "/repo/.worktrees/login"),
+        candidate("Elsewhere", "/repo/.worktrees/login-2"),
+    ];
+    let titles = filed_from(open, &plan.inspection.path);
+    let judgement = Judgement {
+        stash: Some("it has changes stashed on its branch".into()),
+        ..Judgement::default()
+    };
+    // Beside what the daemon's judgement says, and where it can't judge.
+    for (judgement, judged) in [
+        (Some(&judgement), "It has changes stashed on its branch."),
+        (None, UNJUDGED),
+    ] {
+        let described = plan_human(&plan, judgement, &titles);
+        assert!(described.contains(judged), "{described}");
+        assert!(
+            described.contains("The candidate “Fix the login” is still open in this worktree."),
+            "{described}"
+        );
+        assert!(!plan_human(&plan, judgement, &[]).contains("candidate"));
+    }
 }
 
 #[test]

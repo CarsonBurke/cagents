@@ -193,9 +193,10 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   there is nothing to tell you, and otherwise the dialog shows what it found and
   waits for another press. The primary
   worktree cannot be deleted, nor one locked with `git worktree lock`; a lock
-  that an interrupted creation left behind is cleared for you. Pending editor
-  saves must finish first. **Delete worktree** in a device's own worktree tools
-  asks in the same dialog, so its repository has to be open as a project.
+  that an interrupted creation left behind is cleared for you. The dialog names
+  any [candidate](#candidates) filed from the worktree that is still open. Pending
+  editor saves must finish first. **Delete worktree** in a device's own worktree
+  tools asks in the same dialog, so its repository has to be open as a project.
 - Contextual external-editor icons open the current project, worktree, or file
   in your external editor.
 
@@ -1206,7 +1207,9 @@ An agent can file its branch for review with `cagents candidates create`, which
 gives the row a title and description of its own and a page to read them on.
 Until it has a pull request, press the branches button to list it. A worktree
 or chat whose work was filed links to that page. A selection of filed
-work can be dismissed together.
+work can be dismissed together, and its worktrees deleted with it. A worktree
+that another open candidate was filed from stays. To delete it anyway, choose
+**Delete worktree…** in its own menu.
 
 Candidates are on by default. To remove them, turn off **Candidates**
 under **Settings → Projects → Work**. The view, its button, links, palette
@@ -1274,6 +1277,9 @@ the worktree's counts as your own file. So does a link, a file cagents can't rea
 a hard link to the main checkout's file, and whatever is left once 16 MiB or
 10,000 files were compared. A project without a main checkout, such as a bare
 repository, has no copies in this sense.
+
+The plan also names any [candidate](#candidates) filed from the worktree that is
+still open.
 
 A snapshot cannot keep files that a clean filter changes on their way into Git,
 nor repositories nested inside the worktree. When those are present, only

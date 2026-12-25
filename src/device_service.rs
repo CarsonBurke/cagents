@@ -2531,6 +2531,15 @@ pub fn request_worktree_deletion(
         .map_err(WorktreeDeletionError::after_asking)
 }
 
+/// The open candidates on the computer this window shows, newest first.
+#[cfg(feature = "ui")]
+pub fn request_open_candidates() -> Result<Vec<crate::candidates::Candidate>, String> {
+    editor_client()?
+        .open_candidates()
+        .map_err(reader_message)?
+        .ok_or_else(|| "cagents' background service is too old to say".into())
+}
+
 #[cfg(feature = "ui")]
 impl WorktreeDeletionError {
     /// For a daemon that was reached and asked.

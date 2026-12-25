@@ -2252,6 +2252,7 @@ fn worktree_deletion_transport_failure_stays_visible_and_retryable() {
             target: target.clone(),
             started_at: Instant::now(),
             consent: Answer::clean().consent(false).unwrap(),
+            cause: Cause::Chosen,
             branch_choice: None,
             failure: None,
         },
@@ -2287,6 +2288,7 @@ fn a_worktree_delete_waiting_on_sessions_releases_only_its_original_attempt() {
                 started_at,
                 target: target.clone(),
                 consent: Answer::clean().consent(false).unwrap(),
+                cause: Cause::Chosen,
                 branch_choice: None,
                 failure: None,
             },
@@ -2337,6 +2339,7 @@ fn a_held_worktree_delete_refused_for_a_changed_workspace_asks_again() {
             started_at: Instant::now(),
             target: target.clone(),
             consent: Answer::clean().consent(false).unwrap(),
+            cause: Cause::Chosen,
             branch_choice: None,
             failure: None,
         },
@@ -2369,7 +2372,12 @@ fn a_new_pane_requires_confirmation_even_if_a_held_deletion_was_also_blocked() {
     let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
     app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
     let target = app.project_target(project, Some(linked.id)).unwrap();
-    drop(app.start_worktree_deletion(target, Answer::clean().consent(false).unwrap(), None));
+    drop(app.start_worktree_deletion(
+        target,
+        Answer::clean().consent(false).unwrap(),
+        Cause::Chosen,
+        None,
+    ));
 
     let pane = CardId::new();
     let url = "https://example.test".parse::<url::Url>().unwrap();
@@ -2530,6 +2538,7 @@ fn enter_keeps_a_worktree_whose_review_shows_a_loss() {
                 check,
                 worktree,
                 answer: answer.clone(),
+                candidates: None,
             })
         };
         // Delete holds the keyboard while the check runs.
@@ -2588,6 +2597,7 @@ fn answer_to(app: &mut Cagents, worktree: WorktreeId, check: u64, answer: Answer
         check,
         worktree,
         answer,
+        candidates: None,
     })
 }
 
@@ -3491,6 +3501,7 @@ fn stalled_worktree_deletion_becomes_retryable() {
             target: target.clone(),
             started_at: Instant::now() - Duration::from_secs(46),
             consent: Answer::clean().consent(false).unwrap(),
+            cause: Cause::Chosen,
             branch_choice: None,
             failure: None,
         },
@@ -4981,6 +4992,7 @@ fn a_confirmation_waits_for_the_review_and_carries_it() {
         check: 0,
         worktree: id,
         answer: Answer::Refused("late".into()),
+        candidates: None,
     }));
     drop(app.handle_project_action(Action::ConfirmDelete));
     assert!(app.project_ui.is_deleting(id));
@@ -5237,7 +5249,7 @@ fn the_notice_keeps_naming_the_snapshots_of_a_groups_earlier_deletions() {
     app.sidebar_model.projects[0].worktrees.push(second.clone());
     let consent = || Answer::clean().consent(false).unwrap();
     for id in [first.id, second.id] {
-        drop(app.delete_selected_worktree(project, id, consent()));
+        drop(app.delete_selected_worktree(project, id, consent(), Cause::Chosen));
     }
     let review = |untracked| {
         let Answer::Reviewed(review) = Answer::clean() else {
@@ -5290,7 +5302,7 @@ fn worktrees_deleted_together_are_named_in_one_notice() {
     let delete = |app: &mut Cagents, ids: &[WorktreeId]| {
         for id in ids {
             let consent = Answer::clean().consent(false).unwrap();
-            drop(app.delete_selected_worktree(project, *id, consent));
+            drop(app.delete_selected_worktree(project, *id, consent, Cause::Chosen));
         }
         let mut said = Vec::new();
         for id in ids {
@@ -5344,6 +5356,7 @@ fn answer_check(app: &mut Cagents, worktree: WorktreeId, answer: Answer) -> Task
         check,
         worktree,
         answer,
+        candidates: None,
     })
 }
 
@@ -5601,7 +5614,7 @@ fn an_unreadable_projects_worktree_is_never_deleted() {
     assert!(app.project_ui.dialog.is_none());
     assert!(said(&mut app).contains("couldn't be read"));
     assert_eq!(
-        app.delete_selected_worktree(project, first.id, consent())
+        app.delete_selected_worktree(project, first.id, consent(), Cause::Chosen)
             .units(),
         0
     );
@@ -5621,7 +5634,7 @@ fn an_unreadable_projects_worktree_is_never_deleted() {
 
     // It goes while the confirmed deletion waits for a session to start.
     gone(&mut app, false);
-    drop(app.delete_selected_worktree(project, first.id, consent()));
+    drop(app.delete_selected_worktree(project, first.id, consent(), Cause::Chosen));
     assert!(app.project_ui.is_deleting(first.id));
     let target = app.project_ui.deletions[&first.id].target.clone();
     let capture = Box::new(app.capture_worktree_removal(&target));
@@ -5683,13 +5696,127 @@ fn the_question_about_one_worktree_says_what_else_was_selected() {
     assert!(notes(&app).is_empty());
 }
 
+/// A worktree that a candidate outside the selection also uses stays, without
+/// holding up the rest of the group, and the person reads which one it is.
+#[test]
+fn a_worktree_another_open_candidate_uses_stays_when_its_group_goes() {
+    use crate::candidates::{Candidate, CandidateId, State};
+    use candidates_selection_ui::Action as Group;
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    let [shared, own] = worktrees.each_ref();
+    let candidates = [shared, own].map(|worktree| Candidate {
+        id: CandidateId::new_v4(),
+        title: "Fix".into(),
+        description: String::new(),
+        project: "/repo/.git".into(),
+        worktree: worktree.path.clone(),
+        branch: "feature".into(),
+        base_branch: "refs/heads/main".into(),
+        author: None,
+        created_ms: 100,
+        updated_ms: 100,
+        state: State::Open,
+        channel: None,
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    });
+    let ids = candidates.each_ref().map(|candidate| candidate.id);
+    drop(app.ask_candidates_dismissal(candidates.into()));
+    drop(app.update_candidates_selection(Group::DeleteWorktrees(true)));
+    let kept = Answer::Kept(crate::candidates::keeping(&["Drop the cache".into()]).unwrap());
+    app.project_ui.answer_deletion_check(shared.id, kept);
+    app.project_ui
+        .answer_deletion_check(own.id, Answer::clean());
+    let said = super::super::chat_ui::tests::texts(
+        app.candidates_selection_dialog().unwrap(),
+        iced::Size::new(1200.0, 800.0),
+    );
+    // The other candidate may be dismissed while this is open.
+    assert!(said.iter().any(|text| text == "Check again"), "{said:?}");
+
+    drop(app.update_candidates_selection(Group::Confirm));
+    assert!(app.candidates_selection_ui.dialog.is_none());
+    let confirmed = &app.candidates_selection_ui.confirmed;
+    assert!(!confirmed.contains_key(&ids[0]) && confirmed.contains_key(&ids[1]));
+
+    drop(app.delete_dismissed_worktrees(ids.into(), "Dismissed 2 candidates".into(), None, false));
+    assert!(!app.project_ui.is_deleting(shared.id) && app.project_ui.is_deleting(own.id));
+    let said = &app.status.as_ref().unwrap().message;
+    assert!(
+        said.contains("Kept 1 worktree. The candidate “Drop the cache” is still open"),
+        "{said}"
+    );
+    // Its deletion, and any retry, looks once more for such a candidate.
+    let caused = |app: &Cagents| app.project_ui.deletions[&own.id].cause.clone();
+    assert_eq!(caused(&app), Cause::Dismissal(Vec::new()));
+    let target = app.project_ui.deletions[&own.id].target.clone();
+    let reason = crate::candidates::keeping(&["Late".into()]).unwrap();
+    drop(app.handle_project_action(Action::Deleted {
+        capture: Box::new(app.capture_worktree_removal(&target)),
+        target,
+        result: Err(Failure::retry(reason)),
+    }));
+    drop(app.handle_project_action(Action::RetryDelete(own.id)));
+    assert!(app.project_ui.is_deleting(own.id));
+    assert_eq!(caused(&app), Cause::Dismissal(Vec::new()));
+}
+
+/// The page's own dismissal asks as the worktree's row does, but another open
+/// candidate keeps the worktree from it, and not from the person's own choice.
+#[test]
+fn a_candidate_keeps_its_worktree_from_a_dismissal_and_not_from_its_row() {
+    let (mut app, _directory, project, [shared, _]) = two_worktrees();
+    let open = ["Drop the cache".to_owned()];
+    drop(app.ask_dismissed_worktree_deletion(project, shared.id));
+    let kept = Answer::Kept(crate::candidates::keeping(&open).unwrap());
+    app.project_ui.answer_deletion_check(shared.id, kept);
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    assert!(!app.project_ui.is_deleting(shared.id));
+    drop(app.handle_project_action(Action::CheckDeletionAgain));
+    let dialog = app.project_ui.dialog.as_ref().unwrap();
+    assert_eq!(dialog.cause, Cause::Dismissal(Vec::new()));
+    drop(app.handle_project_action(Action::Dismiss));
+
+    let told = crate::candidates::losing_checkout(&open);
+    let check = press_delete_early(&mut app, project, shared.id);
+    drop(app.handle_project_action(Action::DeletionChecked {
+        check,
+        worktree: shared.id,
+        answer: Answer::clean(),
+        candidates: told.clone(),
+    }));
+    let worktree = (shared.id, shared.path.as_path());
+    let telling = worktree_deletion::Telling::Alone {
+        branch_offered: false,
+    };
+    let costs = app.worktree_deletion_costs(&[worktree], telling).unwrap();
+    assert_eq!(costs.reviewed.lost, Vec::from_iter(told.clone()));
+    let listed = app.group_member_consequences(shared.id);
+    assert_eq!(listed.lost, Vec::from_iter(told));
+    // It is something to read first, so neither Enter nor the Delete pressed
+    // before this was known deletes.
+    assert_eq!(app.project_dialog_focus(), delete_cancel_id());
+    assert!(!app.project_ui.is_deleting(shared.id));
+
+    app.project_ui.let_deletion_question_be_read();
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    assert!(app.project_ui.is_deleting(shared.id));
+    assert_eq!(app.project_ui.deletions[&shared.id].cause, Cause::Chosen);
+}
+
 /// The daemon can fail after it saved work and dropped Git's record, when the
 /// row's own reason would otherwise be all the person reads.
 #[test]
 fn a_blocker_never_hides_where_a_failed_deletion_saved_work() {
     let (mut app, _directory, _, [first, _]) = two_worktrees();
     let project = app.sidebar_model.projects[0].id;
-    drop(app.delete_selected_worktree(project, first.id, Answer::clean().consent(false).unwrap()));
+    drop(app.delete_selected_worktree(
+        project,
+        first.id,
+        Answer::clean().consent(false).unwrap(),
+        Cause::Chosen,
+    ));
     let target = app.project_ui.deletions[&first.id].target.clone();
     let capture = Box::new(app.capture_worktree_removal(&target));
     app.sidebar_model.projects[0]
