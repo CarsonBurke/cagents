@@ -1029,17 +1029,17 @@ fn a_file_kept_open_says_what_it_waits_for() {
     let _ = state.apply_action(card, Action::SelectFile(path("a.rs")), &mut runtime);
     assert_eq!(state.notice.as_deref(), Some(EDITS_SAVING));
     drop(runtime.update(saved));
-    drop(state.changes_read(&runtime));
+    drop(state.changes_read(card, &runtime));
     assert_eq!(state.notice.as_deref(), Some(SAVE_UNCONFIRMED));
 
-    drop(state.changes_read(&RepositoryRuntime::dirty_fixture(card)));
+    drop(state.changes_read(card, &RepositoryRuntime::dirty_fixture(card)));
     assert_eq!(state.notice.as_deref(), Some(UNSAVED_EDITS));
     let (saved, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "saved\n");
-    drop(state.changes_read(&saved));
+    drop(state.changes_read(card, &saved));
     assert_eq!(state.notice, None);
 
     state.notice = Some("Comment posted to GitHub.".into());
-    drop(state.changes_read(&saved));
+    drop(state.changes_read(card, &saved));
     assert!(state.notice.is_some(), "it is about something else");
 }
 
@@ -4019,7 +4019,7 @@ fn going_on_from_a_half_written_comment_leads_back_to_it() {
         assert!(!leads_back(&state, &runtime));
         // The keyboard follows once there is a box to have it.
         assert!(state.discussion.focus_waits);
-        drop(state.changes_read(&runtime));
+        drop(state.changes_read(card, &runtime));
         assert!(state.discussion.focus_waits);
         // Until then the keyboard isn't returned to a control that would
         // keep it from the comment.
@@ -4031,7 +4031,7 @@ fn going_on_from_a_half_written_comment_leads_back_to_it() {
             };
         assert_eq!(returned(&mut state, &mut runtime), 0);
         read_changes(&mut runtime);
-        drop(state.changes_read(&runtime));
+        drop(state.changes_read(card, &runtime));
         assert!(!state.discussion.focus_waits);
         assert_eq!(returned(&mut state, &mut runtime), 1);
     }
