@@ -390,9 +390,8 @@ Point at a header, or tab to its grip, to show the grip: drag the grip, or press
 **Alt+Up** or **Alt+Down** while it has focus, to move the section. The window
 remembers the order and which sections are expanded.
 
-**Alt+I** also moves the keyboard into the inspector as it opens, and back to
-the pane as it closes. A pane opened beside one whose inspector already shows
-the same worktree starts with its own closed.
+A pane opened beside one whose inspector already shows the same worktree starts
+with its own closed.
 
 Drag the inspector's edge to change its width, or double-click it for the default.
 Drag it well past its narrowest to close it. While the edge has focus, the

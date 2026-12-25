@@ -1264,35 +1264,6 @@ impl Cagents {
         self.set_pane_inspector_open(card, open)
     }
 
-    /// Opens or closes the focused pane's inspector for its shortcut, which
-    /// takes the keyboard into the inspector as it opens and back to the
-    /// pane as it closes.
-    pub(super) fn toggle_focused_inspector(&mut self) -> Task<Message> {
-        let Some(card) = self.focused_inspector_pane() else {
-            return Task::none();
-        };
-        let open = self.pane_inspectors.is_open(card);
-        // The shortcut that showed a deferred inspector over a narrow pane
-        // defers it again, as Escape does, rather than closing it for good.
-        if open && self.pane_inspectors.is_expanded(card) {
-            return self.close_pane_inspector_overlay(card);
-        }
-        let toggled = self.toggle_pane_inspector(card);
-        // One over the pane's content moves the keyboard itself.
-        if self.pane_inspector_layout(card) != Some(InspectorLayout::Docked) {
-            return toggled;
-        }
-        let focus = if !open {
-            iced::widget::operation::focus(self.pane_inspector_toggle_id(card))
-                .map(cosmic::Action::App)
-        } else if self.card_holds_keyboard(card) && !self.automation_pane_needs_open(card) {
-            self.focus_pane_keyboard(card)
-        } else {
-            Task::none()
-        };
-        Task::batch([toggled, focus])
-    }
-
     /// The panes on screen in the strip that have an inspector to show now;
     /// one hidden while it closes counts for neither the button nor the
     /// toggle.

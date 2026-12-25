@@ -2234,32 +2234,17 @@ fn a_successor_keeps_the_inspector_of_the_pane_it_replaces() {
     assert!(!inspectors.is_open(next));
 }
 
-/// The shortcut opens an inspector that started closed and takes the
-/// keyboard into it, and gives it back to the pane as it closes.
+/// The shortcut opens an inspector that started closed, and closes it again.
 #[test]
-fn the_shortcut_moves_the_keyboard_into_a_docked_inspector_and_back() {
+fn the_shortcut_opens_an_inspector_that_started_closed() {
     let (mut app, _) = split_app();
     drop(app.clone_focused_pane());
     let split = app.workspace.focused().unwrap();
     assert!(!app.pane_inspectors.is_open(split));
-    let size = iced::Size::new(900.0, 800.0);
-    let mut cache = cosmic::iced::runtime::user_interface::Cache::new();
-    let toggle = app.pane_inspector_toggle_id(split);
-
-    let opening = app.toggle_focused_inspector();
-    app.settle_pane_inspectors();
-    assert_eq!(
-        app.pane_inspector_layout(split),
-        Some(InspectorLayout::Docked)
-    );
-    let (_, focused) = pane_keyboard(&app, split, size, &mut cache, opening, &[]);
-    assert_eq!(focused.as_ref(), Some(&toggle));
-
-    let closing = app.toggle_focused_inspector();
-    app.settle_pane_inspectors();
-    assert!(!app.pane_inspectors.is_open(split));
-    let (_, focused) = pane_keyboard(&app, split, size, &mut cache, closing, &[]);
-    assert_ne!(focused.as_ref(), Some(&toggle), "back in the pane");
+    for open in [true, false] {
+        drop(app.update(Message::ToggleContextInspector));
+        assert_eq!(app.pane_inspectors.is_open(split), open);
+    }
 }
 
 /// The view switch fits the header's line, so the toggle doesn't move as the
