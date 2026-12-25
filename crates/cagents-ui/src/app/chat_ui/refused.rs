@@ -665,6 +665,33 @@ mod tests {
         assert!(!status(&app).contains("hasn't stopped"));
     }
 
+    /// Claude Code is sent one Stop a turn, so another is not suggested.
+    #[test]
+    fn a_stop_claude_accepted_offers_only_to_end_the_chat() {
+        let (mut app, card, target) = live_app_for(Provider::Claude, Some("accepted"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .set_visible(true)
+            .unwrap();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.ready = true;
+            snapshot.busy = true;
+            snapshot.turn_generation = 4;
+        });
+        drop(app.handle_chat_ui(Action::Interrupt(target)));
+        let pressed = chat_runtime(&app, card).stop_pressed_at().unwrap();
+        settle(&mut app, card, Ok(()));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.detail = chat::TURN_STOPPING.into();
+        });
+        drop(app.handle_chat_ui(Action::StopOverdue(target, pressed)));
+        assert_eq!(
+            chat_runtime(&app, card).conversation_status(false).1,
+            "Claude hasn't stopped yet · End chat in the tab's menu ends it"
+        );
+    }
+
     /// What was said of a waiting message is still there once more has been
     /// typed, until the next try or Dismiss.
     #[test]

@@ -28,7 +28,8 @@ pub(super) struct StoppedTurn {
 enum OverdueStop {
     /// Another Stop. A draft takes the button's place, leaving its key.
     Again { button: bool },
-    /// Stopping it again made no difference, or the Stop is still on its way.
+    /// Stopping it again made or would make no difference, or the Stop is
+    /// still on its way.
     EndChat,
 }
 
@@ -302,7 +303,9 @@ impl Runtime {
 
     fn overdue_stop(&self) -> Option<OverdueStop> {
         let stop = self.stop_of_this_turn().filter(|stop| stop.overdue)?;
-        Some(if stop.again || self.commands.stopping() {
+        // Claude Code is sent no second Stop once it has accepted one.
+        let accepted = self.session.launch.provider == Provider::Claude && self.snapshot.stopping();
+        Some(if stop.again || accepted || self.commands.stopping() {
             OverdueStop::EndChat
         } else {
             OverdueStop::Again {
