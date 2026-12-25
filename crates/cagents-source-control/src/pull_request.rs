@@ -384,19 +384,34 @@ pub fn read_pull_request_branch(
                 snapshot.status.tracking,
                 TrackingState::Compared { behind, .. } if behind > snapshot.upstream_replaced
             );
-            let request = &push.request;
-            let command = force_push_command(&request.branch, &request.target, Some(at), others)
-                .map_err(|error| error.to_string())?;
+            // The remote may have been asked since the numbers were read. A
+            // command would name a commit they don't count to.
+            let counted = upstream(&snapshot, name).is_some_and(|follows| {
+                snapshot
+                    .remote_refs
+                    .iter()
+                    .any(|known| known.name == *follows && known.oid == *at)
+            });
+            let command = if counted {
+                force_push_command(&push.request.branch, &push.request.target, at).ok()
+            } else {
+                None
+            };
             let replace = if others {
+                let replace = match command {
+                    Some(command) => format!("run “{command}”"),
+                    None => format!("replace what {} has", to.shown),
+                };
                 format!(
                     "It also has commits from elsewhere. In a terminal, cherry-pick those unless \
-                     you have already, then run “{command}”"
+                     you have already, then {replace}"
                 )
             } else {
-                format!(
-                    "In a terminal, “{command}” sends yours and deletes those there, whoever made \
-                     them"
-                )
+                let replacing = match command {
+                    Some(command) => format!("In a terminal, “{command}”"),
+                    None => "Replacing them in a terminal".to_owned(),
+                };
+                format!("{replacing} sends yours and deletes those there, whoever made them")
             };
             let why = format!(
                 "{} still has commits that {name} replaced, as an amend or rebase does, and the \

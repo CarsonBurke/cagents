@@ -585,12 +585,23 @@ fn a_branch_that_replaced_what_it_pushed_isn_t_told_to_pull() {
              request is made from those. Pulling would bring them back. {replace}"
         )
     };
+    let there = || {
+        let oid = git_output(&fixture.work, &["rev-parse", "origin/topic"]);
+        String::from_utf8(oid).unwrap().trim().to_owned()
+    };
+    let replaced = there();
+    let command = |oid: &str| {
+        format!(
+            "git push --force-with-lease=topic:{} origin topic:topic",
+            &oid[..12]
+        )
+    };
     fixture.assert_kept(
         "topic",
-        &why(
-            "In a terminal, “git push --force-with-lease --force-if-includes origin topic:topic” \
-             sends yours and deletes those there, whoever made them",
-        ),
+        &why(&format!(
+            "In a terminal, “{}” sends yours and deletes those there, whoever made them",
+            command(&replaced)
+        )),
     );
 
     // Without an upstream nothing here says whose they are.
@@ -609,10 +620,27 @@ fn a_branch_that_replaced_what_it_pushed_isn_t_told_to_pull() {
     fixture.online(&["fetch", "origin"]);
     fixture.assert_kept(
         "topic",
-        &why(
+        &why(&format!(
             "It also has commits from elsewhere. In a terminal, cherry-pick those unless you have \
-             already, then run “git push --force-with-lease origin topic:topic”",
-        ),
+             already, then run “{}”",
+            command(&there())
+        )),
+    );
+
+    // The numbers count to what was fetched, not to what the remote says now.
+    let preview = PushPreview {
+        address: Some(REPOSITORY.into()),
+        elsewhere: false,
+        branch: RemoteBranch::At(Oid::parse(replaced).unwrap()),
+        default_branch: None,
+        unpushed_submodules: Vec::new(),
+    };
+    let found = fixture.read_as("topic", false, Some(&preview));
+    assert_eq!(found.sends, Sends::Nothing);
+    let line = found.line.unwrap();
+    assert!(
+        line.ends_with("unless you have already, then replace what o/r has."),
+        "{line}"
     );
 }
 
