@@ -2614,14 +2614,15 @@ fn an_update_is_told_once_and_again_when_every_computer_has_it() {
         })
     };
     stands(&mut app, linked(Some("0.2.20"), "asleep"));
-    assert_eq!(said(&app), ["Updated to 0.2.21"]);
+    assert_eq!(said(&app), ["Updated to 0.2.21 (1 of 2 computers)"]);
     let entry = app.notices.recent().next().unwrap();
     assert_eq!(
         entry.notice.details.as_deref(),
         Some("laptop updates when it's back")
     );
     stands(&mut app, linked(None, "asleep"));
-    assert_eq!(said(&app), ["Updated to 0.2.21"]);
+    assert_eq!(said(&app), ["Updated to 0.2.21 (1 of 2 computers)"]);
+    assert_eq!(app.notices.recent().next().unwrap().repeats, 1);
     stands(&mut app, linked(None, "updated"));
     assert_eq!(said(&app), ["Both computers run 0.2.21"]);
 
@@ -2629,6 +2630,70 @@ fn an_update_is_told_once_and_again_when_every_computer_has_it() {
     stands(&mut app, linked(None, "asleep"));
     stands(&mut app, linked(None, "updated"));
     assert!(said(&app).is_empty(), "it is no news any more");
+}
+
+#[test]
+fn linked_computer_progress_updates_the_single_notice_in_place() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let three = |updated: Option<&str>, workstation: &str, laptop: &str| {
+        serde_json::json!({
+            "here": {"running": "0.2.21", "updated": updated},
+            "computers": [
+                {"name": "workstation", "state": workstation},
+                {"name": "laptop", "state": laptop},
+            ],
+        })
+    };
+
+    stands(&mut app, three(Some("0.2.20"), "updating", "asleep"));
+    assert_eq!(said(&app), ["Updated to 0.2.21 (1 of 3 computers)"]);
+    assert_eq!(app.notices.entries.len(), 1);
+    let entry = app.notices.recent().next().unwrap();
+    assert_eq!(
+        entry.notice.details.as_deref(),
+        Some("laptop updates when it's back")
+    );
+    assert_eq!(entry.repeats, 1);
+
+    let about = app.update_summary().face.expect("About face present");
+    assert_eq!(
+        about.linked_computers,
+        ["workstation — updating…", "laptop — updates when it's back",]
+    );
+
+    // Identical follow-up status does not spam or bump repeats.
+    stands(&mut app, three(None, "updating", "asleep"));
+    assert_eq!(said(&app), ["Updated to 0.2.21 (1 of 3 computers)"]);
+    assert_eq!(app.notices.entries.len(), 1);
+    assert_eq!(app.notices.recent().next().unwrap().repeats, 1);
+
+    // Second computer finishes: single notice updates in place to 2 of 3.
+    stands(&mut app, three(None, "updated", "asleep"));
+    assert_eq!(said(&app), ["Updated to 0.2.21 (2 of 3 computers)"]);
+    assert_eq!(app.notices.entries.len(), 1);
+    assert_eq!(
+        app.notices
+            .recent()
+            .next()
+            .unwrap()
+            .notice
+            .details
+            .as_deref(),
+        Some("laptop updates when it's back")
+    );
+
+    // Third computer finishes: single notice updates in place to All 3,
+    // clearing exception details and stopping further updates.
+    stands(&mut app, three(None, "updated", "updated"));
+    assert_eq!(said(&app), ["All 3 computers run 0.2.21"]);
+    assert_eq!(app.notices.entries.len(), 1);
+    assert_eq!(app.notices.recent().next().unwrap().notice.details, None);
+
+    // Once all computers finished, later changes do not re-open the notice.
+    app.notices.clear();
+    stands(&mut app, three(None, "updated", "asleep"));
+    stands(&mut app, three(None, "updated", "updated"));
+    assert!(said(&app).is_empty());
 }
 
 #[test]

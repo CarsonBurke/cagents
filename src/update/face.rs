@@ -125,6 +125,21 @@ impl Computer {
             (None, _) => None,
         }
     }
+
+    /// One calm line for Settings -> About naming this linked computer and
+    /// where its update stands.
+    pub fn about_line(&self) -> String {
+        let name = &self.name;
+        match self.state.as_str() {
+            Self::UPDATED => format!("{name} — up to date"),
+            Self::ASLEEP => format!("{name} — updates when it's back"),
+            Self::APART => format!("{name} — managed separately"),
+            _ => match self.says.as_deref().filter(|says| !says.is_empty()) {
+                Some(says) => format!("{name} — {says}"),
+                None => format!("{name} — updating…"),
+            },
+        }
+    }
 }
 
 /// The one button. It isn't there when there is nothing to press.
@@ -193,6 +208,25 @@ impl Status {
                 .any(|it| it.is_some())
     }
 
+    /// How many participating computers are on the new version out of the
+    /// total participating (this computer plus every linked computer that is
+    /// not managed separately). `None` when only this computer participates.
+    pub fn computer_counts(&self) -> Option<(usize, usize)> {
+        let mut done = 1;
+        let mut total = 1;
+        for computer in &self.computers {
+            match computer.state.as_str() {
+                Computer::APART => {}
+                Computer::UPDATED => {
+                    done += 1;
+                    total += 1;
+                }
+                _ => total += 1,
+            }
+        }
+        (total > 1).then_some((done, total))
+    }
+
     /// Said once `here.running` has replaced another version.
     pub fn updated(&self) -> String {
         let Here {
@@ -201,8 +235,13 @@ impl Status {
         if updated.as_ref().is_some_and(|it| precedes(running, it)) {
             return format!("{running} is back");
         }
-        self.all_run()
-            .unwrap_or_else(|| format!("Updated to {running}"))
+        if let Some(all) = self.all_run() {
+            return all;
+        }
+        match self.computer_counts() {
+            Some((done, total)) => format!("Updated to {running} ({done} of {total} computers)"),
+            None => format!("Updated to {running}"),
+        }
     }
 
     /// How it ended to go to `version`, once it has: `Ok` if that runs here,
@@ -221,20 +260,15 @@ impl Status {
 
     /// Said once the linked computers have followed, if there are any.
     pub fn all_run(&self) -> Option<String> {
+        let (done, total) = self.computer_counts()?;
+        if done < total {
+            return None;
+        }
         let version = &self.here.running;
-        let mut count = 1;
-        for computer in &self.computers {
-            match computer.state.as_str() {
-                Computer::UPDATED => count += 1,
-                Computer::APART => {}
-                _ => return None,
-            }
-        }
-        match count {
-            1 => None,
-            2 => Some(format!("Both computers run {version}")),
-            count => Some(format!("All {count} computers run {version}")),
-        }
+        Some(match total {
+            2 => format!("Both computers run {version}"),
+            count => format!("All {count} computers run {version}"),
+        })
     }
 
     /// `version` isn't news any more. Whether that changed anything.
@@ -260,6 +294,11 @@ impl Status {
     /// The linked computers there is something to say about, a line each.
     pub fn exceptions(&self) -> Vec<String> {
         self.computers.iter().filter_map(Computer::line).collect()
+    }
+
+    /// Every linked computer and where it stands, for Settings -> About.
+    pub fn linked_computers(&self) -> Vec<String> {
+        self.computers.iter().map(Computer::about_line).collect()
     }
 
     /// Where updates stand, for the page about this version.
@@ -387,7 +426,7 @@ mod tests {
             computer("mac", "cant", Some("needs 3 GB more space on the disk")),
             computer("new", "a later word", None),
         ]);
-        assert_eq!(status.updated(), "Updated to 0.2.21");
+        assert_eq!(status.updated(), "Updated to 0.2.21 (2 of 5 computers)");
         assert_eq!(
             status.exceptions(),
             [
@@ -401,6 +440,64 @@ mod tests {
             .computers
             .push(computer("laptop", Computer::UPDATED, None));
         assert_eq!(status.updated(), "All 3 computers run 0.2.21");
+    }
+
+    #[test]
+    fn computer_counts_and_updated_reflect_partial_complete_single_and_apart() {
+        let mut status = running("0.2.21");
+        assert_eq!(status.computer_counts(), None);
+        assert_eq!(status.updated(), "Updated to 0.2.21");
+
+        // Only separately-managed computers: behaves like a single computer.
+        status.computers = vec![computer("server", Computer::APART, None)];
+        assert_eq!(status.computer_counts(), None);
+        assert_eq!(status.updated(), "Updated to 0.2.21");
+
+        // Three participating computers plus one apart: 1 of 3 -> 2 of 3 -> all 3.
+        status.computers = vec![
+            computer("workstation", "updating", None),
+            computer("laptop", Computer::ASLEEP, None),
+            computer("server", Computer::APART, None),
+        ];
+        assert_eq!(status.computer_counts(), Some((1, 3)));
+        assert_eq!(status.updated(), "Updated to 0.2.21 (1 of 3 computers)");
+
+        status.computers[0].state = Computer::UPDATED.into();
+        assert_eq!(status.computer_counts(), Some((2, 3)));
+        assert_eq!(status.updated(), "Updated to 0.2.21 (2 of 3 computers)");
+
+        status.computers[1].state = Computer::UPDATED.into();
+        assert_eq!(status.computer_counts(), Some((3, 3)));
+        assert_eq!(status.updated(), "All 3 computers run 0.2.21");
+
+        // Going back keeps its own phrasing regardless of linked computers.
+        status.here.running = "0.2.20".into();
+        status.here.updated = Some("0.2.21".into());
+        assert_eq!(status.updated(), "0.2.20 is back");
+    }
+
+    #[test]
+    fn linked_computers_lists_each_computer_for_about() {
+        let mut status = running("0.2.21");
+        assert!(status.linked_computers().is_empty());
+
+        status.computers = vec![
+            computer("amd", Computer::UPDATED, None),
+            computer("workstation", "updating", None),
+            computer("laptop", Computer::ASLEEP, None),
+            computer("server", Computer::APART, Some("stays on 0.2.20")),
+            computer("mac", "cant", Some("needs 3 GB more space on the disk")),
+        ];
+        assert_eq!(
+            status.linked_computers(),
+            [
+                "amd — up to date",
+                "workstation — updating…",
+                "laptop — updates when it's back",
+                "server — managed separately",
+                "mac — needs 3 GB more space on the disk",
+            ]
+        );
     }
 
     #[test]
