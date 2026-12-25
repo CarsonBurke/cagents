@@ -2147,11 +2147,6 @@ pub struct FileSaveFailure {
 /// Reads the selected device's editor text. Older peers can still open the
 /// file. A later edit requires a revision from a daemon that can fence saves.
 #[cfg(feature = "ui")]
-pub fn request_editor_read(root: PathBuf, path: PathBuf) -> Result<editor::Loaded, String> {
-    editor_read_on(&mut editor_client()?, root, path)
-}
-
-#[cfg(feature = "ui")]
 fn editor_read_on(
     client: &mut crate::control::ControlClient,
     root: PathBuf,
