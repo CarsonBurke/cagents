@@ -594,9 +594,9 @@ impl Cagents {
         if missing && self.worktree_was_removed(&row.directory) {
             return Some((
                 if row.provider == Provider::Claude {
-                    "Its worktree was removed, so it opens read-only. Resume chat there can make the worktree again."
+                    "Its worktree is gone, so it opens read-only. Resume chat there can make the worktree again."
                 } else {
-                    "Its worktree was removed. Resuming can make it again."
+                    "Its worktree is gone. Resuming can make it again."
                 }
                 .to_owned(),
                 design::warning_text,

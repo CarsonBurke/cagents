@@ -146,16 +146,18 @@ impl Cagents {
         Some((project, root))
     }
 
-    /// Whether `directory` was in a worktree of a project that no longer
-    /// lists it. Reads no files.
+    /// Whether `directory`, which is missing, was a project's worktree, or in
+    /// one that the project no longer lists. Reads no files.
     pub(super) fn worktree_was_removed(&self, directory: &Path) -> bool {
         self.worktree_once_at(directory)
-            .is_some_and(|(project, root)| !lists(project, root))
+            .is_some_and(|(project, root)| directory == root || !lists(project, root))
     }
 
     /// Offers to make the worktree `session` ran in again and go on with it
     /// there, or says why that can't be done yet. `None` when its folder
-    /// wasn't a project's worktree, or the worktree is there.
+    /// wasn't a project's worktree, or the worktree is there. Only for a chat
+    /// whose folder was found missing, by the device itself where it runs on
+    /// one.
     pub(in crate::app) fn offer_gone_worktree(
         &self,
         card: CardId,
@@ -168,7 +170,7 @@ impl Cagents {
         let listed = self.channel_ui.known_branches.get(root).cloned();
         let remote = crate::device::is_remote();
         if remote {
-            if !read_without(project, root) {
+            if !gone_on_device(project, root, directory) {
                 return None;
             }
         } else {
@@ -179,10 +181,12 @@ impl Cagents {
                 return Some(Err(refusal));
             }
         }
-        let branch = match listed {
-            Some(branch) => LastBranch::Listed(branch),
+        let recorded = remote.then(|| listed_branch(project, root)).flatten();
+        let branch = match (recorded, listed) {
+            (Some(recorded), _) => recorded,
+            (None, Some(branch)) => LastBranch::Listed(branch),
             // Read before the picker closes: a device's transcripts aren't here.
-            None => LastBranch::transcript(
+            (None, None) => LastBranch::transcript(
                 self.resume_ui
                     .rows
                     .iter()
@@ -288,6 +292,25 @@ impl Cagents {
 /// Whether `project` lists a worktree at `root`.
 fn lists(project: &sidebar::SidebarProject, root: &Path) -> bool {
     project.worktrees.iter().any(|row| row.path == root)
+}
+
+/// Whether the worktree at `root` is gone from a device that reported
+/// `directory`, in there, missing. Git still lists one that was deleted without
+/// it, so of a folder within only the list can say.
+fn gone_on_device(project: &sidebar::SidebarProject, root: &Path, directory: &Path) -> bool {
+    directory == root || read_without(project, root)
+}
+
+/// What the device's list, which it reads from Git's records, says the
+/// worktree at `root` was on.
+fn listed_branch(project: &sidebar::SidebarProject, root: &Path) -> Option<LastBranch> {
+    let row = project.worktrees.iter().find(|row| row.path == root)?;
+    if row.detached {
+        return Some(LastBranch::Detached);
+    }
+    let branch = row.branch.as_deref()?;
+    let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+    Some(LastBranch::Recorded(branch.to_owned()))
 }
 
 /// Whether the device's worktrees were read to the end and `root` is none of
@@ -510,8 +533,22 @@ mod tests {
         read.reloading = false;
         read.unreachable = Some("The device is away".into());
         assert!(!read_without(&read, root));
-        let listed = project(vec![row("/repo"), row("/repo/.worktrees/topic")]);
+        let mut listed = project(vec![row("/repo"), row("/repo/.worktrees/topic")]);
         assert!(!read_without(&listed, root));
+
+        // Deleted without Git it is still listed, but its own folder is gone.
+        assert!(gone_on_device(&listed, root, root));
+        assert!(!gone_on_device(&listed, root, &root.join("src")));
+        assert_eq!(listed_branch(&listed, root), None);
+        for row in &mut listed.worktrees {
+            row.branch = Some("refs/heads/topic".into());
+        }
+        let recorded = LastBranch::Recorded(named("topic"));
+        assert_eq!(listed_branch(&listed, root), Some(recorded));
+        for row in &mut listed.worktrees {
+            row.detached = true;
+        }
+        assert_eq!(listed_branch(&listed, root), Some(LastBranch::Detached));
     }
 
     /// A project's whole worktree folder can be deleted, but one that is

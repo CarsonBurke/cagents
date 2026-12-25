@@ -4815,8 +4815,9 @@ fn a_chat_whose_plain_folder_is_gone_still_names_it() {
     }
 }
 
-/// The picker says a worktree was removed only of one its project no longer
-/// lists: a folder within one that is there is just gone.
+/// The picker says a worktree is gone only of one its project no longer lists,
+/// or whose own folder is missing: a folder within one that is there is just
+/// gone.
 #[test]
 fn a_folder_gone_within_a_listed_worktree_is_no_removed_worktree() {
     let directory = tempfile::tempdir().unwrap();
@@ -4841,4 +4842,5 @@ fn a_folder_gone_within_a_listed_worktree_is_no_removed_worktree() {
             None,
         ));
     assert!(!app.worktree_was_removed(&worktree.join("src")));
+    assert!(app.worktree_was_removed(&worktree));
 }

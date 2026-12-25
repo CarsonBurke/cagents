@@ -460,11 +460,18 @@ impl Cagents {
                 None
             }
         };
-        if resumes.is_some() && operation.created_worktree.is_none() {
-            operation.detail = format!(
-                "{} The chat wasn't resumed.",
-                worktree_dialog::punctuated(&operation.detail)
-            );
+        if resumes.is_some() {
+            if operation.created_worktree.is_none() {
+                operation.detail = format!(
+                    "{} The chat wasn't resumed.",
+                    worktree_dialog::punctuated(&operation.detail)
+                );
+            } else if withdrawn {
+                self.notices.record(TransientNotice::warning(
+                    Raised::Asked,
+                    "You cancelled, so the chat wasn't resumed.",
+                ));
+            }
         }
         self.sync_worktree_operation_rows();
         let close = self.complete_closed_projects();

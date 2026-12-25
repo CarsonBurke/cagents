@@ -2430,8 +2430,8 @@ device it can't tell whether the branch has changed. If you cancel, the chat isn
 resumed.
 
 When the branch no longer exists, as after its pull request was merged, press
-**Start again and resume** to start it from the default branch. The chat's own
-commits aren't in it unless the merge brought them there.
+**Start again and resume** to start it from the default branch, which may not have
+the chat's commits.
 
 A worktree isn't made again while the folder that held it is missing too, unless
 it was inside the project, as its disk may not be connected. Nor is it while Git's

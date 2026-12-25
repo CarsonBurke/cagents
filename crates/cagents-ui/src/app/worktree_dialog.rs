@@ -36,7 +36,8 @@ pub struct WorktreeDraft {
     pub(super) recreates: Option<String>,
     /// The chat that ran in the worktree this makes again, to go on there.
     pub(super) resumes: Option<super::resume_ui::ReturningChat>,
-    /// The chat's branch the person agreed to start again without its commits.
+    /// The chat's branch the person agreed to start again. Editing the Branch
+    /// field takes that back.
     pub(super) restarts: Option<String>,
     /// What Linear said about the issue `branch` names.
     pub(super) issue: Option<linear_issue::IssueLookup>,
@@ -374,6 +375,9 @@ impl WorktreeDialog {
         };
         // What was asked for is being changed.
         self.create_when_answered = false;
+        if field == WorktreeField::Branch {
+            self.draft.restarts = None;
+        }
         *match field {
             WorktreeField::Branch => &mut self.draft.branch,
             WorktreeField::Base => &mut self.draft.base,
@@ -1383,7 +1387,7 @@ fn no_branch(
             ..WorktreeInputError::at(
                 WorktreeField::Branch,
                 format!(
-                    "The branch {branch} no longer exists. Start it again from {base}, without this chat's own commits, or enter another branch. The commits may still be in a merged pull request."
+                    "The branch {branch} no longer exists. Start it again from {base}, which may not have this chat's commits, or enter another branch."
                 ),
             )
         };
@@ -2399,7 +2403,9 @@ mod tests {
             let error = dialog(&app).error.as_ref().expect("it is refused");
             assert_eq!(error.restarts.as_deref(), Some("feature/one"));
             assert!(
-                error.message.contains("from commit aaaaaaaa, without this"),
+                error
+                    .message
+                    .contains("from commit aaaaaaaa, which may not have"),
                 "{}",
                 error.message
             );
@@ -2408,7 +2414,13 @@ mod tests {
         assert!(!answer(&mut app, Message::RestartWorktreeBranch, true));
         let error = dialog(&app).error.as_ref().expect("it is refused");
         assert_eq!(error.restarts, None, "a remote may still have it");
-        assert!(answer(&mut app, Message::SubmitWorktree, false));
+
+        // Another name takes the agreement back, though it is changed back.
+        for typed in ["feature/on", "feature/one"] {
+            drop(app.update(Message::WorktreeBranchChanged(typed.into())));
+        }
+        assert!(!answer(&mut app, Message::SubmitWorktree, false));
+        assert!(answer(&mut app, Message::RestartWorktreeBranch, false));
         assert!(app.dialogs.worktree.is_none());
     }
 
@@ -2512,6 +2524,12 @@ mod tests {
                 }
             };
             assert_eq!(resumes.is_some(), !cancelled);
+            let told = app
+                .notices
+                .entries
+                .iter()
+                .any(|entry| entry.notice.message.contains("the chat wasn't resumed"));
+            assert_eq!(told, cancelled);
         }
     }
 
