@@ -562,7 +562,7 @@ fn resume_starts_no_second_writer_for_a_successor_that_never_started() {
 
     let refused = resume(&host, elsewhere.id.to_string()).unwrap_err();
     assert!(
-        refused.contains("may still be writing to this Claude conversation"),
+        refused.contains("may still be writing to this conversation"),
         "{refused}"
     );
     assert_eq!(

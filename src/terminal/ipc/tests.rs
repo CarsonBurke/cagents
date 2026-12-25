@@ -150,6 +150,41 @@ fn frame_codec_sheds_oversized_capacity_after_small_frame_without_losing_reuse()
     assert!(codec.read_buffer.capacity() <= FRAME_REUSE_FLOOR);
 }
 
+/// A connection to an older service carries everything as that service knows
+/// it, in both directions, and leaves other connections alone.
+#[test]
+fn a_codec_writes_and_reads_the_protocol_it_speaks() {
+    use crate::chat::{ChangeKind, FileChange, LineOrigin, ToolStatus};
+
+    let older = WAITING_TOOL_STATUS - 1;
+    let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
+    assert_eq!(codec.protocol(), PROTOCOL_VERSION);
+    let mut today = Vec::new();
+    codec.write(&mut today, &ToolStatus::Waiting).unwrap();
+
+    codec.speak(older);
+    assert_eq!(codec.protocol(), older);
+    let mut before = Vec::new();
+    codec.write(&mut before, &ToolStatus::Waiting).unwrap();
+    assert_ne!(before, today);
+    assert_eq!(
+        read_frame::<ToolStatus>(&mut before.as_slice()).unwrap(),
+        Some(ToolStatus::Running)
+    );
+    let mut again = Vec::new();
+    write_frame(&mut again, &ToolStatus::Waiting).unwrap();
+    assert_eq!(again, today);
+
+    codec.speak(PATCH_LINE_ORIGIN - 1);
+    let mut change = Vec::new();
+    write_frame(&mut change, &("a.rs", ChangeKind::Updated, "+b\n")).unwrap();
+    let change = codec
+        .read::<FileChange>(&mut change.as_slice())
+        .unwrap()
+        .unwrap();
+    assert_eq!(change.lines, LineOrigin::Excerpt);
+}
+
 #[test]
 fn frame_codec_keeps_initialized_read_bytes_for_smaller_frames() {
     let mut frames = Vec::new();

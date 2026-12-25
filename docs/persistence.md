@@ -89,7 +89,7 @@ every other window answers the pushed edit by reading that full model again.
 
 ### Runtime directory leaks (tmpfs, RAM-backed)
 
-- Retained Claude helpers publish a `.final` receipt with the full final
+- Chat helpers publish a `.final` receipt with the full final
   transcript snapshot (up to 34 MiB) and a small `.retired` receipt. Nothing
   removes either: `final_snapshot::remove` has no caller. 106 pairs held 58 MB.
 - A transcript cache directory with an actor journal is reclaimable only after

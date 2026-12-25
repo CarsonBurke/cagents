@@ -76,33 +76,30 @@ pub(super) fn adopt(window: window::Id) -> iced::Task<Option<WindowControls>> {
     })
 }
 
-/// How long AppKit's full screen transition takes, with margin. Leaving full
-/// screen reports its last size while the window still counts as full
-/// screen, and nothing follows the transition's end.
+/// How long AppKit's full screen transition takes, with margin.
 const FULL_SCREEN_TRANSITION: std::time::Duration = std::time::Duration::from_millis(900);
 
-/// Resizes seen, so only the last of a burst measures again once settled.
+/// Resizes seen, so only the last of a burst is waited for.
 static RESIZES: AtomicU64 = AtomicU64::new(0);
 
-/// Measures the traffic lights again after the window changed size, at once
-/// and once more when a full screen transition would have ended.
-pub(super) fn measure_after_resize(window: window::Id) -> iced::Task<Option<WindowControls>> {
+/// Runs `task` once a full screen transition that ends with the size just
+/// reported would be over, unless the window has changed size again by then.
+pub(super) fn after_transition<T: Send + 'static>(task: iced::Task<T>) -> iced::Task<T> {
     let resize = RESIZES.fetch_add(1, Ordering::Relaxed) + 1;
-    let settled = iced::Task::future(async move {
+    let mut task = Some(task);
+    iced::Task::future(async move {
         tokio::time::sleep(FULL_SCREEN_TRANSITION).await;
         RESIZES.load(Ordering::Relaxed) == resize
     })
     .then(move |latest| {
-        if latest {
-            measure(window)
-        } else {
-            iced::Task::none()
-        }
-    });
-    iced::Task::batch([measure(window), settled])
+        task.take()
+            .filter(|_| latest)
+            .unwrap_or_else(iced::Task::none)
+    })
 }
 
-fn measure(window: window::Id) -> iced::Task<Option<WindowControls>> {
+/// Measures the traffic lights.
+pub(super) fn measure(window: window::Id) -> iced::Task<Option<WindowControls>> {
     with_window(window, |window, view, _| controls(window, view))
 }
 

@@ -8,23 +8,45 @@ const DICTATION_BINARY: &str = "cagents-dictate";
 // Earlier handoff readers stamp the first three programs in this order.
 pub(super) const PROGRAMS: &[&str] = &["cagents", UI_BINARY, DAEMON_BINARY, DICTATION_BINARY];
 pub(super) const CORE_PROGRAMS: &[&str] = PROGRAMS.split_at(3).0;
+/// All there is on a computer without a screen.
+const BASE_PROGRAMS: &[&str] = &["cagents", DAEMON_BINARY];
 const DICTATION_NOTICES: &str = "share/doc/cagents/THIRD-PARTY-NOTICES";
 
+/// The folder's name and the version in it.
+fn named(root: &Path) -> (&str, &str) {
+    let name = root.file_name().and_then(|name| name.to_str());
+    let name = name.unwrap_or_default();
+    (name, crate::install::version_in(name))
+}
+
+/// What the version at `root` cannot be without.
+pub(super) fn core_programs(root: &Path) -> &'static [&'static str] {
+    // As the background service names a version for a computer without a
+    // screen: `0.2.21-0123456789ab-base`.
+    let (name, version) = named(root);
+    if name != version && name.ends_with("-base") {
+        BASE_PROGRAMS
+    } else {
+        CORE_PROGRAMS
+    }
+}
+
 fn installed_programs(root: &Path) -> io::Result<&'static [&'static str]> {
+    let core = core_programs(root);
+    if core == BASE_PROGRAMS {
+        return Ok(core);
+    }
     // v0.2.0 was the first published release with dictation. Earlier local
     // builds that shipped it paired the helper with these notices (#3759).
-    let shipped_in_release = root
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| Version::parse(name).ok())
-        .is_some_and(|version| (version.major, version.minor, version.patch) >= (0, 2, 0));
+    let shipped_in_release = Version::parse(named(root).1)
+        .is_ok_and(|version| (version.major, version.minor, version.patch) >= (0, 2, 0));
     if shipped_in_release
         || entry_exists(&root.join(DICTATION_NOTICES))?
         || entry_exists(&root.join("bin").join(DICTATION_BINARY))?
     {
         Ok(PROGRAMS)
     } else {
-        Ok(CORE_PROGRAMS)
+        Ok(core)
     }
 }
 
@@ -117,9 +139,12 @@ impl Selection {
         self.previous_link
             .as_deref()
             .map(|expected| {
-                let link = Path::new("versions").join(&candidate.version);
-                crate::install_guard::CurrentExchange::prepare(&candidate.prefix, &link, expected)
-                    .map_err(UpdateError::from)
+                crate::install_guard::CurrentExchange::prepare(
+                    &candidate.prefix,
+                    candidate.link()?,
+                    expected,
+                )
+                .map_err(UpdateError::from)
             })
             .transpose()
     }
@@ -185,7 +210,20 @@ pub(super) fn publish_selection(
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Stamp(Vec<BinaryStamp>);
 
-type BinaryStamp = (u64, u64, u64, i64, i64, i64, i64);
+/// Device, inode and size, then when its contents and when anything about it
+/// last changed. Another build may read it from a handoff, so it stays whole.
+#[derive(Clone, Serialize, Deserialize)]
+struct BinaryStamp(u64, u64, u64, i64, i64, i64, i64);
+
+impl PartialEq for BinaryStamp {
+    /// Versions share equal files through hard links where the disk can do no
+    /// better, so preparing or deleting another one moves the last time.
+    fn eq(&self, other: &Self) -> bool {
+        (self.0, self.1, self.2, self.3, self.4) == (other.0, other.1, other.2, other.3, other.4)
+    }
+}
+
+impl Eq for BinaryStamp {}
 
 impl Stamp {
     pub(super) fn open_ui(&self, root: &Path) -> Result<File, UpdateError> {
@@ -193,13 +231,9 @@ impl Stamp {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(root.join("bin").join(UI_BINARY))?;
-        let index = PROGRAMS
-            .iter()
-            .position(|&binary| binary == UI_BINARY)
-            .unwrap();
         let metadata = file.metadata()?;
         validate_program(UI_BINARY, &metadata)?;
-        if binary_stamp(&metadata) != self.0[index] {
+        if self.of(UI_BINARY) != Some(&binary_stamp(&metadata)) {
             return Err(invalid("The staged UI changed since it was verified"));
         }
         Ok(file)
@@ -207,16 +241,22 @@ impl Stamp {
 
     #[cfg(target_os = "macos")]
     pub(super) fn core(&self) -> Self {
-        Self(self.0[..CORE_PROGRAMS.len()].to_vec())
+        Self(self.0[..CORE_PROGRAMS.len().min(self.0.len())].to_vec())
+    }
+
+    fn of(&self, binary: &str) -> Option<&BinaryStamp> {
+        let programs = if self.0.len() == BASE_PROGRAMS.len() {
+            BASE_PROGRAMS
+        } else {
+            PROGRAMS
+        };
+        let index = programs.iter().position(|&program| program == binary)?;
+        self.0.get(index)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn daemon_inode(&self) -> (u64, u64) {
-        let index = PROGRAMS
-            .iter()
-            .position(|&binary| binary == DAEMON_BINARY)
-            .unwrap();
-        let (device, inode, ..) = self.0[index];
+        let &BinaryStamp(device, inode, ..) = self.of(DAEMON_BINARY).unwrap();
         (device, inode)
     }
 }
@@ -231,7 +271,7 @@ pub(super) fn stamp_with_limit(root: &Path, max_size: u64) -> Result<Stamp, Upda
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn core_stamp(root: &Path) -> Result<Stamp, UpdateError> {
-    stamp_programs(root, CORE_PROGRAMS, ARCHIVE_LIMIT)
+    stamp_programs(root, core_programs(root), ARCHIVE_LIMIT)
 }
 
 fn stamp_programs(root: &Path, programs: &[&str], max_size: u64) -> Result<Stamp, UpdateError> {
@@ -250,7 +290,7 @@ fn stamp_programs(root: &Path, programs: &[&str], max_size: u64) -> Result<Stamp
 }
 
 fn binary_stamp(metadata: &fs::Metadata) -> BinaryStamp {
-    (
+    BinaryStamp(
         metadata.dev(),
         metadata.ino(),
         metadata.len(),
@@ -405,12 +445,8 @@ pub(super) fn perform(
         .as_ref()
         .is_some_and(|owner| owner.version_root != root);
     let inspection = reconcile_saved_sources(staged.identity.protocol, replaces_compatible_daemon)?;
-    let selected_version = selection
-        .current
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(unsupported_install)?;
-    let context = ReviewContext::capture(selected_version, window_owner_bin)?;
+    let selected_version = locate(&selection.current.join("bin/cagents"))?.version;
+    let context = ReviewContext::capture(&selected_version, window_owner_bin)?;
     // Only a check that passed is kept: without windows there is none yet.
     let mut verified_native_startup = false;
     let (confirmed, inspection, (mut recovery, mut guard)) = confirm_and_inspect_panes(
@@ -636,6 +672,7 @@ pub(super) fn perform(
                         state,
                         job,
                         receipt,
+                        root,
                         &selection,
                         &before,
                         &staged.identity.digest,
@@ -910,6 +947,7 @@ pub(super) fn perform(
             verify_reopened_service(
                 &recovery,
                 state,
+                root,
                 job,
                 result.is_ok().then_some(survivors),
                 reopened.is_ok(),
@@ -981,8 +1019,7 @@ fn rollback_stopped_candidate(
     let link = fs::read_link(current)?;
     let expected = if let Some(previous) = &selection.previous_link {
         (selected == selection.current && link == *previous)
-            || (selected == candidate.version_root
-                && link == Path::new("versions").join(&candidate.version))
+            || (selected == candidate.version_root && link == candidate.link()?)
     } else {
         selected == selection.current
     };
@@ -1038,6 +1075,7 @@ pub(super) fn restore_current(
     previous: &Path,
 ) -> Result<(), UpdateError> {
     selected_candidate(prefix, candidate)?;
+    let _lock = crate::install_guard::leave_current(prefix, previous)?;
     let current = prefix.join("current");
     // Both roots came from the authenticated installation layout. Keep a new
     // relative link beside current, then replace it atomically under the fence.
@@ -1070,6 +1108,16 @@ const EDITOR_ASSETS: &[&str] = &[
     EDITOR_DESKTOP,
     "icons/hicolor/scalable/apps/io.github.cagents.ceditor.svg",
 ];
+/// Where the installer's link for `member` leads: to the version's own, or to
+/// the one the background service keeps beside the versions.
+fn editor_targets(prefix: &Path, member: &str) -> [PathBuf; 2] {
+    let file = Path::new(member).file_name().unwrap_or_default();
+    [
+        prefix.join("current/share").join(member),
+        prefix.join("entries").join(file),
+    ]
+}
+
 const STANDALONE_EDITOR_LINK: &str = "../lib/ceditor/current/bin/ceditor";
 const EDITOR_LAUNCHER_MARKER: &str = "# cagents managed ceditor launcher v1";
 
@@ -1166,13 +1214,15 @@ pub(super) fn refresh_selected_editor_mime_database(candidate: &InstallLayout) {
 #[cfg(target_os = "linux")]
 fn owns_editor_desktop(prefix: &Path, data: &Path) -> bool {
     let desktop = data.join(EDITOR_DESKTOP);
-    let target = prefix.join("current/share").join(EDITOR_DESKTOP);
+    let targets = editor_targets(prefix, EDITOR_DESKTOP);
     // An earlier installer can have used an alias for this prefix.
-    owned_link_to(&desktop, &target)
+    targets.iter().any(|target| owned_link_to(&desktop, target))
         || (fs::symlink_metadata(&desktop)
             .is_ok_and(|meta| meta.is_symlink() && meta.uid() == crate::daemon::current_uid())
-            && desktop.canonicalize().ok().is_some_and(|resolved| {
-                target.canonicalize().as_ref().is_ok_and(|p| p == &resolved)
+            && desktop.canonicalize().is_ok_and(|resolved| {
+                targets
+                    .iter()
+                    .any(|target| target.canonicalize().is_ok_and(|path| path == resolved))
             }))
 }
 
@@ -1312,9 +1362,10 @@ fn restore_editor_launchers(prefix: &Path, home: &Path, data: &Path) {
 
     for member in EDITOR_ASSETS {
         let path = data.join(member);
-        if remove_link(&path, &prefix.join("current/share").join(member))
-            && *member == EDITOR_DESKTOP
-        {
+        let removed = editor_targets(prefix, member)
+            .iter()
+            .any(|target| remove_link(&path, target));
+        if removed && *member == EDITOR_DESKTOP {
             refresh_editor_mime_database(data);
         }
     }
@@ -1914,6 +1965,25 @@ mod tests {
     }
 
     #[test]
+    fn a_build_without_a_window_is_stamped_by_its_own_programs() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("0.2.21-0123456789ab-base");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        for &binary in BASE_PROGRAMS {
+            fs::write(root.join("bin").join(binary), binary).unwrap();
+        }
+        let verified = stamp(&root).unwrap();
+        assert!(verified == core_stamp(&root).unwrap());
+        let service = fs::metadata(root.join("bin").join(DAEMON_BINARY)).unwrap();
+        assert_eq!(verified.daemon_inode(), (service.dev(), service.ino()));
+        assert!(verified.open_ui(&root).is_err());
+        fs::write(root.join("bin").join(UI_BINARY), "from elsewhere").unwrap();
+        assert!(verified.open_ui(&root).is_err());
+        // The same name without a hash is a version somebody made up.
+        assert_eq!(core_programs(Path::new("0.2.21-base")), CORE_PROGRAMS);
+    }
+
+    #[test]
     fn local_staged_selection_is_bound_to_the_public_source_until_it_commits() {
         use std::os::unix::fs::symlink;
         let root = tempfile::tempdir().unwrap();
@@ -2403,6 +2473,7 @@ printf '%s\n' "$cache" > "$1/mimeinfo.cache"
         for version in [&old, &candidate] {
             fs::create_dir_all(version.join("bin")).unwrap();
         }
+        fs::write(root.join(".cagents-install-root"), "cagents install root").unwrap();
         symlink("versions/candidate", root.join("current")).unwrap();
         fs::write(candidate.join("bin/ceditor"), "bundled editor").unwrap();
         let launcher = root.join(".ceditor-launcher");
@@ -3297,6 +3368,30 @@ exit 1"#,
             assert!(stamp(&root).is_err());
             assert!(candidate.digest().is_err());
         }
+    }
+
+    #[test]
+    fn a_version_that_shares_a_program_does_not_change_a_confirmed_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("0.2.21");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        for &binary in CORE_PROGRAMS {
+            fs::write(root.join("bin").join(binary), binary).unwrap();
+        }
+        // As a handoff from an earlier build has it.
+        let written = serde_json::to_string(&core_stamp(&root).unwrap()).unwrap();
+        let programs: Vec<Vec<serde_json::Number>> = serde_json::from_str(&written).unwrap();
+        assert_eq!(programs.len(), CORE_PROGRAMS.len());
+        assert!(programs.iter().all(|program| program.len() == 7));
+        let confirmed: Stamp = serde_json::from_str(&written).unwrap();
+
+        let shared = directory.path().join("cagentsd");
+        fs::hard_link(root.join("bin/cagentsd"), &shared).unwrap();
+        assert!(core_stamp(&root).unwrap() == confirmed);
+        fs::remove_file(&shared).unwrap();
+        assert!(core_stamp(&root).unwrap() == confirmed);
+        fs::write(root.join("bin/cagentsd"), "another build").unwrap();
+        assert!(core_stamp(&root).unwrap() != confirmed);
     }
 
     #[test]
