@@ -561,8 +561,8 @@ fn everything_that_stops_it_before_github_is_said() {
         ),
         (
             unknown(true, None),
-            "Publishing topic took too long and was stopped. Push it in Changes, which can wait, \
-             then create the pull request.",
+            "Publishing topic took too long and was stopped. Push it in a terminal, then create \
+             the pull request.",
         ),
         (
             unknown(true, Some("lab")),

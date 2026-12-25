@@ -3,6 +3,9 @@ use cagents::repository::test_fixture::git::{git, git_output, service};
 use std::{cell::Cell, fs, path::Path};
 
 const REPOSITORY: &str = "https://github.com/o/r";
+/// Why the default branch isn't pushed.
+const LANDS: &str = "it is the branch work lands on. Put your commits on a branch of their own \
+    first: choose New worktree from this branch… in the worktree's menu";
 
 /// A clone of a bare remote whose `main` has one commit. `origin` is written
 /// as a repository of GitHub's, and stands for the bare one in `online`.
@@ -208,25 +211,24 @@ fn newer_commits_are_pushed_and_what_was_merged_in_is_not_counted() {
 
 #[test]
 fn a_branch_work_lands_on_is_never_pushed() {
-    let lands = "it is the branch work lands on";
     let fixture = Fixture::new();
     commit(&fixture.work, "ahead");
-    fixture.assert_kept("main", lands);
+    fixture.assert_kept("main", LANDS);
 
     // `main` stays kept where another branch is the default.
     fixture.git(&["checkout", "--no-track", "-b", "develop", "origin/main"]);
     fixture.online(&["push", "--set-upstream", "origin", "develop"]);
     fixture.git(&["remote", "set-head", "origin", "develop"]);
     commit(&fixture.work, "develops");
-    fixture.assert_kept("develop", lands);
+    fixture.assert_kept("develop", LANDS);
     fixture.git(&["checkout", "main"]);
-    fixture.assert_kept("main", lands);
+    fixture.assert_kept("main", LANDS);
 
     // The same repository by another name, of which less is known.
     fixture.git(&["checkout", "develop"]);
     fixture.git(&["remote", "add", "mirror", "git@github.com:o/r.git"]);
     fixture.git(&["config", "remote.pushDefault", "mirror"]);
-    fixture.assert_kept("develop", lands);
+    fixture.assert_kept("develop", LANDS);
 }
 
 /// GitHub names a renamed or transferred repository by its new name, and
@@ -247,7 +249,7 @@ fn a_renamed_repository_s_own_branches_are_never_pushed() {
         }
     };
     for old in ["o/old", "me/r"] {
-        assert_kept(old, "it is the branch work lands on");
+        assert_kept(old, LANDS);
     }
     // With both names here, the old one looks like a fork.
     fixture.git(&["remote", "add", "renamed", REPOSITORY]);
@@ -293,7 +295,7 @@ fn an_address_git_makes_into_an_ssh_alias_is_the_same_repository() {
     assert_eq!(published(found).address, "git@github-work:o/r");
     fixture.git(&["checkout", "main"]);
     commit(&fixture.work, "ahead");
-    fixture.assert_kept("main", "it is the branch work lands on");
+    fixture.assert_kept("main", LANDS);
 
     // An alias it only pushes to may be any host.
     let preview = PushPreview {
@@ -322,6 +324,53 @@ fn a_branch_that_may_be_the_default_is_not_pushed() {
     fixture.assert_kept(
         "trunk",
         "cagents can't tell whether it is the branch work lands on. Push it in Changes first",
+    );
+}
+
+#[test]
+fn a_default_only_another_remote_has_is_not_published() {
+    let fixture = Fixture::new();
+    fixture.git(&["checkout", "--no-track", "-b", "trunk", "origin/main"]);
+    fixture.online(&["push", "--set-upstream", "origin", "trunk"]);
+    fixture.git(&["remote", "set-head", "origin", "--delete"]);
+    fixture.git(&["remote", "add", "fork", "https://github.com/me/r"]);
+    fixture.git(&["config", "remote.pushDefault", "fork"]);
+    commit(&fixture.work, "ahead");
+    // It follows origin/trunk, so that is where Changes would push it.
+    fixture.assert_kept(
+        "trunk",
+        "cagents can't tell whether it is the branch work lands on. Push it to me/r in a \
+         terminal first",
+    );
+
+    // No remote has this one, so it is nobody's default.
+    fixture.git(&["checkout", "--no-track", "-b", "topic", "origin/main"]);
+    commit(&fixture.work, "one");
+    published(fixture.read("topic"));
+
+    // One that origin has too goes once the default is known.
+    fixture.online(&["push", "origin", "topic"]);
+    commit(&fixture.work, "two");
+    assert_eq!(fixture.read("topic").sends, Sends::Nothing);
+    fixture.git(&["remote", "set-head", "origin", "trunk"]);
+    published(fixture.read("topic"));
+}
+
+#[test]
+fn a_main_that_git_pushes_to_a_fork_is_not_sent_to_changes() {
+    let fixture = Fixture::new();
+    fixture.git(&["remote", "add", "fork", "https://github.com/me/r"]);
+    fixture.git(&["config", "remote.pushDefault", "fork"]);
+    commit(&fixture.work, "ahead");
+    // It follows origin/main, which Changes would push to.
+    fixture.assert_kept(
+        "main",
+        "work may land on it. If me/r is your fork, push it to me/r in a terminal first",
+    );
+    fixture.git(&["branch", "--unset-upstream"]);
+    fixture.assert_kept(
+        "main",
+        "work may land on it. If me/r is your fork, push it in Changes first",
     );
 }
 
@@ -452,7 +501,7 @@ fn a_branch_that_follows_one_of_another_name_is_left_alone() {
     fixture.assert_kept(
         "topic",
         "it follows origin/bugfix-1. If that is its name on GitHub, use bugfix-1 as the head \
-         branch. If not, publish it in Changes first",
+         branch. If not, publish it in a terminal first",
     );
 
     fixture.git(&[

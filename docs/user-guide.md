@@ -552,8 +552,10 @@ changes may not produce local filesystem events.
 
 **Open or create pull request…** on a worktree publishes its branch first when
 GitHub doesn't have it, or pushes its new commits. The dialog says how many, and
-the button says so. It never pushes the branch your work lands on. If the
-branch was published but the pull request wasn't created, cagents says so.
+the button says so. It never pushes the branch your work lands on. If you
+committed there, choose **New worktree from this branch…** in the same menu
+first: the new branch has your commits. If the branch was published but the pull
+request wasn't created, cagents says so.
 
 ### If creating a pull request fails
 

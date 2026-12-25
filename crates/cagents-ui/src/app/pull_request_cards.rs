@@ -917,7 +917,7 @@ impl PullRequestNotSent {
             } => {
                 let instead = match device {
                     Some(device) => format!("in a terminal on {device}"),
-                    None => "in Changes, which can wait".to_owned(),
+                    None => "in a terminal".to_owned(),
                 };
                 TransientNotice::failure(
                     Raised::Asked,

@@ -225,6 +225,18 @@ pub fn read_pull_request_branch(
         return Ok(found);
     }
 
+    // Changes pushes a branch to the one it follows, wherever Git would push it.
+    let to_followed = upstream(&snapshot, name).is_none_or(|follows| {
+        follows.as_str() == format!("refs/remotes/{}/{}", to.remote, to.branch)
+    });
+    let there = if to_followed {
+        "in Changes".to_owned()
+    } else {
+        format!("to {} in a terminal", to.shown)
+    };
+    let unsure =
+        format!("cagents can't tell whether it is the branch work lands on. Push it {there} first");
+
     // Two remotes can name one repository, and only one of them may know this.
     let defaults: Vec<String> = [Some(to.remote.as_str()), listed.as_deref()]
         .into_iter()
@@ -237,10 +249,12 @@ pub fn read_pull_request_branch(
     // takes what is pushed to its old address, and looks like one.
     if defaults.contains(&to.branch) || matches!(to.branch.as_str(), "main" | "master") {
         let why = if to.same {
-            "it is the branch work lands on".to_owned()
+            "it is the branch work lands on. Put your commits on a branch of their own first: \
+             choose New worktree from this branch… in the worktree's menu"
+                .to_owned()
         } else {
             format!(
-                "work may land on it. If {} is your fork, push it in Changes first",
+                "work may land on it. If {} is your fork, push it {there} first",
                 to.shown
             )
         };
@@ -256,7 +270,7 @@ pub fn read_pull_request_branch(
         if let Some((remote, follows)) = other_upstream(&snapshot, &found.base, &defaults, name) {
             let why = format!(
                 "it follows {remote}/{follows}. If that is its name on GitHub, use {follows} as \
-                 the head branch. If not, publish it in Changes first"
+                 the head branch. If not, publish it in a terminal first"
             );
             return Ok(found.kept(name, &why));
         }
@@ -271,6 +285,17 @@ pub fn read_pull_request_branch(
                 to.shown
             );
             return Ok(found.kept(name, &why));
+        }
+        // What another remote has by this name can be the default there, and so
+        // in the repository this goes to.
+        if !gone
+            && defaults.is_empty()
+            && snapshot
+                .remote_refs
+                .iter()
+                .any(|known| known.branch == to.branch)
+        {
+            return Ok(found.kept(name, &unsure));
         }
         let (what, more) = match &own {
             Some((base, range)) => (
@@ -299,11 +324,7 @@ pub fn read_pull_request_branch(
         Some(ahead) if ahead.merge_base == *at => {
             // A branch GitHub lacks can't be its default; one it has can.
             if defaults.is_empty() {
-                return Ok(found.kept(
-                    name,
-                    "cagents can't tell whether it is the branch work lands on. Push it in \
-                     Changes first",
-                ));
+                return Ok(found.kept(name, &unsure));
             }
             let more = match &own {
                 Some((base, range)) => {
@@ -324,9 +345,15 @@ pub fn read_pull_request_branch(
             found.sends = Sends::More(push);
         }
         _ => {
+            // Changes also pulls from the branch this one follows.
+            let pull = if to_followed {
+                "pull in Changes"
+            } else {
+                "pull those in a terminal"
+            };
             let why = format!(
                 "{} has commits of it that aren't here, and the pull request is made from those. \
-                 To send yours, pull in Changes first",
+                 To send yours, {pull} first",
                 to.shown
             );
             return Ok(found.kept(name, &why));
@@ -442,6 +469,16 @@ fn short_name(snapshot: &RepositorySnapshot, name: &ValidatedRefName) -> Option<
     }
 }
 
+/// The remote branch that `name` follows.
+fn upstream<'a>(snapshot: &'a RepositorySnapshot, name: &str) -> Option<&'a ValidatedRefName> {
+    snapshot
+        .local_refs
+        .iter()
+        .find(|local| local.name.as_str().strip_prefix("refs/heads/") == Some(name))?
+        .upstream
+        .as_ref()
+}
+
 /// The remote branch of another name that `name` follows, with its remote,
 /// unless that is what it was started from or goes into.
 fn other_upstream(
@@ -450,13 +487,7 @@ fn other_upstream(
     defaults: &[String],
     name: &str,
 ) -> Option<(String, String)> {
-    let upstream = snapshot
-        .local_refs
-        .iter()
-        .find(|local| local.name.as_str().strip_prefix("refs/heads/") == Some(name))?
-        .upstream
-        .as_ref()?;
-    let (remote, branch) = remote_branch(&snapshot.remotes, upstream)?;
+    let (remote, branch) = remote_branch(&snapshot.remotes, upstream(snapshot, name)?)?;
     let started = snapshot
         .created_base
         .as_ref()
