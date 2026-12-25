@@ -1407,6 +1407,9 @@ impl RepositoryRuntime {
             // The person staged it, and it has been committed since.
             self.kept_comparison = None;
             self.lose_change(None);
+        } else if old_path.is_none() && !subject.changed() && self.shows_change_taken_back() {
+            // It isn't committed, though the last commit left the file so.
+            self.lose_change(None);
         } else if (self.diff_basis == DiffBasis::HeadToIndex || !subject.staged)
             && let Some(search) = self.find_committed_change(card, old_path)
         {
@@ -1613,6 +1616,18 @@ impl RepositoryRuntime {
         });
     }
 
+    /// Whether the rows are of the open buffer and have no change left, since
+    /// it was reverted or undone there.
+    fn shows_change_taken_back(&self) -> bool {
+        self.shows_diff()
+            && self.editable_working_tree()
+            && self.diff_model().is_some_and(|model| {
+                model.before == model.after
+                    && model.absent == [false; 2]
+                    && model.executable[0] == model.executable[1]
+            })
+    }
+
     /// The change on screen, once Git no longer lists it.
     fn departed_change(&self) -> Option<&Departed> {
         self.departed.as_ref().filter(|departed| {
@@ -1633,6 +1648,12 @@ impl RepositoryRuntime {
     pub(super) fn lost_change(&self) -> bool {
         self.departed_change()
             .is_some_and(|departed| departed.search == Search::Nothing)
+    }
+
+    /// Whether the change that was on screen is gone, and a step in the open
+    /// buffer's history would show there again.
+    fn lost_working_change(&self) -> bool {
+        self.lost_change() && self.editable_working_tree()
     }
 
     /// Whether Git couldn't be asked where the change on screen went.
@@ -3586,6 +3607,17 @@ impl RepositoryRuntime {
             _ => &[],
         }
     }
+
+    /// The listed files, or why they couldn't be listed. `None` until a
+    /// first read answers.
+    pub fn file_list(&self) -> Option<Result<&[RepositoryFile], &str>> {
+        match &self.files {
+            FileListState::Loading => None,
+            FileListState::Ready(files) => Some(Ok(files.as_slice())),
+            FileListState::Failed(error) => Some(Err(error.as_str())),
+        }
+    }
+
     #[must_use]
     pub fn is_directory_only(&self) -> bool {
         self.directory_only
@@ -4261,13 +4293,26 @@ impl RepositoryRuntime {
         span: Range<usize>,
         restored: &str,
     ) -> Task<RepositoryAction> {
+        // Git may store a file with other line endings than it checks it out
+        // with, so where all of them differ, a revert keeps the buffer's. It
+        // takes the old ones where they are all there is to revert.
+        let replaced = self
+            .current_diff_model()
+            .filter(|model| model.converts_endings())
+            .and_then(|model| model.after.get(span.clone()))
+            .map(str::to_owned);
         let DocumentState::Editable(document) = &mut self.document else {
             return Task::none();
         };
         let start = caret_for_offset(&document.content, span.start);
         let end = caret_for_offset(&document.content, span.end);
+        let kept = replaced.and_then(|replaced| {
+            Some(document.with_buffer_endings(start.line, restored))
+                .filter(|kept| **kept != *replaced)
+        });
         self.language
             .retire_completions(&mut self.completion_intent);
+        let restored = kept.as_deref().unwrap_or(restored);
         if let Applied::Changed(protocol) = document.restore(start, end, restored) {
             self.push_lsp_change(protocol);
         }
@@ -4455,7 +4500,7 @@ impl RepositoryRuntime {
         };
         has_step
             && self.shows_diff()
-            && self.editable_working_diff()
+            && (self.editable_working_diff() || self.lost_working_change())
             && self.current_disk_comparison().is_none()
     }
 
@@ -4595,7 +4640,7 @@ impl RepositoryRuntime {
             return None;
         };
         (*path == document.path
-            && self.source_surface == SourceSurface::Editor
+            && (self.source_surface == SourceSurface::Editor || self.lost_working_change())
             && self.basis_resolution.is_none()
             && !self.diff_basis.is_immutable())
         .then_some(text)
@@ -4974,6 +5019,10 @@ impl RepositoryRuntime {
                             new_label: "Working buffer".into(),
                         }),
                     );
+                    if self.lost_change() {
+                        // Undo brought it back.
+                        self.departed = None;
+                    }
                     self.diff_change = self.diff_change.min(self.change_count().saturating_sub(1));
                     installed = true;
                 }
@@ -5033,18 +5082,32 @@ impl RepositoryRuntime {
     }
 
     /// Whether a comment that shows above every file shows above this one.
-    pub fn comment_room(&self) -> CommentRoom {
+    pub(crate) fn comment_room(&self) -> CommentRoom {
+        if self.selected.is_none() {
+            return CommentRoom::Elsewhere;
+        }
         if self.source_surface != SourceSurface::Diff {
-            CommentRoom::Covered
-        } else if self.working_diff_failure().is_some()
-            || matches!(
-                self.diff_state(&self.diff_basis),
-                Some(DiffState::Ready(RenderedDiff::Error(_), _))
-            )
-        {
-            CommentRoom::Failed
-        } else {
-            CommentRoom::Shown
+            return CommentRoom::Covered;
+        }
+        if self.working_diff_failure().is_some() {
+            return CommentRoom::Failed;
+        }
+        match &self.basis_resolution {
+            Some(BasisResolution::Resolving(_)) => return CommentRoom::Shown,
+            Some(
+                BasisResolution::NeedsBase(_)
+                | BasisResolution::NoCommits
+                | BasisResolution::Unavailable(_),
+            ) => return CommentRoom::Failed,
+            None => {}
+        }
+        match self.displayed_diff_state() {
+            Some(
+                DiffState::Loading { .. }
+                | DiffState::Ready(RenderedDiff::Text { .. } | RenderedDiff::NoText(_), _),
+            ) => CommentRoom::Shown,
+            // Nothing is left to compare, or nothing could be.
+            None | Some(DiffState::Ready(RenderedDiff::Error(_), _)) => CommentRoom::Failed,
         }
     }
 

@@ -42,10 +42,6 @@ mod unsent {
     pub(super) const REOPENED: &str = "This chat reopened before it was sent.";
 }
 
-/// Why a window can't go while only it holds attachments a device didn't
-/// receive.
-pub(super) const UNSENT_BLOCKER: &str = "A chat has attachments its computer hasn't received. Send them again, discard them, or close the chat.";
-
 /// Why a clipboard image was not attached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageRefusal {
@@ -244,41 +240,23 @@ struct Arrived {
     attachment: PathBuf,
 }
 
+#[cfg(test)]
 impl Cagents {
-    /// Whether closing `card` would lose attachments its device didn't
-    /// receive. Only this window holds them, so nothing brings them back.
-    pub(in crate::app) fn close_loses_attachments(&self, card: CardId) -> bool {
-        let runtime = match self.cards.get(&card) {
-            Some(CardRuntime::Chat(runtime)) => Some(runtime.as_ref()),
-            _ => self.chat_ui.parked.get(&card).map(Box::as_ref),
-        };
-        runtime.is_some_and(|runtime| runtime.attachment_inserts.owes_device())
-            || self.chat_ui.unsent_attachments.contains_key(&card)
-    }
-
-    /// Why this window can't go while a chat without a pane to say so holds
-    /// attachments its device didn't receive.
-    pub(super) fn stashed_attachments_blocker(&self) -> Option<&'static str> {
-        self.chat_ui
-            .unsent_attachments
-            .keys()
-            .any(|card| {
-                self.card_state(*card)
-                    .is_some_and(|state| state.existence.is_open())
-            })
-            .then_some(UNSENT_BLOCKER)
-    }
-
-    #[cfg(test)]
+    /// Leaves `card`'s draft a file its device didn't receive, whether or not
+    /// its chat has a runtime.
     pub(in crate::app) fn leave_attachment_unsent(&mut self, card: CardId) {
-        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
-            panic!("the card holds a chat");
+        let unsent = Unsent {
+            sources: vec![Source::Files(vec![PathBuf::from("/fixture/first.txt")])],
+            reason: "Stopped.".into(),
+            send: None,
+            arrived: Vec::new(),
         };
-        runtime.attachment_inserts.keep_unsent(
-            vec![Source::Files(vec![PathBuf::from("/fixture/first.txt")])],
-            "Stopped.".into(),
-            None,
-        );
+        match self.cards.get_mut(&card) {
+            Some(CardRuntime::Chat(runtime)) => runtime.attachment_inserts.unsent = Some(unsent),
+            _ => {
+                self.chat_ui.unsent_attachments.insert(card, unsent);
+            }
+        }
     }
 }
 
@@ -318,6 +296,26 @@ pub(super) struct Unsent {
 }
 
 impl Unsent {
+    /// The memory its images take. Files are only named.
+    pub(super) fn byte_len(&self) -> usize {
+        self.sources
+            .iter()
+            .map(|source| match source {
+                Source::Image(image) => image.byte_len(),
+                Source::Files(_) => 0,
+            })
+            .sum()
+    }
+
+    /// Adds what a later draft of the same pane left. The two drafts are one
+    /// now, which was never asked to be sent.
+    pub(super) fn append(&mut self, mut later: Self) {
+        self.sources.append(&mut later.sources);
+        self.arrived.append(&mut later.arrived);
+        self.reason = later.reason;
+        self.send = None;
+    }
+
     /// What the composer says of them: why, and what didn't happen.
     pub(super) fn caption(&self) -> String {
         let count: usize = self.sources.iter().map(Source::count).sum();
@@ -453,6 +451,15 @@ impl Pending {
         unsent
     }
 
+    /// What the composer says of the attachments that kept a message sent
+    /// with them from going.
+    pub(super) fn kept_send_caption(&self) -> Option<String> {
+        self.unsent
+            .as_ref()
+            .filter(|unsent| unsent.send.is_some())
+            .map(Unsent::caption)
+    }
+
     /// Adds `sources` to what wasn't sent, for `reason`.
     fn keep_unsent(&mut self, sources: Vec<Source>, reason: String, send: Option<PromptMode>) {
         if sources.is_empty() {
@@ -467,6 +474,16 @@ impl Pending {
         unsent.sources.extend(sources);
         unsent.reason = reason;
         unsent.send = unsent.send.or(send);
+    }
+
+    /// Leaves an image and a file a device didn't receive.
+    #[cfg(test)]
+    pub(super) fn leave_unsent_for_test(&mut self, image: clipboard_image::Image, file: PathBuf) {
+        self.keep_unsent(
+            vec![Source::Image(image), Source::Files(vec![file])],
+            "The device stopped responding.".into(),
+            None,
+        );
     }
 
     pub(super) fn count(&self) -> usize {
@@ -1382,6 +1399,7 @@ impl Runtime {
                     sentence(error.to_string()),
                     send,
                 );
+                let _ = self.present();
                 return;
             }
             self.cleanup_attachment_input(cleanup);
@@ -1453,6 +1471,7 @@ impl Runtime {
             return false;
         }
         admission.cancel_send();
+        let _ = self.present();
         self.renew_standing(composer_note::Standing::SendAgain, note);
         true
     }
@@ -1791,6 +1810,7 @@ impl Cagents {
                 sentence(error.to_string()),
                 send,
             );
+            let _ = runtime.present();
         }
         let ready = runtime.settle_attachment_insert(
             receipt,

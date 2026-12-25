@@ -1,7 +1,8 @@
 use super::{Provider, ProviderAdapter};
-#[cfg(any(feature = "ui", feature = "host"))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 #[cfg(feature = "host")]
 pub mod attribution;
@@ -72,10 +73,28 @@ pub(crate) fn without_report_plugin<'a>(
     (!paths.is_empty()).then(|| Cow::Owned(std::ffi::OsString::from_vec(paths.join(&b':'))))
 }
 
+/// Whether `path` is the npm package's native executable, `bin/claude.exe` on
+/// every system. An update first renames the package's directory, so a Claude
+/// that is still running is in `.claude-code-` and up to eight characters.
+fn is_npm_program(path: &Path) -> bool {
+    let mut names = path.iter().rev();
+    names.next() == Some(OsStr::new("claude.exe"))
+        && names.next() == Some(OsStr::new("bin"))
+        && names.next().and_then(OsStr::to_str).is_some_and(|package| {
+            package == "claude-code"
+                || package.strip_prefix(".claude-code-").is_some_and(|hash| {
+                    matches!(hash.len(), 1..=8)
+                        && hash.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                })
+        })
+        && names.next() == Some(OsStr::new("@anthropic-ai"))
+}
+
 pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     provider: Provider::Claude,
     executable: "claude",
     aliases: &[],
+    packaged_program: is_npm_program,
     label: "Claude Code",
     recognizes_script: |path| match path.file_name().and_then(|name| name.to_str()) {
         Some("claude") => true,

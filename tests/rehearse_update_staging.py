@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tarfile
@@ -22,6 +23,13 @@ sys.path.insert(0,str(SCRIPTS))
 spec=importlib.util.spec_from_file_location('staging_scenario',SCRIPTS/'rehearse_update_run.py')
 scenario=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(scenario)
+
+
+def printed_by_stage_only(version):
+    """What this checkout's install.sh prints once `--stage-only` has staged VERSION."""
+    source=(SCRIPTS.parent/'install.sh').read_text()
+    words=re.search(r'^elif \[ "\$STAGE_ONLY" -eq 1 \]; then\n    printf \'(Staged [^\']*)\\n\' "\$VERSION"$',source,re.M).group(1)
+    return words.replace('%s',version)+'\n'
 
 
 class CandidateStaging(unittest.TestCase):
@@ -42,7 +50,7 @@ class CandidateStaging(unittest.TestCase):
         self.archive=self.root/'cagents-new-x86_64-unknown-linux-gnu.tar.gz'
         self.package(('cagents','cagents-ui','cagentsd','cagents-dictate'))
         self.log=self.root/'stage.log'
-        self.log.write_text('Staged cagents new; existing windows and the previous service state were preserved. Run cagents daemon upgrade to apply it when ready.\n')
+        self.log.write_text(printed_by_stage_only('new'))
 
     def package(self,names,staged=None):
         for path in (self.candidate/'bin').iterdir():

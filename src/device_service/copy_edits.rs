@@ -411,7 +411,9 @@ fn copy_in(folder: &Path, record: &Record) -> PathBuf {
     folder.join(super::file_download::local_name(&record.path))
 }
 
-/// Whether `copy` holds something other than the base `record` gives it. Text
+/// Whether the device may hold something other than `copy` does: the copy isn't
+/// the base `record` gives it, or a save whose answer was lost may have left
+/// another version there, which a copy back at its base still replaces. Text
 /// is compared without reading an unbounded file; anything else is read whole
 /// unless it's still the file that was made writable.
 fn unsent(copy: &Path, record: &Record) -> Option<bool> {
@@ -426,6 +428,9 @@ fn unsent(copy: &Path, record: &Record) -> Option<bool> {
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() {
         return None;
+    }
+    if !record.submitted.is_empty() {
+        return Some(true);
     }
     let base = match &record.base.content {
         Content::Text(text) => text,
@@ -610,7 +615,12 @@ pub enum Sent {
         durability: Option<String>,
     },
     Resend(Base),
+    /// The device refused it or was never asked: it holds nothing of this
+    /// save.
     Failed(String),
+    /// The device didn't say how it went, and what it holds since doesn't
+    /// tell: it may hold what was sent, now or in a moment.
+    Unconfirmed(String),
     /// Not sent: it isn't text the device's editor saves, and the device's
     /// cagents saves nothing else.
     Outdated,
@@ -645,17 +655,28 @@ pub enum Save {
 pub enum SaveFailure {
     /// See [`Sent::Outdated`].
     Outdated,
+    /// Nothing was written.
     Failed(String),
+    /// It may have been written.
+    Unanswered(String),
 }
 
-impl From<String> for SaveFailure {
-    fn from(message: String) -> Self {
-        Self::Failed(message)
+#[cfg(feature = "ui")]
+impl From<super::FileSaveFailure> for SaveFailure {
+    fn from(failure: super::FileSaveFailure) -> Self {
+        if failure.outcome_unknown {
+            Self::Unanswered(failure.message)
+        } else {
+            Self::Failed(failure.message)
+        }
     }
 }
 
-/// Records the submission before the write and reconciles an incomplete or
-/// missing reply with a fresh device revision. The caller holds the copy lock.
+/// Saves `content`, which `copy` holds, from `record`, as it was before this
+/// save. The submission is recorded before the write, an incomplete or missing
+/// reply is reconciled with a fresh device revision, and the submission stays
+/// recorded only while the device may still hold it. The caller holds the copy
+/// lock.
 pub fn send(
     copy: &Path,
     record: &Record,
@@ -670,8 +691,14 @@ pub fn send(
             tracing::warn!(%error, "could not record a device file copy's saves");
         }
     };
-    keep(record);
-    let rebase = |base: &Base| {
+    let digest = content.digest();
+    let mut submitting = record.clone();
+    if !submitting.submitted.contains(&digest) {
+        submitting.submitted.push(digest);
+    }
+    keep(&submitting);
+    // Nothing sent since `base` can still be on the device.
+    let settle = |base: &Base| {
         keep(&Record {
             base: base.clone(),
             submitted: Vec::new(),
@@ -699,14 +726,14 @@ pub fn send(
             sha256: content.digest(),
         },
     };
-    let (failure, durability) = match write(save) {
+    let (unsaved, durability) = match write(save) {
         Ok(saved) => {
             if let Some(revision) = saved.revision {
                 let base = Base {
                     content: content.clone(),
                     revision,
                 };
-                rebase(&base);
+                settle(&base);
                 return Sent::Saved {
                     base,
                     durability: saved.durability_error,
@@ -715,51 +742,68 @@ pub fn send(
             let failure = saved.durability_error.clone().unwrap_or_else(|| {
                 "Could not confirm the revision after saving on the device.".into()
             });
-            (failure, saved.durability_error)
+            (Sent::Unconfirmed(failure), saved.durability_error)
         }
-        Err(SaveFailure::Outdated) => return Sent::Outdated,
-        Err(SaveFailure::Failed(failure)) => (failure, None),
+        Err(SaveFailure::Outdated) => {
+            keep(record);
+            return Sent::Outdated;
+        }
+        Err(SaveFailure::Failed(failure)) => (Sent::Failed(failure), None),
+        Err(SaveFailure::Unanswered(failure)) => (Sent::Unconfirmed(failure), None),
     };
     // What the device file holds now doesn't tell of a version left beside it,
     // so whatever the save came to, the person is told.
-    let kept = names_kept_version(&failure);
+    let kept = match &unsaved {
+        Sent::Failed(why) | Sent::Unconfirmed(why) if names_kept_version(why) => Some(why.clone()),
+        _ => None,
+    };
+    // Earlier submissions stay recorded: this save says nothing of them.
+    let unsaved = || {
+        if matches!(unsaved, Sent::Failed(_)) {
+            keep(record);
+        }
+        unsaved
+    };
     let observed = match read(&record.root, &record.path) {
         Ok(Observed {
             content,
             revision: Some(revision),
         }) => Base { content, revision },
-        Ok(_) => return Sent::Failed(failure),
-        Err(_) if kept => return Sent::Failed(failure),
+        Ok(_) => return unsaved(),
+        Err(_) if kept.is_some() => return unsaved(),
         // Told apart from a refusal only once the file can't be read back.
         Err(_) => {
             return match gone(&record.root.join(&record.path), listed) {
-                Some(gone) => Sent::Gone(gone),
-                None => Sent::Failed(failure),
+                Some(gone) => {
+                    settle(&record.base);
+                    Sent::Gone(gone)
+                }
+                None => unsaved(),
             };
         }
     };
     match reconcile(
         &record.base,
         content,
-        |content| record.submitted.contains(&content.digest()),
+        |content| submitting.submitted.contains(&content.digest()),
         observed,
     ) {
         Outcome::Saved(base) => {
-            rebase(&base);
+            settle(&base);
             let durability =
-                durability.or_else(|| kept.then(|| format!("{KEPT_ANOTHER_VERSION}: {failure}")));
+                durability.or_else(|| kept.map(|why| format!("{KEPT_ANOTHER_VERSION}: {why}")));
             Sent::Saved { base, durability }
         }
-        Outcome::Resend(_) if kept => Sent::Failed(failure),
+        Outcome::Resend(_) if kept.is_some() => unsaved(),
         Outcome::Resend(base) => {
-            rebase(&base);
+            settle(&base);
             Sent::Resend(base)
         }
-        Outcome::Unsaved => Sent::Failed(failure),
-        Outcome::Conflict(device) => Sent::Conflict {
-            device,
-            kept: kept.then_some(failure),
-        },
+        Outcome::Unsaved => unsaved(),
+        Outcome::Conflict(device) => {
+            settle(&record.base);
+            Sent::Conflict { device, kept }
+        }
     }
 }
 
@@ -1165,7 +1209,7 @@ mod tests {
         let Save::Text(request) = save else {
             panic!("text goes through the editor");
         };
-        let Reply::Saved(saved) = execute(request)? else {
+        let Reply::Saved(saved) = execute(request).map_err(SaveFailure::Failed)? else {
             panic!("expected an editor save reply");
         };
         Ok(saved)
@@ -1293,6 +1337,8 @@ mod tests {
             if let Sent::Saved { base, .. } | Sent::Resend(base) = outcome {
                 persisted.base = base;
                 persisted.submitted.clear();
+            } else if matches!(case, ReplyCase::Conflict | ReplyCase::KeptAndConflict) {
+                persisted.submitted.clear();
             }
             assert_eq!(read_record(folder).unwrap(), persisted, "{case:?}");
             assert_eq!(std::fs::read_to_string(&copy).unwrap(), content);
@@ -1349,6 +1395,106 @@ mod tests {
             left_in(cache.path(), "fixture").is_empty(),
             "a completed copy needs no further handoff"
         );
+    }
+
+    /// A save whose answer was lost may have left its edit on the device, so
+    /// the copy is still unsent once the edit is undone, until something else
+    /// settles what the device holds. A refused save left nothing there.
+    #[test]
+    fn an_undone_copy_is_unsent_while_a_save_may_have_reached_the_device() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let copy = copy_in_new_folder(directory.path(), "original");
+        let folder = copy.parent().unwrap();
+        let at = revision(&copy);
+        let Editable { record, hold } = prepare(&copy, "fw16", Path::new("/w/notes.md"), |_, _| {
+            Ok(loaded("original", Some(at)))
+        })
+        .unwrap();
+        let away = |_: &Path, _: &Path| Err(ReadOnly::Unreadable("away".into()));
+        let save = |record: &Record, content: &str, failure: SaveFailure| {
+            send(
+                &copy,
+                record,
+                &content.into(),
+                |_| {
+                    let submitted = read_record(folder).unwrap().submitted;
+                    assert!(submitted.contains(&digest(content)), "recorded first");
+                    Err(failure)
+                },
+                away,
+                |_| None,
+            )
+        };
+
+        let refused = save(&record, "edit", SaveFailure::Failed("refused".into()));
+        assert_eq!(refused, Sent::Failed("refused".into()));
+        assert_eq!(read_record(folder).unwrap(), record);
+        assert_eq!(unsent(&copy, &record), Some(false));
+
+        let lost = save(&record, "edit", SaveFailure::Unanswered("lost".into()));
+        assert_eq!(lost, Sent::Unconfirmed("lost".into()));
+        let unanswered = read_record(folder).unwrap();
+        assert_eq!(unanswered.submitted, [digest("edit")]);
+        assert_eq!(unsent(&copy, &unanswered), Some(true));
+
+        // Sending the original back fails too: the edit may still be there.
+        let refused = save(
+            &unanswered,
+            "original",
+            SaveFailure::Failed("refused".into()),
+        );
+        assert_eq!(refused, Sent::Failed("refused".into()));
+        assert_eq!(read_record(folder).unwrap(), unanswered);
+        drop(hold);
+    }
+
+    /// The edit a save left on the device without an answer is taken back
+    /// when the copy it was undone in is sent.
+    #[cfg(feature = "host")]
+    #[test]
+    fn an_undone_edit_leaves_a_device_that_never_answered_its_save() {
+        let device = tempfile::tempdir_in("/var/tmp").unwrap();
+        let path = device.path().join("notes.md");
+        std::fs::write(&path, "original").unwrap();
+        let cache = tempfile::tempdir_in("/var/tmp").unwrap();
+        let copy = copy_in_new_folder(cache.path(), "original");
+        let Editable { record, hold } = prepare(&copy, "fixture", &path, read_device).unwrap();
+        let folder = copy.parent().unwrap();
+        let lost = send(
+            &copy,
+            &record,
+            &"edit".into(),
+            |save| {
+                write_device(save)?;
+                Err(SaveFailure::Unanswered("lost".into()))
+            },
+            |_, _| Err(ReadOnly::Unreadable("away".into())),
+            |_| None,
+        );
+        assert_eq!(lost, Sent::Unconfirmed("lost".into()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "edit");
+
+        let mut record = read_record(folder).unwrap();
+        let undo = |record: &Record| {
+            send(
+                &copy,
+                record,
+                &"original".into(),
+                write_device,
+                read_device,
+                |_| None,
+            )
+        };
+        let Sent::Resend(base) = undo(&record) else {
+            panic!("the device holds the edit this copy sent");
+        };
+        assert_eq!(base.content, "edit".into());
+        record.base = base;
+        record.submitted.clear();
+        assert!(matches!(undo(&record), Sent::Saved { .. }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        assert!(read_record(folder).unwrap().submitted.is_empty());
+        drop(hold);
     }
 
     #[test]

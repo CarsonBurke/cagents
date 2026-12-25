@@ -1542,10 +1542,24 @@ pub(super) fn editor_surface<'a>(
         DocumentState::Loading { predecessor: None } => loading(),
         DocumentState::Failed { path, message } => {
             let name = path.file_name().unwrap_or(path.as_os_str());
-            information_state(
-                format!("Could not open {}", name.to_string_lossy()),
-                message,
-            )
+            let failed = crate::ui_controls::placeholder(format!(
+                "Could not open {}",
+                name.to_string_lossy()
+            ))
+            .icon(Icon::Info)
+            .detail(message.as_str());
+            // Its device may only have been out of reach.
+            if runtime.files_on_device() {
+                failed
+                    .action(
+                        crate::ui_controls::button::secondary("Retry")
+                            .description("Read the file again")
+                            .on_press(RepositoryAction::ReadAgain { card }),
+                    )
+                    .into()
+            } else {
+                failed.into()
+            }
         }
         // Most often a folder, which a link names just as it does a file.
         DocumentState::ReadOnly {

@@ -2451,6 +2451,7 @@ fn kept_chat_drafts_survive_a_restart() {
         closed_at_unix_ms: at,
         returned_terminal: None,
         unconfirmed: Vec::new(),
+        unsent_attachments: false,
     };
     let returned = KeptChatDraft {
         returned_terminal: Some(returned_terminal),
@@ -6754,7 +6755,7 @@ fn a_chat_refuses_a_terminal_that_differs_from_its_resume_by_more_than_its_mode(
     }
     assert!(!other_conversation.resumes_in_terminal(&confirmed));
 
-    // Only Claude's terminal takes a mode from the provider.
+    // Codex's terminal has no such option.
     let (_, codex) = agent_workspace(crate::agent::Provider::Codex);
     let mut with_mode = codex.launch.terminal_recipe().unwrap();
     with_mode
@@ -6770,7 +6771,9 @@ fn a_chat_refuses_a_terminal_that_differs_from_its_resume_by_more_than_its_mode(
 fn a_native_codex_thread_converts_to_the_cli_view_the_daemon_opened_for_it() {
     // The app records the view as the chat's source before it converts
     // the card, but the writer may coalesce the two into one write.
-    for paired_first in [true, false] {
+    // The view names no permissions, as the thread keeps its own; one an
+    // older daemon opened names those the chat was launched with.
+    for (paired_first, older) in [(true, false), (false, false), (true, true), (false, true)] {
         let directory = tempdir().unwrap();
         let store =
             StateStore::open(directory.path().join("chat.sqlite3"), boot("chat-boot")).unwrap();
@@ -6785,7 +6788,11 @@ fn a_native_codex_thread_converts_to_the_cli_view_the_daemon_opened_for_it() {
             proof: Some(proof.clone()),
             terminal: None,
         };
-        native.launch.recipe.arguments = vec!["--remote".into(), "unix://".into()];
+        native.launch.recipe.arguments = vec![
+            "--remote".into(),
+            "unix://".into(),
+            "--dangerously-bypass-approvals-and-sandbox".into(),
+        ];
         let conversation = native.launch.session_id.take();
         assert!(native.claim_owned_codex_listener(&directory.path().join("daemon-tmp"), &proof));
         native.launch.session_id = conversation;
@@ -6798,7 +6805,15 @@ fn a_native_codex_thread_converts_to_the_cli_view_the_daemon_opened_for_it() {
             recovery_origin: None,
             predecessor: None,
             id: native.id,
-            launch: native.launch.terminal_recipe().unwrap(),
+            // An older daemon kept the options the chat was launched with.
+            launch: if older {
+                native.launch.terminal_recipe().unwrap()
+            } else {
+                native
+                    .launch
+                    .terminal_recipe_with_permission_mode(None)
+                    .unwrap()
+            },
             transcript_path: None,
             resume_hint: None,
             continuity: source.continuity.clone(),
@@ -8564,9 +8579,25 @@ fn wal_is_paired_with_normal_synchronous() {
         .pragma_query_value(None, "synchronous", |row| row.get(0))
         .unwrap();
     assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
-    // 1 == NORMAL. FULL would fsync on every one of the writer lane's
-    // quarter-second flushes.
+    // 1 == NORMAL. FULL would fsync with the store locked; the writer lane
+    // syncs the log on its own after each flush.
     assert_eq!(synchronous, 1);
+}
+
+#[test]
+fn the_log_is_synced_with_and_without_anything_in_it() {
+    let directory = tempdir().unwrap();
+    let boot_id = boot("sync-log");
+    let store = StateStore::open(directory.path().join("state.sqlite3"), boot_id.clone()).unwrap();
+    SaveLane::default()
+        .save(&store, &workspace_with_terminal(&boot_id))
+        .unwrap();
+    // Whoever reads or writes meanwhile isn't kept waiting.
+    let reading = store.lock_inner().unwrap();
+    store.sync_log().unwrap();
+    drop(reading);
+    store.shutdown().unwrap();
+    store.sync_log().unwrap();
 }
 
 #[test]
@@ -9407,6 +9438,95 @@ fn an_unrestored_card_stays_open_until_a_later_copy_replaces_it() {
         .find(|card| card.id == broken.id)
         .expect("the replaced card restores");
     assert_eq!(card.kind, broken.kind);
+}
+
+#[test]
+fn a_chat_left_out_of_a_snapshot_returns_under_its_own_identity() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("state.sqlite3");
+    let boot_id = boot("chat-boot");
+    let store = StateStore::open(&path, boot_id.clone()).unwrap();
+    let (mut workspace, chat) = agent_workspace(crate::agent::Provider::Claude);
+    let card = workspace.cards[0].id;
+    let mut lane = SaveLane::default();
+    lane.save(&store, &workspace).unwrap();
+    workspace.cards[0].kind = CardKind::Chat(chat.clone());
+    lane.save(&store, &workspace).unwrap();
+    let mut omitted = workspace.clone();
+    omitted.cards.clear();
+    omitted.focused = None;
+    lane.save(&store, &omitted).unwrap();
+    let absent = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert!(chat_may_return(&absent.cards[0]));
+
+    // It may not return as another conversation, and that fails like any other
+    // offer of a closed card.
+    let mut other = chat;
+    other.id = TerminalId::new();
+    other.terminal = None;
+    let mut replaced = workspace.clone();
+    replaced.cards[0].kind = CardKind::Chat(other);
+    assert!(card_refusal(lane.save(&store, &replaced), card).resurrects_closed_card());
+
+    workspace.chat_drafts.insert(card, "send this back".into());
+    let commit = lane.save(&store, &workspace).unwrap();
+    assert!(commit.refused.is_empty(), "{:?}", commit.refused);
+    drop(store);
+    let store = StateStore::open(&path, boot_id).unwrap();
+    let returned = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert!(returned.cards[0].existence.is_open());
+    assert_eq!(returned.cards[0].kind, workspace.cards[0].kind);
+    assert_eq!(returned.chat_drafts[&card], "send this back");
+
+    // A close the person made is final.
+    workspace.cards[0].existence = Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 1,
+            reason: Some("closed by user".into()),
+        },
+    };
+    workspace.focused = None;
+    workspace.chat_drafts.clear();
+    lane.save(&store, &workspace).unwrap();
+    assert!(!chat_may_return(&workspace.cards[0]));
+    workspace.cards[0].existence = Existence::Open;
+    assert!(card_refusal(lane.save(&store, &workspace), card).resurrects_closed_card());
+}
+
+#[test]
+fn closing_a_returned_chat_storage_refused_is_still_a_close() {
+    let directory = tempdir().unwrap();
+    let store =
+        StateStore::open(directory.path().join("state.sqlite3"), boot("chat-boot")).unwrap();
+    let (mut workspace, chat) = agent_workspace(crate::agent::Provider::Claude);
+    let card = workspace.cards[0].id;
+    let mut lane = SaveLane::default();
+    lane.save(&store, &workspace).unwrap();
+    workspace.cards[0].kind = CardKind::Chat(chat.clone());
+    lane.save(&store, &workspace).unwrap();
+    let mut omitted = workspace.clone();
+    omitted.cards.clear();
+    omitted.focused = None;
+    lane.save(&store, &omitted).unwrap();
+
+    let mut other = chat;
+    other.id = TerminalId::new();
+    other.terminal = None;
+    workspace.cards[0].kind = CardKind::Chat(other);
+    assert!(card_refusal(lane.save(&store, &workspace), card).resurrects_closed_card());
+    workspace.focused = None;
+    workspace.cards[0].existence = Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 1,
+            reason: Some("closed by user".into()),
+        },
+    };
+    lane.save(&store, &workspace).unwrap();
+    let closed = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert!(!closed.cards[0].existence.is_open());
+    assert!(!chat_may_return(&closed.cards[0]));
 }
 
 #[test]
