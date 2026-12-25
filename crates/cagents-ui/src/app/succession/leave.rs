@@ -160,6 +160,8 @@ mod tests {
     struct Window {
         directory: tempfile::TempDir,
         store: Arc<StateStore>,
+        /// The program's own, which outlives the leaving.
+        _hold: Arc<Hold>,
         /// How many programs hold the lease.
         held: Arc<AtomicUsize>,
         /// Whether somebody has opened the window meanwhile.
@@ -192,7 +194,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let store = Arc::new(open(directory.path()));
             let (held, opened) = (Arc::<AtomicUsize>::default(), Arc::<AtomicBool>::default());
-            let hold = Hold::taken_with({
+            let hold = Arc::new(Hold::taken_with({
                 let (held, opened) = (Arc::clone(&held), Arc::clone(&opened));
                 move || {
                     if opened.load(Ordering::SeqCst) {
@@ -201,7 +203,7 @@ mod tests {
                     assert_eq!(held.fetch_add(1, Ordering::SeqCst), 0);
                     Ok(Box::new(Lease(Arc::clone(&held))))
                 }
-            });
+            }));
             let (mine, host) = window_words::pair().unwrap();
             let (speaker, _) = window_words::on(mine).unwrap();
             let (_, hears) = window_words::on(host).unwrap();
@@ -218,7 +220,7 @@ mod tests {
                 settings_matter,
                 store: Arc::clone(&store),
                 carried: None,
-                hold: Arc::new(hold),
+                hold: Arc::clone(&hold),
                 opening: None,
                 host: speaker,
                 facts: Facts::from_iter([("window".to_owned(), true.into())]),
@@ -227,6 +229,7 @@ mod tests {
             Self {
                 directory,
                 store,
+                _hold: hold,
                 held,
                 opened,
                 saves,

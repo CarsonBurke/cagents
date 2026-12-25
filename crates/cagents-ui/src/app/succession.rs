@@ -808,7 +808,7 @@ fn later(wait: Duration, event: Event) -> Task<Message> {
 
 #[cfg(test)]
 mod tests {
-    use cosmic::iced::futures::{FutureExt as _, StreamExt as _};
+    use cosmic::iced::futures::StreamExt as _;
 
     use super::super::tests::alt_tab_test_app;
     use super::*;
@@ -855,7 +855,7 @@ mod tests {
                 how: How::Kept,
             });
             let mut since = iced::runtime::task::into_stream(since).unwrap();
-            let first = since.next().now_or_never().flatten();
+            let first = iced::futures::executor::block_on(since.next());
             let Some(iced::runtime::Action::Output(cosmic::Action::App(first))) = first else {
                 panic!("what the person did meanwhile is lost");
             };
