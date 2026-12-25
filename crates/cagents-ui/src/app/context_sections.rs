@@ -1981,9 +1981,7 @@ impl Cagents {
                 .into(),
         ];
         if missing.recreatable() {
-            // A device window waits on the device to make it, as the banner
-            // does.
-            let recreating = self.recreating_device_worktree(&missing.path);
+            let recreating = self.recreating_worktree(&missing.path);
             body.push(
                 crate::ui_controls::button::secondary(if recreating {
                     "Recreating worktree…"

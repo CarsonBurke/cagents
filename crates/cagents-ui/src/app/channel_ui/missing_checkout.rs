@@ -328,15 +328,14 @@ impl Cagents {
                 let Some(missing) = self.missing_checkout(id).filter(Missing::recreatable) else {
                     return Task::none();
                 };
-                // A device's worktree is on the device: neither this
-                // computer's Git records nor its worktree dialog reach it.
-                if crate::device::is_remote() {
-                    return self.recreate_device_worktree(missing);
-                }
                 // A folder deleted without Git still names its branch in
                 // Git's records; one Git removed does not, and then the
-                // dialog asks for it rather than guess.
+                // dialog asks for it rather than guess. A device's records
+                // are on the device, whose listing named the branch.
                 let branch = missing.branch.or_else(|| {
+                    if crate::device::is_remote() {
+                        return None;
+                    }
                     cagents::workspace_model::checkout_branch(&missing.repository, &missing.path)
                 });
                 self.open_worktree_dialog(
@@ -402,8 +401,7 @@ impl Cagents {
         let text = missing.notice();
         let mut actions = Vec::new();
         if missing.recreatable() {
-            // A device window waits on the device to make it.
-            let recreating = self.recreating_device_worktree(&missing.path);
+            let recreating = self.recreating_worktree(&missing.path);
             actions.push(crate::interaction::tooltip(
                 widget::button::text(if recreating {
                     "Recreating worktree…"

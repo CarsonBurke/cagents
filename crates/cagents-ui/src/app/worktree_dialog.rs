@@ -419,10 +419,9 @@ impl WorktreeDialog {
     }
 
     /// What the request would create, where the branches here say. A pull
-    /// request's checkout says so itself, and a recreated worktree's title
-    /// does.
+    /// request's checkout says so itself.
     fn outcome(&self) -> Option<WorktreeOutcome> {
-        if self.checkout_notice.is_some() || self.draft.recreates.is_some() {
+        if self.checkout_notice.is_some() {
             return None;
         }
         self.refs
@@ -610,11 +609,15 @@ impl Cagents {
         let submit = std::mem::take(&mut dialog.submit_when_loaded);
         let project = match result {
             Ok(project) => project,
-            // An older device still creates worktrees, with less to choose.
+            // An older device still creates worktrees, with less to choose,
+            // and makes a removed one again where it was.
             Err(Unanswered::Outdated(notice)) => {
                 let (project_id, draft) = (dialog.project_id, dialog.draft.clone());
                 dialog.cancel();
                 self.dialogs.worktree = None;
+                if draft.recreates.is_some() {
+                    return self.recreate_outdated_device_worktree(project_id, &draft);
+                }
                 return self.open_outdated_device_worktrees(project_id, &draft, notice);
             }
             Err(error) => {
@@ -1087,7 +1090,7 @@ impl Cagents {
             Some(name) => vec![
                 design::title(format!("Recreate worktree {name}")).into(),
                 design::caption(format!(
-                    "It was removed from {project}. This checks out its branch again in the folder it was in."
+                    "It was removed from {project}. This makes it again in the folder it was in."
                 ))
                 .into(),
                 // The label stays whole and the path gives way at its start,
@@ -2485,6 +2488,25 @@ mod tests {
             said(app),
             ("Creates a new branch from origin/main.".into(), None)
         );
+        // Making a removed worktree again says it too: its branch may have
+        // gone with it.
+        let removed = |branch: &str| WorktreeDraft {
+            destination: clone.with_file_name("removed").display().to_string(),
+            recreates: Some("removed".into()),
+            ..WorktreeDraft::branch(branch)
+        };
+        for (branch, text) in [
+            ("gone", "Creates a new branch from origin/main."),
+            ("main", "Checks out the existing branch main."),
+        ] {
+            drop(app.open_worktree_dialog(fixture.project, clone.clone(), removed(branch), None));
+            let id = dialog(app).id;
+            drop(app.update(Message::WorktreeRefsLoaded {
+                dialog: id,
+                result: Ok(Box::new(refs.clone())),
+            }));
+            assert_eq!(said(app).0, text);
+        }
     }
 
     /// Work committed here and not pushed is missing from a worktree that

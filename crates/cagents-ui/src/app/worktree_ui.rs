@@ -427,6 +427,11 @@ impl KnownWorktreeRoots {
         self.aliases(form).iter().any(|alias| alias == root)
     }
 
+    /// Whether `path` is `checkout`, or a known alias of it.
+    pub(super) fn names(&self, checkout: &Path, path: &Path) -> bool {
+        path == checkout || self.is_alias(checkout, path)
+    }
+
     pub(super) fn aliases(&self, canonical: &Path) -> &[PathBuf] {
         self.canonical
             .roots
@@ -1075,7 +1080,7 @@ pub(super) fn listed_worktree<'a>(
         .worktrees
         .iter()
         .map(|worktree| worktree.path.as_path())
-        .find(|path| *path == checkout || known.is_alias(checkout, path))
+        .find(|path| known.names(checkout, path))
 }
 
 pub(super) fn belongs_to_scope(
