@@ -128,6 +128,7 @@ impl Binding {
                     "the profile changed while connecting. Reopen the device from its current profile.",
                 )
             })?;
+        saved.refuse_conflict()?;
         if let Some(expected) = saved.device_id {
             let mirrored = config.bindings.bindings.get(&profile.name).copied() == Some(expected);
             let actual = *self.id.get_or_init(|| expected);
@@ -166,6 +167,7 @@ impl Binding {
             else {
                 return Ok(());
             };
+            saved.refuse_conflict()?;
             // Preserve the trusted binding even if a pre-identity build
             // stripped `device_id` from `devices.json` before this handshake.
             if saved.device_id.is_none() {
@@ -210,6 +212,7 @@ impl Binding {
             .ok_or_else(|| configuration_error(io::Error::other(
                 "the profile changed while connecting. Reopen the device from its current profile.",
             )))?;
+        saved.refuse_conflict().map_err(configuration_error)?;
         if let Some(expected) = saved.device_id {
             let mirrored = config.bindings.bindings.get(&profile.name).copied() == Some(expected);
             if mirrored {
@@ -1148,6 +1151,45 @@ pub(super) mod tests {
         bound.check(&saved, Some(id)).unwrap();
         assert_eq!(fs::read(&configuration).unwrap(), before);
         assert!(!dir.path().join("device-bindings.json").exists());
+    }
+
+    /// The IDs can come to differ after a window chose the device.
+    #[test]
+    fn a_device_whose_saved_ids_differ_takes_neither() {
+        let dir = tempfile::tempdir().unwrap();
+        let configuration = dir.path().join("devices.json");
+        let bindings = dir.path().join("device-bindings.json");
+        let saved = profile("fw16");
+        let unbound = Binding::new(configuration.clone(), None);
+        let (in_registry, in_bindings) = (DeviceId(Uuid::new_v4()), DeviceId(Uuid::new_v4()));
+        let unmirrored = Binding::new(configuration.clone(), Some(in_registry));
+        let devices = serde_json::json!([{
+            "name": "fw16", "host": "fw16", "executable": "cagents", "device_id": in_registry,
+        }]);
+        let registry_bytes = serde_json::json!({ "devices": devices }).to_string();
+        let bindings_bytes = serde_json::json!({ "bindings": { "fw16": in_bindings } }).to_string();
+        fs::write(&configuration, &registry_bytes).unwrap();
+        fs::write(&bindings, &bindings_bytes).unwrap();
+
+        let differ = "saved IDs of fw16 differ";
+        let error = unbound.refresh_expected(&saved).unwrap_err().to_string();
+        assert!(error.contains(differ), "{error}");
+        for reported in [Some(in_registry), Some(in_bindings), None] {
+            let error = unbound.check(&saved, reported).unwrap_err().to_string();
+            assert!(error.contains(differ), "{error}");
+        }
+        assert_eq!(unbound.expected(), None);
+
+        // One that knew the device's ID still goes by it, and leaves both
+        // files to the person.
+        unmirrored.check(&saved, Some(in_registry)).unwrap();
+        assert!(matches!(
+            unmirrored.check(&saved, Some(in_bindings)),
+            Err(IdentityError::Mismatch { .. })
+        ));
+        assert!(!unmirrored.known().unwrap().mirrored);
+        assert_eq!(fs::read_to_string(&configuration).unwrap(), registry_bytes);
+        assert_eq!(fs::read_to_string(&bindings).unwrap(), bindings_bytes);
     }
 
     #[cfg(feature = "host")]

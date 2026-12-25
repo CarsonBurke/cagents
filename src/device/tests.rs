@@ -1725,29 +1725,182 @@ fn older_client_editing_devices_json_preserves_saved_bindings() {
     assert_eq!(read_devices(&path).unwrap()[0].device_id, Some(build_id));
 }
 
+/// Saves "build" with one ID in `devices.json` and another in the bindings
+/// file, beside "studio", whose ID only the bindings file holds.
+fn write_conflicting_ids(path: &Path) -> (DeviceId, DeviceId, DeviceId) {
+    let id = |n: u128| -> DeviceId { uuid::Uuid::from_u128(n).to_string().parse().unwrap() };
+    let (in_registry, in_bindings, studio) = (id(1), id(2), id(3));
+    let devices = serde_json::json!([
+        {"name": "build", "host": "fw16", "device_id": in_registry},
+        {"name": "studio", "host": "studio.lan"},
+    ]);
+    fs::write(path, serde_json::json!({ "devices": devices }).to_string()).unwrap();
+    let bindings = serde_json::json!({"build": in_bindings, "studio": studio});
+    fs::write(
+        path.with_file_name(DEVICE_BINDINGS_FILE_NAME),
+        serde_json::json!({ "bindings": bindings }).to_string(),
+    )
+    .unwrap();
+    (in_registry, in_bindings, studio)
+}
+
 #[test]
-fn conflicting_saved_device_ids_are_refused() {
+fn conflicting_saved_device_ids_refuse_that_device_alone() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("devices.json");
-    let registry_id: DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
-    let sidecar_id: DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    let (in_registry, in_bindings, studio_id) = write_conflicting_ids(&path);
+    let build = profile("build", "fw16", "cagents");
+    let studio = profile("studio", "studio.lan", "cagents");
+    let registry = DeviceRegistry::new();
+    let refused = |error: io::Error| {
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        let error = error.to_string();
+        // Which IDs, in which files, and where those are.
+        for named in [
+            in_registry.to_string(),
+            in_bindings.to_string(),
+            "devices.json".into(),
+            DEVICE_BINDINGS_FILE_NAME.into(),
+            directory
+                .path()
+                .canonicalize()
+                .unwrap()
+                .display()
+                .to_string(),
+        ] {
+            assert!(error.contains(&named), "{named}: {error}");
+        }
+        assert!(error.contains("remove build from both"), "{error}");
+    };
+
+    // Both are listed, and only the one in doubt says why it can't be used.
+    assert_eq!(
+        list_from_path(&path).unwrap(),
+        [build.clone(), studio.clone()]
+    );
+    let listed = list_with_conflicts_from_path(&path).unwrap();
+    assert_eq!(listed[0].0, build);
+    refused(io::Error::new(
+        io::ErrorKind::InvalidData,
+        listed[0].1.clone().unwrap(),
+    ));
+    assert_eq!(listed[1], (studio.clone(), None));
+
+    let check = || {
+        refused(saved_from_path(&path, "build").unwrap_err());
+        refused(
+            registry
+                .connect_saved_from(path.clone(), "build")
+                .unwrap_err(),
+        );
+        assert_eq!(registry.remote_by_name("build"), None);
+        refused(save_to_path(&path, build.clone()).unwrap_err());
+        assert_eq!(
+            save_to_path(&path, profile("build", "elsewhere", "cagents"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+
+        assert_eq!(
+            saved_from_path(&path, "studio").unwrap(),
+            Some(studio.clone())
+        );
+        assert_eq!(
+            known_from_path(&path).unwrap(),
+            [(studio_id, studio.clone())]
+        );
+        let connected = registry.connect_saved_from(path.clone(), "studio").unwrap();
+        assert_eq!(connected.device_id(), Some(studio_id));
+        save_to_path(&path, studio.clone()).unwrap();
+    };
+    check();
+
+    // Neither saving another device nor its first connection settles which
+    // ID is right.
+    save_to_path(&path, profile("attic", "attic.lan", "cagents")).unwrap();
+    let attic_id: DeviceId = uuid::Uuid::from_u128(4).to_string().parse().unwrap();
+    identity::Binding::new(path.clone(), None)
+        .check(&profile("attic", "attic.lan", "cagents"), Some(attic_id))
+        .unwrap();
+    let read = |path: &Path| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    let bindings = path.with_file_name(DEVICE_BINDINGS_FILE_NAME);
+    let written = read(&path);
+    let written_build = written["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|device| device["name"] == "build")
+        .unwrap();
+    assert_eq!(written_build["device_id"], serde_json::json!(in_registry));
+    assert_eq!(
+        read(&bindings)["bindings"],
+        serde_json::json!({"attic": attic_id, "build": in_bindings, "studio": studio_id})
+    );
     fs::write(
         &path,
-        format!(r#"{{"devices":[{{"name":"build","host":"fw16","device_id":"{registry_id}"}}]}}"#),
+        serde_json::json!({"devices": [
+            {"name": "build", "host": "fw16", "device_id": in_registry},
+            {"name": "studio", "host": "studio.lan"},
+        ]})
+        .to_string(),
     )
     .unwrap();
-    fs::write(
-        directory.path().join(DEVICE_BINDINGS_FILE_NAME),
-        format!(r#"{{"bindings":{{"build":"{sidecar_id}"}}}}"#),
-    )
-    .unwrap();
+    check();
 
-    let error = read_devices(&path).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(
-        error.to_string().contains("conflicting saved IDs"),
-        "{error}"
-    );
+    // Made to agree by hand, it connects again.
+    fs::write(
+        &bindings,
+        serde_json::json!({"bindings": {"build": in_registry, "studio": studio_id}}).to_string(),
+    )
+    .unwrap();
+    let connected = registry.connect_saved_from(path.clone(), "build").unwrap();
+    assert_eq!(connected.device_id(), Some(in_registry));
+}
+
+/// A process that connected to a device before its saved IDs came to differ
+/// is given it no more, whichever of the two it knows it by.
+#[test]
+fn a_connected_device_is_refused_once_its_saved_ids_differ() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let (in_registry, in_bindings, studio_id) = write_conflicting_ids(&path);
+    for known in [None, Some(in_registry), Some(in_bindings)] {
+        let context = |name: &str, host: &str, id| {
+            ConnectionContext::with_binding(
+                profile(name, host, "cagents"),
+                Some(identity::Binding::with_mirror_state(
+                    path.clone(),
+                    id,
+                    id.is_some(),
+                )),
+            )
+        };
+        let registry = DeviceRegistry::new();
+        registry.insert(context("build", "fw16", known));
+        for error in [
+            registry
+                .connect_saved_from(path.clone(), "build")
+                .unwrap_err(),
+            context("build", "fw16", known).verify_saved().unwrap_err(),
+        ] {
+            assert!(
+                error.to_string().contains("saved IDs of build differ"),
+                "{error}"
+            );
+        }
+
+        let studio = registry.insert(context("studio", "studio.lan", Some(studio_id)));
+        assert_eq!(
+            registry.connect_saved_from(path.clone(), "studio").unwrap(),
+            studio
+        );
+        context("studio", "studio.lan", Some(studio_id))
+            .verify_saved()
+            .unwrap();
+    }
 }
 
 #[test]

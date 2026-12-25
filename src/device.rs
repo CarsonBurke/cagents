@@ -87,8 +87,21 @@ struct SavedDevice {
     /// How to reach the device, kept as written so that saving another
     /// profile loses nothing a newer version added. SSH when absent.
     carrier: Option<Box<serde_json::value::RawValue>>,
+    /// The ID to expect of the device, from either file: `devices.json`'s
+    /// where `conflict` says that the other disagrees.
     device_id: Option<DeviceId>,
+    conflict: Option<ConflictingId>,
     extra: BTreeMap<String, Box<serde_json::value::RawValue>>,
+}
+
+/// The ID `device-bindings.json` holds for a device that `devices.json` gives
+/// another. Which is right can't be told from here, so the device is refused
+/// and both are kept as they are until a person makes them agree.
+#[derive(Debug)]
+struct ConflictingId {
+    in_bindings: DeviceId,
+    /// Where both files are.
+    directory: PathBuf,
 }
 
 impl SavedDevice {
@@ -113,11 +126,31 @@ impl SavedDevice {
         self.device == *device && self.other_carrier().is_none()
     }
 
+    /// What to tell a person about a device whose two saved IDs differ.
+    fn conflict_reason(&self) -> Option<String> {
+        let (in_registry, conflict) = self.device_id.zip(self.conflict.as_ref())?;
+        let name = &self.device.name;
+        Some(format!(
+            "The saved IDs of {name} differ: {in_registry} in devices.json, {} in {DEVICE_BINDINGS_FILE_NAME}. Both files are in {}. Give {name} the same ID in both, or remove {name} from both, then connect again.",
+            conflict.in_bindings,
+            conflict.directory.display(),
+        ))
+    }
+
+    /// Fails for a device whose two saved IDs differ, which nothing may
+    /// connect to or bind.
+    fn refuse_conflict(&self) -> io::Result<()> {
+        self.conflict_reason().map_or(Ok(()), |reason| {
+            Err(io::Error::new(io::ErrorKind::InvalidData, reason))
+        })
+    }
+
     /// The profile to connect with. A profile for a carrier this version
     /// doesn't know is refused, never dialled at its `host`: a newer version
     /// can leave one there for older readers, and SSH may find another
-    /// computer at it.
+    /// computer at it. So is one whose saved IDs differ.
     fn into_connectable(self) -> io::Result<Device> {
+        self.refuse_conflict()?;
         match self.other_carrier() {
             None => Ok(self.device),
             Some(kind) => Err(io::Error::new(
@@ -261,6 +294,7 @@ impl<'de> Deserialize<'de> for SavedDevice {
                     },
                     carrier,
                     device_id,
+                    conflict: None,
                     extra: BTreeMap::new(),
                 })
             }
@@ -323,6 +357,7 @@ impl<'de> Deserialize<'de> for SavedDevice {
                     },
                     carrier: carrier.flatten(),
                     device_id: device_id.flatten(),
+                    conflict: None,
                     extra,
                 };
                 if missing_host && saved.other_carrier().is_none() {
@@ -494,12 +529,11 @@ impl ConnectionContext {
         let saved = read_configuration(binding.configuration())?
             .document
             .devices;
-        if saved.iter().any(|saved| {
-            saved.device.name == *name
-                && (id.is_some() || saved.device_id.is_none())
-                && self.still_saved_as(saved, id)
-        }) {
-            return Ok(());
+        if let Some(saved) = saved.iter().find(|saved| saved.device.name == *name) {
+            saved.refuse_conflict()?;
+            if (id.is_some() || saved.device_id.is_none()) && self.still_saved_as(saved, id) {
+                return Ok(());
+            }
         }
         Err(io::Error::other(format!(
             "{name} was changed among this computer's saved devices after this command connected to it. Run the command again"
@@ -638,6 +672,8 @@ impl DeviceRegistry {
                 .into_iter()
                 .find(|saved| saved.device.name == name)
                 .ok_or_else(|| io::Error::other(format!("unknown device {name:?}")))?;
+            // One connected before its IDs came to differ is refused too.
+            saved.refuse_conflict()?;
             if let Some((context, id)) = connected
                 && context.still_saved_as(&saved, id)
             {
@@ -1353,6 +1389,11 @@ pub fn configuration_path() -> io::Result<PathBuf> {
 pub fn list() -> io::Result<Vec<Device>> {
     list_from_path(&configuration_path()?)
 }
+/// Every saved device, as [`list`] gives them, each with what to tell a person
+/// when its saved IDs differ, so that it can't be used until they agree.
+pub fn list_with_conflicts() -> io::Result<Vec<(Device, Option<String>)>> {
+    list_with_conflicts_from_path(&configuration_path()?)
+}
 /// The saved device `name` to connect with, if there is one.
 pub fn saved(name: &str) -> io::Result<Option<Device>> {
     saved_from_path(&configuration_path()?, name)
@@ -1387,7 +1428,9 @@ static SAVED_NAMES: std::sync::RwLock<BTreeMap<DeviceId, String>> =
 fn remember_names(devices: &[SavedDevice]) {
     let mut names = SAVED_NAMES.write().unwrap_or_else(|p| p.into_inner());
     for saved in devices {
-        if let Some(id) = saved.device_id {
+        if let Some(id) = saved.device_id
+            && saved.conflict.is_none()
+        {
             names.insert(id, saved.device.name.clone());
         }
     }
@@ -1419,6 +1462,16 @@ fn list_from_path(path: &Path) -> io::Result<Vec<Device>> {
     Ok(read_devices(path)?
         .into_iter()
         .map(|saved| saved.device)
+        .collect())
+}
+
+fn list_with_conflicts_from_path(path: &Path) -> io::Result<Vec<(Device, Option<String>)>> {
+    Ok(read_devices(path)?
+        .into_iter()
+        .map(|saved| {
+            let reason = saved.conflict_reason();
+            (saved.device, reason)
+        })
         .collect())
 }
 
@@ -1539,13 +1592,12 @@ fn read_configuration(path: &Path) -> io::Result<LoadedConfiguration> {
             bindings.bindings.get(&saved.device.name).copied(),
         ) {
             (Some(in_registry), Some(in_bindings)) if in_registry != in_bindings => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "device {:?} has conflicting saved IDs ({in_registry} in devices.json, {in_bindings} in {DEVICE_BINDINGS_FILE_NAME})",
-                        saved.device.name,
-                    ),
-                ));
+                // The other devices are not in doubt, so this one alone is
+                // refused, wherever it would be used.
+                saved.conflict = Some(ConflictingId {
+                    in_bindings,
+                    directory: configuration_directory(&target)?.to_path_buf(),
+                });
             }
             (None, Some(in_bindings)) => {
                 saved.device_id = Some(in_bindings);
@@ -3222,7 +3274,14 @@ fn lock_configuration(path: &Path) -> io::Result<crate::instance::OwnedLock> {
 fn synced_bindings(config: &LoadedConfiguration) -> DeviceBindings {
     let mut bindings = BTreeMap::new();
     for saved in &config.document.devices {
-        if let Some(id) = saved.device_id {
+        // An ID that `devices.json` contradicts stays, or saving another
+        // device would settle which of the two is right.
+        let in_bindings = saved
+            .conflict
+            .as_ref()
+            .map(|conflict| conflict.in_bindings)
+            .or(saved.device_id);
+        if let Some(id) = in_bindings {
             bindings.insert(saved.device.name.clone(), id);
         }
     }
@@ -3347,6 +3406,7 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
         .find(|saved| saved.device.name == device.name)
     {
         return if existing.connects_with(&device) {
+            existing.refuse_conflict()?;
             sync_bindings_file(path, &config)
         } else {
             Err(io::Error::new(
@@ -3359,6 +3419,7 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
         device,
         carrier: None,
         device_id: None,
+        conflict: None,
         extra: BTreeMap::new(),
     });
     config
