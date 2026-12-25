@@ -458,12 +458,11 @@ impl Cagents {
     /// The window's view as it is now, to be written off the event loop.
     /// `None` when the window has no store to keep it in.
     pub(super) fn capture_window_view_save(&mut self) -> Option<WindowViewSave> {
-        let store = self.session.as_ref()?.operation_store();
         let mut view = self.capture_view_but_strip();
         self.carry_view_snapshot(&view);
         self.scroll_captured_view(&mut view);
         Some(WindowViewSave {
-            store,
+            store: self.session.as_ref()?.operation_store(),
             view,
             carried: self.carried.view_changes(),
             revision: crate::revision::next_revision(),
