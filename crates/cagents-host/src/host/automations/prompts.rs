@@ -2989,6 +2989,8 @@ mod tests {
                 account: None,
                 said: None,
                 stopped_by: None,
+                agreed_command: None,
+                command: None,
             };
             let answers = {
                 let mut work = self.answering.work();
@@ -3829,7 +3831,7 @@ mod tests {
         // Simulate SIGKILL right after `service::enabled` commits, before
         // `prompts::Handle` ever ticks.
         let enabled =
-            super::super::service::enabled(&host, created.id, created.revision, true, true)
+            super::super::service::enabled(&host, created.id, created.revision, true, true, None)
                 .unwrap();
         assert!(enabled.enabled);
 
@@ -4055,6 +4057,8 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            agreed_command: None,
+            command: None,
         };
         let answers = {
             let mut work = answering.work();
@@ -4093,7 +4097,8 @@ mod tests {
         let [before_enable] = <[_; 1]>::try_from(handle.requests()).unwrap();
         let session = hosted_in(&host, &handle, Provider::Codex, &repository);
 
-        super::super::service::enabled(&host, created.id, created.revision, true, true).unwrap();
+        super::super::service::enabled(&host, created.id, created.revision, true, true, None)
+            .unwrap();
 
         // A new prompt arrives after enabling, before any tick or crash.
         say(&handle, "ask: r2");
@@ -4166,7 +4171,8 @@ mod tests {
         let answering = answering(&host, 0);
         answering.work().seeded = true;
 
-        super::super::service::enabled(&host, created.id, created.revision, true, true).unwrap();
+        super::super::service::enabled(&host, created.id, created.revision, true, true, None)
+            .unwrap();
         answering.tick(&host).unwrap();
         assert!(
             answering.work().ledger.due(now().unwrap()).is_empty(),
@@ -4231,7 +4237,8 @@ mod tests {
             let session_a = hosted_in(&host, &handle_a, Provider::Claude, &project_a);
             let _session_b = hosted_in(&host, &handle_b, Provider::Claude, &project_b);
 
-            super::super::service::enabled(&host, auto_a.id, auto_a.revision, true, true).unwrap();
+            super::super::service::enabled(&host, auto_a.id, auto_a.revision, true, true, None)
+                .unwrap();
 
             let (settled, complete) = shared_registry
                 .lock()
@@ -4291,6 +4298,7 @@ mod tests {
                 everywhere_auto.revision,
                 true,
                 true,
+                None,
             )
             .unwrap();
 
@@ -4323,7 +4331,8 @@ mod tests {
                 Some(2)
             );
 
-            super::super::service::enabled(&host, auto_a.id, auto_a.revision, true, true).unwrap();
+            super::super::service::enabled(&host, auto_a.id, auto_a.revision, true, true, None)
+                .unwrap();
             let (settled, _) = shared_registry
                 .lock()
                 .unwrap()
@@ -4392,7 +4401,8 @@ mod tests {
         let shared_registry = Arc::new(Mutex::new(registry));
         host.services()
             .set_execution_registry(Some(Arc::clone(&shared_registry)));
-        super::super::service::enabled(&host, created.id, created.revision, true, true).unwrap();
+        super::super::service::enabled(&host, created.id, created.revision, true, true, None)
+            .unwrap();
 
         let answers = Arc::default();
         let handle = read_back(Vec::new(), &answers, chat::UnreadPrompts::Known(Vec::new()));
@@ -4527,6 +4537,7 @@ mod tests {
             everywhere_auto.revision,
             true,
             true,
+            None,
         )
         .unwrap();
         let project_a_on = super::super::service::enabled(
@@ -4535,6 +4546,7 @@ mod tests {
             project_a_auto.revision,
             true,
             true,
+            None,
         )
         .unwrap();
 
@@ -4561,6 +4573,7 @@ mod tests {
             project_a_on.revision,
             false,
             false,
+            None,
         )
         .unwrap();
         assert!(!disabled.enabled);
@@ -4623,7 +4636,7 @@ mod tests {
         host.services()
             .set_execution_registry(Some(Arc::clone(&shared_registry)));
         let enabled =
-            super::super::service::enabled(&host, created.id, created.revision, true, true)
+            super::super::service::enabled(&host, created.id, created.revision, true, true, None)
                 .unwrap();
 
         let answers = Arc::default();
@@ -4650,7 +4663,8 @@ mod tests {
             .ledger
             .begin(enabled.id, turn, now().unwrap());
 
-        super::super::service::enabled(&host, enabled.id, enabled.revision, false, false).unwrap();
+        super::super::service::enabled(&host, enabled.id, enabled.revision, false, false, None)
+            .unwrap();
         answering.tick(&host).unwrap();
 
         let decisions = shared_registry
@@ -4814,7 +4828,7 @@ mod tests {
         host.services()
             .set_execution_registry(Some(Arc::clone(&shared_registry)));
         let enabled =
-            super::super::service::enabled(&host, created.id, created.revision, true, true)
+            super::super::service::enabled(&host, created.id, created.revision, true, true, None)
                 .unwrap();
 
         let answers = Arc::default();
