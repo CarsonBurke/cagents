@@ -99,6 +99,10 @@ const STOP_REPLY_GRACE: Duration = Duration::from_secs(5);
 /// the settings again sends a fresh read rather than waiting on it.
 const PERMISSION_READ_GRACE: Duration = Duration::from_secs(30);
 const IDLE_RESULT_GRACE: Duration = Duration::from_secs(5);
+/// How long Claude Code may show nothing after a compaction before an idle it
+/// reported meanwhile counts. The turn's next request can take a while to
+/// begin, and that idle may only trail the turn before.
+const COMPACTED_IDLE_GRACE: Duration = Duration::from_secs(60);
 /// How long an agent waiting on its own background work may go without any
 /// of that work left in Claude Code's level before it counts as ended. Claude
 /// Code resumes an agent within a level or two of its last task ending; one it
@@ -3865,13 +3869,12 @@ impl Claude {
             // line's job.
             "informational"
             | "notification"
-            | "hook_started"
-            | "hook_progress"
-            | "hook_response"
             // A side question's progress; its answer is the control response.
             | "control_request_progress"
             | "vcs_state_changed"
             | "elicitation_complete" => {}
+            "hook_started" | "hook_progress" => self.work_after_compaction(),
+            "hook_response" => self.hook_ended_after_compaction(),
             "api_retry" => self.try_again(frame, step),
             "thinking_tokens" => step.thinking_progress = true,
             other => self.warn_unknown("system", other),

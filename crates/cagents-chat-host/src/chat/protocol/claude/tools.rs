@@ -643,10 +643,13 @@ pub(super) enum IdleResult {
     /// An untagged idle that needs a Stop acknowledgement for this turn.
     AwaitingStop,
     /// An idle reported while the turn that takes over from one that made
-    /// way was compacting. It can trail the turn before, so it counts once
-    /// the compaction has ended or a Stop was accepted, unless Claude Code
-    /// shows work first.
+    /// way was compacting. It can trail the turn before, so it counts only
+    /// [after the compaction](Self::AfterCompaction) or once a Stop was
+    /// accepted, unless Claude Code shows work first.
     WhileCompacting,
+    /// That compaction is over: the idle counts at this deadline. A hook that
+    /// runs or a request made again takes it back to `WhileCompacting`.
+    AfterCompaction(Instant),
     WaitingForResult(Instant),
 }
 

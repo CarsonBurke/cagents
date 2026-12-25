@@ -532,6 +532,14 @@ fn expire(adapter: &mut Claude) -> Step {
     adapter.expire_outcome(deadline).unwrap()
 }
 
+/// How long Claude Code still has to go on.
+fn grace(adapter: &Claude) -> Duration {
+    adapter
+        .outcome_deadline()
+        .expect("a grace is running")
+        .saturating_duration_since(Instant::now())
+}
+
 /// How `step` says that `run` ended, if it does.
 fn run_outcome(step: &Step, run: crate::model::RunId) -> Option<crate::notifications::Kind> {
     step.events.iter().find_map(|event| match event {
@@ -846,6 +854,12 @@ fn an_idle_seen_only_while_compacting_frees_the_conversation_in_the_end() {
                 Kind::Interrupted
             };
             assert!(adapter.activity.is_busy(), "it can still go on");
+            let wait = grace(&adapter);
+            if end == "stop" {
+                assert!(wait <= IDLE_RESULT_GRACE);
+            } else {
+                assert!(wait > IDLE_RESULT_GRACE && wait <= COMPACTED_IDLE_GRACE);
+            }
             let ended = expire(&mut adapter);
             assert!(ended.writes.is_empty(), "nothing is sent");
             assert_eq!(run_outcome(&ended, run), Some(outcome));
@@ -886,6 +900,50 @@ fn work_after_an_idle_seen_while_compacting_keeps_the_turn() {
         assert_eq!(
             run_outcome(&ended, run),
             Some(crate::notifications::Kind::Succeeded)
+        );
+        assert!(!adapter.activity.is_busy());
+    }
+}
+
+/// A hook or a request made again after the compaction is work too, however
+/// little it says of the turn. A hook's end gives Claude Code the time again,
+/// and an accepted Stop always frees the conversation.
+#[test]
+fn hooks_and_retries_after_an_idle_seen_while_compacting_clear_the_wait() {
+    let system = |subtype: &str| {
+        json!({"type":"system","subtype":subtype,"hook_name":"PostCompact",
+            "attempt":1,"max_retries":10,"retry_delay_ms":500,"error_status":529})
+    };
+    for work in ["hook_started", "hook_progress", "api_retry"] {
+        let (mut adapter, run, first) = handed_over(true);
+        adapter.receive(compacting(0)).unwrap();
+        idle(&mut adapter);
+        adapter
+            .command(Command::RemoveQueued { id: first.clone() })
+            .unwrap();
+        lifecycle(&mut adapter, &first, "cancelled");
+        adapter.receive(system("hook_response")).unwrap();
+        assert_eq!(adapter.outcome_deadline(), None, "it is still compacting");
+        adapter.receive(compacted("success")).unwrap();
+        assert!(grace(&adapter) > IDLE_RESULT_GRACE);
+
+        adapter.receive(system(work)).unwrap();
+        assert_eq!(adapter.outcome_deadline(), None, "{work}");
+        assert!(adapter.activity.is_busy() && adapter.hand_over.is_some());
+        if work != "api_retry" {
+            adapter.receive(system("hook_response")).unwrap();
+            assert!(grace(&adapter) > IDLE_RESULT_GRACE, "{work}");
+        }
+
+        let asked = adapter.interrupt_by_reader().unwrap();
+        let still = json!({"still_queued":[]});
+        reply(&mut adapter, &asked, "interrupt", Some(still));
+        assert!(grace(&adapter) <= IDLE_RESULT_GRACE, "{work}");
+        adapter.receive(system(work)).unwrap();
+        let ended = expire(&mut adapter);
+        assert_eq!(
+            run_outcome(&ended, run),
+            Some(crate::notifications::Kind::Cancelled)
         );
         assert!(!adapter.activity.is_busy());
     }
