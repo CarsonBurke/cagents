@@ -353,6 +353,7 @@ impl Cagents {
             }
             model.sequence = model.sequence.max(self.workspace_model.sequence);
         }
+        self.admit_reopened_panes(&model.views);
         if self.shared_views.project_moves_in_flight > 0 {
             // A read taken before the registry answered this window's move
             // would put the project back until the answer arrives. It may
@@ -2114,6 +2115,7 @@ impl Cagents {
         changes: ViewChanges,
         current: bool,
     ) -> bool {
+        self.admit_reopened_panes(&changes.views);
         let shared_views = &mut self.shared_views;
         let retirements = &mut shared_views.terminal_retirements;
         let changed = crate::workspace_model::registry_copy::install_view_changes(
@@ -2489,6 +2491,7 @@ impl Cagents {
         self.shared_views.reset_blocked_scopes();
         self.shared_views.quarantined =
             super::shared_views::quarantined_managed_panes(&model, &model.views, &display_index);
+        self.admit_withdrawn_automation_panes(&model.agents, &display_index);
         let mut new_managed_panes = Vec::new();
         let mut adopted_scopes = HashSet::new();
         let local_channels =
@@ -2693,6 +2696,17 @@ impl Cagents {
         display: crate::workspace_model::views::ManagedDisplay,
         channels: Option<&ManagedChannels>,
     ) -> Option<Task<Message>> {
+        // A pane nobody asked for waits for the task that names it.
+        if !matches!(
+            agent.origin,
+            crate::agent_execution::Origin::Automation { .. }
+        ) && !self.chrome_ui.agent_labels.contains_key(&agent.id)
+            && self
+                .card_state(CardId::from_uuid(agent.id.as_uuid()))
+                .is_none()
+        {
+            return None;
+        }
         let session = match display.pane.as_ref().map(|pane| &pane.kind) {
             Some(CardKind::Chat(session)) => {
                 crate::agent_execution::HostedSession::Chat(session.clone())
@@ -2914,15 +2928,13 @@ impl Cagents {
             HostedSession::Terminal(session) => CardKind::Terminal(session.clone()),
         };
         let label = self.chrome_ui.agent_labels.get(&agent.id);
-        if !automation && label.is_none() {
-            return None;
-        }
         let title = display
             .pane
             .as_ref()
             .map(|pane| &pane.title)
             .into_iter()
             .chain(label)
+            .chain(agent.name.as_ref())
             .find(|title| crate::names::normalize_card_name(title).is_some())
             .cloned()
             .unwrap_or_else(|| if automation { "Automation" } else { "Agent" }.into());

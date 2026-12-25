@@ -1745,6 +1745,75 @@ impl Cagents {
         self.worktree_owners.remove(&id);
     }
 
+    /// Lets a pane back in once the view that retired it lists it again, as
+    /// when an automation's agent waits anew after its pane was closed. Only
+    /// a newer revision of that same view shows this; any other listing may
+    /// be older than the close.
+    pub(in crate::app) fn admit_reopened_panes(&mut self, views: &[View]) {
+        if self.shared_views.closed.is_empty() {
+            return;
+        }
+        let reopened: Vec<CardId> = views
+            .iter()
+            .filter_map(|view| {
+                let held = self
+                    .workspace_model
+                    .views
+                    .iter()
+                    .find(|held| held.scope == view.scope && held.revision < view.revision)?;
+                Some((held, view))
+            })
+            .flat_map(|(held, view)| {
+                view.panes
+                    .iter()
+                    .map(|pane| pane.id)
+                    .filter(move |id| held.retired.contains(id))
+            })
+            .filter(|id| self.shared_views.closed.contains(id))
+            .collect();
+        for id in reopened {
+            self.shared_views.closed.remove(&id);
+            if self.closed_here(id) {
+                self.forget_closed_card(id);
+            }
+        }
+    }
+
+    /// Lets the pane of an automation's agent back in where this window
+    /// closed it only by leaving it out of a save, as it does when a run that
+    /// waited is over and its pane goes. A later run that waits is shown in
+    /// the same pane, which a restart would otherwise keep closed.
+    pub(in crate::app) fn admit_withdrawn_automation_panes(
+        &mut self,
+        agents: &[crate::agent_execution::Agent],
+        displays: &views::ManagedDisplayIndex<'_>,
+    ) {
+        for agent in agents {
+            let id = CardId::from_uuid(agent.id.as_uuid());
+            if matches!(
+                agent.origin,
+                crate::agent_execution::Origin::Automation { .. }
+            ) && !agent.closed
+                && self
+                    .card_state(id)
+                    .is_some_and(|card| cagents_window_store::is_snapshot_absence(&card.existence))
+                && displays
+                    .resolve(agent)
+                    .is_some_and(|display| display.pane.is_some())
+            {
+                self.forget_closed_card(id);
+            }
+        }
+    }
+
+    /// Drops the record of a closed card, so its pane is admitted as new.
+    fn forget_closed_card(&mut self, id: CardId) {
+        Arc::make_mut(&mut self.durable)
+            .cards
+            .retain(|card| card.id != id);
+        self.remove_shared_channel_member(id);
+    }
+
     /// Whether a pane missing from its shared view should close here. Only a
     /// recorded removal says someone closed it. The automatic panes below have
     /// no actor and no work; a view that gained content simply replaces them.

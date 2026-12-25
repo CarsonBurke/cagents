@@ -470,7 +470,8 @@ fn ensure_automation_pane(
             |row| row.get(0),
         )
         .map_err(|error| error.to_string())?;
-    if super::views::publish_automation_pane(tx, agent, &title, Some(owned), &[])?.is_none() {
+    if super::views::publish_automation_pane(tx, agent, &title, Some(owned), &[], false)?.is_none()
+    {
         return Err("The automation agent's pane is no longer available".into());
     }
     // History can reopen a chat that was absent from the window inventory.
@@ -604,8 +605,14 @@ impl Registry {
             .iter()
             .map(|record| decode(record))
             .collect::<Result<Vec<_>, _>>()?;
-        let published =
-            super::views::publish_automation_pane(&tx, &agent, &firing.name, None, &predecessors)?;
+        let published = super::views::publish_automation_pane(
+            &tx,
+            &agent,
+            &firing.name,
+            None,
+            &predecessors,
+            false,
+        )?;
         if published.is_some() {
             record_automatic_pane(&tx, agent.id)?;
         }
@@ -623,25 +630,44 @@ impl Registry {
         &mut self,
         run: crate::model::RunId,
     ) -> Result<bool, String> {
+        self.show_automation_wait(run, false)
+    }
+
+    /// Shows the conversation of a run that has just begun to wait for the
+    /// person. Closing its pane answered an earlier wait, not this one, so a
+    /// closed pane comes back, whether or not its automation runs in the
+    /// background.
+    pub(in crate::host) fn show_new_automation_wait(
+        &mut self,
+        run: crate::model::RunId,
+    ) -> Result<bool, String> {
+        self.show_automation_wait(run, true)
+    }
+
+    fn show_automation_wait(
+        &mut self,
+        run: crate::model::RunId,
+        begins: bool,
+    ) -> Result<bool, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let waiting: Option<(String, String)> = tx
+        let waiting: Option<(String, String, bool)> = tx
             .query_row(
                 &format!(
-                    "SELECT f.record, g.record FROM automation_firings f
+                    "SELECT f.record, g.record, f.auto_open FROM automation_firings f
                      JOIN {HELD} ON held.firing=f.id AND held.automation=f.automation
                      JOIN agent_runs r ON r.id=f.run_id
                      JOIN agents g ON g.id=r.agent
-                     WHERE f.run_id=?1 AND f.auto_open=0 AND r.state='waiting'"
+                     WHERE f.run_id=?1 AND (f.auto_open=0 OR ?2) AND r.state='waiting'"
                 ),
-                [run.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                params![run.to_string(), begins],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(|error| error.to_string())?;
-        let Some((firing, agent)) = waiting else {
+        let Some((firing, agent, auto_open)) = waiting else {
             return Ok(false);
         };
         let firing: Firing = decode(&firing)?;
@@ -654,9 +680,10 @@ impl Registry {
         }
         // A background run records no console, so even one whose agent works
         // in a terminal is answered from its conversation.
-        let session = agent.session.as_ref();
-        let shown = super::views::publish_automation_pane(&tx, &agent, &firing.name, session, &[])?
-            .is_some();
+        let session = agent.session.as_ref().filter(|_| !auto_open);
+        let shown =
+            super::views::publish_automation_pane(&tx, &agent, &firing.name, session, &[], begins)?
+                .is_some();
         if shown {
             record_automatic_pane(&tx, agent.id)?;
         }

@@ -1746,21 +1746,45 @@ fn a_finished_runs_notification_opens_the_session_its_agent_ran() {
 }
 
 #[test]
-fn attention_non_automation_activation_waits_for_normal_model_adoption() {
+fn pressing_the_alert_of_an_agent_without_a_pane_opens_and_shares_it() {
+    use crate::workspace_model::views::{Change, View};
+
     let (mut app, mut agent) = scheduled_attention_fixture();
     agent.origin = crate::agent_execution::Origin::User;
+    agent.name = Some("reviewer".into());
     let session = agent.console.as_ref().unwrap().id;
-    app.workspace_model.agents.push(agent.clone());
+    let card = CardId::from_uuid(agent.id.as_uuid());
+    let scope = agent.placement.clone();
+    app.workspace_model.views = vec![View {
+        revision: 1,
+        ..View::empty(scope.clone())
+    }];
+    app.acknowledge_view_edit(scope.clone(), None);
+
+    // The agent may reach this window after its alert.
     drop(app.update_notifications(Action::Activated(Target::Session(session))));
-    assert!(app.durable.cards.is_empty());
     assert_eq!(app.notification_ui.session_activation, Some(session));
-    drop(app.adopt_execution_agent(&agent).unwrap());
+
+    // Without its label, nothing opens the pane unasked.
+    app.chrome_ui.agent_labels.clear();
+    app.workspace_model.agents.push(agent.clone());
+    app.workspace_model.sequence += 1;
+    assert!(app.adopt_execution_agent(&agent).is_none());
+    assert!(app.card_state(card).is_none());
+
     drop(app.retry_notification_activation());
-    assert_eq!(
-        app.workspace.focused(),
-        Some(CardId::from_uuid(agent.id.as_uuid()))
-    );
+    assert_eq!(app.workspace.focused(), Some(card));
+    assert_eq!(app.card_state(card).unwrap().title, "reviewer");
     assert_eq!(app.durable.cards.len(), 1);
+    assert!(app.notification_ui.session_activation.is_none());
+    assert!(
+        app.shared_views
+            .pending
+            .iter()
+            .any(|(_, owner, change)| owner == &scope
+                && matches!(change, Change::Insert { pane, .. } if pane.id == card)),
+        "other windows show the pane too"
+    );
 }
 
 fn attention_snapshot(session: TerminalId) -> Snapshot {

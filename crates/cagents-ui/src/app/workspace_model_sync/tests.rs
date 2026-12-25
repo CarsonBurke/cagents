@@ -4888,6 +4888,96 @@ fn an_automation_pane_in_the_shared_view_appears_once_without_changing_focus() {
 }
 
 #[test]
+fn an_automation_pane_closed_during_one_wait_returns_when_its_view_lists_it_again() {
+    use crate::workspace_model::views::{Scope, View};
+
+    let (mut app, mut agent, pane, destination) = unloaded_chat_label_fixture();
+    agent.origin = crate::agent_execution::Origin::Automation {
+        id: uuid::Uuid::new_v4(),
+    };
+    let mut model = std::mem::take(&mut app.workspace_model).into_model();
+    model.agents = vec![agent];
+    model.views = vec![View {
+        revision: 1,
+        panes: vec![pane.clone()],
+        ..View::empty(Scope::Channel(destination))
+    }];
+    drop(app.apply_workspace_model_update(connected(model.clone())));
+    assert!(app.card_state(pane.id).unwrap().existence.is_open());
+
+    model.sequence += 1;
+    model.views[0].revision = 2;
+    model.views[0].panes.clear();
+    model.views[0].retired.push(pane.id);
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+    assert!(app.shared_views.closed.contains(&pane.id));
+    assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+
+    // The daemon lists it again only once the agent waits anew.
+    model.sequence += 1;
+    model.views[0].revision = 3;
+    model.views[0].panes.push(pane.clone());
+    model.views[0].retired.clear();
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+    assert!(!app.shared_views.closed.contains(&pane.id));
+    assert!(app.card_state(pane.id).unwrap().existence.is_open());
+    let channel = app
+        .durable
+        .channels
+        .iter()
+        .find(|row| row.id == destination)
+        .unwrap();
+    assert_eq!(channel.cards, [pane.id]);
+}
+
+#[test]
+fn a_restarted_window_shows_an_automation_pane_it_did_not_close() {
+    use crate::workspace_model::views::{Scope, View};
+
+    // A pane that went with its run is saved as left out, not as closed.
+    for (reason, shown) in [
+        ("absent from a newer workspace snapshot", true),
+        ("closed by user", false),
+    ] {
+        let (mut app, mut agent, pane, destination) = unloaded_chat_label_fixture();
+        agent.origin = crate::agent_execution::Origin::Automation {
+            id: uuid::Uuid::new_v4(),
+        };
+        let existence = crate::app::project_ui::removed_existence(reason);
+        assert_eq!(cagents_window_store::is_snapshot_absence(&existence), shown);
+        Arc::make_mut(&mut app.durable).cards.push(CardState {
+            id: pane.id,
+            generation: 0,
+            title: pane.title.clone(),
+            width_fraction: pane.width_fraction,
+            existence,
+            kind: pane.kind.clone(),
+        });
+        let mut model = std::mem::take(&mut app.workspace_model).into_model();
+        model.agents = vec![agent];
+        model.views = vec![View {
+            revision: 1,
+            panes: vec![pane.clone()],
+            ..View::empty(Scope::Channel(destination))
+        }];
+        drop(app.apply_workspace_model_update(connected(model)));
+        assert_eq!(
+            app.card_state(pane.id).unwrap().existence.is_open(),
+            shown,
+            "{reason}"
+        );
+        assert_eq!(
+            app.durable
+                .channels
+                .iter()
+                .any(|row| row.cards.contains(&pane.id)),
+            shown,
+            "{reason}"
+        );
+    }
+}
+
+#[test]
 fn an_automation_arriving_in_the_selected_channel_preserves_keyboard_focus() {
     use crate::workspace_model::views::{Scope, View};
 

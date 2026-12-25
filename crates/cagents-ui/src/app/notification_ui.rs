@@ -1872,8 +1872,8 @@ impl Cagents {
         {
             self.notification_ui.activation_attempts += 1;
         }
-        // A scheduled agent can remain headless in this window. Only this
-        // explicit user activation may mount its exact authenticated descriptor.
+        // An agent can have no pane in this window. Only this explicit user
+        // activation may mount its exact authenticated descriptor.
         let managed = self.resolved_activation_agent(session);
         if managed.is_none()
             && self.workspace_model.agents.iter().any(|agent| {
@@ -1967,14 +1967,7 @@ impl Cagents {
                 self.notification_ui.activation_attempt = None;
                 return Task::none();
             }
-            // General managed adoption belongs to the model/inventory path.
-            // Only explicit automation activation may mount a headless actor.
-            if !matches!(
-                activation.agent.origin,
-                crate::agent_execution::Origin::Automation { .. }
-            ) {
-                return Task::none();
-            }
+            let card = CardId::from_uuid(activation.agent.id.as_uuid());
             let Some(task) = self.adopt_execution_agent_activation_display(
                 &activation.agent,
                 activation.display.clone(),
@@ -1983,9 +1976,19 @@ impl Cagents {
                 return Task::none();
             };
             adopted = task;
+            // The daemon shares an automation's pane as it opens it. Any other
+            // agent's is shared from here, as when it is adopted unasked.
+            if activation.display.pane.is_none()
+                && !matches!(
+                    activation.agent.origin,
+                    crate::agent_execution::Origin::Automation { .. }
+                )
+            {
+                self.publish_new_managed_pane(activation.display.scope.clone(), card);
+            }
             self.refresh_sidebar_channels();
             self.persist();
-            CardId::from_uuid(activation.agent.id.as_uuid())
+            card
         };
         if self
             .durable
