@@ -36,8 +36,7 @@ pub fn git_directories(checkout: &Path) -> Option<GitDirectories> {
     let private = if fs::metadata(&marker).ok()?.is_dir() {
         fs::canonicalize(&marker).ok()?
     } else {
-        let content = git_marker_text(&marker).ok()?;
-        fs::canonicalize(checkout.join(line(content.strip_prefix("gitdir: ")?))).ok()?
+        fs::canonicalize(named_git_directory(&marker)?).ok()?
     };
     let common = match git_marker_text(&private.join("commondir")) {
         Ok(common) => fs::canonicalize(private.join(line(&common))).ok()?,
@@ -45,6 +44,17 @@ pub fn git_directories(checkout: &Path) -> Option<GitDirectories> {
         Err(_) => return None,
     };
     Some(GitDirectories { private, common })
+}
+
+/// The Git directory that the file `marker` names, as a linked worktree's
+/// does. It may be missing, or closed to the account.
+pub fn named_git_directory(marker: &Path) -> Option<PathBuf> {
+    let content = git_marker_text(marker).ok()?;
+    Some(
+        marker
+            .parent()?
+            .join(line(content.strip_prefix("gitdir: ")?)),
+    )
 }
 
 /// Whether Git has written the files of the linked worktree at `checkout`. It

@@ -299,6 +299,9 @@ fn apply_with(
         return Ok(None);
     };
     let place = place.with_off_around(&settings);
+    if !place.is_off_around() {
+        adapter.project_is_on();
+    }
     if provider == Provider::Claude {
         project_trust::without_servers_around(&mut spec.arguments, &launch.recipe, &place)?;
     }

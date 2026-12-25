@@ -49,6 +49,9 @@ const RECURS_WITHIN_MS: u64 = 10 * 60 * 1000;
 /// The same of lost connections. An agent whose requests vanish, as behind a
 /// network that wants a sign-in, tries for many minutes before it gives up.
 const CONNECTION_RECURS_WITHIN_MS: u64 = 60 * 60 * 1000;
+/// How long what a provider saves without flushing it can take to be on disk.
+/// Btrfs, the slowest that was measured, writes everything out twice a minute.
+const WRITTEN_OUT_WITHIN_MS: u64 = 2 * 60 * 1000;
 /// How many stops in one trouble are carried on.
 const MOST_STOPS: u32 = 4;
 /// How many times in a row a provider that has no capacity, or can't be
@@ -1016,6 +1019,54 @@ pub(super) fn stop_asked(db: &Connection, run: RunId) -> Result<bool, ExecutionE
     )?)
 }
 
+/// Notes that nobody had asked `run` to stop, where that wasn't known.
+#[cfg(target_os = "linux")]
+pub(super) fn nobody_asked_to_stop(db: &Connection, run: RunId) -> Result<(), String> {
+    db.execute(
+        "UPDATE agent_runs SET stop_asked = 0 WHERE id = ?1 AND stop_asked = ?2",
+        params![run.to_string(), STOP_NOT_KNOWN],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+/// See [`Registry::choose_agent_mode`].
+pub(super) fn choose_mode(
+    db: &Connection,
+    agent: AgentId,
+    mode: Option<&str>,
+) -> Result<(), String> {
+    db.execute(
+        "INSERT INTO agent_policies(agent, permission_mode) VALUES (?1, ?2)
+         ON CONFLICT(agent) DO UPDATE SET permission_mode = excluded.permission_mode",
+        params![agent.to_string(), mode],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+/// Adds `turn`, what the turn that `run` was `cut` off in said and used, to what
+/// the run reports once it ends.
+fn count_turn(db: &Connection, run: &Run, cut: Stopped, turn: ResultSummary) -> Result<(), String> {
+    let provider = read_agent(db, run.agent)?.spec.provider;
+    let diagnostic = cut.result.diagnostic.clone();
+    let trouble = cut.trouble;
+    let prompt_key = cut.prompt_key.clone();
+    let mut result = cut.followed_by(provider, turn);
+    result.diagnostic = diagnostic;
+    result.bound();
+    db.execute(
+        "UPDATE agent_run_limits SET result = ?2, cut = ?3 WHERE run = ?1",
+        params![
+            run.id.to_string(),
+            encode_left(result, trouble, prompt_key)?,
+            CUT_COUNTED
+        ],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
 /// Why `agent`'s automation keeps the run it has from going on by itself, if
 /// it does.
 fn why_over(db: &Connection, agent: &Agent) -> Result<Option<&'static str>, ExecutionError> {
@@ -1529,34 +1580,20 @@ impl Registry {
         if run.state != State::Accepted || run.provider_key.as_deref() != Some(key) {
             return Ok(false);
         }
-        let provider = read_agent(&tx, run.agent)?.spec.provider;
-        let diagnostic = cut.result.diagnostic.clone();
-        let trouble = cut.trouble;
-        let prompt_key = cut.prompt_key.clone();
-        let mut result = cut.followed_by(provider, turn);
-        result.diagnostic = diagnostic;
-        result.bound();
-        tx.execute(
-            "UPDATE agent_run_limits SET result = ?2, cut = ?3 WHERE run = ?1",
-            params![
-                run.id.to_string(),
-                encode_left(result, trouble, prompt_key)?,
-                CUT_COUNTED
-            ],
-        )
-        .map_err(|error| error.to_string())?;
+        count_turn(&tx, &run, cut, turn)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(true)
     }
 
-    /// Ends `run` with the answer its provider saved for the turn `key`, which
-    /// it was thought to be cut off in: its process outlived the daemon, or
-    /// completed the turn as the daemon went, so there is nothing to go on
-    /// with. Not once the run went on or had that turn counted. Whether it did.
+    /// Ends `run` in `state` with what its provider saved of the turn `key`,
+    /// which it was thought to be cut off in: its process outlived the daemon,
+    /// or ended the turn as the daemon went, so there is nothing to go on with.
+    /// Not once the run went on or had that turn counted. Whether it did.
     pub(in crate::host) fn finish_cut_turn(
         &mut self,
         run: RunId,
         key: &str,
+        state: State,
         turn: ResultSummary,
         now_ms: u64,
     ) -> Result<bool, String> {
@@ -1564,18 +1601,22 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        if !stopped(&tx, run)?.is_some_and(|stopped| stopped.cut && !stopped.counted) {
+        let Some(cut) = stopped(&tx, run)?.filter(|stopped| stopped.cut && !stopped.counted) else {
             return Ok(false);
-        }
+        };
         let run = super::read_agent_run(&tx, run)?;
         if run.state != State::Accepted || run.provider_key.as_deref() != Some(key) {
             return Ok(false);
         }
-        let answered = super::Update::Finished {
-            state: State::Succeeded,
-            result: turn,
+        let result = if state == State::Succeeded {
+            turn
+        } else {
+            // Without an answer it ends with [what was counted](Stopped::end).
+            count_turn(&tx, &run, cut, turn)?;
+            ResultSummary::default()
         };
-        super::apply_run_update(&tx, run, answered, now_ms, super::Settler::Daemon)?;
+        let ended = super::Update::Finished { state, result };
+        super::apply_run_update(&tx, run, ended, now_ms, super::Settler::Daemon)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(true)
     }
@@ -1710,14 +1751,7 @@ impl Registry {
         agent: AgentId,
         mode: Option<&str>,
     ) -> Result<(), String> {
-        self.db
-            .execute(
-                "INSERT INTO agent_policies(agent, permission_mode) VALUES (?1, ?2)
-                 ON CONFLICT(agent) DO UPDATE SET permission_mode = excluded.permission_mode",
-                params![agent.to_string(), mode],
-            )
-            .map(drop)
-            .map_err(|error| error.to_string())
+        choose_mode(&self.db, agent, mode)
     }
 
     /// The only process `run` goes on in, where it goes on past a usage limit.
@@ -1761,6 +1795,61 @@ impl Registry {
             return Ok(None);
         }
         Ok(prompt_key(&run, left.as_ref()).map(|key| PromptAtRisk { key, went_down }))
+    }
+
+    /// Whether nothing of the conversation of `agent` may have been written out
+    /// before the computer went down: a run is yet to go on whose prompt is [at
+    /// risk](Self::agent_run_prompt_at_risk), and the conversation isn't known to
+    /// have been there for longer than that takes, as one from its provider's
+    /// history is.
+    pub(in crate::host) fn agent_conversation_at_risk(
+        &self,
+        agent: AgentId,
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        if self.agent_saved_conversation(agent)?.is_some() {
+            return Ok(false);
+        }
+        let runs = self
+            .db
+            .prepare(
+                // An agent can have hundreds, and seldom one that is to go on.
+                "WITH started(id, state) AS (
+                     SELECT id, state FROM agent_runs
+                     WHERE agent = ?1 AND json_extract(record, '$.started_ms') IS NOT NULL
+                 )
+                 SELECT id FROM started
+                 WHERE EXISTS(SELECT 1 FROM started WHERE state = 'accepted')",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_map([agent.to_string()], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|error| error.to_string())?;
+        let mut began = None;
+        let mut last_seen = None;
+        let mut at_risk = false;
+        for run in runs {
+            let run: RunId = run.parse().map_err(|_| "A run has no valid ID")?;
+            let record = super::read_agent_run(&self.db, run)?;
+            // Of one that the computer went down under, only that is known.
+            let ended_ms = left(&self.db, run)?
+                .and_then(|left| left.trouble)
+                .filter(|trouble| !trouble.last.went_down)
+                .and_then(|trouble| trouble.ended_ms);
+            began = [began, record.started_ms].into_iter().flatten().min();
+            last_seen = last_seen
+                .max(record.started_ms)
+                .max(record.finished_ms)
+                .max(ended_ms);
+            at_risk |= record.state == State::Accepted
+                && self.agent_run_prompt_at_risk(run, now_ms)?.is_some();
+        }
+        Ok(at_risk
+            && began.zip(last_seen).is_some_and(|(began, last_seen)| {
+                last_seen <= began.saturating_add(WRITTEN_OUT_WITHIN_MS)
+            }))
     }
 
     /// Notes that `run` is about to give its conversation its prompt again, so

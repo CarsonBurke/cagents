@@ -889,10 +889,157 @@ fn a_present_skip_worktree_file_blocks() {
 }
 
 #[test]
-fn reftable_repositories_block() {
+fn reftable_repositories_inspect_operations_and_abandoned_commits() {
     let fixture = Fixture::with_init(&["--ref-format=reftable"]);
 
-    assert_eq!(blocker(&fixture.inspect()), &Blocker::RefStorage);
+    let inspection = fixture.inspect();
+    assert_eq!(inspection.verdict, Verdict::Landed);
+    assert_eq!(inspection.branch.as_deref(), Some("feature"));
+    assert_eq!(inspection.head.as_deref(), Some(fixture.head().as_str()));
+    assert!(inspection.token.is_some());
+
+    // Commits only HEAD's reftable reflog still reaches are reported as abandoned.
+    assert_eq!(fixture.abandoned(true), Ok(Vec::new()));
+    git(&fixture.worktree, &["checkout", "-q", "--detach"]);
+    let detached = fixture.empty_commit("detached in reftable");
+    git(&fixture.worktree, &["checkout", "-q", "feature"]);
+    assert_eq!(fixture.abandoned(true), Ok(vec![detached.clone()]));
+    assert!(
+        been_at(&fixture.admin())
+            .unwrap()
+            .contains(detached.as_bytes())
+    );
+
+    // Ordinary branches or tags named `CHERRY_PICK_HEAD` / `REVERT_HEAD` must
+    // not be mistaken for in-progress root pseudo-refs.
+    git(&fixture.repository, &["branch", "CHERRY_PICK_HEAD"]);
+    git(&fixture.repository, &["tag", "REVERT_HEAD"]);
+    assert_eq!(fixture.inspect().verdict, Verdict::Landed);
+    git(&fixture.repository, &["branch", "-D", "CHERRY_PICK_HEAD"]);
+    git(&fixture.repository, &["tag", "-d", "REVERT_HEAD"]);
+
+    // Under reftable, `CHERRY_PICK_HEAD` lives in the ref store rather than as
+    // a file in the admin directory, and must still block removal.
+    write(&fixture.repository, "a.txt", "main conflict\n");
+    commit(&fixture.repository, "main conflict");
+    let main_head = git(&fixture.repository, &["rev-parse", "HEAD"]);
+    write(&fixture.worktree, "a.txt", "feature conflict\n");
+    commit(&fixture.worktree, "feature conflict");
+    let pick = command(&fixture.worktree)
+        .args(["cherry-pick", &main_head])
+        .output()
+        .unwrap();
+    assert!(!pick.status.success());
+    assert!(!fixture.admin().join("CHERRY_PICK_HEAD").exists());
+    assert_eq!(
+        blocker(&fixture.inspect()),
+        &Blocker::Operation(Operation::CherryPick)
+    );
+    git(&fixture.worktree, &["cherry-pick", "--abort"]);
+}
+
+#[test]
+fn reftable_abandoned_commits_handle_old_oid_orphan_head_and_unreadable_pack() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Expiring the reflog writes a log-only tombstone table (`log_pos == 0`
+    // with its first `'g'` block right after the file header). Those tombstones
+    // must shadow earlier entries, and a subsequent `reset --hard` records the
+    // reset-from commit only as `old_oid`, which must still be discovered.
+    let fixture = Fixture::with_init(&["--ref-format=reftable"]);
+    let expired_away = fixture.empty_commit("only in old_oid");
+    git(&fixture.worktree, &["reset", "-q", "--hard", "main"]);
+    git(&fixture.worktree, &["update-ref", "-d", "ORIG_HEAD"]);
+    assert_eq!(fixture.abandoned(false), Ok(vec![expired_away]));
+    git(
+        &fixture.worktree,
+        &["reflog", "expire", "--expire=now", "--all"],
+    );
+    assert!(been_at(&fixture.admin()).unwrap().is_empty());
+    assert_eq!(fixture.abandoned(false), Ok(Vec::new()));
+
+    let reset_from = fixture.empty_commit("reset from after expire");
+    git(
+        &fixture.worktree,
+        &["reflog", "expire", "--expire=now", "--all"],
+    );
+    git(&fixture.worktree, &["reset", "-q", "--hard", "main"]);
+    // Delete ORIG_HEAD so discovery proves the reftable `old_oid` reader works.
+    git(&fixture.worktree, &["update-ref", "-d", "ORIG_HEAD"]);
+    assert_eq!(fixture.abandoned(false), Ok(vec![reset_from]));
+
+    // 2. An orphan/unborn HEAD with prior reflog entries must not fail with
+    // exit 128 and must still report commits only HEAD's reflog reaches.
+    let fixture = Fixture::with_init(&["--ref-format=reftable"]);
+    git(&fixture.worktree, &["checkout", "-q", "--detach"]);
+    let before_orphan = fixture.empty_commit("before orphan");
+    git(&fixture.worktree, &["checkout", "-q", "feature"]);
+    git(
+        &fixture.worktree,
+        &["checkout", "-q", "--orphan", "unborn-branch"],
+    );
+    assert_eq!(fixture.abandoned(true), Ok(vec![before_orphan]));
+
+    // 3. A packed abandoned commit in an unreadable or missing pack must fail
+    // rather than be silently omitted as absent.
+    let fixture = Fixture::with_init(&["--ref-format=reftable"]);
+    let left = fixture.empty_commit("packed abandoned");
+    git(&fixture.worktree, &["reset", "-q", "--hard", "main"]);
+    let objects = fixture.repository.join(".git/objects");
+    git(&fixture.repository, &["repack", "-adkq"]);
+    git(&fixture.repository, &["prune-packed"]);
+    assert_eq!(fixture.abandoned(false), Ok(vec![left.clone()]));
+
+    let packs = || std::fs::read_dir(objects.join("pack")).unwrap().flatten();
+    let pack = packs()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|kind| kind == "pack"))
+        .unwrap();
+    if unsafe { libc::geteuid() } != 0 {
+        let original_mode = std::fs::metadata(&pack).unwrap().permissions().mode();
+        std::fs::set_permissions(&pack, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let error = fixture.abandoned(false);
+        std::fs::set_permissions(&pack, std::fs::Permissions::from_mode(original_mode)).unwrap();
+        let error = error.unwrap_err();
+        assert!(error.contains(".pack"), "{error}");
+    }
+    let aside = fixture.repository.join("aside.pack");
+    std::fs::rename(&pack, &aside).unwrap();
+    let unpack = command(&fixture.repository)
+        .args(["unpack-objects", "-q"])
+        .stdin(std::fs::File::open(&aside).unwrap())
+        .status()
+        .unwrap();
+    assert!(unpack.success());
+    std::fs::remove_file(objects.join(&left[..2]).join(&left[2..])).unwrap();
+    let error = fixture.abandoned(false).unwrap_err();
+    assert!(error.contains(".pack: "), "{error}");
+}
+
+#[test]
+fn unsupported_ref_storage_is_classified_and_explained() {
+    use crate::repository::RefStorage;
+
+    assert_eq!(RefStorage::from_config_value(None), RefStorage::Files);
+    assert_eq!(
+        RefStorage::from_config_value(Some(b"files\n")),
+        RefStorage::Files
+    );
+    assert_eq!(
+        RefStorage::from_config_value(Some(b"reftable\n")),
+        RefStorage::Reftable
+    );
+    assert_eq!(
+        RefStorage::from_config_value(Some(b"future\n")),
+        RefStorage::Unsupported
+    );
+
+    let message = Blocker::RefStorage.to_string();
+    assert!(
+        message.contains("unsupported Git reference storage format"),
+        "{message}"
+    );
+    assert!(message.contains("nothing was deleted"), "{message}");
 }
 
 /// Every file in the repository's object store.

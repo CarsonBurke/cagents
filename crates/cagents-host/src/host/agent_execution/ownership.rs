@@ -266,7 +266,7 @@ pub(in crate::host) fn claim_from_owner(
                     crate::agent::Provider::Codex => CutTurn::MayGoOn,
                     _ => CutTurn::Over,
                 };
-                settle_cut_turn(host, registry, run, chat, turn);
+                let _ = settle_cut_turn(host, registry, run, chat, turn);
             }
         }
         Ok(None) => {}

@@ -53,6 +53,7 @@ pub(crate) struct Outbound {
     payload: Payload,
     encoded_response: Option<Vec<u8>>,
     encoding: Encoding,
+    flushed: Option<crossbeam_channel::Sender<bool>>,
 }
 
 #[derive(Debug)]
@@ -103,6 +104,7 @@ impl Outbound {
             payload,
             encoded_response: None,
             encoding: Encoding::Baseline,
+            flushed: None,
         }
     }
 
@@ -138,7 +140,12 @@ impl Outbound {
         if let Some(bytes) = self.encoded_response.take() {
             self.payload = Payload::Direct(match postcard::from_bytes(&bytes) {
                 Ok(response) => ServerMessage::Response { response },
-                Err(_) => ServerMessage::Error(client.refusal()),
+                Err(_) => {
+                    if let Some(flushed) = self.flushed.take() {
+                        let _ = flushed.send(false);
+                    }
+                    ServerMessage::Error(client.refusal())
+                }
             });
         }
         if !client.admits_message(self.message()) {
@@ -147,6 +154,9 @@ impl Outbound {
                 protocol = client.protocol,
                 "refusing a reply an older protocol client cannot decode"
             );
+            if let Some(flushed) = self.flushed.take() {
+                let _ = flushed.send(false);
+            }
             self.payload = Payload::Direct(ServerMessage::Error(client.refusal()));
             self.encoded_response = None;
             self.encoding = Encoding::Baseline;
@@ -177,6 +187,7 @@ impl Outbound {
             payload: Payload::Direct(ServerMessage::Response { response }),
             encoded_response,
             encoding: Encoding::Baseline,
+            flushed: None,
         }
     }
 
@@ -185,6 +196,17 @@ impl Outbound {
             self.encoding = Encoding::Hello(answer);
         }
         self
+    }
+
+    pub(crate) fn with_flush_notify(mut self, flushed: crossbeam_channel::Sender<bool>) -> Self {
+        self.flushed = Some(flushed);
+        self
+    }
+
+    pub(crate) fn notify_flushed(self, ok: bool) {
+        if let Some(flushed) = self.flushed {
+            let _ = flushed.send(ok);
+        }
     }
 
     pub(crate) fn named(reply: NamedEnvelope) -> Self {
@@ -199,6 +221,7 @@ impl Outbound {
             }),
             encoded_response: None,
             encoding: Encoding::Named(Box::new(reply)),
+            flushed: None,
         }
     }
 
@@ -318,6 +341,7 @@ impl From<ServerEnvelope> for Outbound {
             payload: Payload::Direct(value.message),
             encoded_response: None,
             encoding: Encoding::Baseline,
+            flushed: None,
         }
     }
 }
@@ -825,6 +849,7 @@ impl DeliveryQueue {
             version: PROTOCOL_VERSION,
             request_id: None,
             proof,
+            flushed: None,
             payload: Payload::Direct(ServerMessage::Error(ProtocolError::new(
                 ProtocolErrorCode::QueueFull,
                 format!(
@@ -1982,6 +2007,34 @@ mod tests {
         assert!(
             queue.pop().is_none(),
             "burst of CandidatesChanged notifications must coalesce into one queued frame"
+        );
+    }
+
+    #[test]
+    fn outbound_flush_notify_reports_ok_err_and_drop_disconnect() {
+        let proof = redraw(TerminalId::new(), 0).proof;
+        for expected in [true, false] {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let outbound = Outbound::response(
+                &proof,
+                1,
+                crate::terminal_ipc::PreparedResponse::Decoded(ServerResponse::Accepted),
+            )
+            .with_flush_notify(tx);
+            outbound.notify_flushed(expected);
+            assert_eq!(rx.recv(), Ok(expected));
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let outbound = Outbound::response(
+            &proof,
+            2,
+            crate::terminal_ipc::PreparedResponse::Decoded(ServerResponse::Accepted),
+        )
+        .with_flush_notify(tx);
+        drop(outbound);
+        assert!(
+            rx.recv().is_err(),
+            "dropping without flushing signals disconnect"
         );
     }
 }

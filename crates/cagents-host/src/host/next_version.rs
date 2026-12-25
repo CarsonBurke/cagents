@@ -520,6 +520,9 @@ fn settle() -> bool {
         if install.current()?.name() != running.name() {
             return Ok(false);
         }
+        if let Err(error) = crate::install_guard::retire_staged_owner(running.root()) {
+            tracing::warn!(%error, "could not remove the staged owner marker");
+        }
         if let Err(error) = cagents_stage::forget_copies(&install) {
             tracing::warn!(%error, "could not delete copies of what is stored");
         }

@@ -8,8 +8,10 @@ use crate::{
     agent_execution::{Agent, Origin, Spec, Surface, Target},
     automations::{
         Automation, Definition, Firing, HistoryCursor, PromptScope, Request, Response, RunDetail,
-        Schedule, SchedulePattern, SessionMode, StartProblem, Summary, Visibility, When, builtin,
+        Schedule, SchedulePattern, SessionMode, StartProblem, Summary, Visibility, WEEKDAYS, When,
+        builtin,
         prompts::{Decision, Outcome},
+        reuse_time_label,
     },
     candidates::steward::MAX_AT_ONCE,
     design::space,
@@ -109,31 +111,9 @@ const REUSE_TIMES: [Option<u32>; 7] = [
     Some(7 * 24 * 60),
 ];
 
-/// A reuse time as the editor and an automation's page say it.
-pub fn reuse_time_label(minutes: Option<u32>) -> String {
-    const DAY: u32 = 24 * 60;
-    let plural =
-        |count: u32, unit: &str| format!("{count} {unit}{}", if count == 1 { "" } else { "s" });
-    match minutes {
-        None => "Never".into(),
-        Some(minutes) if minutes % (7 * DAY) == 0 => plural(minutes / (7 * DAY), "week"),
-        Some(minutes) if minutes % DAY == 0 => plural(minutes / DAY, "day"),
-        Some(minutes) if minutes % 60 == 0 => plural(minutes / 60, "hour"),
-        Some(minutes) => plural(minutes, "minute"),
-    }
-}
 /// The decisions an answering automation's page shows until all are asked
 /// for.
 const RECENT_DECISIONS: usize = 10;
-const WEEKDAYS: [&str; 7] = [
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-    "Sunday",
-];
 
 #[derive(Debug, Clone)]
 pub struct TargetChoice {
@@ -2762,7 +2742,7 @@ impl State {
         {
             return;
         }
-        let name = selected.definition.name.clone();
+        let name = crate::hidden_text::shown_line(&selected.definition.name).into_owned();
         self.forget_lifecycle();
         self.lifecycle_open = None;
         self.selected = None;
@@ -4558,7 +4538,7 @@ impl State {
     /// history it stays plain: the run may outlive its automation, and
     /// leaving for the other view would discard the loaded page. Opened from
     /// an alert, only a listed automation is linked.
-    fn run_trail<'a>(&self, run: &'a RunDetail) -> [(&'a str, Option<Action>); 2] {
+    fn run_trail<'a>(&self, run: &'a RunDetail) -> [(Cow<'a, str>, Option<Action>); 2] {
         let section = self.section();
         let automation = run.firing.automation;
         let name = match section {
@@ -4579,13 +4559,13 @@ impl State {
         };
         [
             (
-                section.label(),
+                section.label().into(),
                 Some(match section {
                     Section::RunHistory => Action::CloseRun,
                     Section::Automations | Section::Commands => section.enter(),
                 }),
             ),
-            (run.definition.name.as_str(), name),
+            (crate::hidden_text::shown_line(&run.definition.name), name),
         ]
     }
 
@@ -4607,20 +4587,20 @@ impl State {
             self.selected
                 .as_ref()
                 .filter(|selected| selected.id == id)
-                .map(|selected| selected.definition.name.as_str())
+                .map(|selected| crate::hidden_text::shown_line(&selected.definition.name))
         };
         let trail = if let Some(draft) = &self.draft {
             // An edit returns to the automation it changes; a new draft to
             // the view it was started from.
             Some(match draft.base.and_then(|(id, _)| opened(id)) {
                 Some(name) => breadcrumb(
-                    [(view, None), (name, Some(Action::CancelEdit))],
+                    [(view.into(), None), (name, Some(Action::CancelEdit))],
                     "Edit",
                     Some(1),
                     busy,
                 ),
                 None => breadcrumb(
-                    [(view, Some(Action::CancelEdit))],
+                    [(view.into(), Some(Action::CancelEdit))],
                     if draft.base.is_some() {
                         "Edit automation"
                     } else {
@@ -4634,9 +4614,11 @@ impl State {
             self.confirmation.as_ref().map(|confirmation| {
                 breadcrumb(
                     [
-                        (view, None),
+                        (view.into(), None),
                         (
-                            confirmation.automation.definition.name.as_str(),
+                            crate::hidden_text::shown_line(
+                                &confirmation.automation.definition.name,
+                            ),
                             Some(Action::CancelConfirmation),
                         ),
                     ],
@@ -4815,7 +4797,7 @@ impl State {
                     if remove {
                         crate::design::body(format!(
                             "{} · {}",
-                            confirmation.automation.definition.name,
+                            crate::hidden_text::shown_line(&confirmation.automation.definition.name),
                             crate::ui_controls::display_path(&confirmation.automation.definition.agent.target.directory)
                         ))
                         .into()
@@ -4917,10 +4899,12 @@ impl State {
                     if !matching_proposals.is_empty() {
                         listing.push(crate::design::section_heading("Waiting for approval").into());
                         for proposal in matching_proposals {
+                            let name = crate::hidden_text::shown_line(&proposal.name);
+                            let review = format!("Review automation request {name}");
                             listing.push(
                                 widget::button::custom(
                                     widget::column::with_children(vec![
-                                        crate::design::heading(&proposal.name).into(),
+                                        crate::design::heading(name).into(),
                                         crate::design::caption(
                                             "An agent asked to schedule this automation",
                                         )
@@ -4934,7 +4918,7 @@ impl State {
                                     ])
                                     .spacing(space::XXS),
                                 )
-                                .name(format!("Review automation request {}", proposal.name))
+                                .name(review)
                                 .class(crate::sidebar::sidebar_button_style(false))
                                 .padding(space::S)
                                 .height(Length::Shrink)
@@ -5085,7 +5069,9 @@ impl State {
                         && let Some(opening) = self.opening()
                         && let Some(row) = self.rows.iter().find(|row| row.id == opening)
                     {
-                        content = content.push(crate::design::title(row.name.as_str()));
+                        content = content.push(crate::design::title(
+                            crate::hidden_text::shown_line(&row.name),
+                        ));
                     }
                     if let Some(selected) = &self.selected {
                         let busy = busy || self.selected_unconfirmed();
@@ -5097,7 +5083,9 @@ impl State {
                             "Paused"
                         };
                         let evented = selected.definition.when.is_event();
-                        let name = crate::design::title(selected.definition.name.as_str());
+                        let name = crate::design::title(crate::hidden_text::shown_line(
+                            &selected.definition.name,
+                        ));
                         // What it is doing, beneath its name and controls.
                         let mut about = widget::column::with_capacity(4)
                             .spacing(space::XS)
