@@ -2982,11 +2982,16 @@ impl RetainedStart {
         {
             action();
         }
+        let patience = if self.upgrade_restart {
+            OPENING_IN_UPDATE
+        } else {
+            opening_patience(host, self.source.id)
+        };
         let ready = confirm_saved_conversation(
             &self.handle,
             &self.expected,
             true,
-            Instant::now() + Duration::from_secs(15),
+            Instant::now() + patience,
             || {
                 crate::daemon::termination_requested()
                     || host
@@ -3152,6 +3157,29 @@ fn saved_conversation_status(
         }
     }
     None
+}
+
+/// How long a provider may take to open a saved conversation. A long one is
+/// read whole first, and the actor watches that: it fails a provider that says
+/// nothing for a while, and this wait ends with it. So this only has to end
+/// before the client that asked stops waiting for the reply; see
+/// `CHAT_ATTACH_TIMEOUT` in `chat::client`.
+const OPENING_SAVED: Duration = Duration::from_secs(55);
+/// The same for the successor of an automatic account switch, whose client has
+/// already waited up to `ACCOUNT_SWITCH_PATIENCE` for the original.
+const OPENING_MOVED: Duration = Duration::from_secs(25);
+/// The same while an update restores its conversations one after another. No
+/// window can connect meanwhile, and the update counts 30 seconds for each.
+const OPENING_IN_UPDATE: Duration = Duration::from_secs(15);
+
+/// How long to wait for conversation `id` to open, by who waits for it.
+fn opening_patience(host: &SharedHost, id: TerminalId) -> Duration {
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    if state.account_moves.values().any(|moved| *moved == id) {
+        OPENING_MOVED
+    } else {
+        OPENING_SAVED
+    }
 }
 
 /// With `require_ready`, confirmation also waits for the provider to answer

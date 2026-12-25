@@ -340,6 +340,7 @@ impl Cagents {
                 let signed_out = !refused_before && runtime.auth_error().is_some();
                 let signed_in = runtime.signed_in_at != signed_in_before;
                 let draft_echo_settled = std::mem::take(&mut runtime.draft_echo_settled);
+                let accepted_changed = runtime.commands.take_accepted_changed();
                 drop(refresh_part);
                 let rest_part = crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake rest");
                 // An exit can be reported after what answered the
@@ -443,6 +444,11 @@ impl Cagents {
                 {
                     self.persist();
                 }
+                let save_accepted = if accepted_changed {
+                    self.save_snapshot_soon()
+                } else {
+                    Task::none()
+                };
                 let refresh_limits = self.refresh_chat_limit_accounts();
                 let refresh_login = if signed_in {
                     self.reread_mended_account(target)
@@ -455,6 +461,7 @@ impl Cagents {
                 Task::batch([
                     self.observe_update_resume_advance(target.card),
                     settled,
+                    save_accepted,
                     refresh_limits,
                     refresh_login,
                     if reported_limit || signed_out {

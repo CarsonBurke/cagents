@@ -714,7 +714,8 @@ pub struct Here<'a> {
 }
 
 /// Has `offer`'s device let in the phone with this key fingerprint, with
-/// what it may do here now.
+/// what it may do here now. An ability only a newer cagents knows, which the
+/// person can't have been told of here, isn't passed on.
 fn introduce(
     here: Here<'_>,
     daemon: &mut impl AccessRecord,
@@ -784,7 +785,7 @@ fn introduce(
         device: offer.id,
         key: known_as.key.openssh(),
         name: known_as.name.clone(),
-        allowed,
+        allowed: allowed.both(&Allowed::asked()),
     };
     let answer = match ask::<Received>(&offer.device, INTRODUCE, &request, run) {
         Ok(answer) => answer,

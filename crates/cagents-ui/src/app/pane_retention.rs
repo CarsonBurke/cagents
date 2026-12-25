@@ -622,7 +622,8 @@ impl Cagents {
             in_review: self.terminal_ui.review_card == Some(id),
             width_settled: self.workspace.width_is_settled(id),
             working_directory,
-            read_only: !takes_input || (card_focused && self.automation_pane_needs_open(id)),
+            read_only: !takes_input
+                || ((card_focused || self.landed_on(id)) && self.automation_pane_needs_open(id)),
             relaunch_on_submit: ended && !close_pending,
             accepts_file_drop: takes_input && !self.pane_content_inputs_blocked(id),
             selection_reset: find_entry.map_or(0, |find| find.selection_reset),
@@ -678,10 +679,8 @@ impl Cagents {
     ) -> TerminalPaneProps {
         let card = self.card_state(id);
         let chrome = self.card_chrome.get(&id);
-        let attention =
-            self.sidebar_state.has_card_update(id) && (!focused || self.hover_focused(id));
-        let card_focused =
-            focused && self.refresh_ui.focused && !self.pane_content_inputs_blocked(id);
+        let attention = self.pane_needs_you(id, focused);
+        let card_focused = self.pane_takes_keys(id, focused);
         let closing_terminal =
             self.terminal_close_state.closed_cards.contains(&id) || self.terminal_close_pending(id);
         let pane_offers_actions = self.terminal_retry_pending(id);
@@ -941,10 +940,20 @@ mod tests {
         step(&app, &mut tree);
         assert_eq!(terminal_pane_builds() - before, 1);
 
-        // Marking attention on unfocused `first` invalidates ONLY `first`.
+        // Plain news on unfocused `first` frames no pane and rebuilds none.
         let before = terminal_pane_builds();
         app.sidebar_state
             .restore_unread_updates(std::collections::BTreeMap::from([(first, None)]));
+        step(&app, &mut tree);
+        assert_eq!(terminal_pane_builds() - before, 0);
+
+        // Its failure frames it, which invalidates ONLY `first`.
+        let before = terminal_pane_builds();
+        app.sidebar_state
+            .set_failures(std::collections::BTreeMap::from([(
+                first,
+                crate::agent::standing::Failure::Failed,
+            )]));
         step(&app, &mut tree);
         assert_eq!(terminal_pane_builds() - before, 1);
 

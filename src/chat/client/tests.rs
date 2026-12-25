@@ -8064,6 +8064,40 @@ fn attached_for_find(
 }
 
 #[test]
+fn a_message_too_large_to_send_is_refused_and_the_chat_goes_on() {
+    use crate::chat::{PromptMode, failure::delivery::OVERSIZED_INPUT};
+
+    let (client, peer) = attached_for_find(false, |server, codec| {
+        // Nothing of the large one came before it.
+        let next: ClientEnvelope = codec.read(server).unwrap().unwrap();
+        assert!(matches!(&next.request, ClientRequest::ChatCommand {
+            command: Command::Prompt { text, .. }, ..
+        } if text == "shorter"));
+        handoff_reply(
+            server,
+            codec,
+            Some(next.request_id),
+            &handoff_proof(),
+            ServerMessage::Response {
+                response: ServerResponse::Accepted,
+            },
+        );
+    });
+    let send = |text: String| {
+        client.send(Command::Prompt {
+            text,
+            attachments: vec![],
+            mode: PromptMode::Send,
+        })
+    };
+    let refused = send("x".repeat(ipc::MAX_CLIENT_FRAME_BYTES));
+    assert_eq!(refused.unwrap_err(), OVERSIZED_INPUT);
+    assert!(client.is_connected());
+    send("shorter".into()).unwrap();
+    peer.join().unwrap();
+}
+
+#[test]
 fn find_is_answered_on_the_chats_own_connection() {
     use crate::chat::find::{Earlier, Found, Place};
     use ipc::named::{ChatFind, ChatFindReply, Frame, NamedEnvelope};

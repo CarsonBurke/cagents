@@ -1683,12 +1683,14 @@ impl PermissionDenial {
 impl QueuedMessage {
     pub const LIMIT: usize = 128;
     pub const PREVIEW_BYTES: usize = 16 * 1024;
+    /// What ends the text of a message that is only listed by its beginning.
+    pub const CUT: &str = "\n[Queue preview truncated]";
     pub fn new(mut id: String, mut text: String) -> Self {
         id.truncate(id.floor_char_boundary(256));
         let whole = text.len() <= Self::PREVIEW_BYTES;
         if !whole {
             text.truncate(text.floor_char_boundary(Self::PREVIEW_BYTES));
-            text.push_str("\n[Queue preview truncated]");
+            text.push_str(Self::CUT);
         }
         Self {
             id,
@@ -1697,6 +1699,11 @@ impl QueuedMessage {
             delivery: QueueDelivery::default(),
             attachments: Vec::new(),
         }
+    }
+
+    /// The beginning of the message, when that is all its text holds of it.
+    pub fn cut_text(&self) -> Option<&str> {
+        self.text.strip_suffix(Self::CUT).filter(|_| !self.editable)
     }
 }
 
