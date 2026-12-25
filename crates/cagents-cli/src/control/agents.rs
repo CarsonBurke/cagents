@@ -243,7 +243,7 @@ pub(super) fn state_label(state: cagents::agent_execution::State) -> &'static st
         cagents::agent_execution::State::Succeeded => "Succeeded",
         cagents::agent_execution::State::Failed => "Failed",
         cagents::agent_execution::State::Cancelled => "Cancelled",
-        cagents::agent_execution::State::Interrupted => "Outcome uncertain",
+        cagents::agent_execution::State::Interrupted => "Outcome unknown",
     }
 }
 
