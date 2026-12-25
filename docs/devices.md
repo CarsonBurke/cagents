@@ -451,8 +451,9 @@ Choose a device from the bottom-right device menu to switch the current window.
 The replacement connects successfully before the current client closes; daemon
 jobs continue. Save or discard editor changes and automation drafts before
 switching. If you have unsaved work when the connection finishes, the device
-opens in a separate window. Save your work and select **Finish switching** in
-the original window, or choose **Keep both windows**. If changes to the sidebar, such
+opens in a separate window, which says that the original one is still open and
+why, with **Show it** to go there. Save your work and select **Finish switching**
+in the original window, or choose **Keep both windows**. If changes to the sidebar, such
 as a channel's new name, haven't reached the device you leave, cagents names them and
 asks before it connects: **Switch anyway** loses them, and **Don't switch yet** keeps
 the window, which goes on sending them. Each device row also has
