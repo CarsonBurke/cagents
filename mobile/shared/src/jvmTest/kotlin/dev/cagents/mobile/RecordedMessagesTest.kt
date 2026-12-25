@@ -205,6 +205,9 @@ class RecordedMessagesTest {
         assertEquals("Bash: rm -rf target/snapshots && cargo test", approval.request?.summary)
         assertEquals(RequestKind.Question, question.request?.kind)
         assertEquals("Which registry should I publish to? (+1 more)", question.request?.summary)
+        val saved = event<Event.Sessions>("event sessions with a saved request").sessions.single()
+        assertEquals("Decide on your computer: Save the command “Release notes”", saved.savedRequest)
+        assertNull(saved.request)
     }
 
     @Test

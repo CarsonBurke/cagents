@@ -93,6 +93,11 @@ impl Session {
         })
     }
 
+    /// Whether it waits for the person, whether or not its provider knows.
+    pub fn waits_on_user(&self) -> bool {
+        self.state.waits_on_user() || self.standing == Some(Standing::Approval)
+    }
+
     /// Whether it is at work, as far as anyone can tell. One that a usage limit
     /// stopped isn't, though subagents of its may go on.
     pub fn at_work(&self) -> bool {

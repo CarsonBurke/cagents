@@ -42,7 +42,7 @@ import dev.cagents.mobile.protocol.AgentStanding
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Surface as SessionSurface
 
-private val Session.waiting: Boolean get() = activity == Activity.Waiting && !exited
+internal val Session.waiting: Boolean get() = activity == Activity.Waiting && !exited
 
 /**
  * A session's row: its state's mark, its name, and beneath it only what the
@@ -84,7 +84,7 @@ internal fun SessionRow(
         name.text,
         // A limit says so itself, and until when.
         stateText(session).takeUnless { session.standing == AgentStanding.Limited && failure != null },
-        session.request?.summary?.takeIf { waiting && it.isNotBlank() },
+        (session.request?.summary ?: session.savedRequest)?.takeIf { waiting && it.isNotBlank() },
         provider,
         if (terminal) "in a terminal" else null,
         "open it on the computer".takeIf { !openable },

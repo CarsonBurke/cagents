@@ -1,5 +1,10 @@
 //! Immutable consent requests. Activation and the exact approval receipt are
 //! committed together; no pending record participates in scheduler claims.
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Mutex,
+};
+
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
@@ -32,6 +37,36 @@ pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     Ok(())
 }
 
+/// What `read` makes of each row of `query`, whose first column is the
+/// request's ID. A row it can't read is left out, so that one bad request
+/// hides nobody else's; that is said once, as listings ask this often.
+pub(super) fn readable<T>(
+    db: &Connection,
+    query: &str,
+    read: impl Fn(&rusqlite::Row<'_>) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
+    static TOLD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let mut query = db
+        .prepare_cached(query)
+        .map_err(|error| error.to_string())?;
+    let mut rows = query.query([]).map_err(|error| error.to_string())?;
+    let mut requests = Vec::new();
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        match read(row) {
+            Ok(request) => requests.push(request),
+            Err(error) => {
+                let id: String = row.get(0).unwrap_or_default();
+                let mut told = TOLD.lock().unwrap_or_else(|p| p.into_inner());
+                if !told.contains(&id) {
+                    tracing::warn!(%id, %error, "a request waiting for the person can't be read");
+                    told.insert(id);
+                }
+            }
+        }
+    }
+    Ok(requests)
+}
+
 fn encode(value: &impl serde::Serialize) -> Result<String, String> {
     serde_json::to_string(value).map_err(|error| error.to_string())
 }
@@ -52,6 +87,18 @@ fn read(db: &Connection, id: Uuid, owner: Option<&Origin>) -> Result<Option<Prop
                 .map_err(|error| format!("Stored automation proposal is invalid: {error}"))
         })
         .transpose()
+}
+
+fn asks_to_schedule(proposal: &ProposalSummary) -> String {
+    format!("Run “{}” on a schedule", proposal.name)
+}
+
+fn asks_to_save(proposal: &crate::commands::ProposalSummary) -> String {
+    let does = match proposal.change {
+        crate::commands::Change::Create => "Save",
+        crate::commands::Change::Edit { .. } => "Change",
+    };
+    format!("{does} the command “{}”", proposal.name)
 }
 
 impl Registry {
@@ -87,32 +134,60 @@ impl Registry {
             .map_err(|error| error.to_string())?
             .map(|(created, summary)| {
                 serde_json::from_str::<ProposalSummary>(&summary)
-                    .map(|asks| {
-                        (
-                            created,
-                            asks.id,
-                            format!("Run “{}” on a schedule", asks.name),
-                        )
-                    })
+                    .map(|proposal| (created, proposal.id, asks_to_schedule(&proposal)))
                     .map_err(|error| error.to_string())
             })
             .transpose()?;
-        let command = self.undecided_command(asker)?.map(|(created, asks)| {
-            let does = match asks.change {
-                crate::commands::Change::Create => "Save",
-                crate::commands::Change::Edit { .. } => "Change",
-            };
-            (
-                created,
-                asks.id,
-                format!("{does} the command “{}”", asks.name),
-            )
-        });
+        let command = self
+            .undecided_command(asker)?
+            .map(|(created, proposal)| (created, proposal.id, asks_to_save(&proposal)));
         Ok(scheduled
             .into_iter()
             .chain(command)
             .max_by_key(|(created, ..)| *created)
             .map(|(_, id, asks)| (id, asks)))
+    }
+
+    /// What [`Self::undecided_request`] says of every session whose
+    /// conversation has such a request, read at once: listings ask this often,
+    /// and mostly there is none.
+    pub(in crate::host) fn undecided_requests(
+        &self,
+    ) -> Result<HashMap<TerminalId, String>, String> {
+        let scheduled = readable(
+            &self.db,
+            "SELECT id, json_extract(CASE WHEN json_valid(record) THEN record END,
+                '$.created_ms'), owner, summary
+            FROM automation_proposals WHERE pending=1 ORDER BY id",
+            |row| {
+                let created = row.get::<_, i64>(1).map_err(|error| error.to_string())?;
+                let owner: String = row.get(2).map_err(|error| error.to_string())?;
+                let owner: Origin =
+                    serde_json::from_str(&owner).map_err(|error| error.to_string())?;
+                let summary: String = row.get(3).map_err(|error| error.to_string())?;
+                let proposal: ProposalSummary =
+                    serde_json::from_str(&summary).map_err(|error| error.to_string())?;
+                Ok((created, owner, asks_to_schedule(&proposal)))
+            },
+        )?;
+        let mut requests = Vec::new();
+        for (created, owner, asks) in scheduled {
+            if let Origin::Child { parent } = owner {
+                requests.push((created, parent, asks));
+            }
+        }
+        for (created, proposal) in self.undecided_commands()? {
+            requests.push((created, proposal.owner, asks_to_save(&proposal)));
+        }
+        // The latest of a conversation's requests is the last one told here.
+        requests.sort_by_key(|(created, ..)| *created);
+        let mut asked = HashMap::new();
+        for (_, asker, asks) in requests {
+            for session in self.lineage_succession(asker)? {
+                asked.insert(session, asks.clone());
+            }
+        }
+        Ok(asked)
     }
 
     /// Oldest first, a page at a time: `after` is the last proposal of the
@@ -506,6 +581,11 @@ mod tests {
             format!("Run “{}” on a schedule", scheduled.definition.name),
         );
         assert_eq!(asked(&registry), Some(schedule.clone()));
+        let everyone = |registry: &Registry| registry.undecided_requests().unwrap();
+        assert_eq!(
+            everyone(&registry),
+            HashMap::from([(parent.0, schedule.1.clone())])
+        );
         assert_eq!(registry.undecided_request(TerminalId::new()), Ok(None));
 
         let command = Uuid::new_v4();
@@ -533,15 +613,61 @@ mod tests {
             asked(&registry),
             Some((command, "Save the command “Release notes”".into()))
         );
+        // The session the conversation went on in asks the same.
+        let successor = TerminalId::new();
+        drop(
+            registry
+                .succeed(successor, parent.0, None, |_| false)
+                .unwrap(),
+        );
+        let save = "Save the command “Release notes”".to_owned();
+        assert_eq!(
+            everyone(&registry),
+            HashMap::from([(parent.0, save.clone()), (successor, save)])
+        );
+        // One that can't be read hides nobody else's.
+        let before = everyone(&registry);
+        let summary = encode(&ProposalSummary::from(&scheduled)).unwrap();
+        for (record, summary) in [
+            ("{}", summary.as_str()),
+            ("not JSON", summary.as_str()),
+            (r#"{"created_ms":102}"#, "{}"),
+        ] {
+            let id = Uuid::new_v4().to_string();
+            let owner = encode(&scheduled.owner).unwrap();
+            registry
+                .db
+                .execute(
+                    "INSERT INTO automation_proposals(id,owner,repository,pending,record,summary) VALUES(?1,?2,'',1,?3,?4)",
+                    params![id, owner, record, summary],
+                )
+                .unwrap();
+            registry
+                .db
+                .execute(
+                    "INSERT INTO command_proposals(id,owner,pending,record,summary) VALUES(?1,?2,1,?3,'{}')",
+                    params![id, parent.to_string(), record],
+                )
+                .unwrap();
+            assert_eq!(everyone(&registry), before, "{record}");
+            for table in ["automation_proposals", "command_proposals"] {
+                registry
+                    .db
+                    .execute(&format!("DELETE FROM {table} WHERE id=?1"), [&id])
+                    .unwrap();
+            }
+        }
         registry
             .db
             .execute("UPDATE command_proposals SET pending=0", [])
             .unwrap();
-        assert_eq!(asked(&registry), Some(schedule));
+        assert_eq!(asked(&registry), Some(schedule.clone()));
+        assert_eq!(everyone(&registry).get(&successor), Some(&schedule.1));
         registry
             .resolve_automation_proposal(&scheduled, None, 200)
             .unwrap();
         assert_eq!(asked(&registry), None);
+        assert_eq!(everyone(&registry), HashMap::new());
     }
 
     #[test]

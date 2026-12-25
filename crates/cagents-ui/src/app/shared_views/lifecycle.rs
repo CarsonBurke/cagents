@@ -138,11 +138,15 @@ impl Cagents {
         view: &View,
         owned: &HashSet<CardId>,
     ) -> Task<Message> {
+        let front = self.workspace.focused();
         let viewport = self.workspace.capture_viewport_anchor();
         let current = self.local_view_cards(&view.scope);
         let listed = self.registry_listed_panes();
         let projection = self.project_shared_view_with_cards(view, owned, &listed, current);
-        Task::batch([projection, self.finish_shared_viewport_projection(viewport)])
+        Task::batch([
+            projection,
+            self.finish_shared_viewport_projection(front, viewport),
+        ])
     }
 
     /// Whether `id` is a chat this window has yet to share with `view`.
@@ -1816,15 +1820,21 @@ impl Cagents {
         if matches!(scope, Scope::Worktree { .. }) {
             self.place_window_pages(&mut visible);
         }
+        let front = self.workspace.focused();
         let viewport = self.workspace.capture_viewport_anchor();
         self.project_shared_strip(&panes, &visible, &HashSet::new(), background_automation);
-        self.finish_shared_viewport_projection(viewport)
+        self.finish_shared_viewport_projection(front, viewport)
     }
 
     /// Commit a passive strip edit as one layout that keeps the pane being
     /// read, and any navigation already in flight, where the reader left them.
+    ///
+    /// `front` is the pane in front before the first pane was detached. Nobody
+    /// here asked for the one that takes its place, unless they moved it away,
+    /// or for the first in a strip, unless they have just opened the strip.
     pub(super) fn finish_shared_viewport_projection(
         &mut self,
+        front: Option<CardId>,
         anchor: crate::workspace::ViewportAnchor,
     ) -> Task<Message> {
         self.remove_detached_from_strip();
@@ -1839,7 +1849,25 @@ impl Cagents {
         let update = self.workspace.restore_viewport_anchor(anchor);
         // Most snapshots leave the strip and its focus alone and need no
         // viewport pass; the sweep still settles descriptors they replaced.
-        let viewport = if update == ViewportUpdate::unchanged()
+        let moved_away = self.input_focus.moved_away.take();
+        let asked = match front {
+            Some(card) => moved_away == Some(card) || self.pane_transfer_pending(card),
+            None => {
+                self.workspace.focused().is_some()
+                    && self
+                        .input_focus
+                        .awaiting_pane
+                        .take()
+                        .is_some_and(|since| !self.input_focus.input_trace.pressed_since(since))
+            }
+        };
+        let replaced = self.workspace.focused() != front;
+        let viewport = if replaced && !asked {
+            self.unasked_after(front, |app| {
+                app.apply_viewport(update, true, DurableChange::None)
+            })
+        } else if !replaced
+            && update == ViewportUpdate::unchanged()
             && self.workspace.focused() == self.durable.focused
         {
             Task::none()

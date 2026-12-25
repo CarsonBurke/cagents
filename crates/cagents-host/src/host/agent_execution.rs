@@ -32,7 +32,7 @@ mod consoles;
 pub(super) mod continuation;
 pub(super) use commands::{command_recipient_mode, submit_command};
 mod directory;
-pub(super) use directory::{Live, live_session, live_sessions, named, tally};
+pub(super) use directory::{Live, live_session, live_sessions, named, standings_of, tally};
 pub(super) mod mailbox;
 pub(super) mod observations;
 pub(super) mod owed_modes;
@@ -4235,6 +4235,21 @@ pub(in crate::host) fn standings(
     host: &SharedHost,
 ) -> Vec<(TerminalId, crate::agent::standing::Standing)> {
     directory::standings(host)
+}
+
+/// What [`standings`] judges each agent by.
+pub(in crate::host) fn evidence(
+    host: &SharedHost,
+) -> Vec<(TerminalId, crate::agent::standing::Evidence)> {
+    directory::evidence(host)
+}
+
+/// What the conversation of each session asked to save or schedule that waits
+/// for the person, in a line.
+pub(in crate::host) fn undecided_requests(
+    host: &SharedHost,
+) -> std::collections::HashMap<TerminalId, String> {
+    directory::undecided_requests(host)
 }
 
 pub(super) fn process(

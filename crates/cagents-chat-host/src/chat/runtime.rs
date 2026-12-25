@@ -183,7 +183,13 @@ fn diagnostic_copy_item<'a>(
     child_diagnostics::marked(item).then_some(item.as_ref())
 }
 
+/// The most one frame written to a provider may hold.
 const FRAME_LIMIT: usize = 32 * 1024 * 1024;
+/// The most one frame read from a provider may hold. A page of a saved
+/// conversation is one frame with every screenshot in it, and refusing it
+/// ends the chat each time it opens. The buffer grows only as far as a frame
+/// needs.
+const READ_LIMIT: usize = 128 * 1024 * 1024;
 /// A settled provider has no partial frame to preserve. Keep enough space for
 /// ordinary protocol lines, but do not make every retained actor keep the
 /// largest tool result it has ever received.
@@ -1502,6 +1508,27 @@ fn accepts_prompt(state: &Snapshot) -> bool {
     state.ready && !state.busy && !state.waiting && !state.exited && state.requests.is_empty()
 }
 
+/// The person's `command` as it goes now. A message written for an idle
+/// conversation asks for a turn of its own. When another turn began before it
+/// arrived, by itself or for another window, it waits for the next one. A
+/// slash command may only mean something between turns, so it is refused.
+fn meets_turn(state: &Snapshot, command: Command) -> Command {
+    match command {
+        Command::Prompt {
+            text,
+            attachments,
+            mode: super::PromptMode::Send,
+        } if state.busy && state.capabilities.queue && !text.trim_start().starts_with('/') => {
+            Command::Prompt {
+                text,
+                attachments,
+                mode: super::PromptMode::Queue,
+            }
+        }
+        command => command,
+    }
+}
+
 /// Whether the courier may start a turn: the conversation takes a prompt,
 /// and the provider holds nothing the person queued, which goes first.
 fn accepts_courier(state: &Snapshot) -> bool {
@@ -1626,11 +1653,11 @@ fn reserve_frame(bytes: &mut Vec<u8>, additional: usize) -> Result<(), String> {
         .len()
         .checked_add(additional)
         .ok_or("Provider frame length overflow")?;
-    if required > FRAME_LIMIT + 1 {
-        return Err("Provider frame exceeds 32 MiB".into());
+    if required > READ_LIMIT + 1 {
+        return Err("Provider frame exceeds 128 MiB".into());
     }
     if required > bytes.capacity() {
-        let capacity = required.next_power_of_two().min(FRAME_LIMIT + 1);
+        let capacity = required.next_power_of_two().min(READ_LIMIT + 1);
         bytes
             .try_reserve_exact(capacity - bytes.len())
             .map_err(|error| error.to_string())?;
