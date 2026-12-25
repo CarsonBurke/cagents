@@ -745,6 +745,9 @@ pub struct SourceControlModel {
     pub unborn: bool,
     /// The push target when the branch already has an upstream.
     pub upstream: Option<PushTarget>,
+    /// The commit the same snapshot has there, which `tracking` and
+    /// `upstream_replaced` count to.
+    pub(super) upstream_oid: Option<Oid>,
     /// True when the branch has an upstream and is not ahead of it.
     pub up_to_date: bool,
     /// What `git status` measured the branch against, retained so an
@@ -770,6 +773,8 @@ pub struct SourceControlModel {
     pub(super) untracked_overflow: bool,
     /// See [`crate::repository::RepositorySnapshot::upstream_replaced`].
     pub upstream_replaced: u64,
+    /// See [`crate::repository::RepositorySnapshot::upstream_others`].
+    pub(super) upstream_others: Option<UpstreamOthers>,
     pub files: Vec<FileRow>,
     pub(super) ignored_directory_errors: BTreeMap<RepoPath, String>,
     pub(super) groups: Vec<ChangeGroup>,
@@ -1132,6 +1137,21 @@ pub(super) fn upstream_push_target(snapshot: &RepositorySnapshot) -> Option<Push
         remote,
         remote_ref: upstream,
     })
+}
+
+/// The commit the checked-out branch's upstream was last seen at. `None` where
+/// a checkout during the read left the counts on another branch than the refs.
+pub(super) fn upstream_oid(snapshot: &RepositorySnapshot) -> Option<Oid> {
+    let head = snapshot.local_refs.iter().find(|record| record.head)?;
+    if head.name.as_str().strip_prefix("refs/heads/") != snapshot.status.branch() {
+        return None;
+    }
+    let upstream = head.upstream.as_ref()?;
+    snapshot
+        .remote_refs
+        .iter()
+        .find(|record| record.name == *upstream)
+        .map(|record| record.oid.clone())
 }
 
 /// The remote naming `refs/remotes/<remote>/<branch>`, taken from the

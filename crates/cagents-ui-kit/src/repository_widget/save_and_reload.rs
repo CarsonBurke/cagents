@@ -406,7 +406,10 @@ impl RepositoryRuntime {
         }
         let saved_text = text.clone();
         cosmic::task::future(async move {
+            // Another file of this worktree may still be being written.
+            let turn = operation.turn().await;
             let result = tokio::task::spawn_blocking(move || {
+                turn.map_err(crate::editor::retained_save::RetainedSaveError::Io)?;
                 operation.start();
                 // The file may be there after all: come back, or never gone,
                 // where only a link to it broke. An ordinary save takes it,

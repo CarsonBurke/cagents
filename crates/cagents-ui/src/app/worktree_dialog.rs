@@ -1102,7 +1102,7 @@ impl Cagents {
                 "Branch or Linear issue",
                 input(
                     WorktreeField::Branch,
-                    "feature/name, ENG-123, or a Linear URL",
+                    "feature/name or ENG-123",
                     &dialog.draft.branch,
                     Message::WorktreeBranchChanged,
                 ),
@@ -1694,7 +1694,14 @@ mod tests {
             BaseRevision, PrWorktreeCreationConsent, ValidatedBranchName, WorktreeLock,
             WorktreeRecord,
         };
-        for boundary in ["submit", "resolved", "accepted", "published"] {
+        for boundary in [
+            "submit",
+            "resolved",
+            "accepted",
+            "lost",
+            "changed",
+            "published",
+        ] {
             let Fixture {
                 mut app,
                 project,
@@ -1788,7 +1795,7 @@ mod tests {
                 operation_id: id,
                 setup_intent: None,
             };
-            if matches!(boundary, "accepted" | "published") {
+            if matches!(boundary, "accepted" | "lost" | "changed" | "published") {
                 // Accept the actual operation Task and hold it before worker execution.
                 drop(app.update(Message::WorktreeInputResolved {
                     project_id: project,
@@ -1799,6 +1806,27 @@ mod tests {
                 assert_eq!(app.worktree_operations[&id].pr_origin(), Some(&origin));
                 drop(app.update(Message::CloseCardUnasked(card)));
                 assert!(app.cards.contains_key(&card));
+            }
+            if matches!(boundary, "lost" | "changed") {
+                drop(app.update(Message::DeviceWorktreeLost {
+                    operation: id,
+                    generation: 1,
+                    reason: "broken pipe".into(),
+                }));
+            }
+            if boundary == "lost" {
+                // The device goes on without this window, so the pane can
+                // close, and that cancels nothing there.
+                drop(app.update(Message::CloseCardUnasked(card)));
+                drop(app.update(Message::CommitClose(card)));
+                assert!(!app.cards.contains_key(&card));
+                drop(app.catch_up_device_creations(false));
+                drop(app.update(Message::CancelDialog));
+                let operation = &app.worktree_operations[&id];
+                assert!(operation.pr_origin().is_none());
+                assert!(operation.outdated_origin_for_test().is_none());
+                assert!(!operation.pr_cancellation_for_test().unwrap().is_cancelled());
+                continue;
             }
             // Deliver same-OID metadata adoption through the actual App reducer behind the dialog.
             loaded.pull_request.head_ref_name = "renamed".into();
@@ -1823,6 +1851,13 @@ mod tests {
                         result: Ok(Box::new(request.clone())),
                     }));
                     assert!(dialog(&app).error.is_some());
+                }
+                "changed" => {
+                    // It goes on there too, and says what changed once ready.
+                    let operation = &app.worktree_operations[&id];
+                    assert!(operation.pr_origin().is_none());
+                    assert_eq!(operation.outdated_origin_for_test(), Some(&origin));
+                    assert!(operation.failure().is_some());
                 }
                 _ => assert!(
                     app.worktree_operations[&id]
@@ -2866,7 +2901,7 @@ mod tests {
                 })
                 .await
                 .expect("failed creation reducer settles finitely");
-                assert!(!fixture.app.has_active_worktree_operations());
+                assert!(fixture.app.running_worktree_creation().is_none());
                 assert_eq!(
                     fixture.app.worktree_operations[&operation].reopenable_draft(),
                     Some(&draft)
@@ -3209,7 +3244,7 @@ mod tests {
 
         // It goes on there: closing this window neither waits for it nor
         // stops it.
-        assert!(!app.has_active_worktree_operations());
+        assert!(app.running_worktree_creation().is_none());
         let generation = 1;
         drop(app.update(Message::DeviceWorktreeLost {
             operation,

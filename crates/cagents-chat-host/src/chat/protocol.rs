@@ -1036,6 +1036,12 @@ pub trait Adapter: Send {
         self.command(Command::Interrupt)
     }
 
+    /// The daemon's own interrupt, for an update. Closing a chat sends
+    /// [`Command::Interrupt`] itself.
+    fn interrupt_for_daemon(&mut self) -> Result<Step, String> {
+        self.command(Command::Interrupt)
+    }
+
     /// Stops the parent turn the actor has just checked, for a prompt that is
     /// to go next. A provider that starts turns of its own may have advanced
     /// before the actor sees that event, so its adapter refuses whenever a

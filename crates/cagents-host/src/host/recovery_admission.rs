@@ -32,7 +32,7 @@ use crate::{
     chat::Session,
     device_service::{GitOperation, Operation as DeviceOperation},
     model::{LaunchRecipe, TerminalId, TerminalSession, agent_recovery},
-    terminal_ipc::{ClientRequest, ProtocolError, ProtocolErrorCode},
+    terminal_ipc::{ClientRequest, DAEMON_TAKING_OVER, ProtocolError, ProtocolErrorCode},
     workspace_model::ModelEdit,
 };
 use std::borrow::Cow;
@@ -492,7 +492,7 @@ fn admit_access(
     if state.publishing_startup() && !matches!(access, Access::Open | Access::Close(_)) {
         return Err(ProtocolError::new(
             ProtocolErrorCode::TerminalUnavailable,
-            "The application update is still finishing",
+            DAEMON_TAKING_OVER,
             true,
         ));
     }
