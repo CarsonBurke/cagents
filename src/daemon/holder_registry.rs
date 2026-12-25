@@ -400,6 +400,18 @@ impl Record {
         }
     }
 
+    /// Whether `other` names the same holder, whatever else the versions that
+    /// wrote and read the two records say of it.
+    #[cfg(feature = "host")]
+    pub fn same_holder(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.application == other.application
+            && self.boot == other.boot
+            && self.terminal == other.terminal
+            && self.holder == other.holder
+            && self.root == other.root
+    }
+
     pub fn is_outdated(&self) -> bool {
         self.build.as_ref().is_none_or(|build| {
             build.version != crate::version()

@@ -10,19 +10,20 @@ use crate::terminal_ipc::named::{
     AutomationRunLookup, AutomationWithVisibility, AutomationWithVisibilityReply, CandidateItems,
     CandidateItemsReply, CandidateList, CandidateRevision, ChatAccountRoute, ChatAnswerPending,
     ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply,
-    ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
-    ChatPendingRequestsReply, ChatReopens, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
-    ChatSentReply, ChatSettle, ChatStop, ChatStopReply, ChatUnfinished, ChatUnfinishedReply,
-    ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel, HostedChat, InterruptAgent, LimitWaits,
-    MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2,
-    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
-    PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal,
-    RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
-    RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
-    ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
-    StewardQueue, StewardQueueReply, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
-    UsageReportReply, WatchFiles, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
-    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
+    ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatOwnWindow,
+    ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRunningCommands,
+    ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop, ChatStopReply,
+    ChatUnfinished, ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel,
+    HostedChat, InterruptAgent, LimitWaits, MergePullRequest, MergePullRequestReply, MobileSession,
+    MobileSessions, MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
+    PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, Recorded,
+    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2,
+    ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
+    StartAttachedReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
+    UpdateInterruptionImpact, UsageReport, UsageReportReply, WatchFiles, WorkHolders,
+    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
+    WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -223,6 +224,7 @@ fn dispatch(
         Some(ChatWaitingWork::CAPABILITY) => chats::waiting_work(host, client_id, frame, proof),
         Some(ChatSent::CAPABILITY) => chats::sent(host, client_id, frame, proof),
         Some(ChatFind::CAPABILITY) => chats::find(host, client_id, frame, proof),
+        Some(ChatOwnWindow::CAPABILITY) => chats::own_window(host, client_id, frame, proof),
         Some(HostedChat::CAPABILITY) => chats::hosted(host, client_id, frame, proof),
         Some(ChatStop::CAPABILITY) => chats::stop(host, client_id, frame, proof),
         Some(ChatAccountRoute::CAPABILITY) => {
@@ -522,19 +524,18 @@ fn candidate_writer(
     host: &SharedHost,
     client: ClientId,
     authority: &crate::agent_execution::Authority,
+    request: crate::candidates::Request,
 ) -> Result<super::super::candidates::Handle, ProtocolError> {
     let gate = control_gate(host);
     let _shared = gate.shared();
-    // These writes are admitted as the baseline's that are only the person's.
+    // Admitted as the baseline's write of the same kind. Its handler then goes
+    // by the authority the request carries.
     admit_shared_request(
         host,
         client,
         &ClientRequest::Candidates {
             authority: authority.clone(),
-            request: crate::candidates::Request::MarkViewed {
-                id: uuid::Uuid::nil(),
-                through_ms: 0,
-            },
+            request,
         },
     )?;
     host.services()

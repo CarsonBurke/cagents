@@ -1516,6 +1516,9 @@ impl Holder {
             Instant::now() + HANDOVER_TIMEOUT,
         )
     }
+    pub(super) fn adoption_pending(&self) -> bool {
+        self.adoption_pending
+    }
     pub(super) fn commit_adoption(&mut self) -> Result<(), String> {
         if !self.adoption_pending {
             return Ok(());

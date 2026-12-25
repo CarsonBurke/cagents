@@ -119,6 +119,7 @@ pub enum Capability {
     /// Reads [`super::named::Leaving`], which the daemon says to no other client.
     /// It is no operation of its own.
     DaemonLeaving,
+    ChatOwnWindow,
 }
 
 impl Capability {
@@ -213,6 +214,7 @@ impl Capability {
         Self::DeviceSessions,
         Self::TerminalTyping,
         Self::DaemonLeaving,
+        Self::ChatOwnWindow,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -311,6 +313,7 @@ impl Capability {
             Self::DeviceSessions => "device.sessions.v1",
             Self::TerminalTyping => "terminal.typing.v1",
             Self::DaemonLeaving => "daemon.leaving.v1",
+            Self::ChatOwnWindow => "chat.own_window.v1",
         }
     }
 

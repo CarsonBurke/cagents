@@ -282,9 +282,13 @@ pub(in crate::host) fn reconcile_previous_boot_history(host: &SharedHost) -> Res
                 }
             };
             if inspection.identity.instance != ownership.actor()
-                || &inspection.identity.record != ownership.owner()
-                || (ownership.source() != &inspection.source
-                    && !inspection.previous_sources.contains(ownership.source()))
+                || !inspection.identity.record.same_holder(ownership.owner())
+                || !ownership.source().names_one_of(
+                    inspection
+                        .previous_sources
+                        .iter()
+                        .chain([&inspection.source]),
+                )
                 || ownership.scope()
                     != inspection
                         .launch_account_scope
@@ -630,9 +634,10 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
             };
             let receipt = verified.receipt();
             if receipt.identity.instance != ownership.actor()
-                || &receipt.identity.record != ownership.owner()
-                || (&receipt.source != ownership.source()
-                    && !receipt.previous_sources.contains(ownership.source()))
+                || !receipt.identity.record.same_holder(ownership.owner())
+                || !ownership
+                    .source()
+                    .names_one_of(receipt.previous_sources.iter().chain([&receipt.source]))
                 || match (ownership.scope(), receipt.launch_account_scope.as_ref()) {
                     (Ok(old), Ok(new)) => old != new,
                     (Err(old), Err(new)) => old != new.as_str(),

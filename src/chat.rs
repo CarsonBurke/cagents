@@ -27,6 +27,7 @@ pub mod notification;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod omp_rpc;
 pub mod omp_task_result;
+pub mod own_window;
 pub mod permission_mode;
 #[cfg(any(test, feature = "ui", feature = "host", feature = "test-support"))]
 pub mod plan;
@@ -830,6 +831,30 @@ impl NativeContinuity {
 }
 
 impl Session {
+    /// Whether both name one conversation of one provider process, on one
+    /// account.
+    ///
+    /// A helper and a daemon of another version may each know something of a
+    /// chat that the other doesn't, and leaves out when it repeats a
+    /// descriptor or saves it. So a field added to one of these types later is
+    /// not compared here, unless the chat would be another without it; then an
+    /// absent one must match.
+    pub fn names_same_chat(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.proof == other.proof
+            && self.launch.provider == other.launch.provider
+            && self.launch.session_id == other.launch.session_id
+            && self.launch.recipe.starts_the_same(&other.launch.recipe)
+            && self.owned_codex_listener == other.owned_codex_listener
+            && self.native_continuity == other.native_continuity
+    }
+
+    /// Whether this names the chat that one of `known` names; see
+    /// [`Self::names_same_chat`].
+    pub fn names_one_of<'a>(&self, known: impl IntoIterator<Item = &'a Self>) -> bool {
+        known.into_iter().any(|known| known.names_same_chat(self))
+    }
+
     /// A holder or listener outside the daemon's actors can answer a close of
     /// this session. Anything else has only a lost actor, which proves nothing.
     pub fn closes_without_hosted_actor(&self) -> bool {

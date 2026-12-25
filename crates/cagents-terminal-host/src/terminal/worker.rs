@@ -87,6 +87,36 @@ use super::{
 };
 use visual::VisualResources;
 
+pub const ADOPT_TERMINAL_BEFORE_COMMIT: &str = "adopt_terminal_before_commit";
+
+#[cfg(debug_assertions)]
+static TORTURE_FAULT_HOOK: OnceLock<fn(&str)> = OnceLock::new();
+
+#[cfg(debug_assertions)]
+pub fn set_torture_fault_hook(hook: fn(&str)) {
+    let _ = TORTURE_FAULT_HOOK.set(hook);
+}
+
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub fn set_torture_fault_hook(_hook: fn(&str)) {}
+
+#[cfg(debug_assertions)]
+fn hit_torture_fault_with(hook: Option<fn(&str)>, cond: bool, instant: &str) {
+    if cond && let Some(hook) = hook {
+        hook(instant);
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn hit_torture_fault_if(cond: bool, instant: &str) {
+    hit_torture_fault_with(TORTURE_FAULT_HOOK.get().copied(), cond, instant);
+}
+
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub(super) fn hit_torture_fault_if(_cond: bool, _instant: &str) {}
+
 #[derive(Debug, thiserror::Error)]
 pub enum TerminalStartError {
     #[error("terminal worker failed to start: {0}")]
@@ -3181,3 +3211,29 @@ fn is_invisible_format(c: char) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, debug_assertions))]
+mod torture_fault_tests {
+    use std::cell::RefCell;
+
+    use super::{ADOPT_TERMINAL_BEFORE_COMMIT, hit_torture_fault_with};
+
+    #[test]
+    fn hit_torture_fault_with_dispatches_only_when_hook_and_condition_hold() {
+        thread_local! {
+            static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        fn record(instant: &str) {
+            SEEN.with(|seen| seen.borrow_mut().push(instant.to_owned()));
+        }
+
+        SEEN.with(|seen| seen.borrow_mut().clear());
+        hit_torture_fault_with(None, false, ADOPT_TERMINAL_BEFORE_COMMIT);
+        hit_torture_fault_with(None, true, ADOPT_TERMINAL_BEFORE_COMMIT);
+        hit_torture_fault_with(Some(record), false, ADOPT_TERMINAL_BEFORE_COMMIT);
+        SEEN.with(|seen| assert!(seen.borrow().is_empty()));
+
+        hit_torture_fault_with(Some(record), true, ADOPT_TERMINAL_BEFORE_COMMIT);
+        SEEN.with(|seen| assert_eq!(*seen.borrow(), vec![ADOPT_TERMINAL_BEFORE_COMMIT]));
+    }
+}
