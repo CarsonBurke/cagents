@@ -16350,11 +16350,15 @@ fn pane_navigation_past_an_end_preserves_editor_and_find_focus() {
         repository_widget::editor_focus_id(pane),
         repository_widget::find_focus_id(pane),
     ] {
-        for direction in [
-            crate::workspace::FocusDirection::Left,
-            crate::workspace::FocusDirection::Right,
+        for step in [
+            Message::FocusAdjacent(crate::workspace::FocusDirection::Left),
+            Message::FocusAdjacent(crate::workspace::FocusDirection::Right),
+            KeyPress::named(keyboard::key::Named::Tab)
+                .code(keyboard::key::Code::Tab)
+                .modifiers(keyboard::Modifiers::CTRL)
+                .message(false),
         ] {
-            let navigation = app.update(Message::FocusAdjacent(direction));
+            let navigation = app.update(step);
             let task = iced::widget::operation::focus(target.clone())
                 .map(cosmic::Action::App)
                 .chain(navigation);
