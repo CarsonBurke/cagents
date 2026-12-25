@@ -1848,6 +1848,11 @@ mod tests {
                     self.answers.lock().unwrap().push(action);
                     chat::Event::RequestResolved { id: request_id }
                 }
+                // Lets the conversation close.
+                chat::Command::Interrupt => chat::Event::Status {
+                    busy: false,
+                    detail: String::new(),
+                },
                 _ => return Ok(Step::default()),
             };
             Ok(Step {
@@ -1915,7 +1920,10 @@ mod tests {
             said: 0,
             answers: answers.clone(),
         };
-        Handle::start(spec, Box::new(talks), initial, store, None, |_| {}).unwrap()
+        let handle = Handle::start(spec, Box::new(talks), initial, store, None, |_| {}).unwrap();
+        // Answered only once `events` have been taken.
+        handle.command(chat::Command::RefreshPermissions).unwrap();
+        handle
     }
 
     fn say(handle: &Handle, text: &str) {
