@@ -532,6 +532,10 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::OpenPullRequest { .. }
                     | SidebarAction::BrowsePullRequests { .. }
                     | SidebarAction::NewWorktree { .. }
+                    | SidebarAction::CommitCommand {
+                        command: sidebar::CommitCommand::NewWorktree,
+                        ..
+                    }
                     | SidebarAction::NewChannel { .. }
                     | SidebarAction::OpenChannel { .. }
                     | SidebarAction::OpenCard { .. }

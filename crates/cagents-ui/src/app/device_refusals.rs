@@ -51,6 +51,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::ChangePicked { key, .. }
         | A::ChangePage { key, .. }
         | A::OpenCommit { key, .. }
+        | A::CommitCommand { key, .. }
         | A::CloseCommit { key }
         | A::ShowMoreCommitFiles { key, .. }
         | A::OpenCommitFile { key, .. }

@@ -584,6 +584,8 @@ pub enum Message {
         result: Result<PathBuf, crate::artifact::kept::NotKept>,
     },
     FileRevealed(Result<file_manager::RevealOutcome, String>),
+    /// Why Git couldn't read the commit message that was to be copied.
+    CommitMessageNotCopied(String),
     NewBrowser,
     ExternalUrlOpened(Result<file_manager::Opened, String>),
     /// A page meant for a browser pane went to the system browser instead,

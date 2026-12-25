@@ -677,6 +677,14 @@ impl Cagents {
                 });
                 Task::none()
             }
+            Message::CommitMessageNotCopied(error) => {
+                self.status = Some(TransientNotice::failure(
+                    Raised::Asked,
+                    "Couldn't copy the commit message.",
+                    error,
+                ));
+                Task::none()
+            }
             Message::OpenRepository => {
                 self.chat_ui.awaiting_folder = None;
                 let beside = self.folder_beside_projects();

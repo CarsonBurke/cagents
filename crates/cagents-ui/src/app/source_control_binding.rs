@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::repository::SavedDiscard;
+use cagents_ui_transcript::chat_ui::text_copy::Intent;
 use cosmic::app::Task;
 
 /// How long a commit or push runs before the panel says so in words. Most
@@ -1426,6 +1427,26 @@ pub(super) fn stage_refused(stage: bool) -> &'static str {
 
 const UPDATE_TO_DISCARD: &str =
     "Update cagents on the device to discard changes from here. Nothing was changed.";
+
+/// Puts the whole message of the commit at `oid` on the clipboard, unless
+/// something else is copied while Git reads it.
+pub(super) fn copy_commit_message(
+    key: &ActiveWorktreeKey,
+    oid: crate::repository::Oid,
+) -> Task<Message> {
+    let intent = Intent::begin();
+    let worktree = key.canonical_path.clone();
+    let read = async move {
+        tokio::task::spawn_blocking(move || read_commit_message(worktree, oid))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result)
+    };
+    iced::Task::future(read).then(move |read| match read {
+        Ok(message) => intent.clone().write_literal(message.trim_end().to_owned()),
+        Err(error) => cosmic::task::message(Message::CommitMessageNotCopied(error)),
+    })
+}
 
 /// The message of the commit at `oid`, as far as a device that predates being
 /// asked for it can tell: its history joins the lines of a wrapped subject.

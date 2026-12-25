@@ -21011,6 +21011,36 @@ fn loading_more_history_keeps_commits_and_pager_in_place() {
 }
 
 #[test]
+fn a_commits_menu_copies_it_and_starts_a_worktree_there() {
+    let run = |command| SidebarAction::CommitCommand {
+        key: main_key(),
+        oid: oid_of(1),
+        command,
+    };
+    let entries: Vec<_> = worktree_panel::commit_menu(&main_key(), &oid_of(1))
+        .into_iter()
+        .flatten()
+        .map(|(label, _, action, _)| (label, action.expect("every entry can be used")))
+        .collect();
+    let open = SidebarAction::OpenCommit {
+        key: main_key(),
+        oid: oid_of(1),
+    };
+    assert_eq!(
+        entries,
+        [
+            ("Open".to_owned(), open),
+            ("Copy commit ID".to_owned(), run(CommitCommand::CopyId)),
+            ("Copy message".to_owned(), run(CommitCommand::CopyMessage)),
+            (
+                "New worktree from here…".to_owned(),
+                run(CommitCommand::NewWorktree)
+            ),
+        ]
+    );
+}
+
+#[test]
 fn a_history_page_is_asked_for_once_and_a_short_page_ends_the_walk() {
     let mut source = source_control();
     assert!(

@@ -15886,6 +15886,89 @@ fn adding_a_file_to_gitignore_is_a_change_to_the_checkout() {
     );
 }
 
+/// The task of `command` from a commit's menu alone, without the reads that
+/// follow every update.
+fn commit_command_task(
+    app: &mut Cagents,
+    key: &ActiveWorktreeKey,
+    oid: &crate::repository::Oid,
+    command: sidebar::CommitCommand,
+) -> Task<Message> {
+    let (ControlFlow::Continue(task) | ControlFlow::Break(task)) =
+        app.update_sidebar(SidebarAction::CommitCommand {
+            key: key.clone(),
+            oid: oid.clone(),
+            command,
+        });
+    task
+}
+
+#[test]
+fn a_commits_menu_copies_its_id_and_starts_a_worktree_from_it() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    let oid = sidebar::test_support::oid_of(1);
+    let copy = commit_command_task(&mut app, &key, &oid, sidebar::CommitCommand::CopyId);
+    assert_eq!(
+        terminal_output_tests::clipboard_writes(copy),
+        [oid.to_string()]
+    );
+
+    drop(app.update(Message::Sidebar(SidebarAction::CommitCommand {
+        key,
+        oid: oid.clone(),
+        command: sidebar::CommitCommand::NewWorktree,
+    })));
+    let dialog = app.dialogs.worktree.as_ref().expect("the dialog is open");
+    assert_eq!(dialog.draft.base, oid.to_string());
+    assert!(dialog.draft.branch.is_empty());
+}
+
+/// The row shows only the subject, so the message is read from Git, and
+/// something copied meanwhile stays on the clipboard.
+#[test]
+fn a_commits_whole_message_is_copied_unless_something_else_was_since() {
+    let _context = cagents_ui_transcript::chat_ui::text_copy::isolated_context();
+    let checkout = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(checkout.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let message = "Fix startup\n\nIt waited for the wrong lock.\n\nSee the log.";
+    git(&["init", "--quiet"]);
+    git(&["commit", "--quiet", "--allow-empty", "-m", message]);
+    let mut app = context_inspector_test_app(false);
+    let mut key = install_panel(&mut app);
+    key.canonical_path = checkout.path().to_owned();
+    let head = crate::repository::Oid::parse_object(git(&["rev-parse", "HEAD"])).unwrap();
+    let mut copy = || {
+        let command = sidebar::CommitCommand::CopyMessage;
+        commit_command_task(&mut app, &key, &head, command)
+    };
+    let runtime = current_thread_runtime();
+    let _entered = runtime.enter();
+    let copied = copy();
+    assert_eq!(terminal_output_tests::clipboard_writes(copied), [message]);
+
+    let late = copy();
+    chat_ui::invalidate_copy_intent();
+    assert!(terminal_output_tests::clipboard_writes(late).is_empty());
+
+    drop(app.update(Message::CommitMessageNotCopied("the commit is gone".into())));
+    assert_eq!(
+        latest_notice(&app).message.as_str(),
+        "Couldn't copy the commit message."
+    );
+}
+
 /// Git keeps the commits of the steps already done, and is out of the
 /// operation by the time it is said, so the notice names that and no more.
 #[test]

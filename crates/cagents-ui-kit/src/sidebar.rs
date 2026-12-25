@@ -4401,6 +4401,16 @@ pub enum FileCommand {
     AddToGitignore,
 }
 
+/// What a commit's menu in History offers besides opening it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitCommand {
+    CopyId,
+    /// Copies the whole message, which the row shows only the subject of.
+    CopyMessage,
+    /// Asks for a new worktree that starts at the commit.
+    NewWorktree,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeGroupCommand {
     Stage,
@@ -4626,6 +4636,11 @@ pub enum SidebarAction {
     OpenCommit {
         key: ActiveWorktreeKey,
         oid: Oid,
+    },
+    CommitCommand {
+        key: ActiveWorktreeKey,
+        oid: Oid,
+        command: CommitCommand,
     },
     CloseCommit {
         key: ActiveWorktreeKey,

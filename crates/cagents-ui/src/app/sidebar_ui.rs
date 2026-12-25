@@ -833,6 +833,34 @@ impl Cagents {
             SidebarAction::ToggleSection { key, section: PanelSection::Untracked } => self.reload_source_control(&key),
             SidebarAction::ToggleSection { key, section: PanelSection::Stashes } => self.load_stashes(&key),
             SidebarAction::OpenCommit { key, oid } => self.open_history_commit(key, oid),
+            SidebarAction::CommitCommand { key, oid, command } => match command {
+                sidebar::CommitCommand::CopyId => {
+                    chat_ui::invalidate_copy_intent();
+                    iced::clipboard::write(oid.to_string()).map(cosmic::Action::App)
+                }
+                sidebar::CommitCommand::CopyMessage => {
+                    source_control_binding::copy_commit_message(&key, oid)
+                },
+                sidebar::CommitCommand::NewWorktree => {
+                    let Some(repository) = self
+                        .sidebar_model
+                        .project(key.project_id)
+                        .filter(|project| project.kind == ProjectKind::Git)
+                        .map(|project| project.repository.clone())
+                    else {
+                        return ControlFlow::Break(Task::none());
+                    };
+                    self.open_worktree_dialog(
+                        key.project_id,
+                        repository,
+                        WorktreeDraft {
+                            base: oid.to_string(),
+                            ..WorktreeDraft::default()
+                        },
+                        None,
+                    )
+                }
+            },
             SidebarAction::CloseCommit { key } => {
                 if self.source_control_is_active(&key) {
                     self.history_ui.cancel();
