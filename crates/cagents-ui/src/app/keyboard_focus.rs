@@ -47,6 +47,9 @@ pub(super) struct State {
     /// control that had it went as they opened: the opener of the menu an
     /// item of which asked for the dialog, or what the palette opened over.
     dialog_opener: Option<widget::Id>,
+    /// What is shown now follows from work that has finished rather than from
+    /// a choice; see [`Cagents::unasked`].
+    unasked: bool,
 }
 
 /// How many hand-overs to one pane are kept to end. One that ran long ago
@@ -246,6 +249,27 @@ impl Cagents {
         focus
     }
 
+    /// Runs `change`, which shows a channel, worktree or pane that nobody asked
+    /// for just now, as when a project has been read or a worktree's deletion
+    /// is done. A control that has the keyboard keeps it, whichever pane ends
+    /// up in front: what is being typed in the sidebar must not go on in a
+    /// chat. The pane in front has it only where nothing in the window does,
+    /// as when the pane that had it is gone.
+    pub(super) fn unasked(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Task<Message>,
+    ) -> Task<Message> {
+        let outer = std::mem::replace(&mut self.input_focus.unasked, true);
+        let task = change(self);
+        self.input_focus.unasked = outer;
+        task
+    }
+
+    /// Whether what is shown now was not asked for; see [`Self::unasked`].
+    pub(super) fn shows_unasked(&self) -> bool {
+        self.input_focus.unasked
+    }
+
     /// Gives the keyboard to the focused pane's own control: a chat's message
     /// input, a terminal, an editor. Every path that focuses a pane hands the
     /// keyboard over through here or through the pointer and window variants
@@ -258,6 +282,9 @@ impl Cagents {
     /// [`Self::settle_owed_keyboard`] pays it when the input appears, unless
     /// the person chose another control in between.
     pub(super) fn focus_pane_keyboard(&mut self, card: CardId) -> Task<Message> {
+        if self.shows_unasked() {
+            return self.focus_pane_keyboard_on_activation();
+        }
         let claim = self.claim_automation_pane(card);
         self.type_in_page(card);
         self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
@@ -441,7 +468,8 @@ impl Cagents {
     }
 
     /// The keyboard after the window is activated: the focused pane's own
-    /// control, unless some control kept focus while the window was away.
+    /// control, unless some control kept focus while the window was away. So
+    /// it is after a change nobody asked for; see [`Self::unasked`].
     pub(super) fn focus_pane_keyboard_on_activation(&mut self) -> Task<Message> {
         let Some(card) = self.workspace.focused() else {
             return Task::none();
