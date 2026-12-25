@@ -1006,6 +1006,9 @@ enum Pending {
         /// Only the reply's turn ID may promote one of these bounded frames.
         early: BTreeMap<String, EarlyNotification>,
         terminal_ids_overflowed: bool,
+        /// It carries a message steered into a turn that had ended, whose
+        /// sender waits for Codex's answer as for any steer's.
+        steered: bool,
     },
     /// Acknowledges the asynchronous start and triggers the existing
     /// history/context refresh. The provider reports the turn separately.

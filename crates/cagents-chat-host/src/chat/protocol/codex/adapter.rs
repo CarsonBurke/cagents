@@ -589,6 +589,7 @@ impl Codex {
             return Err("This Codex thread does not advertise direct input support".into());
         }
         let input = self.input(text, attachments.clone())?;
+        let steered = matches!(mode, PromptMode::Steer);
         let mode = match mode {
             PromptMode::Send if self.activity.is_busy() => {
                 return Err("A Codex turn is active; explicitly steer or queue instead".into());
@@ -633,10 +634,14 @@ impl Codex {
                         tier: self.service_tier.clone(),
                         early: BTreeMap::new(),
                         terminal_ids_overflowed: false,
+                        steered,
                     },
                 )?;
-                self.submissions
-                    .sent(client, sent_request(step, "turn/start")?, Some(input));
+                let request = sent_request(step, "turn/start")?;
+                self.submissions.sent(client, request.clone(), Some(input));
+                if steered {
+                    step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
+                }
                 self.activity.set_reserved(true);
                 self.turn_boundary.retire();
                 step.notification_preview = Some(Default::default());

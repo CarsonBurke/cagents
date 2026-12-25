@@ -10570,6 +10570,39 @@ fn a_message_for_a_turn_codex_is_not_running_still_goes() {
     assert!(idle.command(steer()).is_err());
 }
 
+/// Whoever steered the message waits for Codex's answer, and has it back if
+/// Codex refuses the turn it was to start.
+#[test]
+fn a_steer_that_starts_a_turn_is_answered_by_that_start() {
+    for refused in [false, true] {
+        let mut adapter = adapter();
+        let sent = adapter
+            .command(Command::Prompt {
+                text: "and the docs".into(),
+                attachments: vec![],
+                mode: PromptMode::Steer,
+            })
+            .unwrap();
+        assert_eq!(sent.writes[0]["method"], "turn/start");
+        let id = sent.writes[0]["id"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            sent.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Pending(request)) if request == id
+        ));
+        let answer = if refused {
+            json!({"id":id,"error":{"code":-32600,"message":"not now"}})
+        } else {
+            json!({"id":id,"result":{"turn":{"id":"next","status":"inProgress"}}})
+        };
+        let answered = adapter.receive(answer).unwrap();
+        assert!(matches!(
+            answered.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Settled { request, result })
+                if request == id && result.is_err() == refused
+        ));
+    }
+}
+
 #[test]
 fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwise() {
     let steer = |adapter: &mut Codex| {
