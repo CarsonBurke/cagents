@@ -2792,7 +2792,9 @@ its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again. If it had a message
 you didn't send, a notice says the message is kept, and **Reopen** on it brings
 the chat back. Later, find it in **Resume chat**. Opened from a project, it
 offers **Unsent** while this window keeps such messages, and lists their chats
-from every project.
+from every project. **Delete**, or the bin on the chosen row, throws a message
+away; **Undo** beneath the list brings it back until you close it or open a
+chat. Queued messages can't be thrown away there.
 
 **End chat**, in a tab's menu and the command palette, stops a chat that is
 still working. It asks first. If the background service doesn't answer, cagents

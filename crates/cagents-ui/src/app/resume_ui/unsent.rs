@@ -141,7 +141,7 @@ impl Cagents {
             .durable
             .kept_chat_drafts
             .get(&entry.card)
-            .filter(|draft| !expired(draft))
+            .filter(|draft| !expired(draft) && !self.is_discarded(entry.card))
         else {
             return false;
         };
@@ -197,7 +197,7 @@ impl Cagents {
     }
 
     /// The panes that keep those drafts, in the same order.
-    fn closed_panes_of_open_chat(&self, entry: &SavedConversation) -> Vec<CardId> {
+    pub(super) fn closed_panes_of_open_chat(&self, entry: &SavedConversation) -> Vec<CardId> {
         let mut kept = if self.open_outside_window(entry) {
             self.kept_text_of(&entry.session)
         } else {
@@ -205,7 +205,10 @@ impl Cagents {
                 .map_or_else(Vec::new, |card| self.kept_text_for(card))
         };
         kept.sort_unstable();
-        kept.into_iter().map(|(_, card)| card).collect()
+        kept.into_iter()
+            .map(|(_, card)| card)
+            .filter(|card| !self.is_discarded(*card))
+            .collect()
     }
 
     /// Copies the words kept here for the chat `entry`, which another window
