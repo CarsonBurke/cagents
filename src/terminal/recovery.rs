@@ -40,8 +40,6 @@ pub enum RecoveryPlan {
 
 /// The daemon cannot prove absence until its retained terminals are known.
 pub const TERMINALS_RESTORING: &str = "the daemon is still restoring terminals after its restart";
-pub const TERMINAL_ALREADY_CLOSED: &str =
-    "the terminal already closed; use Retry to launch it again";
 pub const RETRY_UNAVAILABLE: &str = "cagents can't restart this agent. Its saved command may reopen a conversation the agent has since left, and cagents can't open the agent's conversation picker instead. Open a new terminal to keep working.";
 
 fn confirmed_conversation(

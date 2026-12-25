@@ -9061,6 +9061,7 @@ fn opening_a_terminal_cannot_spawn_without_workspace_write_admission() {
         session,
         expected_host: None,
         attach_completed: false,
+        already_closed: false,
         recovery_lease: None,
         socket: Some(root.path().join("no-daemon.sock")),
     };
