@@ -207,6 +207,12 @@ impl Cagents {
         })
     }
 
+    /// Asks again: another daemon took the place of the one that answered.
+    pub(super) fn recheck_device_release(&mut self) -> Task<Message> {
+        self.device_update_ui.release.asked = false;
+        self.check_device_release()
+    }
+
     fn device_update_running(&self) -> Option<&str> {
         self.device_update_ui
             .run
