@@ -1042,6 +1042,7 @@ fn a_silent_holder_leaves_the_other_terminal_adopted() {
     }
 }
 
+const WORKSPACE: &str = "opening workspace model";
 const TERMINALS: &str = "ordinary: restore terminal holders";
 const CHATS: &str = "ordinary: restore native holders";
 
@@ -1064,7 +1065,7 @@ fn assert_ask_again(refused: Result<ServerResponse, ProtocolError>) {
     assert!(error.retryable);
 }
 
-/// Clients are let in before any session is back. What isn't there yet is
+/// Clients are let in before the workspace is open or any session is back. What isn't there yet is
 /// never said to be missing, and what is there needs no wait for the rest.
 #[test]
 fn clients_are_answered_while_sessions_are_taken_up() {
@@ -1078,9 +1079,10 @@ fn clients_are_answered_while_sessions_are_taken_up() {
     }
     let (originals, mut pins) = foreign_originals(&root, NAME, 2);
     let paths = RuntimePaths::discover().unwrap();
+    let before_workspace = pause_start(WORKSPACE);
     let (before_terminals, before_chats) = (pause_start(TERMINALS), pause_start(CHATS));
     let starting = start_host(fixture_admission());
-    before_terminals.wait();
+    before_workspace.wait();
 
     let mut rpc = Rpc::connect(&paths.socket);
     let restoring = |rpc: &mut Rpc| {
@@ -1089,6 +1091,12 @@ fn clients_are_answered_while_sessions_are_taken_up() {
             ServerResponse::StartupState(crate::terminal_ipc::StartupState::Restoring { .. })
         )
     };
+    // Not even the saved workspace is open.
+    assert!(restoring(&mut rpc));
+    assert_ask_again(attach(&mut rpc, &originals[0]));
+
+    before_workspace.resume();
+    before_terminals.wait();
     assert!(restoring(&mut rpc));
     assert_ask_again(attach(&mut rpc, &originals[0]));
     assert_ask_again(rpc.request(ClientRequest::List));

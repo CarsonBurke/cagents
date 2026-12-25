@@ -2554,6 +2554,16 @@ pub mod handoff {
             }
         }
 
+        /// Whether an update may have left a checkpoint that no daemon settled
+        /// yet. Only its absence is proof that there is none.
+        #[cfg(any(feature = "host", test))]
+        pub fn may_hold_checkpoint() -> bool {
+            !Self::directory().is_ok_and(|directory| {
+                std::fs::symlink_metadata(directory.join(FILE))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            })
+        }
+
         /// Observe existing authority without repairing its permissions.
         /// A holder making a release decision must not promote previously
         /// untrusted storage into private evidence.
