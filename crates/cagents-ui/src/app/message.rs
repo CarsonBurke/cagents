@@ -216,7 +216,7 @@ pub enum Message {
     /// What a device's gh read of a project's GitHub came to.
     DeviceGitHubRead {
         project_id: ProjectId,
-        result: Result<crate::repository::GitHubRead, String>,
+        result: Result<crate::repository::GitHubRead, crate::device_service::ReaderError>,
     },
     /// The changes and commits a device's checkouts of a project hold.
     DeviceStatusesRead {
@@ -866,6 +866,7 @@ pub enum Message {
         field: SettingsField,
         value: String,
     },
+    SettingsFontPicker(cagents_ui_settings::FontPickerAction),
     SettingsAutosave {
         field: SettingsField,
         generation: u64,
@@ -888,11 +889,12 @@ pub enum Message {
         action: pull_request_review::Action,
     },
     /// Whose work the pull request an agent is asked about on `card` is, the
-    /// session that has it now first.
+    /// session that has it now first, and its checked-out worktree when known.
     AgentAsked {
         card: CardId,
         ask: Box<pull_request_review::AgentAsk>,
         workers: Vec<TerminalId>,
+        worktree: Option<PathBuf>,
     },
     /// The same for `quote`, lines of that pull request selected on `card`
     /// while the keyboard was in `focused`.
@@ -902,6 +904,7 @@ pub enum Message {
         quote: String,
         target: Box<pull_request_review::ReviewTarget>,
         workers: Vec<TerminalId>,
+        worktree: Option<PathBuf>,
     },
     /// The same for `quote`, lines of a comparison in `worktree` shown on
     /// `card`: whose work that worktree's branch is.

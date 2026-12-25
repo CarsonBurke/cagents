@@ -24,22 +24,34 @@ use crate::{
 };
 use std::path::Path;
 
+mod payer;
+
+pub(in crate::host) use payer::settle as settle_payers;
 pub(in crate::host) use project_trust::readable;
 
 /// Muse's option to trust the folder it starts in.
 const TRUST_WORKSPACE: &str = "--trust-workspace";
 
 /// Trusts the project of the chat `session` for the process `spec` starts, or
-/// not. Returns the row that says what stays off, or couldn't be read. An
-/// error is for the person, whose message the refused start leaves unsent.
+/// not, and keeps it on its account. Returns the rows that say what stays off,
+/// couldn't be read or isn't used. An error is for the person, whose message
+/// the refused start leaves unsent.
 pub(super) fn apply(
     host: &SharedHost,
     session: &Session,
     managed: bool,
     spec: &mut ProcessSpec,
     adapter: &mut dyn Adapter,
-) -> Result<Option<Item>, String> {
-    apply_with(host, session, managed, own_settings, spec, adapter)
+) -> Result<Vec<Item>, String> {
+    let off = apply_with(host, session, managed, own_settings, spec, adapter)?;
+    // Unit tests share one installation, whose answers aren't theirs.
+    let paid = if cfg!(test) {
+        None
+    } else {
+        let store = project_trust::payer::Store::installation();
+        payer::apply(session, store.as_ref(), spec)
+    };
+    Ok(off.into_iter().chain(paid).collect())
 }
 
 /// cagents' own settings, `None` where they can't be read.

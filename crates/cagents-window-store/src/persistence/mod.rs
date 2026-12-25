@@ -79,7 +79,7 @@ use transcripts::{
 include!("core.rs");
 
 #[cfg(feature = "ui")]
-pub use carried_files::{CarriedFile, CarriedFiles};
+pub use carried_files::{CarriedFile, CarriedFiles, LentCarriedFiles};
 
 #[cfg(test)]
 mod tests;

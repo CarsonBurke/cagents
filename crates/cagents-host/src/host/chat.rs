@@ -18,7 +18,7 @@ mod publish;
 pub(super) mod trust;
 use publish::*;
 pub(super) use publish::{LaunchFence, StartExecutionError};
-pub(in crate::host) use trust::{mode_within_limits, off_notice};
+pub(in crate::host) use trust::{mode_within_limits, off_notice, settle_payers};
 mod account_recovery;
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::host) use account_recovery::BEFORE_RETAINED_UPGRADE_CONFIRMATION;
@@ -809,6 +809,61 @@ thread_local! {
     static ATTENTION_REGISTRY_REACHED: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
 }
 
+fn registry_automation_owns_attention(
+    registry: &super::model::Registry,
+    id: TerminalId,
+) -> Result<bool, String> {
+    registry.agent_for_session(id).and_then(|agent| match agent {
+        Some(agent) => Ok(matches!(
+            agent.origin,
+            crate::agent_execution::Origin::Automation { .. }
+        )),
+        // An observation can arrive just after the saved run
+        // moves to history. Its attention is still run-scoped.
+        None => registry.archived_automation_session(id),
+    })
+}
+
+/// Whether `id`'s attention belongs to an automation run (or ownership could
+/// not be verified) rather than a session-scoped notification.
+///
+/// Always called outside `HostState` and `ChatStream`.
+fn automation_owns_attention(host: &SharedHost, id: TerminalId) -> bool {
+    let owned = match super::agent_execution::registry(host) {
+        Ok(registry) => {
+            #[cfg(test)]
+            ATTENTION_REGISTRY_REACHED.with(|signal| {
+                if let Some(signal) = signal.borrow_mut().take() {
+                    let _ = signal.send(());
+                }
+            });
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            registry_automation_owns_attention(&registry, id)
+        }
+        Err(_) if super::workspace_reopening(host) => {
+            #[cfg(target_os = "linux")]
+            {
+                super::model::Registry::read_reopening_workspace(|registry| {
+                    registry_automation_owns_attention(registry, id)
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Err("The agent execution registry is unavailable".into())
+            }
+        }
+        Err(_) => return false,
+    };
+    match owned {
+        Ok(true) => true,
+        Err(error) => {
+            tracing::warn!(%error, "cannot resolve native attention ownership");
+            true
+        }
+        Ok(false) => false,
+    }
+}
+
 fn changed_for_instance(
     host: &Weak<HostLock>,
     id: TerminalId,
@@ -832,39 +887,13 @@ fn changed_for_instance(
     if matches!(
         &update,
         Update::Attention(_) | Update::AttentionContext { .. }
-    ) {
+    ) && automation_owns_attention(&host, id)
+    {
         // Scheduled outcomes belong to the accepted run, not its temporary
         // provider process. The scheduler publishes committed run evidence.
         // Read outside HostState; a failed ownership read cannot safely turn
         // that evidence into a second, session-scoped notification.
-        if let Ok(registry) = super::agent_execution::registry(&host) {
-            #[cfg(test)]
-            ATTENTION_REGISTRY_REACHED.with(|signal| {
-                if let Some(signal) = signal.borrow_mut().take() {
-                    let _ = signal.send(());
-                }
-            });
-            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let automation_owns_attention = registry.agent_for_session(id).and_then(|agent| {
-                match agent {
-                    Some(agent) => Ok(matches!(
-                        agent.origin,
-                        crate::agent_execution::Origin::Automation { .. }
-                    )),
-                    // An observation can arrive just after the saved run
-                    // moves to history. Its attention is still run-scoped.
-                    None => registry.archived_automation_session(id),
-                }
-            });
-            match automation_owns_attention {
-                Ok(true) => return,
-                Err(error) => {
-                    tracing::warn!(%error, "cannot resolve native attention ownership");
-                    return;
-                }
-                Ok(false) => {}
-            }
-        }
+        return;
     }
     let predecessors = if matches!(update, Update::TurnStarted { .. }) {
         super::notifications::predecessor_sessions(&host, id).unwrap_or_else(|error| {
@@ -878,7 +907,7 @@ fn changed_for_instance(
         let Some(stream_arc) = host.chat_presentation().stream(id) else {
             return;
         };
-        let stream = stream_arc.lock();
+        let mut stream = stream_arc.lock();
         // Validate the producer under the same leaf stream lock that publishes
         // its update. A retired callback must never target a replacement
         // sharing this pane ID.
@@ -955,19 +984,32 @@ fn changed_for_instance(
         {
             schedules.wake();
         }
-        if let Some(notifications) = host.services().notifications()
-            && stream.handle.actor_identity().is_none()
-            && matches!(
-                &update,
-                Update::Activity { state, .. }
-                    if state.at_rest() || *state == crate::agent::ActivityState::Working
-            )
-        {
-            host.services()
-                .sandbox_approvals()
-                .settle_provider_waiting(&stream.session, &notifications);
+        if matches!(
+            &update,
+            Update::Activity { state, .. }
+                if state.at_rest() || *state == crate::agent::ActivityState::Working
+        ) {
+            stream.attention_observed = true;
+            if let Some(notifications) = host.services().notifications()
+                && stream.handle.actor_identity().is_none()
+            {
+                host.services()
+                    .sandbox_approvals()
+                    .settle_provider_waiting(&stream.session, &notifications);
+            }
         }
         if let Update::Attention(evidence) | Update::AttentionContext { evidence, .. } = &update {
+            stream.attention_observed = true;
+            if evidence.kind == crate::notifications::Kind::Waiting
+                && let Some(reconciled) = stream.reconciled_waiting_generation
+                && evidence
+                    .key
+                    .rsplit_once(":waiting:")
+                    .and_then(|(_, generation)| generation.parse::<u64>().ok())
+                    .is_some_and(|generation| generation <= reconciled)
+            {
+                return;
+            }
             if evidence.kind == crate::notifications::Kind::Failed {
                 super::unfinished::failed(&host, &stream.current_session());
             }
@@ -1135,6 +1177,7 @@ fn changed_for_instance(
         notifications.clear_session_waiting(id);
     }
     let proof = state.proof_handle();
+    let shutting_down = state.shutting_down();
     let HostState {
         chats,
         clients,
@@ -1154,6 +1197,29 @@ fn changed_for_instance(
     let provider_ended = completed && !handle.provider_running();
     if provider_ended {
         claude_settings.unwatch(id);
+    }
+    let mut ended_session = None;
+    let mut lost_helper_check = None;
+    if !shutting_down {
+        if handle.provider_confirmed_stopped() {
+            let mut stream = record.stream();
+            if !stream.provider_end_noted {
+                stream.provider_end_noted = true;
+                ended_session = Some(stream.session.clone());
+            }
+        } else if matches!(update, Update::Observed { .. })
+            && handle.lost_helper()
+            && let Some(identity) = handle.actor_identity()
+        {
+            let stream = record.stream();
+            if !stream.provider_end_noted {
+                lost_helper_check = Some((
+                    identity.record,
+                    stream.session.clone(),
+                    proof.as_ref().clone(),
+                ));
+            }
+        }
     }
     let released = completed && !record.handle().owns_work();
     // A phone goes on showing a conversation whose idle provider was let go,
@@ -1271,6 +1337,13 @@ fn changed_for_instance(
         .chat_presentation
         .set_has_unconfirmed_deliberate_closes(!state.unconfirmed_deliberate_closes.is_empty());
     drop(state);
+    if let Some(source) = ended_session {
+        super::agent_execution::note_provider_ended(&host, source);
+    } else if let Some((owner, source, host_proof)) = lost_helper_check
+        && Handle::inspect_abandoned_actor(&owner, &host_proof).unwrap_or(false)
+    {
+        super::agent_execution::note_provider_ended(&host, source);
+    }
     if withdraw_deliberate_close {
         super::state::forget_deliberate_close(&host, id);
     }
@@ -1843,6 +1916,15 @@ pub(super) fn start_execution_fenced(
         None,
         None,
         launch_fence,
+    )
+}
+
+/// Whether an earlier daemon can have run `provider` in itself. Since then each
+/// conversation has a helper, as those of the others always had.
+pub(super) fn ran_in_daemon(provider: Provider) -> bool {
+    matches!(
+        provider,
+        Provider::Antigravity | Provider::Muse | Provider::Omp
     )
 }
 

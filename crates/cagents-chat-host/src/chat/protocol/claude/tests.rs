@@ -16003,6 +16003,38 @@ fn converted_chat_applies_configured_auto_before_its_first_prompt() {
 }
 
 #[test]
+fn a_chat_is_ready_once_it_shows_its_mode_and_models() {
+    let mut adapter = Claude::default();
+    let initialized = adapter.initialize().unwrap();
+    let step = adapter
+        .receive(reply(
+            initialized.writes[0]["request_id"].as_str().unwrap(),
+            json!({
+                "current_permission_mode": "plan",
+                "models": [{"value": "opus", "displayName": "Opus"}],
+            }),
+        ))
+        .unwrap();
+    let ready = step
+        .events
+        .iter()
+        .position(|event| *event == Event::Ready(true));
+    let (shown, later) = step.events.split_at(ready.unwrap());
+    assert!(shown.contains(&Event::PermissionMode(Some("plan".into()))));
+    assert!(
+        shown
+            .iter()
+            .any(|event| matches!(event, Event::Models { models, .. } if models.len() == 1))
+    );
+    assert!(!later.iter().any(|event| {
+        matches!(
+            event,
+            Event::PermissionMode(_) | Event::Models { .. } | Event::ActiveModel(_)
+        )
+    }));
+}
+
+#[test]
 fn auto_and_yolo_modes_are_advertised_and_sent_to_claude() {
     let mut adapter = Claude::default();
     let initialized = adapter.initialize().unwrap();
@@ -22169,6 +22201,49 @@ fn attribution_launch_scans_exact_native_option_values() {
         },
     );
     assert_eq!(argv, expected);
+}
+
+/// Settings go in a file only the person can read, whatever is in them and
+/// however long they are, and don't show where the process is written down.
+#[test]
+fn settings_are_handed_over_in_a_private_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = tempfile::tempdir().unwrap();
+    let start = |arguments: Vec<String>| {
+        let mut spec = ProcessSpec::from(&crate::model::LaunchRecipe {
+            program: "claude".into(),
+            arguments,
+            working_directory: directory.path().to_path_buf(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        });
+        let shown = format!("{spec:?}");
+        hide_settings(&mut spec, || Ok(directory.path().to_path_buf())).unwrap();
+        (spec.arguments, shown)
+    };
+    for settings in [
+        json!({"env": {"ANTHROPIC_API_KEY": "made-up"}}),
+        // One that says nothing of who pays.
+        json!({"env": {"SOME_TOOLS_TOKEN": "made-up"}}),
+        json!({"env": {"ANTHROPIC_API_KEY": ""}, "theme": "dark"}),
+        // More than one option can hold.
+        json!({"env": {"SOME_TOOLS_TOKEN": "made-up".repeat(30_000)}}),
+    ] {
+        let settings = settings.to_string();
+        let given = ["--settings", &settings, "--verbose", "--settings", "{}"];
+        let (arguments, shown) = start(given.map(str::to_owned).to_vec());
+        assert!(!shown.contains("made-up"));
+        assert!(arguments.iter().all(|argument| !argument.contains('{')));
+        assert_eq!(std::fs::read_to_string(&arguments[1]).unwrap(), settings);
+        assert_eq!(std::fs::read_to_string(&arguments[4]).unwrap(), "{}");
+        let mode = std::fs::metadata(&arguments[1])
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0);
+    }
+    let named = ["--settings", "private.json"].map(str::to_owned).to_vec();
+    assert_eq!(start(named.clone()).0, named);
 }
 
 #[test]

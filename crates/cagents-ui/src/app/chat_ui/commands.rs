@@ -2169,6 +2169,88 @@ impl Runtime {
             .or_else(|| self.session.proof.clone().map(DaemonRun::from))
     }
 
+    /// Releases runtime state held by a failed or abandoned command (stop
+    /// flags, permission-mode choice, page/seek scroll guards, and any unsent
+    /// prompt or plan-change draft).
+    ///
+    /// When `collect_unsent` is `Some`, fresh unsent prompts are appended there
+    /// so the caller can return a batch to the composer in order; otherwise the
+    /// prompt and any messages lined up behind it return to the composer
+    /// immediately. Returns whether any draft or unconfirmed state changed.
+    pub(super) fn unwind_failed_command(
+        &mut self,
+        pending: &mut PendingCommand,
+        command: Option<Command>,
+        collect_unsent: Option<&mut Vec<Outgoing>>,
+    ) -> bool {
+        // A stop cagents could not carry out leaves what it named scheduled,
+        // and Stop offered again.
+        if pending.stops_scheduled() {
+            self.schedule_stops.clear();
+        }
+        // A Stop made here that came to nothing says nothing of how the turn
+        // ends: someone else may still stop it.
+        if pending.stops_turn() {
+            self.followups_go = None;
+            self.stopped_turn = None;
+        }
+        if let Some(Choice::PermissionMode(mode)) = &pending.choice
+            && self.mode_to_remember.as_ref() == Some(mode)
+        {
+            self.mode_to_remember = None;
+        }
+        if pending.page == Some(view::Page::Latest) {
+            self.scroll_memory.release(scroll::Edge::Latest);
+            self.scroll_memory.cancel_preserve(pending.id);
+        }
+        if pending.page.is_some() || pending.seeks() {
+            self.page_request = None;
+            self.earlier_asked = None;
+            self.later_asked = None;
+            self.sought = None;
+            self.scroll_memory.no_window_comes();
+            // Stop the failed request's own continuation.
+            // A newer gesture still gets to choose the next window.
+            if self.deferred_page != Some(HistoryNavigation::Seek) {
+                self.scroll_memory.release(scroll::Edge::Start);
+                self.scroll_memory.cancel_landing();
+                self.scroll_memory.give_up_return();
+                if self.deferred_page == Some(HistoryNavigation::ContinueSeek) {
+                    self.deferred_page = None;
+                }
+            }
+        }
+        let Some(outgoing) = pending.take_unsent() else {
+            return false;
+        };
+        if let Some(plan) = &pending.request {
+            self.return_plan_changes(plan, outgoing);
+            if collect_unsent.is_none() {
+                self.prepare_local_prompt();
+            }
+            return true;
+        }
+        if !outgoing.again.is_empty()
+            && let Some(command) = command
+        {
+            self.commands.return_unconfirmed(outgoing, command);
+            return true;
+        }
+        if let Some(unsent) = collect_unsent {
+            unsent.push(outgoing);
+            return false;
+        }
+        // A message the provider did not take goes back to the composer, and
+        // so does any written after it: sent without it, they would arrive out
+        // of order. Held follow-ups were written after it too, or are what it
+        // carried.
+        let mut messages = vec![outgoing];
+        messages.extend(self.commands.withdraw_messages());
+        self.take_back_lined_up(messages);
+        self.prepare_local_prompt();
+        true
+    }
+
     /// Drops commands still waiting locally when the live connection goes
     /// away, returning unsent messages to the composer or back to unconfirmed
     /// so a settling turn that will never report on the dead connection cannot
@@ -2183,63 +2265,15 @@ impl Runtime {
         let mut unsent = Vec::new();
         let mut changed = false;
         for (mut pending, command) in waiting {
-            if pending.stops_scheduled() {
-                self.schedule_stops.clear();
-            }
-            if pending.stops_turn() {
-                self.followups_go = None;
-                self.stopped_turn = None;
-            }
             if let Some(id) = &pending.recall {
                 self.recalling.retain(|recall| &recall.message.id != id);
-                if let Some(batch) = &self.recall_batch
-                    && !self
-                        .recalling
-                        .iter()
-                        .any(|recall| recall.batch.is_some_and(|member| member.batch == batch.id))
-                {
-                    self.recall_batch = None;
-                }
-            }
-            if let Some(Choice::PermissionMode(mode)) = &pending.choice
-                && self.mode_to_remember.as_ref() == Some(mode)
-            {
-                self.mode_to_remember = None;
-            }
-            if pending.page == Some(view::Page::Latest) {
-                self.scroll_memory.release(scroll::Edge::Latest);
-                self.scroll_memory.cancel_preserve(pending.id);
-            }
-            if pending.page.is_some() || pending.seeks() {
-                self.page_request = None;
-                self.earlier_asked = None;
-                self.later_asked = None;
-                self.sought = None;
-                self.scroll_memory.no_window_comes();
-                if self.deferred_page != Some(HistoryNavigation::Seek) {
-                    self.scroll_memory.release(scroll::Edge::Start);
-                    self.scroll_memory.cancel_landing();
-                    self.scroll_memory.give_up_return();
-                    if self.deferred_page == Some(HistoryNavigation::ContinueSeek) {
-                        self.deferred_page = None;
-                    }
-                }
+                self.end_answered_batch();
             }
             if !pending.asked.is_empty() {
                 self.answer_failed(&pending.asked, false);
                 changed |= std::mem::take(&mut self.draft_echo_settled);
             }
-            if let Some(outgoing) = pending.take_unsent() {
-                if let Some(plan) = &pending.request {
-                    self.return_plan_changes(plan, outgoing);
-                    changed = true;
-                } else if !outgoing.again.is_empty() {
-                    self.commands.return_unconfirmed(outgoing, command);
-                    changed = true;
-                } else {
-                    unsent.push(outgoing);
-                }
-            }
+            changed |= self.unwind_failed_command(&mut pending, Some(command), Some(&mut unsent));
         }
         if !unsent.is_empty() {
             self.take_back_lined_up(unsent);

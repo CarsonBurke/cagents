@@ -204,7 +204,12 @@ fn a_device_projects_owner_picture_follows_the_devices_github_read() {
                 remotes: None,
             })
         };
-        read(&mut app, Err("The device stopped answering".into()));
+        read(
+            &mut app,
+            Err(crate::device_service::ReaderError::TransportDrop(
+                "The device stopped answering".into(),
+            )),
+        );
         assert!(app.project_ui.avatar_projects.is_empty());
 
         read(&mut app, ready());
@@ -224,7 +229,12 @@ fn a_device_projects_owner_picture_follows_the_devices_github_read() {
         assert!(shown(&app));
         read(&mut app, ready());
         assert!(shown(&app));
-        read(&mut app, Err("The device stopped answering".into()));
+        read(
+            &mut app,
+            Err(crate::device_service::ReaderError::TransportDrop(
+                "The device stopped answering".into(),
+            )),
+        );
         assert!(shown(&app));
     });
 }
@@ -6498,5 +6508,206 @@ fn deleting_a_worktree_keeps_channel_with_live_shared_view_pane() {
             edit,
             ModelEdit::RetireEmptyChannel { .. } | ModelEdit::RetireUnnamedChannel { .. }
         ))
+    );
+}
+
+#[test]
+fn project_close_dialog_lists_agents_working_in_it_from_other_projects_channels() {
+    use crate::workspace_model::{ModelChannel, ModelProject, WorkspaceModel};
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let repo_x = PathBuf::from("/code/project-x/.git");
+    let repo_y = PathBuf::from("/code/project-y/.git");
+    let proj_x = ProjectId::new();
+    let proj_y = ProjectId::new();
+    let chan_x = ChannelId::new();
+    let chan_y = ChannelId::new();
+    let registry = uuid::Uuid::new_v4();
+
+    *app.sidebar_model.projects = vec![
+        SidebarProject::new(
+            proj_x,
+            RepositoryId::new(),
+            "project-x".into(),
+            repo_x.clone(),
+            vec![SidebarWorktree::new(
+                crate::model::WorktreeId::new(),
+                "/code/project-x".into(),
+                Some("main".into()),
+                false,
+                false,
+                None,
+                None,
+                None,
+            )],
+            Vec::new(),
+        ),
+        SidebarProject::new(
+            proj_y,
+            RepositoryId::new(),
+            "project-y".into(),
+            repo_y.clone(),
+            vec![SidebarWorktree::new(
+                crate::model::WorktreeId::new(),
+                "/code/project-y".into(),
+                Some("main".into()),
+                false,
+                false,
+                None,
+                None,
+                None,
+            )],
+            Vec::new(),
+        ),
+    ];
+
+    let make_agent = |name: &str, channel: ChannelId, closed: bool| crate::agent_execution::Agent {
+        name: Some(name.into()),
+        id: crate::model::AgentId::new(),
+        origin: crate::agent_execution::Origin::User,
+        spec: crate::agent_execution::Spec {
+            provider: crate::agent::Provider::Claude,
+            account: None,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+            surface: crate::agent_execution::Surface::Chat,
+            target: crate::agent_execution::Target {
+                repository: repo_x.clone(),
+                directory: PathBuf::from("/code/project-x"),
+                placement: None,
+            },
+        },
+        placement: crate::agent_execution::Placement::Channel(channel),
+        session: None,
+        console: None,
+        created_ms: 0,
+        closed,
+    };
+
+    app.workspace_model = WorkspaceModel {
+        identity: registry,
+        projects: vec![
+            ModelProject {
+                repository: repo_x.clone(),
+                name: "project-x".into(),
+                kind: ProjectKind::Git,
+                ordinal: 1,
+            },
+            ModelProject {
+                repository: repo_y.clone(),
+                name: "project-y".into(),
+                kind: ProjectKind::Git,
+                ordinal: 2,
+            },
+        ],
+        channels: vec![
+            ModelChannel {
+                id: chan_x,
+                repository: repo_x.clone(),
+                title: "X Main".into(),
+                title_source: crate::model::ChannelTitleSource::Manual,
+                ordinal: 1,
+                checkout: None,
+                internal: false,
+                agent_title: None,
+            },
+            ModelChannel {
+                id: chan_y,
+                repository: repo_y.clone(),
+                title: "Integration".into(),
+                title_source: crate::model::ChannelTitleSource::Manual,
+                ordinal: 1,
+                checkout: None,
+                internal: false,
+                agent_title: None,
+            },
+        ],
+        agents: vec![
+            // Shown in project-y: MUST be listed.
+            make_agent("reviewer", chan_y, false),
+            // Shown in project-x itself: MUST NOT be listed.
+            make_agent("local-worker", chan_x, false),
+            // Closed agent in project-y: MUST NOT be listed.
+            make_agent("old-worker", chan_y, true),
+        ],
+        ..Default::default()
+    }
+    .into();
+
+    // Closing only project-x lists `reviewer` in `project-y · Integration`.
+    let kept = app.agents_kept_in_other_projects(&[repo_x.as_path()]);
+    assert_eq!(
+        kept,
+        vec![KeptElsewhereAgent {
+            agent: "reviewer".into(),
+            project: "project-y".into(),
+            channel: "Integration".into(),
+        }]
+    );
+
+    // Closing both project-x and project-y together omits `reviewer` since
+    // project-y is also being closed.
+    assert!(
+        app.agents_kept_in_other_projects(&[repo_x.as_path(), repo_y.as_path()])
+            .is_empty()
+    );
+
+    // Open the single-project removal dialog and check the rendered text.
+    app.project_ui.remove_dialog = Some(ProjectRemoval {
+        project: Some(proj_x),
+        repository: repo_x,
+        kind: ProjectKind::Git,
+        name: "project-x".into(),
+        channels: BTreeSet::from([chan_x]),
+        local_channels: BTreeSet::new(),
+        registry,
+        changed: false,
+    });
+    let mut dialog = app.project_dialog_view().expect("remove project dialog");
+    let renderer = crate::app::tests::headless_renderer();
+    let mut tree = iced::advanced::widget::Tree::new(dialog.as_widget());
+    let node = dialog.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &iced::advanced::layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 900.0)),
+    );
+    #[derive(Default)]
+    struct CollectText(Vec<String>);
+    impl iced::advanced::widget::Operation for CollectText {
+        fn container(&mut self, _: Option<&widget::Id>, _: iced::Rectangle) {}
+        fn traverse(
+            &mut self,
+            operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
+        ) {
+            operate(self);
+        }
+        fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
+            self.0.push(text.to_owned());
+        }
+    }
+    let mut texts = CollectText::default();
+    dialog.as_widget_mut().operate(
+        &mut tree,
+        iced::advanced::Layout::new(&node),
+        &renderer,
+        &mut texts,
+    );
+    assert!(
+        texts
+            .0
+            .iter()
+            .any(|line| line.contains("1 agent works in project-x")
+                && line.contains("will keep running there")),
+        "{:?}",
+        texts.0
+    );
+    assert!(
+        texts
+            .0
+            .iter()
+            .any(|line| line.contains("reviewer") && line.contains("project-y · Integration")),
+        "{:?}",
+        texts.0
     );
 }

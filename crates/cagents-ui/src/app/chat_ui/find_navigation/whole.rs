@@ -207,6 +207,8 @@ pub(in crate::app::chat_ui) struct Whole {
     listed: Vec<u64>,
     /// Which kinds of authors appear among `listed`.
     listed_authors: Authors,
+    /// Whether any match in `listed` carries a recorded time.
+    listed_timed: bool,
     /// Changes whenever a match or its place in `listed` does.
     listing: u64,
     /// How many of the matches the person or the agent wrote, rather than a
@@ -474,6 +476,7 @@ impl Whole {
     fn list(&mut self) {
         self.listed.clear();
         self.listed_authors = Authors::default();
+        self.listed_timed = false;
         self.said = 0;
         self.list_from(None);
     }
@@ -487,6 +490,14 @@ impl Whole {
                 self.listed.push(*at);
                 if let Some(author) = hit.row.author {
                     self.listed_authors.insert(author);
+                }
+                if hit
+                    .row
+                    .at
+                    .and_then(crate::ui_controls::recorded_ms)
+                    .is_some()
+                {
+                    self.listed_timed = true;
                 }
             }
         }
@@ -1209,6 +1220,10 @@ impl Whole {
     /// Which kinds of authors appear among the listed matches.
     pub(in crate::app::chat_ui) fn listed_authors(&self) -> Authors {
         self.listed_authors
+    }
+    /// Whether any listed match carries a recorded time.
+    pub(in crate::app::chat_ui) fn listed_timed(&self) -> bool {
+        self.listed_timed
     }
     /// How many matches the person or the agent wrote, and how many are in
     /// commands and their output.

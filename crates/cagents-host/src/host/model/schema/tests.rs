@@ -73,7 +73,14 @@ fn token_layout(db: &Connection) -> Vec<(String, String, String, Vec<String>)> {
         .unwrap()
         .objects
         .into_iter()
-        .map(|(kind, name, table, sql)| (kind, name, table, tokens(&sql.0).unwrap()))
+        .map(|(kind, name, table, sql)| {
+            (
+                kind.into_owned(),
+                name.into_owned(),
+                table.into_owned(),
+                tokens(&sql.0).unwrap(),
+            )
+        })
         .collect()
 }
 
@@ -516,6 +523,46 @@ fn every_published_definition_has_tokens() {
         let legacy_kind = published_legacy_kind_layout(version).unwrap();
         for layout in [complete, legacy_kind] {
             require_tokens(layout).unwrap_or_else(|e| panic!("version {version}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn static_current_layout_matches_reference_migration() {
+    for version in [ADDITIONS_SCHEMA - 1, SCHEMA_VERSION] {
+        let mut reference = Connection::open_in_memory().unwrap();
+        let tx = reference.transaction().unwrap();
+        reference_migration(&tx, version).unwrap();
+        let expected = inspect(&tx).unwrap().objects;
+        let actual = published_complete_layout(version).unwrap();
+        assert!(
+            actual.iter().all(|(kind, name, table, sql)| {
+                matches!(kind, Cow::Borrowed(_))
+                    && matches!(name, Cow::Borrowed(_))
+                    && matches!(table, Cow::Borrowed(_))
+                    && matches!(sql.0, Cow::Borrowed(_))
+            }),
+            "version {version} must use the static compiled layout"
+        );
+        assert_eq!(actual.len(), expected.len(), "version {version}");
+        for (static_object, reference_object) in actual.iter().zip(&expected) {
+            assert_eq!(
+                (
+                    static_object.0.as_ref(),
+                    static_object.1.as_ref(),
+                    static_object.2.as_ref(),
+                    static_object.3.0.as_ref(),
+                ),
+                (
+                    reference_object.0.as_ref(),
+                    reference_object.1.as_ref(),
+                    reference_object.2.as_ref(),
+                    reference_object.3.0.as_ref(),
+                ),
+                "version {version}: {} {}",
+                reference_object.0,
+                reference_object.1
+            );
         }
     }
 }

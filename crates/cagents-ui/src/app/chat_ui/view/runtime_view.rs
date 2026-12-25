@@ -3808,6 +3808,7 @@ impl Runtime {
             .is_some())
                 && self.composer_keys_rest()
         };
+        let viewing = self.image_viewer.is_some();
         let editor: Element<'_, Message> = if read_only && self.composer.is_empty() {
             // An empty box that takes no typing has nothing to select or
             // copy, so it takes no focus either: a caret there would invite
@@ -3862,8 +3863,29 @@ impl Runtime {
                             target, mode,
                         ))));
                     }
-                    // These go between the messages of the conversation.
-                    if own_message_modifiers(press.modifiers)
+                    // Home and End stay in the draft; with Ctrl, or Cmd on
+                    // macOS, they scroll the conversation, as in a box that
+                    // takes typing.
+                    if !viewing
+                        && !press.modifiers.shift()
+                        && crate::settings::primary_alone(
+                            press.modifiers.control(),
+                            press.modifiers.alt(),
+                            press.modifiers.logo(),
+                        )
+                        && matches!(
+                            press.key,
+                            keyboard::Key::Named(
+                                keyboard::key::Named::Home | keyboard::key::Named::End
+                            )
+                        )
+                    {
+                        return None;
+                    }
+                    // Plain Page Up/Down scrolls the conversation, and with
+                    // Ctrl+Shift goes between the reader's own messages, as
+                    // in a box that takes typing.
+                    if (press.modifiers.is_empty() || own_message_modifiers(press.modifiers))
                         && matches!(
                             press.key,
                             keyboard::Key::Named(
@@ -3891,7 +3913,6 @@ impl Runtime {
             let take_back =
                 !recall_newer && (self.newest_take_back().is_some() || self.awaits_recall());
             let take_back_all = self.take_back_all_answers();
-            let viewing = self.image_viewer.is_some();
             let side_question = self.side_question.is_some();
             let answers_requests = available && self.control_for_keys().is_some();
             let subagent_shown = self.selected_subagent.is_some();

@@ -79,6 +79,117 @@ fn an_agent_name_matching_another_lineages_id_prefix_is_refused() {
     );
 }
 
+#[test]
+fn duplicate_agent_names_refuse_owned_and_unowned_ambiguity() {
+    use crate::agent_execution::{HostedSession, Submit};
+
+    let name = "host::agent_execution::mailbox::tests::duplicate_agent_names_refuse_owned_and_unowned_ambiguity";
+    if super::super::tests::isolated(name).is_some() {
+        return;
+    }
+    let (host, mut request, path) = super::super::tests::fixture();
+    let store = registry(&host).unwrap();
+    let mut store = store.lock().unwrap();
+    let bind = |store: &mut crate::host::model::Registry,
+                origin: &Origin,
+                request: &Submit,
+                id: TerminalId| {
+        let accepted = store.submit_agent(origin, request, 1).unwrap();
+        let recipe = crate::model::LaunchRecipe::shell(path.with_file_name("project")).unwrap();
+        store
+            .bind_agent(
+                accepted.agent.id,
+                None,
+                HostedSession::Chat(chat::Session {
+                    id,
+                    proof: None,
+                    terminal: None,
+                    native_continuity: Default::default(),
+                    owned_codex_listener: None,
+                    launch: chat::Launch {
+                        provider: crate::agent::Provider::Claude,
+                        recipe,
+                        session_id: None,
+                        draft_model: None,
+                    },
+                }),
+            )
+            .unwrap()
+    };
+
+    let parent_a = Origin::Child {
+        parent: Lineage("aaaa0000-0000-4000-8000-000000000001".parse().unwrap()),
+    };
+    let parent_b = Origin::Child {
+        parent: Lineage("bbbb0000-0000-4000-8000-000000000002".parse().unwrap()),
+    };
+    let first_session: TerminalId = "11111111-0000-4000-8000-000000000001".parse().unwrap();
+    let second_session: TerminalId = "22222222-0000-4000-8000-000000000002".parse().unwrap();
+    let third_session: TerminalId = "33333333-0000-4000-8000-000000000003".parse().unwrap();
+
+    request.name = Some("reviewer".into());
+    request.idempotency_key = "first".into();
+    let first = bind(&mut store, &parent_a, &request, first_session);
+    request.idempotency_key = "second".into();
+    let second = bind(&mut store, &parent_b, &request, second_session);
+
+    // Unowned caller sees ambiguity listing both IDs in sorted order; a caller
+    // owning exactly one of the duplicates resolves to its own agent.
+    let unowned = resolve(&store, &[], &Lineage, &Origin::User, "reviewer").unwrap_err();
+    let mut expected = [first.id, second.id];
+    expected.sort();
+    let listed = expected
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert_eq!(
+        unowned,
+        format!("Agent name \"reviewer\" is ambiguous. Use an agent ID from {listed}")
+    );
+    assert_eq!(
+        resolve(&store, &[], &Lineage, &parent_a, " REVIEWER ").unwrap(),
+        Some(Lineage(first_session))
+    );
+    assert_eq!(
+        resolve(&store, &[], &Lineage, &parent_b, "reviewer").unwrap(),
+        Some(Lineage(second_session))
+    );
+
+    // If a store ever holds two open agents with the same name and owner,
+    // `send` must refuse as ambiguous rather than picking one arbitrarily.
+    request.name = Some("reviewer-second".into());
+    request.idempotency_key = "third".into();
+    let third = bind(&mut store, &parent_a, &request, third_session);
+    {
+        let db = rusqlite::Connection::open(store.path()).unwrap();
+        db.execute_batch("DROP INDEX agents_by_name;").unwrap();
+        db.execute(
+            "UPDATE agents SET record = json_set(record, '$.name', 'reviewer') WHERE id = ?1",
+            [third.id.to_string()],
+        )
+        .unwrap();
+    }
+
+    let owned_dup = resolve(&store, &[], &Lineage, &parent_a, "reviewer").unwrap_err();
+    let mut all = [first.id, second.id, third.id];
+    all.sort();
+    let all_listed = all
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert_eq!(
+        owned_dup,
+        format!("Agent name \"reviewer\" is ambiguous. Use an agent ID from {all_listed}")
+    );
+    // The other owner still owns exactly one `reviewer` and resolves cleanly.
+    assert_eq!(
+        resolve(&store, &[], &Lineage, &parent_b, "reviewer").unwrap(),
+        Some(Lineage(second_session))
+    );
+}
+
 fn prompt_item(text: String) -> chat::Item {
     chat::Item {
         id: "courier-prompt".into(),

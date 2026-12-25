@@ -1579,7 +1579,7 @@ impl Runtime {
 
     /// Once every message of a batch has been answered, where the rest would
     /// go no longer matters.
-    fn end_answered_batch(&mut self) {
+    pub(super) fn end_answered_batch(&mut self) {
         if let Some(batch) = &self.recall_batch
             && !self
                 .recalling

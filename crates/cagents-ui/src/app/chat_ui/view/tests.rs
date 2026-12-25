@@ -6792,6 +6792,297 @@ fn native_app_dispatches_home_end_and_latest_while_cold_placeholder_fits() {
     }
 }
 
+/// Pressing Escape with nothing to close or stop leaves the keyboard in the
+/// message box; Page Up, Page Down, Home and End still reach the
+/// conversation from there, including while a draft is read-only.
+#[test]
+fn composer_scroll_keys_move_the_conversation_while_keeping_keyboard_focus() {
+    use crate::app::dialog_ui::tests::focus_after_key;
+    use iced::keyboard::{Event, Modifiers, key::Named};
+
+    let mut reader = NativeReader::new(&[cold_rich()]);
+    let target = reader.target;
+    let card = target.card;
+    let composer = card_control_id(card, "chat-composer");
+    reader.drain();
+
+    let press = |key: Named, with: Modifiers| {
+        let mut event = key_press(key);
+        if let Event::KeyPressed { modifiers, .. } = &mut event {
+            *modifiers = with;
+        }
+        event
+    };
+
+    // Start in the middle of the transcript so Page Up, Page Down, Home and
+    // End each have room to move it.
+    let start = {
+        let mut frame = reader.fresh_frame();
+        frame.scroll_to(700.0);
+        let reading = frame.read();
+        assert!(reading.top > 500.0 && reading.top < reading.travel);
+        reading
+    };
+
+    // Escape with nothing to close or stop leaves focus in the empty message
+    // box, and Page Up / Page Down / Home / End all leave it uncaptured and
+    // scroll the conversation.
+    let (focused, captured) = focus_after_key(
+        card_view(&reader.app, target, 620.0),
+        composer.clone(),
+        press(Named::Escape, Modifiers::empty()),
+    );
+    assert!(!captured);
+    assert_eq!(focused, Some(composer.clone()));
+
+    let page_up = press(Named::PageUp, Modifiers::empty());
+    let (focused, captured) = focus_after_key(
+        card_view(&reader.app, target, 620.0),
+        composer.clone(),
+        page_up.clone(),
+    );
+    assert!(!captured);
+    assert_eq!(focused, Some(composer.clone()));
+    let task = reader
+        .app
+        .chat_scroll_key(&page_up)
+        .expect("plain Page Up scrolls the conversation");
+    let after_up = {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        frame.read()
+    };
+    assert!(after_up.top < start.top, "{after_up:?} vs {start:?}");
+
+    let page_down = press(Named::PageDown, Modifiers::empty());
+    assert!(
+        !key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            page_down.clone(),
+        )
+        .1
+    );
+    let task = reader
+        .app
+        .chat_scroll_key(&page_down)
+        .expect("plain Page Down scrolls the conversation");
+    let after_down = {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        frame.read()
+    };
+    assert!(
+        after_down.top > after_up.top,
+        "{after_down:?} vs {after_up:?}"
+    );
+
+    let home = press(Named::Home, Modifiers::empty());
+    assert!(
+        !key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            home.clone(),
+        )
+        .1
+    );
+    let task = reader
+        .app
+        .chat_scroll_key(&home)
+        .expect("plain Home on an empty draft scrolls to the start");
+    {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        assert_eq!(frame.read().top, 0.0);
+    }
+
+    let end = press(Named::End, Modifiers::empty());
+    assert!(
+        !key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            end.clone(),
+        )
+        .1
+    );
+    let task = reader
+        .app
+        .chat_scroll_key(&end)
+        .expect("plain End on an empty draft scrolls to the end");
+    {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        let reading = frame.read();
+        assert!((reading.top - reading.travel).abs() <= 1.0, "{reading:?}");
+    }
+
+    // Once there is a draft, plain Home and End move the caret in it instead
+    // of scrolling, while plain Page Up / Page Down still scroll.
+    reader
+        .runtime_mut()
+        .replace_draft(text_editor::Content::with_text("Line one\nLine two"));
+    for key in [Named::Home, Named::End] {
+        let (messages, captured) = key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            press(key, Modifiers::empty()),
+        );
+        assert!(captured, "{key:?} moves the caret in a non-empty draft");
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::ChatUi(Action::Composer(
+                    found,
+                    text_editor::Action::Move(_)
+                ))] if *found == target
+            ),
+            "{key:?}: {messages:?}"
+        );
+    }
+
+    // While the draft is read-only (for example, while the conversation
+    // closes or changes hands), Escape still keeps focus in the message box,
+    // plain Page Up / Page Down and primary+Home / End still scroll the
+    // conversation, and plain Home / End and Shift-selection stay in the
+    // draft.
+    reader.app.chat_ui.phases.insert(
+        card,
+        super::super::Phase::Closing {
+            target,
+            restart: None,
+        },
+    );
+    assert!(reader.app.chat_composer_read_only(card));
+    let read_only_start = {
+        let mut frame = reader.frame();
+        frame.scroll_to(700.0);
+        frame.read()
+    };
+
+    let (focused, captured) = focus_after_key(
+        card_view(&reader.app, target, 620.0),
+        composer.clone(),
+        press(Named::Escape, Modifiers::empty()),
+    );
+    assert!(!captured);
+    assert_eq!(focused, Some(composer.clone()));
+
+    let (focused, captured) = focus_after_key(
+        card_view(&reader.app, target, 620.0),
+        composer.clone(),
+        page_up.clone(),
+    );
+    assert!(
+        !captured,
+        "read-only composer leaves plain Page Up uncaptured"
+    );
+    assert_eq!(focused, Some(composer.clone()));
+    let task = reader
+        .app
+        .chat_scroll_key(&page_up)
+        .expect("plain Page Up scrolls from a read-only composer");
+    let after_ro_up = {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        frame.read()
+    };
+    assert!(
+        after_ro_up.top < read_only_start.top,
+        "{after_ro_up:?} vs {read_only_start:?}"
+    );
+
+    assert!(
+        !key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            page_down.clone(),
+        )
+        .1,
+        "read-only composer leaves plain Page Down uncaptured"
+    );
+    let task = reader
+        .app
+        .chat_scroll_key(&page_down)
+        .expect("plain Page Down scrolls from a read-only composer");
+    let after_ro_down = {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        frame.read()
+    };
+    assert!(
+        after_ro_down.top > after_ro_up.top,
+        "{after_ro_down:?} vs {after_ro_up:?}"
+    );
+
+    let primary_home = press(Named::Home, Modifiers::COMMAND);
+    assert!(
+        !key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            primary_home.clone(),
+        )
+        .1,
+        "read-only composer leaves Ctrl/Cmd+Home uncaptured"
+    );
+    let task = reader
+        .app
+        .chat_scroll_key(&primary_home)
+        .expect("Ctrl/Cmd+Home scrolls to start from a read-only composer");
+    {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        assert_eq!(frame.read().top, 0.0);
+    }
+
+    let primary_end = press(Named::End, Modifiers::COMMAND);
+    assert!(
+        !key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            primary_end.clone(),
+        )
+        .1,
+        "read-only composer leaves Ctrl/Cmd+End uncaptured"
+    );
+    let task = reader
+        .app
+        .chat_scroll_key(&primary_end)
+        .expect("Ctrl/Cmd+End scrolls to end from a read-only composer");
+    {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        let reading = frame.read();
+        assert!((reading.top - reading.travel).abs() <= 1.0, "{reading:?}");
+    }
+
+    // Plain Home / End and Shift-selection stay in the read-only draft.
+    for (key, modifiers) in [
+        (Named::Home, Modifiers::empty()),
+        (Named::End, Modifiers::empty()),
+        (Named::PageUp, Modifiers::SHIFT),
+        (Named::PageDown, Modifiers::SHIFT),
+        (Named::Home, Modifiers::COMMAND | Modifiers::SHIFT),
+        (Named::End, Modifiers::COMMAND | Modifiers::SHIFT),
+    ] {
+        let (messages, captured) = key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            press(key, modifiers),
+        );
+        assert!(
+            captured,
+            "{modifiers:?}+{key:?} stays in the read-only draft"
+        );
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::ChatUi(Action::ReadComposer(found, _))] if *found == target
+            ),
+            "{modifiers:?}+{key:?}: {messages:?}"
+        );
+    }
+}
+
 #[test]
 /// A subagent's transcript is headed by whose it is, and the header's way
 /// back, marked with what the conversation itself waits on, returns to the
@@ -11312,6 +11603,56 @@ fn delivery_details_are_closed_at_narrow_width_and_preserve_literal_output() {
         catalog.build(None).retained_plain_bytes() > 0,
         "open literal output is selectable"
     );
+}
+
+/// The row about what a project would pay with has one button, without being
+/// opened, where there is something to use.
+#[test]
+fn a_projects_key_can_be_used_from_its_row() {
+    use iced::advanced::{Layout, layout, widget::Tree};
+    let mut item = frame_cost::transcript(1).remove(0);
+    item.id = "cagents-project-payer".into();
+    let renderer = crate::app::tests::headless_renderer();
+    let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
+    let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 1000.0));
+    let entry = "ANTHROPIC_API_KEY from .claude/settings.json";
+    let mut heights = Vec::new();
+    for sender in [String::new(), format!("/fixture/project\n{entry}")] {
+        let offers = !sender.is_empty();
+        item.content = ItemContent::Delivery {
+            kind: chat::DeliveryKind::Notice,
+            from: String::new(),
+            sender,
+            summary: format!("{entry} isn’t used"),
+            body: "This chat runs on the account you chose.".into(),
+        };
+        let (runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+        let item = &runtime.snapshot.items[0];
+        let mut view = runtime.delivery_view(item, &runtime.cache[&item.id], settings);
+        let mut tree = Tree::new(&view);
+        let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        heights.push(node.size().height);
+        if !offers {
+            continue;
+        }
+        let layout = Layout::new(&node);
+        let button = layout.children().next().unwrap().children().last().unwrap();
+        let mut messages = Vec::new();
+        click(
+            &mut view,
+            &mut tree,
+            layout,
+            &renderer,
+            iced::mouse::Cursor::Available(button.bounds().center()),
+            &layout.bounds(),
+            &mut messages,
+        );
+        let [Message::ChatUi(Action::UseProjectPayer(project, used))] = &messages[..] else {
+            panic!("the button wasn't pressed: {messages:?}");
+        };
+        assert_eq!((&**project, &**used), ("/fixture/project", entry));
+    }
+    assert!(heights[0] < heights[1], "{heights:?}");
 }
 
 #[test]
