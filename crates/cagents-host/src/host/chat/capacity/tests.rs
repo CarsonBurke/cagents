@@ -412,6 +412,205 @@ fn proved_automation_stop_releases_capacity_without_erasing_failure() {
     assert_eq!(usage(&state), 1, "removing the attachment prunes its stop");
 }
 
+/// The window an ended conversation of 300 messages has of those `shown`.
+fn ended_window(shown: std::ops::Range<usize>) -> chat::Snapshot {
+    chat::Snapshot {
+        generation: 7,
+        exited: true,
+        has_earlier: shown.start > 0,
+        has_later: shown.end < 300,
+        history: chat::HistoryExtent {
+            before: shown.start as u64,
+            after: 300 - shown.end as u64,
+            unfetched: Some(0),
+        },
+        items: shown
+            .map(|n| {
+                Arc::new(chat::Item {
+                    id: format!("message-{n}"),
+                    role: chat::Role::Assistant,
+                    content: chat::ItemContent::Text {
+                        text: format!("Message {n}"),
+                        thinking: false,
+                        phase: Default::default(),
+                    },
+                    started_at: None,
+                    at: None,
+                })
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// Hosts a conversation that ended as `handle` says, with `readers` attached.
+fn host_ended(
+    handle: &Handle,
+    readers: BTreeMap<ClientId, bool>,
+) -> (SharedHost, Session, uuid::Uuid) {
+    let host = host();
+    let source = Session {
+        id: handle.fixture_chat(),
+        ..session()
+    };
+    let instance = uuid::Uuid::new_v4();
+    let stream = crate::host::chat::presentation::ChatStream::shared(
+        handle.clone(),
+        instance,
+        &source,
+        readers,
+        BTreeMap::new(),
+    );
+    host.lock().unwrap().chats.insert(
+        source.id,
+        Record {
+            console_recipe: None,
+            paired_terminal: None,
+            source_process: None,
+            completion_observed: true,
+            stream,
+        },
+    );
+    (host, source, instance)
+}
+
+#[test]
+fn a_finished_run_opens_at_its_end_and_a_parked_chat_where_it_was_left() {
+    let page = ended_window;
+    let handle = Handle::fixture_ended_showing(page(0..128), Some(page(172..300)));
+    let (host, source, instance) = host_ended(&handle, BTreeMap::new());
+    let open = || match current_session_snapshot(&host, source.clone(), handle.clone(), instance)
+        .unwrap()
+    {
+        ServerResponse::ChatAttached { snapshot, .. } => snapshot,
+        other => panic!("the chat did not open: {other:?}"),
+    };
+    assert_eq!(open().items, page(0..128).items);
+
+    host.lock()
+        .unwrap()
+        .mark_automation_chat_stopped(source.id, instance)
+        .unwrap();
+    let opened = open();
+    assert_eq!(opened.items, page(172..300).items);
+    assert!(opened.has_earlier && !opened.has_later);
+    // A reader who has the page above is sent no other, and the window that
+    // opened reads the end again.
+    assert!(handle.snapshot(Some(7)).is_none());
+    assert_eq!(handle.snapshot(None).unwrap().items, page(172..300).items);
+}
+
+/// A window that stayed attached has only its commands to reach the result by.
+#[test]
+fn a_reader_who_was_far_up_as_a_chat_ended_reaches_its_end_and_comes_back() {
+    use crate::chat::Command;
+    const READER: ClientId = 1;
+    let page = ended_window;
+    let handle = Handle::fixture_ended_showing(page(20..148), Some(page(172..300)));
+    let (host, source, _) = host_ended(&handle, [(READER, true)].into());
+    let ask = |command| {
+        crate::host::chat::process(
+            &host,
+            READER,
+            ClientRequest::ChatCommand {
+                chat_id: source.id,
+                command,
+            },
+        )
+        .map(drop)
+        .map_err(|error| error.message)
+    };
+    let held = std::cell::Cell::new(7);
+    // What the window is sent beyond the one it holds.
+    let sent = || {
+        let request = ClientRequest::ChatRead {
+            chat_id: source.id,
+            after_generation: Some(held.get()),
+        };
+        let snapshot = match crate::host::chat::process(&host, READER, request).unwrap() {
+            ServerResponse::ChatSnapshot { snapshot, .. } => snapshot,
+            other => panic!("the reader was sent no window: {other:?}"),
+        };
+        if let Some(snapshot) = &snapshot {
+            held.set(snapshot.generation);
+        }
+        snapshot
+    };
+    let moved_to = |shown: std::ops::Range<usize>| {
+        let window = sent().expect("the window moved");
+        assert_eq!(window.items, page(shown.clone()).items);
+        assert_eq!(window.history, page(shown.clone()).history);
+        assert_eq!(window.has_later, shown.end < 300);
+        assert!(window.has_earlier);
+    };
+    assert!(sent().is_none(), "nobody moved it yet");
+
+    // End.
+    ask(Command::Refresh).unwrap();
+    moved_to(172..300);
+    // Back to where they were, and on past it.
+    ask(Command::Seek { index: 147 }).unwrap();
+    moved_to(20..148);
+    ask(Command::Seek { index: 172 }).unwrap();
+    moved_to(172..300);
+
+    // Nothing holds these, so the window stays and says why.
+    for index in [19, 148, 171] {
+        assert!(
+            ask(Command::Seek { index })
+                .unwrap_err()
+                .contains("can't be shown")
+        );
+    }
+    // The page beside a window is refused as the pane quietly takes it.
+    assert_eq!(
+        ask(Command::LoadEarlier).unwrap_err(),
+        "No earlier transcript is available"
+    );
+    ask(Command::Seek { index: 20 }).unwrap();
+    moved_to(20..148);
+    assert_eq!(
+        ask(Command::LoadLater).unwrap_err(),
+        "No newer cached transcript is available"
+    );
+    assert!(sent().is_none());
+}
+
+/// A helper from before the newest messages were left beside the window.
+#[test]
+fn an_ended_chat_without_its_newest_messages_says_so_at_its_end() {
+    let handle = Handle::fixture_ended_showing(ended_window(0..128), None);
+    let refused = handle.command(crate::chat::Command::Refresh).unwrap_err();
+    assert!(refused.contains("can't be shown"), "{refused}");
+    assert_eq!(
+        handle.snapshot(None).unwrap().items,
+        ended_window(0..128).items
+    );
+}
+
+/// A message resumes a paused chat, and its earlier messages with it.
+#[test]
+fn a_chat_says_it_is_paused_only_where_a_message_resumes_it() {
+    use crate::chat::{Command, failure};
+    for (paused, read_only, said) in [
+        (true, false, failure::HISTORY_NOT_KEPT_PAUSED),
+        (true, true, failure::HISTORY_NOT_KEPT),
+        (false, false, failure::HISTORY_NOT_KEPT),
+    ] {
+        let left = chat::Snapshot {
+            provider_parked: paused,
+            read_only_reason: read_only.then(|| "Read-only".into()),
+            ..ended_window(20..148)
+        };
+        let handle = Handle::fixture_ended_showing(left, Some(ended_window(172..300)));
+        let refused = handle.command(Command::Seek { index: 160 }).unwrap_err();
+        assert_eq!(refused, said);
+        // An older pane knows this one by its text.
+        let refused = handle.command(Command::LoadEarlier).unwrap_err();
+        assert_eq!(refused, "No earlier transcript is available");
+    }
+}
+
 #[test]
 fn failed_start_and_stale_guard_do_not_leak_or_remove_successor_reservations() {
     let host = host();
@@ -893,6 +1092,208 @@ fn a_full_daemon_still_admits_a_history_reader() {
         ProtocolErrorCode::ChatCapacity
     );
     assert!(Reservation::for_history(&host, &saved).unwrap().is_some());
+}
+
+/// A saved Claude conversation, and a reader of it under its own fresh ID.
+fn saved_and_reader() -> (Session, Session) {
+    let mut saved = session();
+    saved.launch.session_id = Some("12345678-1234-4234-8234-123456789abc".into());
+    let reader = under_another_id(&saved);
+    (saved, reader)
+}
+
+fn under_another_id(source: &Session) -> Session {
+    Session {
+        id: TerminalId::new(),
+        ..source.clone()
+    }
+}
+
+#[test]
+fn a_reader_opens_while_its_conversation_starts() {
+    let host = host();
+    let (saved, reader) = saved_and_reader();
+    let starting = Reservation::new(&host, &saved).unwrap().unwrap();
+    let reading = Reservation::for_history(&host, &reader).unwrap().unwrap();
+    assert!(starting.holds(&host.lock().unwrap(), saved.id));
+
+    // The page opened, or failed to: the start is still under way.
+    drop(reading);
+    {
+        let state = host.lock().unwrap();
+        assert!(starting.holds(&state, saved.id));
+        assert!(!state.chat_spawning.contains_key(&reader.id));
+    }
+    assert!(
+        Reservation::new(&host, &under_another_id(&saved)).is_err(),
+        "the start still keeps out another"
+    );
+    drop(starting);
+    assert!(host.lock().unwrap().chat_spawning.is_empty());
+}
+
+#[test]
+fn a_conversation_starts_while_its_reader_opens() {
+    let host = host();
+    let (saved, reader) = saved_and_reader();
+    let reading = Reservation::for_history(&host, &reader).unwrap().unwrap();
+    let starting = Reservation::new(&host, &saved).unwrap().unwrap();
+    // Publishing the started chat judges this again.
+    assert!(!starting_elsewhere(&host.lock().unwrap(), &saved));
+
+    drop(starting);
+    assert!(reading.holds(&host.lock().unwrap(), reader.id));
+    drop(reading);
+    assert!(host.lock().unwrap().chat_spawning.is_empty());
+}
+
+#[test]
+fn two_starts_of_a_conversation_refuse_each_other_beside_its_reader() {
+    let host = host();
+    let (saved, reader) = saved_and_reader();
+    let other = under_another_id(&saved);
+    let refuses = |session: &Session| {
+        let refused = Reservation::new(&host, session).err().unwrap();
+        assert!(refused.retryable, "{refused:?}");
+        assert!(starting_elsewhere(&host.lock().unwrap(), session));
+    };
+    for reader_first in [true, false] {
+        let read = || Reservation::for_history(&host, &reader).unwrap().unwrap();
+        let before = reader_first.then(read);
+        let starting = Reservation::new(&host, &saved).unwrap().unwrap();
+        let after = (!reader_first).then(read);
+        refuses(&other);
+        drop((before, after));
+        refuses(&other);
+        drop(starting);
+        assert!(host.lock().unwrap().chat_spawning.is_empty());
+    }
+    // A chat's own ID stays exclusive, whoever holds it.
+    let _reading = Reservation::for_history(&host, &reader).unwrap();
+    assert!(Reservation::new(&host, &reader).is_err());
+    assert!(Reservation::for_history(&host, &reader).is_err());
+}
+
+#[test]
+fn a_failed_start_leaves_the_reader_opening_beside_it() {
+    let host = host();
+    let (_directory, source, _handle) = closed_history(&host);
+    // The saved directory exists again, so this attempts a writer, whose
+    // absent program fails it after reservation.
+    std::fs::create_dir(&source.launch.recipe.working_directory).unwrap();
+    let reader = under_another_id(&source);
+    let reading = Reservation::for_history(&host, &reader).unwrap().unwrap();
+    let failed = start(
+        &host,
+        1,
+        source.clone(),
+        None,
+        false,
+        None,
+        Default::default(),
+    )
+    .err()
+    .unwrap();
+    assert!(!failed.message.contains("already starting"), "{failed:?}");
+    let state = host.lock().unwrap();
+    assert!(!state.chat_spawning.contains_key(&source.id));
+    assert!(reading.holds(&state, reader.id));
+}
+
+#[test]
+fn an_opening_reader_leaves_the_last_slot_to_the_start_beside_it() {
+    let host = host();
+    host.lock().unwrap().native_chat_capacity = 1;
+    let (saved, reader) = saved_and_reader();
+    let reading = Reservation::for_history(&host, &reader).unwrap();
+    {
+        let state = host.lock().unwrap();
+        let status = status_from_state(&state);
+        assert_eq!((status.used, status.spawning), (0, 0));
+        require_available(&state).unwrap();
+    }
+    let starting = Reservation::new(&host, &saved).unwrap();
+    assert_eq!(usage(&host.lock().unwrap()), 1);
+    assert_eq!(
+        Reservation::new(&host, &session()).err().unwrap().code,
+        ProtocolErrorCode::ChatCapacity
+    );
+    drop(reading);
+    assert_eq!(usage(&host.lock().unwrap()), 1);
+    // With every slot taken, the page still opens.
+    assert!(Reservation::for_history(&host, &reader).unwrap().is_some());
+    drop(starting);
+    assert_eq!(usage(&host.lock().unwrap()), 0);
+}
+
+#[test]
+fn a_reader_under_a_chats_id_does_not_hide_the_place_that_chat_keeps() {
+    let host = host();
+    let held = session();
+    let (saved, _) = saved_and_reader();
+    let readings = {
+        let mut state = host.lock().unwrap();
+        hold_agent(&mut state, &held, std::process::id() as i32);
+        leave_unconfirmed_startup(&mut state, &saved);
+        assert_eq!(usage(&state), 2);
+        [&held, &saved].map(|source| Reservation::reading(&host, &mut state, source).unwrap())
+    };
+    {
+        let state = host.lock().unwrap();
+        assert_eq!(usage(&state), 2);
+        assert_eq!(pending(&state), 1);
+    }
+    drop(readings);
+}
+
+/// A failed start whose provider may still be running.
+fn leave_unconfirmed_startup(state: &mut HostState, source: &Session) {
+    state.native_actor_startups.insert(
+        source.id,
+        retained_actor::Startup {
+            local: true,
+            owned_codex: None,
+            source: source.clone(),
+            requested: source.clone(),
+            context: Arc::new(chat::protocol::ExecutionContext::default()),
+            failed_close: None,
+        },
+    );
+}
+
+#[test]
+fn a_reader_opens_beside_an_unconfirmed_startup_that_keeps_out_another_writer() {
+    let host = host();
+    let (saved, reader) = saved_and_reader();
+    leave_unconfirmed_startup(&mut host.lock().unwrap(), &saved);
+    let _reading = Reservation::for_history(&host, &reader).unwrap().unwrap();
+    for writer in [&saved, &under_another_id(&saved)] {
+        let refused = Reservation::new(&host, writer).err().unwrap();
+        assert!(refused.message.contains("unconfirmed"), "{refused:?}");
+    }
+    assert!(Reservation::for_history(&host, &saved).is_err());
+}
+
+#[test]
+fn releasing_a_reader_leaves_its_conversation_free_to_start() {
+    let host = host();
+    let (_directory, source, _handle) = closed_history(&host);
+    host.lock().unwrap().native_chat_capacity = 1;
+    let inspection = inspect(&host, source.id).unwrap();
+    let release = PendingRelease::reserve(&host, &inspection).unwrap();
+    {
+        let status = status_from_state(&host.lock().unwrap());
+        assert_eq!((status.used, status.spawning), (0, 0));
+        assert_eq!(status.residents[0].status, "saved history only (no slot)");
+        assert!(status.residents[0].release_blocked.is_some());
+    }
+    let starting = under_another_id(&source);
+    let reservation = Reservation::new(&host, &starting).unwrap().unwrap();
+    drop(release.close_worker(&host).unwrap().finish(&host).unwrap());
+    let state = host.lock().unwrap();
+    assert!(!state.chats.contains_key(&source.id));
+    assert!(!state.chat_spawning.contains_key(&source.id));
+    assert!(reservation.holds(&state, starting.id));
 }
 
 #[test]

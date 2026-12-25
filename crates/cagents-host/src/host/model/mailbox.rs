@@ -10,7 +10,7 @@ use crate::{
         AcceptanceError, Lineage,
         mailbox::{Inbox, MAX_PENDING, Message, Party, Receipt, State},
     },
-    model::{MessageId, TerminalId},
+    model::{MIN_ID_PREFIX, MessageId, TerminalId, id_prefix},
 };
 use rusqlite::{
     Connection, Row, TransactionBehavior, params,
@@ -77,6 +77,23 @@ pub(super) fn return_run_message_in(
         params![run.to_string(), MESSAGE_RUN_KEY],
     )
     .map(|changed| changed == 1)
+    .map_err(Into::into)
+}
+
+/// Counts the message `run` was made of as read, in the transaction that ends
+/// the run for good: [`return_run_message_in`] then returns it to no queue.
+pub(super) fn read_run_message_in(
+    db: &Connection,
+    run: crate::model::RunId,
+) -> Result<(), super::ExecutionError> {
+    db.execute(
+        "UPDATE messages SET state = 'read'
+         WHERE state = 'delivered' AND delivery_claim IS NULL AND id = (
+             SELECT substr(idempotency_key, length(?2) + 1) FROM agent_runs
+             WHERE id = ?1 AND substr(idempotency_key, 1, length(?2)) = ?2)",
+        params![run.to_string(), MESSAGE_RUN_KEY],
+    )
+    .map(|_| ())
     .map_err(Into::into)
 }
 
@@ -177,6 +194,19 @@ fn earlier_message_waits(db: &Connection, id: MessageId, now: u64) -> Result<boo
                  AND {ELIGIBLE_PENDING} AND NOT {RETURNED})"
         ),
         rusqlite::named_params! {":id": id.to_string(), ":now": now as i64},
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Whether a session waits for the answer to a message that its recipient,
+/// who is also that of `id`, has yet to be given.
+fn recipient_is_awaited(db: &Connection, id: MessageId, now: u64) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages given JOIN messages m
+             ON m.recipient_lineage = given.recipient_lineage
+         WHERE given.id = ?1 AND m.state = 'pending' AND m.wait_until_ms > ?2)",
+        params![id.to_string(), now as i64],
         |row| row.get(0),
     )
     .map_err(|error| error.to_string())
@@ -854,10 +884,12 @@ impl Registry {
         session: Option<TerminalId>,
         handle: &str,
     ) -> Result<Message, AcceptanceError> {
-        let handle = handle.to_ascii_lowercase();
-        if !handle.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-            return Err(format!("No message {handle} was left for you").into());
-        }
+        let Some(handle) = id_prefix(handle) else {
+            return Err(format!(
+                "No message {handle} was left for you; name one by at least {MIN_ID_PREFIX} characters of its ID"
+            )
+            .into());
+        };
         let mut statement = self
             .db
             .prepare_cached(&format!(
@@ -1247,6 +1279,11 @@ impl Registry {
     /// A message that must wait, behind an earlier one or for room, stays
     /// pending. One a follow-up goes behind `waits_for_slot` as a run instead,
     /// as the follow-up does.
+    ///
+    /// While a session waits for the recipient's answer, the recipient takes
+    /// its messages past the agent limit: the asker holds a slot itself, and
+    /// with every slot held by askers none of them would get an answer. This
+    /// only starts agents that are already open, one run each.
     pub(crate) fn hand_message_to_agent(
         &mut self,
         id: MessageId,
@@ -1266,6 +1303,11 @@ impl Registry {
         if earlier_message_waits(&tx, id, now)? {
             return Ok(MessageHandoff::Behind);
         }
+        let slots = if recipient_is_awaited(&tx, id, now)? {
+            usize::MAX
+        } else {
+            slots
+        };
         let claimed = prepare_delivery_claim(&tx)
             .and_then(|mut update| {
                 update.execute(rusqlite::named_params! {
@@ -3101,7 +3143,10 @@ mod tests {
         // Another lineage, the user, and a pattern are refused.
         assert!(registry.received_message(Some(a), prefix).is_err());
         assert!(registry.received_message(None, prefix).is_err());
-        assert!(registry.received_message(Some(b), "%").is_err());
+        // So is too little of the ID to mean that message.
+        for handle in ["%", "", &prefix[..1], &prefix[..3]] {
+            assert!(registry.received_message(Some(b), handle).is_err());
+        }
     }
 
     #[test]

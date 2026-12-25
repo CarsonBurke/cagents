@@ -172,6 +172,8 @@ pub struct ChangesDigest {
     pub removed: u64,
     pub unmeasured: usize,
     pub untracked: usize,
+    pub conflicts: usize,
+    pub operation: Option<OperationKind>,
     pub untracked_omitted: bool,
     /// Files the branch has changed in its commits, once they were read.
     pub committed: usize,
@@ -187,9 +189,65 @@ pub struct ChangesDigest {
 }
 
 impl ChangesDigest {
-    /// "13 files changed", or "No uncommitted changes". A read that skipped
-    /// untracked files counts tracked ones only, and says so.
-    pub fn headline(&self) -> String {
+    /// "Merge in progress", "Rebase in progress", etc., when Git stopped
+    /// part-way through a multi-step operation.
+    pub fn operation_note(&self) -> Option<&'static str> {
+        self.operation.map(|kind| match kind {
+            OperationKind::Merge => "Merge in progress",
+            OperationKind::Rebase => "Rebase in progress",
+            OperationKind::CherryPick => "Cherry-pick in progress",
+            OperationKind::Revert => "Revert in progress",
+        })
+    }
+
+    /// "1 conflict" or "2 conflicts" while Git lists unresolved paths.
+    pub fn conflict_note(&self) -> Option<String> {
+        match self.conflicts {
+            0 => None,
+            1 => Some("1 conflict".to_owned()),
+            conflicts => Some(format!("{} conflicts", grouped_count(conflicts as u64))),
+        }
+    }
+
+    /// Conflict or in-progress Git operation detail shown beneath the
+    /// headline when it did not already lead the summary.
+    pub fn attention_note(&self) -> Option<String> {
+        if self.conflicts > 0 && self.conflicts == self.files {
+            return self.operation_note().map(str::to_owned);
+        }
+        if self.conflicts == 0 {
+            return None;
+        }
+        match (self.conflict_note(), self.operation_note()) {
+            (Some(conflicts), Some(operation)) => Some(format!("{conflicts} · {operation}")),
+            (Some(conflicts), None) => Some(conflicts),
+            (None, _) => None,
+        }
+    }
+
+    /// Combined conflict and in-progress operation note for tooltips.
+    fn attention_summary(&self) -> Option<String> {
+        match (self.operation_note(), self.conflict_note()) {
+            (Some(operation), Some(conflicts)) => Some(format!("{operation} · {conflicts}")),
+            (Some(operation), None) => Some(operation.to_owned()),
+            (None, Some(conflicts)) => Some(conflicts),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether the headline itself carries an attention tone rather than a
+    /// plain file count.
+    fn headline_tone(&self) -> Option<BadgeTone> {
+        if self.conflicts > 0 && self.conflicts == self.files {
+            Some(BadgeTone::Danger)
+        } else if self.conflicts == 0 && self.operation.is_some() {
+            Some(BadgeTone::Warning)
+        } else {
+            None
+        }
+    }
+
+    fn files_headline(&self) -> String {
         let tracked = if self.untracked_omitted {
             "tracked "
         } else {
@@ -201,6 +259,21 @@ impl ChangesDigest {
             1 => format!("1 {tracked}file changed"),
             files => format!("{} {tracked}files changed", grouped_count(files as u64)),
         }
+    }
+
+    /// "13 files changed", "1 conflict", "Merge in progress", or
+    /// "No uncommitted changes". A read that skipped untracked files counts
+    /// tracked ones only, and says so.
+    pub fn headline(&self) -> String {
+        if self.conflicts > 0 && self.conflicts == self.files {
+            return self.conflict_note().unwrap_or_default();
+        }
+        if self.conflicts == 0
+            && let Some(operation) = self.operation_note()
+        {
+            return operation.to_owned();
+        }
+        self.files_headline()
     }
 
     /// "+1,912 −40", or empty where nothing was measured.
@@ -255,6 +328,14 @@ impl ChangesDigest {
     /// The one sentence a screen reader hears for the summary.
     pub fn spoken(&self) -> String {
         let mut spoken = self.headline();
+        if self.conflicts == 0 && self.operation.is_some() && self.files > 0 {
+            spoken.push_str(", ");
+            spoken.push_str(&self.files_headline());
+        }
+        if let Some(attention) = self.attention_note() {
+            spoken.push_str(", ");
+            spoken.push_str(&attention.replace(" · ", ", "));
+        }
         if let Some(lines) = spoken_lines(self.added, self.removed) {
             spoken.push_str(", ");
             spoken.push_str(&lines);
@@ -439,6 +520,8 @@ fn digest_of(
         removed: totals.removed,
         unmeasured: totals.unmeasured,
         untracked: totals.untracked,
+        conflicts: totals.conflicts,
+        operation: source.operation.as_ref().map(|operation| operation.kind),
         untracked_omitted: totals.untracked_omitted,
         committed: match &source.branch_changes {
             BranchChanges::Ready(branch) if source.branch.is_some() => branch.rows.len(),
@@ -541,9 +624,26 @@ pub fn changes_summary<'a, M: Clone + 'a>(
     }
     // The line counts stay whole where the row is short, and the words give
     // way after the number of files that leads them.
-    let headline = crate::ui_controls::fade_text(digest.headline());
+    let headline_tone = digest.headline_tone();
+    let headline_text = match headline_tone {
+        Some(BadgeTone::Danger) => crate::ui_controls::fade_text(digest.headline())
+            .class(theme::Text::Custom(design::destructive_text)),
+        Some(BadgeTone::Warning) => crate::ui_controls::fade_text(digest.headline())
+            .class(theme::Text::Custom(design::warning_text)),
+        _ => crate::ui_controls::fade_text(digest.headline()),
+    };
+    let headline: Element<'a, M> = match headline_tone {
+        Some(tone) => widget::row::with_children(vec![
+            toned_icon_sized(Icon::Warning, tone, design::LEADING_ICON_SIZE),
+            headline_text.into(),
+        ])
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .into(),
+        None => headline_text.into(),
+    };
     let mut lines: Vec<Element<'a, M>> = vec![if counts.is_empty() {
-        headline.into()
+        headline
     } else {
         crate::ui_controls::trailing(
             headline,
@@ -553,8 +653,36 @@ pub fn changes_summary<'a, M: Clone + 'a>(
             space::XS,
         )
     }];
-    let mut details = Vec::with_capacity(3);
+    if let Some(attention) = digest.attention_note() {
+        let (tone, text_style): (
+            BadgeTone,
+            fn(&cosmic::Theme) -> cosmic::iced::widget::text::Style,
+        ) = if digest.conflicts > 0 && headline_tone.is_none() {
+            (BadgeTone::Danger, design::destructive_text)
+        } else {
+            (BadgeTone::Warning, design::warning_text)
+        };
+        let caption = crate::ui_controls::FadeText::caption(attention)
+            .class(theme::Text::Custom(text_style))
+            .width(Length::Fill);
+        lines.push(if headline_tone.is_none() {
+            widget::row::with_children(vec![
+                toned_icon_sized(Icon::Warning, tone, design::COMPACT_ICON_SIZE),
+                caption.into(),
+            ])
+            .spacing(space::XS)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .into()
+        } else {
+            caption.into()
+        });
+    }
+    let mut details = Vec::with_capacity(4);
     if digest.files > 0 {
+        if digest.conflicts == 0 && digest.operation.is_some() {
+            details.push(digest.files_headline());
+        }
         if let Some(provenance) = digest.provenance() {
             details.push(provenance);
         }
@@ -592,7 +720,23 @@ pub fn changes_summary<'a, M: Clone + 'a>(
             ))
             .center_x(Length::Fixed(design::list::ICON))
             .center_y(Length::Shrink);
-            let tip = format!("{} {what}", if shown { "Hide" } else { "Show" });
+            let base_tip = format!("{} {what}", if shown { "Hide" } else { "Show" });
+            let attention = if shown {
+                None
+            } else {
+                digest.attention_summary()
+            };
+            let tip: crate::interaction::TipBody<'static> = match attention {
+                Some(attention) if digest.conflicts > 0 => {
+                    crate::interaction::RichTip::new(base_tip)
+                        .error(attention)
+                        .into()
+                }
+                Some(attention) => crate::interaction::RichTip::new(base_tip)
+                    .warning(attention)
+                    .into(),
+                None => base_tip.into(),
+            };
             let button = widget::button::custom(
                 widget::row::with_children(vec![chevron.into(), text.into()])
                     .spacing(design::list::GAP)
@@ -730,8 +874,10 @@ mod tests {
         );
         assert_eq!(
             digest.spoken(),
-            "4 files changed, 12 lines added, 3 removed, 2 files without line counts"
+            "4 files changed, 1 conflict, 12 lines added, 3 removed, 2 files without line counts"
         );
+        assert_eq!(digest.conflicts, 1);
+        assert_eq!(digest.attention_note().as_deref(), Some("1 conflict"));
         assert_eq!(digest.untracked, 1);
         assert_eq!(digest.provenance(), None, "no conversation, no share");
         assert_eq!(digest.next, NextStep::Resolve(1), "a conflict comes first");
@@ -1108,5 +1254,224 @@ mod tests {
             kind: OperationKind::Rebase,
         });
         assert!(state.pending_git_confirmation().is_none());
+    }
+
+    #[test]
+    fn active_merge_conflict_surfaces_in_collapsed_summary_instead_of_plain_file_count() {
+        use crate::ui_controls::accessibility_probe::headless_renderer;
+        use cosmic::iced::{
+            Size,
+            advanced::{Layout, layout, widget::Tree},
+            mouse,
+        };
+
+        let mut snap = snapshot();
+        snap.status.dirty = DirtyState {
+            staged: 0,
+            unstaged: 0,
+            untracked: 0,
+            conflicted: 1,
+            submodule: 0,
+        };
+        snap.status.entries = vec![ChangedPath {
+            conflict: Some(ConflictKind::BothModified),
+            ..changed(
+                repo_path("app.py"),
+                ChangeArea::Conflict,
+                ChangeKind::Unmerged,
+                None,
+            )
+        }];
+        snap.operation = Some(InProgressOperation {
+            kind: OperationKind::Merge,
+            pending_commit: true,
+            sequence: false,
+            subject: None,
+            progress: None,
+            message: Some("Merge branch 'main'".into()),
+        });
+
+        let source = SourceControlModel::ready(main_key(), &snap);
+        let digest = digest_of(&source, None).expect("digest");
+        assert_eq!(digest.conflicts, 1);
+        assert_eq!(digest.operation, Some(OperationKind::Merge));
+        assert_eq!(digest.headline(), "1 conflict");
+        assert_ne!(digest.headline(), "1 file changed");
+        assert_eq!(digest.headline_tone(), Some(BadgeTone::Danger));
+        assert_eq!(
+            digest.attention_note().as_deref(),
+            Some("Merge in progress")
+        );
+        assert_eq!(digest.spoken(), "1 conflict, Merge in progress");
+
+        let renderer = headless_renderer();
+        for inspector_width in [design::INSPECTOR_MIN_WIDTH, design::INSPECTOR_DEFAULT_WIDTH] {
+            let mut summary = changes_summary(
+                &digest,
+                SummaryActions {
+                    disclosure: Some((false, ())),
+                    review: Some((Cow::Borrowed("Review changes"), ())),
+                    enabled: true,
+                },
+            );
+            let mut tree = Tree::new(&summary);
+            let width = inspector_width - 2.0 * design::list::GUTTER;
+            let root = summary.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, 300.0)),
+            );
+            let accessible = summary.as_widget().a11y_nodes(
+                Layout::new(&root),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let labels: Vec<String> = accessible
+                .root()
+                .iter()
+                .chain(accessible.children())
+                .filter_map(|node| node.node().label().map(ToOwned::to_owned))
+                .collect();
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label == "1 conflict, Merge in progress, files hidden"),
+                "collapsed toggle must announce the conflict and merge at {inspector_width}px: {labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_conflicts_during_operation_keep_file_count_and_show_conflict_attention() {
+        let mut snap = snapshot();
+        snap.status.dirty = DirtyState {
+            staged: 1,
+            unstaged: 1,
+            untracked: 1,
+            conflicted: 2,
+            submodule: 0,
+        };
+        snap.status.entries.push(ChangedPath {
+            conflict: Some(ConflictKind::BothModified),
+            ..changed(
+                repo_path("src/other.rs"),
+                ChangeArea::Conflict,
+                ChangeKind::Unmerged,
+                None,
+            )
+        });
+        snap.operation = Some(InProgressOperation {
+            kind: OperationKind::Rebase,
+            pending_commit: false,
+            sequence: true,
+            subject: Some("main".into()),
+            progress: Some((2, 4)),
+            message: None,
+        });
+
+        let source = SourceControlModel::ready(main_key(), &snap);
+        let digest = digest_of(&source, None).expect("digest");
+        assert_eq!(digest.files, 5);
+        assert_eq!(digest.conflicts, 2);
+        assert_eq!(digest.headline(), "5 files changed");
+        assert_eq!(digest.headline_tone(), None);
+        assert_eq!(
+            digest.attention_note().as_deref(),
+            Some("2 conflicts · Rebase in progress")
+        );
+        assert_eq!(
+            digest.spoken(),
+            "5 files changed, 2 conflicts, Rebase in progress, 12 lines added, 3 removed, 2 files without line counts"
+        );
+    }
+
+    #[test]
+    fn in_progress_operation_with_zero_conflicts_surfaces_operation_status() {
+        for (kind, expected) in [
+            (OperationKind::Merge, "Merge in progress"),
+            (OperationKind::Rebase, "Rebase in progress"),
+            (OperationKind::CherryPick, "Cherry-pick in progress"),
+            (OperationKind::Revert, "Revert in progress"),
+        ] {
+            let mut snap = snapshot();
+            snap.status.dirty = DirtyState::default();
+            snap.status.entries.clear();
+            snap.operation = Some(InProgressOperation {
+                kind,
+                pending_commit: kind == OperationKind::Merge,
+                sequence: kind != OperationKind::Merge,
+                subject: None,
+                progress: None,
+                message: None,
+            });
+            let source = SourceControlModel::ready(main_key(), &snap);
+            let digest = digest_of(&source, None).expect("digest");
+            assert_eq!(digest.headline(), expected);
+            assert_eq!(digest.headline_tone(), Some(BadgeTone::Warning));
+            assert_eq!(digest.attention_note(), None);
+            assert_eq!(digest.spoken(), expected);
+        }
+
+        // Resolved merge with a staged file ready to commit still leads with
+        // the in-progress merge while keeping the file count in the summary.
+        let mut snap = snapshot();
+        snap.status.dirty = DirtyState {
+            staged: 1,
+            unstaged: 0,
+            untracked: 0,
+            conflicted: 0,
+            submodule: 0,
+        };
+        snap.status.entries = vec![changed(
+            repo_path("app.py"),
+            ChangeArea::Staged,
+            ChangeKind::Modified,
+            Some((4, 1)),
+        )];
+        snap.operation = Some(InProgressOperation {
+            kind: OperationKind::Merge,
+            pending_commit: true,
+            sequence: false,
+            subject: None,
+            progress: None,
+            message: Some("Merge branch 'main'".into()),
+        });
+        let source = SourceControlModel::ready(main_key(), &snap);
+        let digest = digest_of(&source, None).expect("digest");
+        assert_eq!(digest.headline(), "Merge in progress");
+        assert_eq!(digest.headline_tone(), Some(BadgeTone::Warning));
+        assert_eq!(digest.attention_note(), None);
+        assert_eq!(
+            digest.spoken(),
+            "Merge in progress, 1 file changed, 4 lines added, 1 removed"
+        );
+    }
+
+    #[test]
+    fn ordinary_edits_without_conflicts_or_operations_keep_plain_headline() {
+        let mut snap = snapshot();
+        snap.status.dirty = DirtyState {
+            staged: 0,
+            unstaged: 1,
+            untracked: 0,
+            conflicted: 0,
+            submodule: 0,
+        };
+        snap.status.entries = vec![changed(
+            repo_path("app.py"),
+            ChangeArea::Unstaged,
+            ChangeKind::Modified,
+            Some((3, 1)),
+        )];
+        snap.operation = None;
+
+        let source = SourceControlModel::ready(main_key(), &snap);
+        let digest = digest_of(&source, None).expect("digest");
+        assert_eq!(digest.conflicts, 0);
+        assert_eq!(digest.operation, None);
+        assert_eq!(digest.headline(), "1 file changed");
+        assert_eq!(digest.headline_tone(), None);
+        assert_eq!(digest.attention_note(), None);
+        assert_eq!(digest.spoken(), "1 file changed, 3 lines added, 1 removed");
     }
 }

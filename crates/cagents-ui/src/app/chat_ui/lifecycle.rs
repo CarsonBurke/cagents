@@ -14,6 +14,31 @@ pub(super) fn account_binding_failed(provider: Provider, error: String) -> Trans
     )
 }
 
+/// Formats a missing-CLI notice for `name`, omitting `"there"` on this
+/// computer and reserving it for a remote device named in `remote`.
+pub(super) fn format_missing_provider_note(
+    name: &str,
+    remote: Option<&str>,
+    instead: Option<&str>,
+    tried: bool,
+) -> String {
+    let (place, there) = match remote {
+        Some(device) => (device, " there"),
+        None => ("this computer", ""),
+    };
+    match instead {
+        Some(other) => format!(
+            "{name} isn't installed on {place}. Choose a model under {other} in the model menu, or install {name}{there}."
+        ),
+        None if tried => {
+            format!("{name} isn't installed on {place}. Install it{there}, then try again.")
+        }
+        None => {
+            format!("{name} isn't installed on {place}. Install it{there} to start this chat.")
+        }
+    }
+}
+
 impl Cagents {
     /// The conversation this window's own first send from draft `card` has
     /// already queued for storage, while that send is still saving.
@@ -379,6 +404,7 @@ impl Cagents {
         runtime.close_account_picker();
         runtime.permission_picker = false;
         runtime.error = None;
+        runtime.missing_cli_failure = None;
         runtime.drop_attempt_note();
         runtime.release_start_block();
         runtime.completion.restart(true);
@@ -422,7 +448,7 @@ impl Cagents {
         tried: bool,
     ) -> String {
         let name = provider.label();
-        let place = conversation_place();
+        let remote = crate::device::selected().map(|device| device.name.as_str());
         let instead = draft
             .then(|| {
                 view::MODEL_FAMILIES.into_iter().find(|other| {
@@ -430,17 +456,25 @@ impl Cagents {
                 })
             })
             .flatten();
-        match instead {
-            Some(other) => format!(
-                "{name} isn't installed on {place}. Choose a model under {} in the model menu, or install {name} there.",
-                view::family_label(other)
-            ),
-            None if tried => {
-                format!("{name} isn't installed on {place}. Install it there, then try again.")
+        format_missing_provider_note(name, remote, instead.map(view::family_label), tried)
+    }
+
+    /// What action a chat pane offers beside a missing-CLI notice for
+    /// `provider`: one-click install on this computer when Accounts confirms
+    /// it is absent, opening Accounts on a remote device or before discovery
+    /// answers, or trying again once installed.
+    pub(in crate::app::chat_ui) fn missing_cli_action(
+        &self,
+        provider: Provider,
+    ) -> MissingCliAction {
+        if !crate::device::is_remote() && self.account_ui.cli_missing(provider) {
+            MissingCliAction::Install {
+                installing: self.account_ui.installing(provider),
             }
-            None => {
-                format!("{name} isn't installed on {place}. Install it there to start this chat.")
-            }
+        } else if self.account_ui.cli_installed(provider) == Some(true) {
+            MissingCliAction::Installed
+        } else {
+            MissingCliAction::OpenAccounts
         }
     }
 
@@ -4107,6 +4141,7 @@ impl Cagents {
         self.chat_ui.capacity_offers.remove(&card);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             runtime.capacity_refusal = None;
+            runtime.missing_cli_failure = None;
             runtime.view_refused = None;
             if intent == chat::Intent::Resume && runtime.resumes_in_place() {
                 runtime.freeze_resume_source();

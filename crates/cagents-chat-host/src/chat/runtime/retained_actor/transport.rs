@@ -728,6 +728,9 @@ struct Remote {
     /// The newest messages, where the final snapshot's window ends before
     /// them and they were published. Set before the snapshot is.
     final_newest: Mutex<Option<Arc<final_snapshot::Newest>>>,
+    /// The final snapshot as it was published, where there are newest messages
+    /// beside it: readers move the one above between the two.
+    final_left: Mutex<Option<Arc<Snapshot>>>,
     environment: Mutex<crate::terminal_ipc::ChatExecutionEnvironment>,
     launch_account_scope: Result<crate::account::scope::LaunchAccountScope, String>,
     recovery_environment: BTreeMap<String, String>,
@@ -1125,6 +1128,7 @@ impl RemoteActor {
             publication: Mutex::new(()),
             final_snapshot: Mutex::new(None),
             final_newest: Mutex::new(None),
+            final_left: Mutex::new(None),
             environment: Mutex::new(crate::terminal_ipc::ChatExecutionEnvironment(
                 Default::default(),
             )),
@@ -1263,6 +1267,18 @@ impl RemoteActor {
             state.outbox_latest = 1;
         }
         actor
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ended_showing_fixture(last: Snapshot, newest: Option<Snapshot>) -> Self {
+        let actor = Self::fixture();
+        actor.publish_closed_inner(last, newest.map(final_snapshot::Newest::of), None);
+        actor
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn chat_fixture(&self) -> crate::model::TerminalId {
+        self.0.source.id
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2101,6 +2117,7 @@ impl RemoteActor {
             publication: Mutex::new(()),
             final_snapshot: Mutex::new(None),
             final_newest: Mutex::new(None),
+            final_left: Mutex::new(None),
             environment: Mutex::new(attached.execution_environment),
             launch_account_scope: attached.launch_account_scope,
             recovery_environment: attached.recovery_environment,
@@ -2532,6 +2549,9 @@ impl RemoteActor {
         }
         let snapshot_parked = snapshot.provider_parked;
         let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
+        let snapshot = Arc::new(snapshot);
+        *self.0.final_left.lock().unwrap_or_else(|p| p.into_inner()) =
+            newest.is_some().then(|| snapshot.clone());
         *self
             .0
             .final_newest
@@ -2541,7 +2561,7 @@ impl RemoteActor {
             .0
             .final_snapshot
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(snapshot));
+            .unwrap_or_else(|p| p.into_inner()) = Some(snapshot);
         self.0.stop.store(true, Ordering::Release);
         self.0.wake.notify();
         self.abandon_replies();

@@ -73,6 +73,7 @@ fn target(
         }
     }
     let home = home.ok_or("Add -R OWNER/REPOSITORY, or give the link instead of the number")?;
+    home.validate_plain().map_err(|error| error.to_string())?;
     Ok((home, numbers))
 }
 
@@ -90,13 +91,15 @@ fn repository_key(repository: &str, hostname: &str) -> Result<GitHubRepoKey, Str
     {
         return Err("Use a GitHub hostname without a path or credentials".into());
     }
-    GitHubRepoKey::new(
+    let key = GitHubRepoKey::new(
         url.host_str().ok_or("Missing GitHub hostname")?,
         url.port(),
         owner,
         name,
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    key.validate_plain().map_err(|error| error.to_string())?;
+    Ok(key)
 }
 
 /// When running the command again reads GitHub again, `due` being in Unix
@@ -399,6 +402,51 @@ mod tests {
             .command;
         assert!(!staged_command_requires_daemon(&command));
         assert!(!routes_to_staged_owner(&command));
+    }
+
+    #[test]
+    fn repository_validation_rejects_url_metacharacters_and_accepts_github_names() {
+        for repository in [
+            "Owner/Repo",
+            "Org_1.2-3/Repo_4.5-6",
+            "octo-org/.github",
+            "A0_.-z9/Z9-._a0.git",
+        ] {
+            assert!(
+                repository_key(repository, "github.com").is_ok(),
+                "{repository}"
+            );
+        }
+        for repository in [
+            "o/r?foo=bar",
+            "o?foo=bar/r",
+            "o/r#frag",
+            "o#frag/r",
+            "o/r%2f..",
+            "o%20x/r",
+            "o/r name",
+            "o name/r",
+            "o/r/extra",
+            "./r",
+            "../r",
+            "o/.",
+            "o/..",
+        ] {
+            assert!(
+                repository_key(repository, "github.com").is_err(),
+                "{repository}"
+            );
+        }
+        for link in [
+            "https://github.com/o/r%3Ffoo=bar/pull/7",
+            "https://github.com/o/r%23frag/pull/7",
+            "https://github.com/o/r%252f../pull/7",
+            "https://github.com/o/r%20name/pull/7",
+            "https://github.com/o%20name/r/issues/7",
+        ] {
+            let parsed = [link.parse::<Numbered>().unwrap()];
+            assert!(target(None, "github.com", &parsed).is_err(), "{link}");
+        }
     }
 
     #[test]

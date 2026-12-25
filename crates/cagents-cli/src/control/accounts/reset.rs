@@ -537,16 +537,12 @@ fn quoted_labels(resets: &[&UsageReset]) -> Vec<String> {
 fn retry_command(request: &ConsumeRequest, scope: &str, device: &str) -> String {
     format!(
         "cagents --device {} account reset {} --reset-id {} --scope {} --idempotency-key {} --yes",
-        shell_operand(device),
+        super::super::format::shell_word(device),
         request.account,
-        shell_operand(&request.reset_id),
-        shell_operand(scope),
+        super::super::format::shell_word(&request.reset_id),
+        super::super::format::shell_word(scope),
         request.idempotency_key
     )
-}
-
-fn shell_operand(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
 fn submit(client: &mut ControlClient, request: ConsumeRequest) -> Result<ConsumeOutcome, AppError> {
@@ -1050,7 +1046,7 @@ mod tests {
             expected_identity: None,
         };
         let command = retry_command(&request, &selected.scope, "local");
-        assert!(command.contains("--reset-id 'original-credit'"));
+        assert!(command.contains("--reset-id original-credit"));
         assert!(command.contains("--scope 'Account limits'"));
         assert!(command.contains("--idempotency-key original-key"));
         assert!(!command.contains("next-credit"));
@@ -1091,8 +1087,8 @@ mod tests {
             expected_identity: None,
         };
         let command = retry_command(&request, "Weekly", "remote-work");
-        assert!(command.starts_with("cagents --device 'remote-work' account reset claude/system "));
-        assert!(command.contains("--reset-id 'cedar_ember/grant'"));
+        assert!(command.starts_with("cagents --device remote-work account reset claude/system "));
+        assert!(command.contains("--reset-id cedar_ember/grant"));
         assert!(command.contains("--idempotency-key original-key"));
         let parsed = Cli::try_parse_from([
             "cagents",
@@ -1111,9 +1107,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(parsed.global.device.as_deref(), Some("remote-work"));
-        assert!(
-            retry_command(&request, "Weekly", "local").starts_with("cagents --device 'local' ")
-        );
+        assert!(retry_command(&request, "Weekly", "local").starts_with("cagents --device local "));
     }
     #[test]
     fn combined_confirmation_names_both_cleared_windows_and_current_count() {

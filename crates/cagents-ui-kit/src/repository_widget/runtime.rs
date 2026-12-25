@@ -171,6 +171,7 @@ impl RepositoryRuntime {
             diff_viewport: ListViewport::default(),
             pending_diff_anchor: None,
             pending_diff_source: None,
+            pending_reviewed_line: None,
             opens_at: None,
             pending_start: None,
             diff_layout_revision: 0,
@@ -444,8 +445,11 @@ impl RepositoryRuntime {
         // A saved place names a row that is about to be another.
         let other = 1 - self.diff_mode_index();
         self.viewports.diff[other] = None;
+        if self.viewports.diff.iter().all(Option::is_none) {
+            self.viewports.diff_basis = None;
+        }
         for (_, anchors) in &mut self.retained_viewports {
-            anchors.diff = [None; 2];
+            anchors.clear_diff();
         }
         // So does one still waiting, unless it is above the rows. The rows on
         // screen are at it, and are followed to the next ones.
@@ -4773,6 +4777,7 @@ impl RepositoryRuntime {
     /// drains, and leak that session.
     pub(super) fn push_lsp_close(&mut self) {
         self.pending_diff_source = None;
+        self.pending_reviewed_line = None;
         self.push_lsp_close_notification();
         // The buffer the strip was searching is going away, and a strip left
         // mounted over the next one would hold it in search mode while
