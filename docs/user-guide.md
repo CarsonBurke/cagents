@@ -483,8 +483,9 @@ or while a rebase waits for a conflict to be resolved. A file opened from
 pane says **No changes left**.
 
 To stage, unstage or revert one change of a file from the keyboard, move the
-caret to it and open the diff's menu with the Menu key or **Shift+F10**. The
-caret then moves on to the next change.
+caret to it and open the diff's menu with the Menu key or **Shift+F10**. For
+some of its lines, select them and press **Space** or **Delete**. The caret then
+moves on to the next change.
 
 The Source control, Files and Search views:
 
@@ -2309,7 +2310,8 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   the selected lines; in the staged comparison it unstages them. **Revert**, or
   **Delete**, takes only those changes out of the file, and Undo brings them
   back. In a split diff a row counts with both its lines. A new or deleted file
-  is staged whole.
+  is staged whole. **Stage this change** and **Revert this change** take the
+  whole change that the lines are part of.
 - **Ask about these lines** puts the selected lines, and where they
   are, in the message box of a chat. When you opened the diff from a change a
   chat reported, that chat gets them. Otherwise they go to an open chat known

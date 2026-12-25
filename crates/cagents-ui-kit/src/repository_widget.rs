@@ -32,7 +32,7 @@ mod typing;
 mod update;
 mod view;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
-pub use diff_selection::LinesRef;
+pub use diff_selection::{DiffKeyboard, LinesRef};
 pub use file_host::{DeviceFiles, FileHost};
 pub use match_target::{MatchMiss, MatchTarget};
 pub use runtime::ClosingSave;
@@ -226,14 +226,6 @@ impl RepositoryFile {
             | DiffBasis::PullRequest { .. }
             | DiffBasis::PullRequestSince { .. } => true,
         }
-    }
-
-    /// Whether Git lists the file as unmerged, which it does under Conflicts
-    /// and neither as staged nor as unstaged.
-    fn in_conflict(&self) -> bool {
-        self.status
-            .as_deref()
-            .is_some_and(|status| status.contains('U') || matches!(status, "AA" | "DD"))
     }
 
     /// The rename or copy source the old side of this comparison must read.
@@ -1297,13 +1289,13 @@ pub enum DiffTextCommand {
     /// Stages them, or unstages them in the staged comparison.
     StageLines,
     RevertLines,
+    /// [`Self::StageLines`] for the whole change that has them.
+    StageChange,
+    RevertChange,
     OpenInEditor,
     AskAgent,
     /// Begins a review comment on the lines.
     Comment,
-    /// Stages the change the caret is in, or unstages it when false.
-    StageChange(bool),
-    RevertChange,
     SelectAll,
     Find,
 }
@@ -3455,9 +3447,9 @@ pub struct RepositoryRuntime {
     /// A Git mutation of this worktree has been admitted and has not
     /// finished, so the comparison on screen may already be out of date.
     index_mutation_in_flight: bool,
-    /// The line of the change last reverted, until the host has said so; see
-    /// [`RepositoryRuntime::take_reverted_line`].
-    reverted_line: Option<u32>,
+    /// What was last reverted, until the host has said so; see
+    /// [`RepositoryRuntime::take_reverted`].
+    reverted: Option<String>,
     /// Last comparison stays readable while Git refreshes this file, or
     /// while it is rebuilt in a new presentation.
     stale_diff: Option<RetainedDiff>,

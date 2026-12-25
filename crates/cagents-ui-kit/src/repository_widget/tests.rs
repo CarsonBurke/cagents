@@ -16083,10 +16083,13 @@ fn reverting_a_hunk_is_one_undoable_buffer_edit() {
         let last = model.hunks.len() - 1;
         let hunk = model.hunk_ref(last).unwrap();
         let line = hunk.hunk.after.start + 1;
-        assert_eq!(runtime.take_reverted_line(), None);
+        assert_eq!(runtime.take_reverted(), None);
         drop(runtime.update(RepositoryAction::RevertHunk { card, hunk }));
-        assert_eq!(runtime.take_reverted_line(), Some(line));
-        assert_eq!(runtime.take_reverted_line(), None, "it is said once");
+        assert_eq!(
+            runtime.take_reverted(),
+            Some(format!("the change at line {line}"))
+        );
+        assert_eq!(runtime.take_reverted(), None, "it is said once");
         let (span, restored) = model.hunk_reversal(last).unwrap();
         let mut expected = after.to_owned();
         expected.replace_range(span, restored);

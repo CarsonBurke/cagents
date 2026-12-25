@@ -237,11 +237,11 @@ impl Cagents {
             _ => Task::none(),
         };
         if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card)
-            && let Some(line) = runtime.take_reverted_line()
+            && let Some(reverted) = runtime.take_reverted()
         {
             self.status = Some(TransientNotice::success(
                 Raised::Asked,
-                format!("Reverted the change at line {line}"),
+                format!("Reverted {reverted}"),
             ));
         }
         // Every buffer transition the action caused is recorded on the

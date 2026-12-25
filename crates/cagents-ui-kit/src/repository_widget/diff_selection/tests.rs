@@ -569,25 +569,18 @@ fn the_menu_stages_or_reverts_the_change_at_the_caret() {
     ] {
         pane.runtime
             .select(Some(Selection::caret(UNIFIED, At { row, byte: 0 })));
-        let entries = pane.runtime.hunk_entries();
-        assert_eq!(
-            entries
+        let entries = pane.runtime.change_entries();
+        for label in ["Stage this change", "Revert this change"] {
+            let (_, _, refusal) = entries
                 .iter()
-                .map(|(label, _, refusal)| (*label, refusal.is_none()))
-                .collect::<Vec<_>>(),
-            [
-                ("Stage this change", hunk.is_some()),
-                ("Revert this change", hunk.is_some())
-            ],
-            "row {row}"
-        );
+                .find(|(named, ..)| named == label)
+                .expect("it is offered");
+            assert_eq!(refusal.is_none(), hunk.is_some(), "{label}, row {row}");
+        }
         let Some(hunk) = hunk else { continue };
-        let staged = pane
-            .runtime
-            .diff_text_command(card, DiffTextCommand::StageChange(true));
         let RepositoryAction::StageHunk {
             hunk: asked, stage, ..
-        } = message(staged)
+        } = pane.runtime.text_action(card, DiffTextCommand::StageChange)
         else {
             panic!("it stages");
         };
@@ -595,10 +588,10 @@ fn the_menu_stages_or_reverts_the_change_at_the_caret() {
         assert_eq!(asked.hunk, pane.runtime.diff_model().unwrap().hunks[hunk]);
     }
 
-    drop(
-        pane.runtime
-            .diff_text_command(card, DiffTextCommand::RevertChange),
-    );
+    let revert = pane
+        .runtime
+        .text_action(card, DiffTextCommand::RevertChange);
+    drop(pane.runtime.update(revert));
     assert!(pane.runtime.is_dirty(), "the last change is taken back");
 }
 
@@ -617,22 +610,28 @@ fn the_menu_says_that_hidden_whitespace_withholds_a_change() {
     let model = pane.runtime.diff_model().unwrap();
     let row = model.change_starts(DiffMode::Inline)[0];
     assert!(pane.runtime.hunks_withheld());
-    pane.runtime
-        .select(Some(Selection::caret(UNIFIED, At { row, byte: 0 })));
+    pane.runtime.select(Some(Selection {
+        side: UNIFIED,
+        anchor: At { row, byte: 0 },
+        head: At {
+            row: row + 1,
+            byte: 1,
+        },
+    }));
     assert_eq!(
         pane.runtime
-            .hunk_entries()
+            .change_entries()
             .iter()
-            .map(|(label, _, refusal)| (*label, *refusal))
+            .map(|(label, _, refusal)| (&**label, *refusal))
             .collect::<Vec<_>>(),
         [
             (
                 "Stage this change",
-                Some("Show whitespace to stage one change")
+                Some("Show whitespace to stage part of the file")
             ),
             (
                 "Revert this change",
-                Some("Show whitespace to revert one change")
+                Some("Show whitespace to revert part of the file")
             )
         ]
     );
@@ -680,21 +679,6 @@ fn the_menu_says_where_to_undo_a_stage_the_pane_followed() {
 
         let reason = runtime.followed_refusal();
         assert!(reason.is_some_and(|reason| reason.ends_with(&format!("from {section}"))));
-        for status in ["UU", "AA", "DU"] {
-            let conflict = RepositoryFile {
-                staged: true,
-                unstaged: true,
-                status: Some(status.into()),
-                ..file(stage)
-            };
-            list(runtime, card, vec![conflict]);
-            assert_eq!(runtime.diff_basis, basis);
-            let resolves = runtime.followed_refusal().unwrap();
-            assert!(resolves.ends_with("from Conflicts"), "{status}: {resolves}");
-        }
-        list(runtime, card, vec![file(stage)]);
-        show(runtime, BEFORE, AFTER);
-        assert_eq!(runtime.followed_refusal(), reason);
 
         let row = runtime
             .diff_model()
@@ -706,8 +690,29 @@ fn the_menu_says_where_to_undo_a_stage_the_pane_followed() {
         } else {
             "Stage this change"
         };
-        let (named, _, refusal) = runtime.hunk_entries()[0];
-        assert_eq!((named, refusal), (label, reason));
+        // The key says the same of the selected lines, and so does the entry
+        // for the change they are part of.
+        let entries = runtime.change_entries();
+        let refusal = |command: DiffTextCommand| {
+            entries
+                .iter()
+                .find(|(_, offered, _)| *offered == command)
+                .and_then(|(_, _, refusal)| *refusal)
+        };
+        assert_eq!(refusal(DiffTextCommand::StageLines), reason);
+        assert_eq!(refusal(DiffTextCommand::StageChange), reason);
+        assert!(entries.iter().any(|(named, ..)| named == label));
+        let line = |byte| At { row, byte };
+        runtime.select(Some(Selection {
+            side: UNIFIED,
+            anchor: line(0),
+            head: line(4),
+        }));
+        let space = keyboard::Key::Character(" ".into());
+        assert!(matches!(
+            runtime.diff_text_key(card, &space),
+            Some(RepositoryAction::LinesRefused { reason: said, .. }) if Some(said) == reason
+        ));
 
         // Opened from there, it is what the reader asked for.
         drop(runtime.update(RepositoryAction::OpenWorkingDiff {
@@ -717,6 +722,41 @@ fn the_menu_says_where_to_undo_a_stage_the_pane_followed() {
         }));
         show(runtime, BEFORE, AFTER);
         assert_eq!(runtime.followed_refusal(), None);
+    }
+}
+
+/// A file read as staged that comes into conflict, at once or after it was
+/// unstaged, is in neither of those lists.
+#[test]
+fn a_followed_file_in_conflict_is_sent_to_the_conflicts() {
+    for unstaged_first in [false, true] {
+        let mut pane = Pane::new(BEFORE, AFTER);
+        let card = pane.card;
+        let runtime = &mut pane.runtime;
+        let file = |staged, unstaged| RepositoryFile {
+            staged,
+            unstaged,
+            conflicted: staged && unstaged,
+            ..listed(&Pane::new(BEFORE, AFTER).runtime)
+        };
+        drop(runtime.update(RepositoryAction::OpenWorkingDiff {
+            card,
+            file: file(true, false),
+            basis: DiffBasis::HeadToIndex,
+        }));
+        show(runtime, BEFORE, AFTER);
+        if unstaged_first {
+            list(runtime, card, vec![file(false, true)]);
+            not_committed(runtime, card);
+            show(runtime, BEFORE, AFTER);
+        }
+        list(runtime, card, vec![file(true, true)]);
+        if !unstaged_first {
+            not_committed(runtime, card);
+        }
+        assert_eq!(runtime.diff_basis, DiffBasis::IndexToWorktree);
+        let reason = runtime.followed_refusal().expect("it isn't staged now");
+        assert!(reason.ends_with("from Conflicts"), "{reason}");
     }
 }
 
@@ -1290,10 +1330,10 @@ fn lines_that_changed_under_a_selection_are_neither_staged_nor_reverted() {
     assert!(!pane.runtime.selection_altered());
 }
 
-/// Once the selected lines are gone, as after staging them, the keyboard goes
-/// on from where they were.
+/// Once the selected lines are staged, the keyboard goes on with what is left
+/// of the change they were in.
 #[test]
-fn the_caret_stays_where_staged_lines_were() {
+fn the_caret_goes_on_from_where_staged_lines_were() {
     let mut pane = Pane::new(BEFORE, AFTER);
     let (from, to) = (pane.at(UNIFIED, 4, 0.0), pane.at(UNIFIED, 4, 8.0));
     pane.drag(from, to);
@@ -1307,5 +1347,84 @@ fn the_caret_stays_where_staged_lines_were() {
     );
     let selection = pane.runtime.selection().unwrap();
     assert!(selection.is_empty());
-    assert_eq!(selection.head, At { row: 4, byte: 0 });
+    // "let new" is still to be staged, between "let old" and "print(new)".
+    assert_eq!(selection.head, At { row: 2, byte: 0 });
+    assert!(pane.runtime.take_reveal());
+}
+
+/// Lines staged from the middle of a change leave the caret on the next one
+/// below them, in either layout, not back at the change's start. With none
+/// below, it goes to what is left above.
+#[test]
+fn staging_some_lines_goes_on_below_them() {
+    let after = "a\n1\n2\n3\n4\nb\n";
+    for split in [false, true] {
+        let mut pane = Pane::new("a\nb\n", after);
+        if split {
+            pane = pane.split();
+        }
+        let side = if split { NEW } else { UNIFIED };
+        pane.runtime.set_keyboard(true);
+        for (rows, index, next) in [((2, 3), "a\n2\n3\nb\n", 4), ((4, 4), "a\n2\n3\n4\nb\n", 1)] {
+            pane.runtime.select(Some(Selection {
+                side,
+                anchor: At {
+                    row: rows.0,
+                    byte: 0,
+                },
+                head: At {
+                    row: rows.1,
+                    byte: 1,
+                },
+            }));
+            show(&mut pane.runtime, index, after);
+            let caret = pane.runtime.selection().expect("a caret to go on from");
+            assert!(caret.is_empty());
+            assert_eq!(caret.head.row, next, "{split}");
+        }
+    }
+}
+
+/// The menu offers the selected lines, and the whole change beside them only
+/// when they are part of one, so that no two entries do the same.
+#[test]
+fn the_menu_offers_a_change_beside_some_of_its_lines() {
+    let mut pane = Pane::new("a\nb\nc\n", "A\nb\nc\nd\ne\n");
+    let card = pane.card;
+    // The rows are -a, +A, b, c, +d and +e.
+    for (first, last, expected) in [
+        (0, 1, vec!["Stage this change", "Revert this change"]),
+        (
+            2,
+            4,
+            vec![
+                "Stage 1 added line",
+                "Revert 1 added line",
+                "Stage this change",
+                "Revert this change",
+            ],
+        ),
+        (1, 4, vec!["Stage 2 added lines", "Revert 2 added lines"]),
+    ] {
+        pane.runtime.select(Some(Selection {
+            side: UNIFIED,
+            anchor: At {
+                row: first,
+                byte: 0,
+            },
+            head: At { row: last, byte: 1 },
+        }));
+        let entries = pane.runtime.change_entries();
+        let labels: Vec<&str> = entries.iter().map(|(label, ..)| &**label).collect();
+        assert_eq!(labels, expected);
+        assert!(entries.iter().all(|(_, _, refusal)| refusal.is_none()));
+    }
+
+    // Reverted lines are named as the menu named them.
+    let action = pane.runtime.text_action(card, DiffTextCommand::RevertLines);
+    drop(pane.runtime.update(action));
+    assert_eq!(
+        pane.runtime.take_reverted().as_deref(),
+        Some("2 added lines")
+    );
 }

@@ -215,6 +215,46 @@ fn carried(
     })
 }
 
+/// A caret at the start of `row`, on its new side where it has one.
+fn caret_on(model: &DiffModel, mode: DiffMode, row: usize) -> Selection {
+    let side = match mode {
+        DiffMode::Inline => UNIFIED,
+        DiffMode::Split if line(model, NEW, row).is_some() => NEW,
+        DiffMode::Split => OLD,
+    };
+    Selection::caret(side, At { row, byte: 0 })
+}
+
+/// Whether `selection` has a line that was added or removed.
+fn has_change(model: &DiffModel, mode: DiffMode, selection: Selection) -> bool {
+    Lines::new(model, mode, selection.rows()).has_change()
+}
+
+/// Where the keyboard goes on from when the lines of `selection`, made in
+/// `from`, are gone from `to`, or are no change there any more: the first
+/// changed line from where the two begin to differ, as after staging some
+/// lines or a whole change, or else the last change. A selection without a
+/// change goes on from the line nearest to it.
+fn resumed(
+    from: &DiffModel,
+    to: &DiffModel,
+    mode: DiffMode,
+    selection: Selection,
+) -> Option<Selection> {
+    let rows = to.row_count(mode);
+    let row = if has_change(from, mode, selection) {
+        let alike = (0..rows.min(from.row_count(mode)))
+            .take_while(|row| same_rows(from, *row..row + 1, to, *row..row + 1, mode))
+            .count();
+        (alike..rows)
+            .find(|row| Lines::new(to, mode, *row..row + 1).has_change())
+            .or_else(|| to.change_starts(mode).last().copied())?
+    } else {
+        corresponding_row((from, mode), selection.head.row, (to, mode)).min(rows.checked_sub(1)?)
+    };
+    Some(caret_on(to, mode, row))
+}
+
 /// Whether `old` rows of `from` show just what `new` rows of `to` do, on both
 /// sides and in how their lines end.
 fn same_rows(
@@ -319,23 +359,26 @@ impl RepositoryRuntime {
         if !held.is_of(previous, mode) || held.is_of(model, mode) {
             return;
         }
-        let (from, altered) = (held.selection, held.altered);
-        let held = carried(previous, model, mode, from).map(|selection| Held {
-            altered: altered || !same_rows(previous, from.rows(), model, selection.rows(), mode),
-            ..Held::new(model, mode, selection)
+        let altered = held.altered;
+        let kept = carried(previous, model, mode, selection).filter(|kept| {
+            !(state.keyboard
+                && has_change(previous, mode, selection)
+                && !has_change(model, mode, *kept))
         });
-        // The keyboard goes on from where the lines were, as after staging
-        // them.
-        state.held = held.or_else(|| {
-            let last = model.row_count(mode).checked_sub(1)?;
-            let row = from.ends().0.row.min(last);
-            let side = [from.side, NEW, OLD]
-                .into_iter()
-                .find(|side| line(model, *side, row).is_some())?;
-            state
-                .keyboard
-                .then(|| Held::new(model, mode, Selection::caret(side, At { row, byte: 0 })))
-        });
+        state.held = if let Some(kept) = kept {
+            let altered =
+                altered || !same_rows(previous, selection.rows(), model, kept.rows(), mode);
+            Some(Held {
+                altered,
+                ..Held::new(model, mode, kept)
+            })
+        } else if state.keyboard {
+            let next = resumed(previous, model, mode, selection);
+            state.reveal |= next.is_some_and(|next| has_change(model, mode, next));
+            next.map(|next| Held::new(model, mode, next))
+        } else {
+            None
+        };
     }
 
     /// Moves the selection to layout `mode` of the comparison on screen.
@@ -375,47 +418,93 @@ impl RepositoryRuntime {
     }
 
     /// The menu's entries that stage or unstage the selected lines, and revert
-    /// them, where the comparison has such actions.
+    /// them, where the comparison has such actions, and those for the whole
+    /// change when the lines are part of one.
     fn change_entries(&self) -> Vec<Entry> {
         let offers = self.hunk_offers();
         let lines = self.selected_diff_lines().map(|(lines, _)| lines);
         let count = lines.as_ref().and_then(Lines::count);
-        let entry = |verb: &str, command, refusal: &dyn Fn(&Lines<'_>) -> Option<&'static str>| {
-            let refusal = match (&lines, &count) {
-                (Some(lines), Some(_)) => self.lines_withheld().or_else(|| refusal(lines)),
-                _ => Some("No changed line is selected"),
-            };
-            let what = count.as_deref().unwrap_or("lines");
-            (format!("{verb} {what}").into(), command, refusal)
+        let change = lines.as_ref().and_then(Lines::change);
+        let part = matches!(change, Some((_, false)));
+        let what = match (&count, change) {
+            (Some(count), None | Some((_, false))) => count.as_str(),
+            _ => "this change",
+        };
+        // Lines and changes are refused alike, but for what only some lines
+        // of a file can't do.
+        let refused = |refusal: Option<&'static str>| {
+            if lines.is_none() {
+                Some("Nothing is selected")
+            } else if count.is_none() {
+                Some("No changed line is selected")
+            } else {
+                refusal.or_else(|| self.lines_withheld())
+            }
         };
         let mut entries = Vec::new();
+        let mut whole: Vec<Entry> = Vec::new();
         if let Some(stage) = offers.stage {
-            entries.push(entry(
-                if stage { "Stage" } else { "Unstage" },
+            let verb = if stage { "Stage" } else { "Unstage" };
+            let refusal = refused(self.hunk_stage_refusal(stage));
+            let own = || self.staged_lines(lines.as_ref()?, stage).err();
+            entries.push((
+                format!("{verb} {what}").into(),
                 DiffTextCommand::StageLines,
-                &|lines| self.staged_lines(lines, stage).err(),
+                refusal.or_else(own),
+            ));
+            whole.push((
+                format!("{verb} this change").into(),
+                DiffTextCommand::StageChange,
+                refusal,
             ));
         }
         if offers.revert {
-            entries.push(entry("Revert", DiffTextCommand::RevertLines, &|lines| {
-                self.reverted_lines(lines).err()
-            }));
+            let refusal = refused(self.hunk_revert_refusal());
+            let own = || self.reverted_lines(lines.as_ref()?).err();
+            entries.push((
+                format!("Revert {what}").into(),
+                DiffTextCommand::RevertLines,
+                refusal.or_else(own),
+            ));
+            whole.push((
+                "Revert this change".into(),
+                DiffTextCommand::RevertChange,
+                refusal,
+            ));
+        }
+        if part {
+            entries.append(&mut whole);
         }
         entries
+    }
+
+    /// The change that has the selected lines, when only one has.
+    fn selected_change(&self) -> Option<HunkRef> {
+        let (lines, _) = self.selected_diff_lines()?;
+        self.diff_model()?.hunk_ref(lines.change()?.0)
     }
 
     /// What a menu's `command`, or its key, asks for.
     fn text_action(&self, card: CardId, command: DiffTextCommand) -> RepositoryAction {
         let stage = self.hunk_offers().stage;
-        match (command, self.lines_ref(), stage) {
-            (DiffTextCommand::StageLines, Some(lines), Some(stage)) => {
-                RepositoryAction::StageLines { card, lines, stage }
-            }
-            (DiffTextCommand::RevertLines, Some(lines), _) => {
-                RepositoryAction::RevertLines { card, lines }
-            }
-            _ => RepositoryAction::DiffText { card, command },
-        }
+        let action = match command {
+            DiffTextCommand::StageLines => self
+                .lines_ref()
+                .zip(stage)
+                .map(|(lines, stage)| RepositoryAction::StageLines { card, lines, stage }),
+            DiffTextCommand::RevertLines => self
+                .lines_ref()
+                .map(|lines| RepositoryAction::RevertLines { card, lines }),
+            DiffTextCommand::StageChange => self
+                .selected_change()
+                .zip(stage)
+                .map(|(hunk, stage)| RepositoryAction::StageHunk { card, hunk, stage }),
+            DiffTextCommand::RevertChange => self
+                .selected_change()
+                .map(|hunk| RepositoryAction::RevertHunk { card, hunk }),
+            _ => None,
+        };
+        action.unwrap_or(RepositoryAction::DiffText { card, command })
     }
 
     /// What Space and Delete do to the selected lines, as the menu says.
@@ -540,7 +629,10 @@ impl RepositoryRuntime {
             DiffTextCommand::CopyPatch => self.diff_patch(),
             DiffTextCommand::CopyReference => self.diff_reference(),
             // [`Self::text_action`] sends these as actions of their own.
-            DiffTextCommand::StageLines | DiffTextCommand::RevertLines => None,
+            DiffTextCommand::StageLines
+            | DiffTextCommand::RevertLines
+            | DiffTextCommand::StageChange
+            | DiffTextCommand::RevertChange => None,
             DiffTextCommand::OpenInEditor => {
                 return self
                     .editor_line()
@@ -554,17 +646,6 @@ impl RepositoryRuntime {
             }
             // The menu begins the comment itself, with the review it is part of.
             DiffTextCommand::Comment => None,
-            DiffTextCommand::StageChange(stage) => {
-                return self.hunk_at_caret().map_or_else(Task::none, |hunk| {
-                    Task::done(RepositoryAction::StageHunk { card, hunk, stage })
-                });
-            }
-            DiffTextCommand::RevertChange => {
-                return match self.hunk_at_caret() {
-                    Some(hunk) => self.revert_hunk(card, &hunk),
-                    None => Task::none(),
-                };
-            }
             DiffTextCommand::SelectAll => {
                 let side = self.selection().map_or(
                     if self.diff_mode == DiffMode::Split {
@@ -602,40 +683,6 @@ impl RepositoryRuntime {
             self.line(selection.side, selection.head.row)
                 .map(str::to_owned)
         })
-    }
-
-    /// The change that has the caret's line.
-    fn hunk_at_caret(&self) -> Option<HunkRef> {
-        let (model, selection) = (self.diff_model()?, self.selection()?);
-        model.hunk_ref(change_at(model, self.diff_mode, selection.head.row)?)
-    }
-
-    /// What the menu does with the change that has the caret's line, where
-    /// this comparison offers it.
-    fn hunk_entries(&self) -> Vec<Entry> {
-        let offers = self.hunk_offers();
-        let refused = if self.selection().is_none() {
-            Some("Nothing is selected")
-        } else if self.hunk_at_caret().is_none() {
-            Some("This line hasn’t changed")
-        } else {
-            None
-        };
-        let mut entries = Vec::new();
-        if let Some(stage) = offers.stage {
-            let label = if stage {
-                "Stage this change"
-            } else {
-                "Unstage this change"
-            };
-            let refusal = refused.or_else(|| self.hunk_stage_refusal(stage));
-            entries.push((label, DiffTextCommand::StageChange(stage), refusal));
-        }
-        if offers.revert {
-            let refusal = refused.or_else(|| self.hunk_revert_refusal());
-            entries.push(("Revert this change", DiffTextCommand::RevertChange, refusal));
-        }
-        entries
     }
 
     /// The selected lines as a review comment names them, all on one side: the
@@ -684,7 +731,25 @@ impl RepositoryRuntime {
                 .is_none()
                 .then(|| self.editor_line_refusal())
         });
+        let mut comment = None;
+        let mut about_change = self.change_entries();
+        if let Some(review) = review {
+            let lines = self.commented_lines();
+            comment =
+                lines.and_then(|(side, first, last)| review.comment_action(side, first, last));
+            let label = if lines.is_some_and(|(_, first, last)| first != last) {
+                "Comment on selected lines"
+            } else {
+                "Comment on this line"
+            };
+            let refusal = match lines {
+                Some((side, ..)) => review.comment_refusal(side),
+                None => Some("Nothing is selected"),
+            };
+            about_change.push((label.into(), DiffTextCommand::Comment, refusal));
+        }
         let mut groups = vec![
+            about_change,
             copies,
             vec![
                 (
@@ -703,11 +768,11 @@ impl RepositoryRuntime {
                 ("Find".into(), DiffTextCommand::Find, None),
             ],
         ];
-        let changes = self.change_entries();
-        if !changes.is_empty() {
-            groups.insert(0, changes);
-        }
-        text_menu(groups, &|command| self.text_action(card, command))
+        groups.retain(|group| !group.is_empty());
+        text_menu(groups, &|command| match (command, &comment) {
+            (DiffTextCommand::Comment, Some(comment)) => comment.clone(),
+            _ => self.text_action(card, command),
+        })
     }
 
     /// Puts the caret on the change the reader stepped to, for the keys that

@@ -10,6 +10,9 @@ fn patch_target(stage: bool) -> PatchTarget {
     }
 }
 
+/// Why nothing can be taken from a comparison that isn't the current one.
+const STILL_READING: &str = "The changes are still being read";
+
 impl RepositoryRuntime {
     pub(super) fn protect_editor_worktree(&mut self, directory: &Path) -> std::io::Result<()> {
         // A device's worktree is not this computer's to lease.
@@ -84,7 +87,7 @@ impl RepositoryRuntime {
             background_file_refresh: false,
             mutation_refresh_pending: false,
             index_mutation_in_flight: false,
-            reverted_line: None,
+            reverted: None,
             stale_diff: None,
             disk_comparison: None,
             diff_presentation: 0,
@@ -1466,7 +1469,8 @@ impl RepositoryRuntime {
     /// Looks for the change on screen in what is committed: one Git no longer
     /// lists in the last commit that changed the file, and a commit's in the
     /// history `HEAD` has now, or undone in the worktree. Its rows stay on
-    /// screen meanwhile. `None` when no rows are on screen.
+    /// screen meanwhile. `None` when no comparison's text is on screen, or it
+    /// never had a change.
     pub(super) fn find_committed_change(
         &mut self,
         card: CardId,
@@ -4117,7 +4121,7 @@ impl RepositoryRuntime {
         let file = self.subject_file();
         match self.diff_basis {
             DiffBasis::HeadToIndex | DiffBasis::IndexToWorktree
-                if file.as_ref().is_some_and(RepositoryFile::in_conflict) =>
+                if file.as_ref().is_some_and(|file| file.conflicted) =>
             {
                 Some("This file has conflicts now. To mark it resolved, open it from Conflicts")
             }
@@ -4138,14 +4142,14 @@ impl RepositoryRuntime {
         }
     }
 
-    /// Why a single change can't be staged, or unstaged when `stage` is false,
-    /// from the comparison on screen just now.
+    /// Why a single change or some of its lines can't be staged, or unstaged
+    /// when `stage` is false, from the comparison on screen just now.
     pub(super) fn hunk_stage_refusal(&self, stage: bool) -> Option<&'static str> {
         self.followed_refusal()
             .or(self.hunks_withheld().then_some(if stage {
-                "Show whitespace to stage one change"
+                "Show whitespace to stage part of the file"
             } else {
-                "Show whitespace to unstage one change"
+                "Show whitespace to unstage part of the file"
             }))
             .or_else(|| {
                 if self.is_saving() {
@@ -4160,11 +4164,11 @@ impl RepositoryRuntime {
             })
     }
 
-    /// Why a single change can't be reverted from the comparison on screen
-    /// just now.
+    /// Why a single change or some of its lines can't be reverted from the
+    /// comparison on screen just now.
     pub(super) fn hunk_revert_refusal(&self) -> Option<&'static str> {
         if self.hunks_withheld() {
-            Some("Show whitespace to revert one change")
+            Some("Show whitespace to revert part of the file")
         } else if self.is_saving() {
             Some("The file is being saved")
         } else {
@@ -4177,7 +4181,7 @@ impl RepositoryRuntime {
         if self.index_mutation_in_flight {
             Some("Waiting for Git to finish the last change")
         } else {
-            (!self.hunks_current()).then_some("The changes are still being read")
+            (!self.hunks_current()).then_some(STILL_READING)
         }
     }
 
@@ -4229,26 +4233,16 @@ impl RepositoryRuntime {
         lines: &super::diff_quote::Lines<'_>,
         stage: bool,
     ) -> Result<HunkStaging, &'static str> {
-        const NOT_NOW: &str = "The changes are being updated";
-        if self.hunks_withheld() {
-            return Err("Show whitespace to stage or unstage these lines");
+        if let Some(refusal) = self.hunk_stage_refusal(stage) {
+            return Err(refusal);
         }
-        if self.blocks_navigation() {
-            return Err("Save the file first");
-        }
-        if self.reviewed_basis() != &self.diff_basis {
-            return Err("Choose which changes to show first");
-        }
-        if !self.can_stage_hunks() {
-            return Err(NOT_NOW);
-        }
-        let model = self.current_diff_model().ok_or(NOT_NOW)?;
+        let model = self.current_diff_model().ok_or(STILL_READING)?;
         if model.changes_existence() {
             if lines.takes_every_change() {
                 return self
                     .selected_staging_selection(stage)
                     .map(HunkStaging::File)
-                    .ok_or(NOT_NOW);
+                    .ok_or(STILL_READING);
             }
             // Only a new file that is in the index has lines to give back.
             if stage || model.absent[1] {
@@ -4260,7 +4254,7 @@ impl RepositoryRuntime {
             }
         }
         let hunks = lines.hunks(patch_target(stage))?;
-        self.index_patch(model, hunks, stage).ok_or(NOT_NOW)
+        self.index_patch(model, hunks, stage).ok_or(STILL_READING)
     }
 
     /// `hunks` for the index `model` shows: as its old side when staging, and
@@ -4286,7 +4280,8 @@ impl RepositoryRuntime {
             Some((span, restored.to_owned()))
         });
         reversal.map_or_else(Task::none, |(span, restored)| {
-            self.revert(card, span, &restored)
+            let what = format!("the change at line {}", hunk.hunk.after.start + 1);
+            self.revert(card, span, &restored, what)
         })
     }
 
@@ -4296,12 +4291,15 @@ impl RepositoryRuntime {
         card: CardId,
         lines: &LinesRef,
     ) -> Task<RepositoryAction> {
-        let reversal = self
-            .current_diff_model()
-            .and_then(|model| lines.of(model))
-            .and_then(|lines| self.reverted_lines(&lines).ok());
-        reversal.map_or_else(Task::none, |(span, restored)| {
-            self.revert(card, span, &restored)
+        if !self.can_revert_hunks() {
+            return Task::none();
+        }
+        let reversal = self.current_diff_model().and_then(|model| {
+            let lines = lines.of(model)?;
+            Some((self.reverted_lines(&lines).ok()?, lines.count()?))
+        });
+        reversal.map_or_else(Task::none, |((span, restored), what)| {
+            self.revert(card, span, &restored, what)
         })
     }
 
@@ -4311,22 +4309,20 @@ impl RepositoryRuntime {
         &self,
         lines: &super::diff_quote::Lines<'_>,
     ) -> Result<(Range<usize>, String), &'static str> {
-        if self.hunks_withheld() {
-            return Err("Show whitespace to revert these lines");
+        match self.hunk_revert_refusal() {
+            Some(refusal) => Err(refusal),
+            None => lines.reversal(),
         }
-        if !self.can_revert_hunks() {
-            return Err("The changes are being updated");
-        }
-        lines.reversal()
     }
 
     /// Replaces `span` of the comparison's new side, which is the buffer's
-    /// text while the comparison is current.
+    /// text while the comparison is current. `what` names what that reverts.
     fn revert(
         &mut self,
         card: CardId,
         span: Range<usize>,
         restored: &str,
+        what: String,
     ) -> Task<RepositoryAction> {
         let DocumentState::Editable(document) = &mut self.document else {
             return Task::none();
@@ -4337,15 +4333,15 @@ impl RepositoryRuntime {
             .retire_completions(&mut self.completion_intent);
         if let Applied::Changed(protocol) = document.restore(start, end, restored) {
             self.push_lsp_change(protocol);
-            self.reverted_line = Some(hunk.hunk.after.start + 1);
+            self.reverted = Some(what);
         }
         Task::batch([self.markdown_task(card), self.working_diff_task(card)])
     }
 
-    /// The line, counted from one, of a change reverted since this was last
-    /// asked, for the host to say that it was.
-    pub fn take_reverted_line(&mut self) -> Option<u32> {
-        self.reverted_line.take()
+    /// What was reverted since this was last asked, as in "the change at line
+    /// 3" or "2 added lines", for the host to say that it was.
+    pub fn take_reverted(&mut self) -> Option<String> {
+        self.reverted.take()
     }
 
     /// Re-announces the open buffer to a replaced language-server manager.

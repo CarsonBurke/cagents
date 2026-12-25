@@ -107,6 +107,25 @@ impl<'a> Lines<'a> {
         }
     }
 
+    /// The one change that has every selected line that was added or removed,
+    /// by its place among the model's, and whether they are all of it.
+    pub(super) fn change(&self) -> Option<(usize, bool)> {
+        let [removed, added] = self.changed();
+        let within =
+            |lines: &[u32], range: &Range<u32>| lines.iter().all(|line| range.contains(line));
+        if removed.is_empty() && added.is_empty() {
+            return None;
+        }
+        let index = self
+            .model
+            .hunks
+            .iter()
+            .position(|hunk| within(&removed, &hunk.before) && within(&added, &hunk.after))?;
+        let hunk = &self.model.hunks[index];
+        let whole = removed.len() == hunk.before.len() && added.len() == hunk.after.len();
+        Some((index, whole))
+    }
+
     /// Whether they are all the comparison's changes.
     pub(super) fn takes_every_change(&self) -> bool {
         let [removed, added] = self.changed();
