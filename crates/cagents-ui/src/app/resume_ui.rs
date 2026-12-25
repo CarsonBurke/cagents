@@ -3042,12 +3042,17 @@ impl Cagents {
 
     fn reveal_resume_card(&mut self, card: CardId, session: &chat::Session) -> Task<Message> {
         let (revealed, task) = self.reveal_conversation_card(card, session);
-        if revealed {
-            self.close_resume();
-        } else {
+        if !revealed {
             self.report_conversation_scope_refusal();
+            return task;
         }
-        task
+        self.close_resume();
+        // While the workspace reopens, its saved copy may yet replace this
+        // one and bring the kept text back: it stays kept until then.
+        if self.workspace_write_held() {
+            return task;
+        }
+        Task::batch([task, self.return_kept_text(card)])
     }
 
     /// Selects where the open `card` is and focuses it.
@@ -3752,18 +3757,19 @@ impl Cagents {
         self.update_resume(Action::Prepared(card, attempt, result, None))
     }
 
-    /// Puts a pane in place beside `beside` for `session`, as a reopen does
-    /// while the service prepares it.
+    /// Puts a pane in place beside `beside` for `session`, whose pane
+    /// `closed` closed, as a reopen does while the service prepares it.
     #[cfg(test)]
     pub(super) fn place_reopening_beside(
         &mut self,
         beside: CardId,
+        closed: CardId,
         session: chat::Session,
     ) -> CardId {
         let reopening = Reopening {
             attempt: 0,
             entry: SavedConversation {
-                card: CardId::new(),
+                card: closed,
                 title: "Reopened".into(),
                 session: session.clone(),
                 open: false,

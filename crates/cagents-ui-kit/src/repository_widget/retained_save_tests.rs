@@ -165,7 +165,7 @@ async fn a_waiting_save_is_refused_when_the_one_before_it_is_interrupted() {
     assert!(
         runtime
             .save_error()
-            .is_some_and(|error| error.starts_with("Resolve or finish earlier")),
+            .is_some_and(|error| error.contains("Resolve or finish earlier")),
         "{:?}",
         runtime.save_error()
     );

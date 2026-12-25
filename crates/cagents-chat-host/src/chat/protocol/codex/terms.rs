@@ -451,7 +451,7 @@ fn command_rule(value: &Value) -> Option<String> {
     (!command.is_empty() && command.iter().all(|word| one_line(word))).then(|| {
         command
             .iter()
-            .map(|word| crate::pull_request_signals::shell_quote(word))
+            .map(|word| crate::process::shell_quote(word))
             .collect::<Vec<_>>()
             .join(" ")
     })

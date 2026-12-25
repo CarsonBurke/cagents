@@ -1221,7 +1221,12 @@ impl Application for Editor {
                     let root_settled = accepted_file_list
                         && (loaded || file_list_unchanged)
                         && !tab.runtime.file_list_loading();
-                    let mut tasks = vec![task];
+                    let read = tab
+                        .review
+                        .changes_read(&tab.runtime)
+                        .map(move |action| Message::PullRequestReview(id, action))
+                        .map(cosmic::Action::App);
+                    let mut tasks = vec![task, read];
                     if focus_loaded {
                         tasks.push(tab.apply_pending_view(id));
                     }
@@ -2746,6 +2751,17 @@ impl Application for Editor {
                 )
                 .map(Message::Repository),
             );
+            // The review's own list says so while it is on screen.
+            let listed = self.sidebar_mounted()
+                && tab.git
+                && self.sidebar_panel == WorktreePanel::PullRequests;
+            if !listed
+                && let Some(left) = tab
+                    .review
+                    .left_draft_notice(self.modal_open(), tab.runtime.comment_room())
+            {
+                editor.push(left.map(move |action| Message::PullRequestReview(tab.id, action)));
+            }
             let locations = language::location_rows(tab);
             // A file with no problems gives the panel no room; one that has
             // had some keeps it until the file closes.
@@ -2865,8 +2881,13 @@ impl Application for Editor {
                         self.modal_open(),
                         panel,
                         tab.git,
-                        review_panel(&tab.review, self.modal_open(), &self.shortcuts.chords())
-                            .map(move |action| Message::PullRequestReview(id, action)),
+                        review_panel(
+                            &tab.review,
+                            self.modal_open(),
+                            tab.runtime.comment_room(),
+                            &self.shortcuts.chords(),
+                        )
+                        .map(move |action| Message::PullRequestReview(id, action)),
                         self.settings_footer(),
                         Message::Sidebar,
                     )
