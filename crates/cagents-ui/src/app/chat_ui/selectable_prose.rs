@@ -869,7 +869,17 @@ pub(super) fn logical_text(
     find: Option<&str>,
     logical: Logical,
 ) -> Element<'static, Message> {
-    build_text(spans, None, size, font, target, find, Some(logical), None)
+    build_text(
+        spans,
+        None,
+        size,
+        font,
+        target,
+        find,
+        Some(logical),
+        None,
+        None,
+    )
 }
 
 /// Rich text whose pull request links draw their state glyphs, from a
