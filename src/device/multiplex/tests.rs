@@ -1488,3 +1488,198 @@ fn a_reply_sent_just_before_the_daemon_closes_arrives_whole() {
     }
     assert_eq!(received, REPLY);
 }
+
+/// A device whose window says only what a test has it say, by a clock that
+/// only the test moves.
+struct Attended {
+    window: UnixStream,
+    decoder: Decoder,
+    daemons: mpsc::Receiver<UnixStream>,
+    ahead: Arc<Mutex<Duration>>,
+    session: thread::JoinHandle<io::Result<()>>,
+}
+
+impl Attended {
+    fn start() -> Self {
+        let (window, device) = UnixStream::pair().unwrap();
+        // Only a failure waits this long.
+        window
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (sender, daemons) = mpsc::channel();
+        let sender = Mutex::new(sender);
+        let ahead = Arc::new(Mutex::new(Duration::ZERO));
+        let clock = {
+            let (ahead, started) = (ahead.clone(), Instant::now());
+            move || started + *ahead.lock().unwrap()
+        };
+        let session = thread::spawn(move || {
+            serve_by(
+                file(device.try_clone().unwrap()),
+                file(device),
+                Arc::new(move || {
+                    let (ours, daemon) = UnixStream::pair().unwrap();
+                    sender.lock().unwrap().send(daemon).unwrap();
+                    Ok(ours)
+                }),
+                || false,
+                clock,
+            )
+        });
+        let mut attended = Self {
+            window,
+            decoder: Decoder::default(),
+            daemons,
+            ahead,
+            session,
+        };
+        attended.say(Kind::Hello, 0, &hello());
+        attended
+    }
+
+    fn say(&mut self, kind: Kind, stream: u32, payload: &[u8]) {
+        let mut outbound = Outbound::default();
+        outbound.push(kind, stream, payload);
+        self.window
+            .write_all(outbound.bytes.make_contiguous())
+            .unwrap();
+    }
+
+    /// Whether the device says `kind` before it ends the session.
+    fn hears(&mut self, kind: Kind) -> bool {
+        let mut buffer = [0; 4096];
+        loop {
+            while let Some(frame) = self.decoder.next().unwrap() {
+                if frame.kind == kind {
+                    return true;
+                }
+            }
+            match self.window.read(&mut buffer).unwrap() {
+                0 => return false,
+                count => self.decoder.extend(&buffer[..count]),
+            }
+        }
+    }
+
+    /// Opens a stream and returns the daemon's end of it.
+    fn open(&mut self, stream: u32) -> UnixStream {
+        self.say(Kind::Open, stream, &[]);
+        assert!(self.hears(Kind::Opened));
+        self.daemons.recv().unwrap()
+    }
+
+    fn ping(&mut self) {
+        self.say(Kind::Ping, 0, &[0; 8]);
+        assert!(self.hears(Kind::Pong));
+    }
+
+    fn pass(&self, time: Duration) {
+        *self.ahead.lock().unwrap() += time;
+    }
+
+    /// Has the daemon say something, which also has the device look at the
+    /// clock. Returns whether it reached the window.
+    fn relays(&mut self, mut daemon: &UnixStream) -> bool {
+        // Refused once the device has ended the session.
+        let _ = daemon.write_all(b"!");
+        self.hears(Kind::Data)
+    }
+}
+
+const MOMENT: Duration = Duration::from_secs(1);
+
+/// The daemon learns that a window is gone as it does when the link drops:
+/// its connections end.
+#[test]
+fn a_window_that_pinged_and_fell_silent_is_taken_for_gone() {
+    let mut window = Attended::start();
+    let daemon = window.open(1);
+    window.ping();
+    window.pass(WINDOW_GONE - MOMENT);
+    assert!(window.relays(&daemon), "a stall ended the session early");
+    window.ping();
+    window.pass(WINDOW_GONE - MOMENT);
+    assert!(window.relays(&daemon), "a ping did not count");
+
+    window.pass(MOMENT);
+    assert!(!window.relays(&daemon), "a silent window was kept");
+    window.session.join().unwrap().unwrap();
+    // A reset where what the daemon said last was never read.
+    assert!((&daemon).read(&mut [0; 1]).map_or_else(
+        |error| error.kind() == io::ErrorKind::ConnectionReset,
+        |count| count == 0
+    ));
+}
+
+/// A ping can wait behind an upload for as long as that takes.
+#[test]
+fn part_of_a_long_upload_shows_that_the_window_is_there() {
+    let mut window = Attended::start();
+    let daemon = window.open(1);
+    window.ping();
+    let mut upload = Outbound::default();
+    upload.push(Kind::Data, 1, &[7; 1024]);
+    let upload = upload.bytes.make_contiguous();
+    let (first, rest) = upload.split_at(100);
+    window.pass(WINDOW_GONE - MOMENT);
+    window.window.write_all(first).unwrap();
+    // The device takes that in before it relays this.
+    assert!(window.relays(&daemon));
+    window.pass(WINDOW_GONE - MOMENT);
+    assert!(window.relays(&daemon), "a frame under way did not count");
+    window.window.write_all(rest).unwrap();
+    let mut received = [0; 1024];
+    (&daemon).read_exact(&mut received).unwrap();
+    assert_eq!(received, [7; 1024]);
+}
+
+#[test]
+fn a_window_that_never_pings_is_never_taken_for_gone() {
+    let mut window = Attended::start();
+    let daemon = window.open(1);
+    window.pass(WINDOW_GONE * 10);
+    assert!(window.relays(&daemon));
+}
+
+/// A window stops pinging once its last stream is done, so its silence then
+/// says nothing: neither while the daemon is still being written what the
+/// window sent, nor when it opens another much later.
+#[test]
+fn a_window_without_streams_may_be_silent() {
+    let mut window = Attended::start();
+    let daemon = window.open(1);
+    // More than a socket holds, so the rest waits in the device.
+    let sent = vec![7; WINDOW];
+    for part in sent.chunks(MAX_PAYLOAD) {
+        window.say(Kind::Data, 1, part);
+    }
+    window.say(Kind::Close, 1, &[0]);
+    window.ping();
+    window.pass(WINDOW_GONE * 2);
+    let mut received = Vec::new();
+    daemon
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    (&daemon).read_to_end(&mut received).unwrap();
+    assert_eq!(received.len(), sent.len());
+
+    window.pass(WINDOW_GONE * 2);
+    let daemon = window.open(2);
+    assert!(window.relays(&daemon));
+}
+
+/// The longest silence of a window that comes back: a ping just before the
+/// stall, SSH there on the point of giving up, and TCP waiting as long again
+/// before it next tries.
+#[test]
+fn a_window_is_kept_through_any_stall_its_ssh_survives() {
+    let last = Instant::now();
+    let mut heard = Heard { last, pings: true };
+    let resumed = last + PING_INTERVAL + SSH_GIVES_UP * 2;
+    assert!(heard.gone_at(true).unwrap() > resumed);
+    heard.note(true, resumed);
+    assert_eq!(heard.gone_at(true), Some(resumed + WINDOW_GONE));
+    heard.note(false, resumed + MOMENT);
+    assert_eq!(heard.gone_at(true), Some(resumed + WINDOW_GONE));
+    assert_eq!(heard.gone_at(false), None);
+}

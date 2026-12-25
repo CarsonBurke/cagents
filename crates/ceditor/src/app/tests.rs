@@ -11498,7 +11498,8 @@ fn every_failed_session_entry_is_reported() {
 }
 
 /// Copy image in a tab showing a picture copies the pixels the tab decoded,
-/// as PNG, and says so; an encode a later copy superseded copies nothing.
+/// as PNG, and says so once the clipboard has them, or that it doesn't; an
+/// encode a later copy superseded copies nothing.
 #[test]
 fn copy_image_copies_the_pixels_a_tab_shows() {
     let directory = git_fixture();
@@ -11523,11 +11524,26 @@ fn copy_image_copies_the_pixels_a_tab_shows() {
         .into_rgba8();
     assert_eq!(decoded.dimensions(), (3, 2));
     assert!(decoded.pixels().all(|pixel| pixel.0 == [10, 20, 30, 200]));
+    assert_ne!(
+        app.notices_text().as_deref(),
+        Some("Copied image"),
+        "the clipboard hasn't answered"
+    );
+
+    let copy = app.clipboard_copy;
+    drop(app.update(Message::ImageWritten(copy, Ok(()))));
     assert_eq!(app.notices_text().as_deref(), Some("Copied image"));
+    let unfocused = Err(iced::runtime::clipboard::WriteError::Unfocused);
+    drop(app.update(Message::ImageWritten(copy, unfocused)));
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("The image wasn't copied because this window lost focus first. Copy it again.")
+    );
 
     drop(app.update(Message::Dismiss));
-    let stale = app.clipboard_copy - 1;
+    let stale = copy - 1;
     drop(app.update(Message::ImageEncoded(stale, Ok(png))));
+    drop(app.update(Message::ImageWritten(stale, Ok(()))));
     assert_eq!(app.notices_text(), None);
 }
 

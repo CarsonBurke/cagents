@@ -239,6 +239,15 @@ impl Cagents {
         id
     }
 
+    /// Whether a paste or dropped file is still on its way to `card`, with
+    /// what was typed after it waiting behind it.
+    pub(super) fn has_terminal_transfer(&self, card: CardId) -> bool {
+        self.terminal_ui
+            .transfers
+            .values()
+            .any(|transfer| transfer.card == card)
+    }
+
     fn transfer_is_live(&self, transfer: &Transfer) -> bool {
         self.live_transfer_terminal(transfer.card)
             .is_some_and(|handle| {

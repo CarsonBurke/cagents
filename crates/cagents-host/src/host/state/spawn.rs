@@ -721,7 +721,7 @@ pub(super) fn start_terminal_view_owned_reserved(
         }
         if let Some(transcript) = transcript
             && session.transcript_path.is_none()
-            && !crate::account::login::is_sign_in(&session.launch)
+            && crate::terminal::records_output(&session.launch)
         {
             // Publication and repair still compare the original reservation.
             original_reservation = Some(session.clone());
