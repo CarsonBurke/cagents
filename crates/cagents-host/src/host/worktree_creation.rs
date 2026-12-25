@@ -185,6 +185,18 @@ impl Creations {
         }
     }
 
+    /// Lets go of what an interrupted checkout of `target` still holds; see
+    /// [`crate::pull_request_checkout::release_interrupted`].
+    pub(in crate::host) fn release_interrupted(
+        &self,
+        target: &crate::pull_request_checkout::CheckoutTarget,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
+        let mut journal = lock(&self.journal);
+        let store = self.opened(&mut journal)?;
+        crate::pull_request_checkout::release_interrupted(store.as_ref(), target, cancel)
+    }
+
     /// Starts `request`, or answers how it is going if it already was.
     pub(in crate::host) fn start(
         self: &Arc<Self>,

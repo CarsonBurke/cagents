@@ -101,7 +101,236 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         Ok(())
     }
 
+    /// Lets go of what interrupted checkouts of the pull request from
+    /// `head_branch` of `head_repository` still hold in `repository`, so that
+    /// it can be checked out again. Answers why one stays as it is, if one
+    /// does.
+    ///
+    /// A creation that made nothing gives its branch and folder back. A
+    /// complete worktree loses only the lock that says its creation isn't
+    /// over, and is then opened, and moved forward, as any other of the pull
+    /// request is. No file in it is touched, and a lock stays unless this app
+    /// wrote it and its creator is proved to be gone.
+    pub fn release_interrupted_pr_creations(
+        &self,
+        store: &impl WorktreeOperationStore,
+        repository: &Path,
+        head_repository: &crate::github::GitHubRepoKey,
+        head_branch: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, RepositoryError> {
+        let io_error = |error: &dyn std::fmt::Display| ValidationError::Io(error.to_string());
+        let common = self.common_dir(repository, cancellation)?;
+        let records = self.list_worktrees(repository, cancellation)?;
+        for operation in store
+            .journaled_worktree_operations()
+            .map_err(|error| io_error(&error))?
+        {
+            let Some(mut journal) = WorktreeJournal::decode(&operation) else {
+                continue;
+            };
+            if journal.common_dir != common
+                || !journal.effects_started
+                || !journal.pr_checkout.as_ref().is_some_and(|consent| {
+                    consent.head_repository().same_repository(head_repository)
+                        && consent.head_branch().as_str() == head_branch
+                })
+            {
+                continue;
+            }
+            let path = journal.request.destination.clone();
+            // One that is being finished settles itself.
+            let unresolved = matches!(
+                operation.status,
+                PendingOperationStatus::Pending | PendingOperationStatus::NeedsReconciliation
+            ) && journal.state != WorktreeOperationState::ReconcileRequired;
+            if unresolved {
+                self.settle_worktree_journal(&mut journal, Duration::ZERO);
+                if matches!(
+                    journal.state,
+                    WorktreeOperationState::Created | WorktreeOperationState::NotCreated
+                ) {
+                    journal
+                        .persist(store, &operation.payload)
+                        .map_err(|error| io_error(&error))?;
+                }
+            }
+            let branch = journal.request.branch.full_ref();
+            if journal.state == WorktreeOperationState::OutcomeUnknown
+                && fs::symlink_metadata(&path).is_ok()
+                && !records.iter().any(|record| {
+                    record.path == path || record.branch.as_deref() == Some(branch.as_str())
+                })
+            {
+                return Ok(Some(format!(
+                    "An interrupted checkout left the folder {}, which Git doesn't know as a \
+                     worktree, so it was kept. Move it elsewhere, or delete it if you need nothing \
+                     in it, then check the pull request out again.",
+                    path.display()
+                )));
+            }
+            let marker = format!("cagents:{}", operation.id);
+            if !records.iter().any(|record| {
+                record.path == path && record.lock.reason.as_deref() == Some(marker.as_str())
+            }) {
+                continue;
+            }
+            match self.classify_worktree_lock(store, repository, &path, cancellation)? {
+                WorktreeLockStatus::Stale(id) => {
+                    self.unlock_stale_worktree(store, repository, &path, id, cancellation)?;
+                }
+                WorktreeLockStatus::Active => {
+                    return Ok(Some(format!(
+                        "The worktree at {} is still being created. Check the pull request out \
+                         again once that is over.",
+                        path.display()
+                    )));
+                }
+                _ if unresolved => {
+                    let kept = self.hand_over_interrupted_worktree(
+                        store,
+                        repository,
+                        &path,
+                        cancellation,
+                    )?;
+                    if kept.is_some() {
+                        return Ok(kept);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// Takes the lock off a complete worktree whose creation was interrupted,
+    /// and records that creation as over. Answers why it stays, if it does.
+    fn hand_over_interrupted_worktree(
+        &self,
+        store: &impl WorktreeOperationStore,
+        repository: &Path,
+        path: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, RepositoryError> {
+        let place = path.display();
+        let unfinished = || {
+            format!(
+                "An interrupted checkout left the worktree at {place} unfinished, so it was kept \
+                 as it is. Take anything you need from it, then run \"git worktree remove --force \
+                 --force\" with that folder in a terminal and check the pull request out again."
+            )
+        };
+        let mut lock = match self.abandoned_worktree_lock(store, repository, path, cancellation)? {
+            Ok(lock) => lock,
+            Err(_) => return Ok(Some(unfinished())),
+        };
+        // Git writes the files first and then moves the index into place.
+        let state = |name: &str| fs::symlink_metadata(lock.admin.path().join(name));
+        if !state("index").is_ok_and(|metadata| metadata.is_file())
+            || !matches!(
+                state("index.lock"),
+                Err(error) if error.kind() == io::ErrorKind::NotFound
+            )
+        {
+            return Ok(Some(unfinished()));
+        }
+        // Moving the branch forward in one of two would leave the other
+        // showing the difference as its own changes.
+        let reference = lock.journal.request.branch.full_ref();
+        if let Some(other) = self
+            .list_worktrees(repository, cancellation)?
+            .into_iter()
+            .find(|other| other.path != path && other.branch.as_deref() == Some(reference.as_str()))
+        {
+            return Ok(Some(format!(
+                "The branch {} is checked out both at {} and, by a checkout that was interrupted, \
+                 at {place}. Both were kept. Take anything you need from the second, then run \
+                 \"git worktree remove --force --force\" with that folder in a terminal.",
+                lock.journal.request.branch.as_str(),
+                other.path.display()
+            )));
+        }
+        if let Some(consent) = &lock.journal.pr_checkout
+            && consent.tracks_remote()
+            && let Err(error) = self
+                .reviewed_pr_creation_endpoint(&lock.journal.request, consent, cancellation)
+                .and_then(|_| Ok(self.set_upstream_command(&lock.journal.request)?))
+                .and_then(|command| Ok(self.run_checked(&command, cancellation)?))
+        {
+            // Opening the worktree offers to set it, or says what is wrong.
+            tracing::warn!(worktree = %place, %error, "could not set the upstream of an interrupted checkout");
+        }
+        let id = lock.operation.id;
+        if cancellation.is_cancelled()
+            || !lock.checkout.is_current()
+            || !lock.admin.is_current()
+            || !named_lease_matches(&lock.lease, &lock.journal)
+            || !has_creation_marker(&lock.admin, id)
+        {
+            return Ok(Some(format!(
+                "The worktree at {place} changed meanwhile, so it was kept as it is. Check the \
+                 pull request out again."
+            )));
+        }
+        fs_safety::unlink_within(&lock.admin, OsStr::new("locked"))
+            .map_err(|error| ValidationError::Io(error.to_string()))?;
+        lock.journal.state = WorktreeOperationState::NotCreated;
+        lock.journal.detail = format!(
+            "It was interrupted before it was finished. Its worktree is still at {place}, for you \
+             to open or delete."
+        );
+        lock.journal.outcome = Some(WorktreeCreationOutcome::NotCreated {
+            failure: process_failure(
+                &CommandSpec::new(&self.git),
+                ProcessFailureKind::Io,
+                &lock.journal.detail,
+                true,
+            ),
+        });
+        // The worktree is free either way. Only creating another one with the
+        // same branch and folder would still find them taken.
+        if let Err(error) = lock.journal.persist(store, &lock.operation.payload) {
+            tracing::warn!(operation = %id, %error, "could not record an interrupted checkout as over");
+        }
+        Ok(None)
+    }
+
+    /// The lock of a creation that is proved to be over, whose worktree is as
+    /// it was made.
     fn inspect_worktree_lock(
+        &self,
+        store: &impl WorktreeOperationStore,
+        repository: &Path,
+        path: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Result<StaleLock, WorktreeLockStatus>, RepositoryError> {
+        let mut stale = match self.abandoned_worktree_lock(store, repository, path, cancellation)? {
+            Ok(stale) => stale,
+            Err(status) => return Ok(Err(status)),
+        };
+        if stale.operation.status != PendingOperationStatus::Applied {
+            stale.journal.outcome = None;
+            self.reconcile_quiescent_worktree_journal(&mut stale.journal);
+        }
+        if stale.journal.state != WorktreeOperationState::Created
+            || stale
+                .journal
+                .admin_dir
+                .as_deref()
+                .is_some_and(|recorded| recorded != stale.admin.path())
+            || !stale.checkout.is_current()
+            || !stale.admin.is_current()
+            || !has_creation_marker(&stale.admin, stale.operation.id)
+        {
+            return Ok(Err(WorktreeLockStatus::Unknown));
+        }
+        Ok(Ok(stale))
+    }
+
+    /// The lock this app's creation of the worktree at `path` left, holding
+    /// the lease that proves its creator and every Git it started to be gone.
+    /// Says nothing about how far that creation got.
+    fn abandoned_worktree_lock(
         &self,
         store: &impl WorktreeOperationStore,
         repository: &Path,
@@ -179,7 +408,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         // before the creator releases its lease. That intermediate state may
         // still have its original finalizer, so leave it to normal reconciliation.
         // A Running row read before taking the lock cannot prove this.
-        let Some((operation, mut journal)) = load()? else {
+        let Some((operation, journal)) = load()? else {
             return Ok(Err(Unknown));
         };
         if !named_lease_matches(&lease, &journal)
@@ -196,21 +425,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let Ok(admin) = fs_safety::Root::open(&admin_path) else {
             return Ok(Err(Unknown));
         };
-        if operation.status != PendingOperationStatus::Applied {
-            journal.outcome = None;
-            self.reconcile_quiescent_worktree_journal(&mut journal);
-        }
-        if journal.state != WorktreeOperationState::Created
-            || journal
-                .admin_dir
-                .as_ref()
-                .is_some_and(|recorded| recorded != &admin_path)
-            || !checkout.is_current()
-            || !admin.is_current()
-            || !has_creation_marker(&admin, id)
-        {
-            return Ok(Err(Unknown));
-        }
         Ok(Ok(StaleLock {
             operation,
             journal,

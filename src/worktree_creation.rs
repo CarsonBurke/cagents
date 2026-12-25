@@ -96,7 +96,8 @@ pub enum Request {
         plan: SetupPlan,
     },
     /// What checking a pull request out would do. Changes no checkout, though
-    /// it adds the pull request's source as a remote where none names it.
+    /// it adds the pull request's source as a remote where none names it, and
+    /// unlocks a worktree that an interrupted checkout of it left.
     PreparePullRequest(CheckoutTarget),
     /// Brings a confirmed existing checkout to the pull request's head.
     ReconcilePullRequest(Box<ExistingPrCheckoutPlan>),

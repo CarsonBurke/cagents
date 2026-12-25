@@ -115,10 +115,14 @@ pub(super) fn answer(
         Request::Project { .. }
         | Request::Branches { .. }
         | Request::Compare { .. }
-        | Request::Resolve { .. }
-        | Request::PreparePullRequest(_) => {
+        | Request::Resolve { .. } => {
             abandonment::while_connected(stream, |cancel| carry_out(request, cancel))
         }
+        Request::PreparePullRequest(target) => abandonment::while_connected(stream, |cancel| {
+            creations.release_interrupted(&target, cancel)?;
+            crate::pull_request_checkout::prepare(&target, cancel)
+        })
+        .map(|prepared| Reply::PullRequest(Box::new(prepared))),
     };
     reply
         .and_then(|reply| reply.encode())
@@ -162,10 +166,6 @@ fn carry_out(request: Request, cancel: &CancellationToken) -> Result<Reply, Stri
             operation: _,
         } => worktree_creation::prepare_setup(&primary, &worktree, &plan, cancel)
             .map(|prepared| Reply::SetupPrepared(Box::new(prepared))),
-        Request::PreparePullRequest(target) => {
-            crate::pull_request_checkout::prepare(&target, cancel)
-                .map(|prepared| Reply::PullRequest(Box::new(prepared)))
-        }
         Request::ReconcilePullRequest(plan) => {
             worktree_creation::reconcile_pull_request(&plan, cancel)
                 .map(|receipt| Reply::Reconciled(Box::new(receipt)))
@@ -173,7 +173,8 @@ fn carry_out(request: Request, cancel: &CancellationToken) -> Result<Reply, Stri
         Request::Start { .. }
         | Request::Follow { .. }
         | Request::Cancel { .. }
-        | Request::Operations { .. } => unreachable!("answered from the journal"),
+        | Request::Operations { .. }
+        | Request::PreparePullRequest(_) => unreachable!("answered from the journal"),
     }
 }
 

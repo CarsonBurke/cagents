@@ -97,10 +97,18 @@ impl Cagents {
             NoticeKey::PrCheckout(card),
             "Preparing PR checkout…",
         ));
+        let store = self
+            .session
+            .as_ref()
+            .map(|session| session.operation_store());
         cosmic::task::future(async move {
             let work = target.clone();
             let result = tokio::task::spawn_blocking(move || {
-                crate::worktree_creation::prepare_pull_request(&work, &CancellationToken::new())
+                crate::worktree_creation::prepare_pull_request(
+                    store.as_deref(),
+                    &work,
+                    &CancellationToken::new(),
+                )
             })
             .await
             .map_err(|error| error.to_string())

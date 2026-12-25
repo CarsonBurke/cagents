@@ -1776,6 +1776,11 @@ fn unfinished_detail(journal: &WorktreeJournal, residual: &WorktreeResidualState
             "The branch {} was left without a worktree. Create the worktree under another name, or choose another destination to use that branch.{reason}",
             request.branch.as_str()
         )
+    } else if journal.pr_checkout.is_some() {
+        format!(
+            "The worktree at {} wasn't finished. Check the pull request out again to go on with it.{reason}",
+            request.destination.display()
+        )
     } else {
         format!(
             "The worktree wasn't finished. If {} exists, check it for anything you need, then create the worktree under another name.{reason}",

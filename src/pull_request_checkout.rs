@@ -306,6 +306,34 @@ impl CheckoutGit for LocalGit<'_> {
     }
 }
 
+/// Lets go of what an interrupted checkout of `target`, recorded in `store`,
+/// still holds, or says why it can't. For a person who asks for the pull
+/// request again, before [`prepare`].
+pub fn release_interrupted(
+    store: &impl WorktreeOperationStore,
+    target: &CheckoutTarget,
+    cancellation: &CancellationToken,
+) -> Result<(), String> {
+    let (Some(_), Some(head_repository)) = (&target.pull_request, &target.head_repository) else {
+        return Ok(());
+    };
+    match RepositoryService::system("git").release_interrupted_pr_creations(
+        store,
+        &target.repository,
+        head_repository,
+        &target.head_ref_name,
+        cancellation,
+    ) {
+        Ok(None) => Ok(()),
+        Ok(Some(kept)) => Err(kept),
+        // A worktree that is still locked is refused with a reason later.
+        Err(error) => {
+            tracing::warn!(%error, "could not look for interrupted pull request checkouts");
+            Ok(())
+        }
+    }
+}
+
 pub fn prepare(
     target: &CheckoutTarget,
     cancellation: &CancellationToken,
@@ -364,6 +392,9 @@ pub fn prepare_existing_confirmation<E: ProcessExecutor>(
         Err(error) => match service.prepare_existing_pr_checkout_preserving_local(request, cancellation) {
             Ok(plan) => Ok(plan),
             Err(preserve) if cancellation.is_cancelled() => Err(preserve.to_string()),
+            // Nothing about local work stands in the way, so nor would it for
+            // the last way.
+            Err(preserve) if preserve.to_string() == error.to_string() => Err(error.to_string()),
             Err(preserve) => service.prepare_existing_pr_checkout_repairing_tracking_and_preserving_local(request, cancellation)
                 .map_err(|repair| format!("{error} Opening without changes is unavailable: {preserve} Configuring only the missing upstream while keeping local work is also unavailable: {repair}")),
         },

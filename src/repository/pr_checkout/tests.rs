@@ -3692,6 +3692,184 @@ fn replacing_a_missing_worktree_never_moves_a_branch_checked_out_meanwhile() {
     assert_eq!(git_text(&elsewhere, &["status", "--porcelain"]), "");
 }
 
+/// A checkout whose app is gone when it comes to run Git's `gate`, and what
+/// the next one starts from.
+#[cfg(feature = "ui")]
+fn interrupted_checkout(gate: &'static str) -> (Fixture, CreateWorktreeRequest, Oid, StateStore) {
+    let mut fixture = Fixture::new(false);
+    let (request, _, store) = creation_request(&fixture, true);
+    run_git(
+        &fixture.root,
+        &["branch", "reviewed", fixture.original.as_str()],
+    );
+    let head = fixture.advance(|producer| fs::write(producer.join("file"), "pushed\n").unwrap());
+    fixture.intercept(move |command| {
+        assert!(
+            !command.arguments.iter().any(|argument| argument == gate),
+            "the app is gone"
+        );
+    });
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        create_reviewed(&fixture, &request, &reviewed_head(&head, true), &store)
+    }))
+    .unwrap_err();
+    fixture.executor = Arc::new(NativeExecutor::default());
+    fixture.service = RepositoryService::new("git", fixture.executor.clone());
+    (fixture, request, head, store)
+}
+
+#[cfg(feature = "ui")]
+fn release_interrupted(fixture: &Fixture, store: &StateStore) -> Option<String> {
+    fixture
+        .service
+        .release_interrupted_pr_creations(
+            store,
+            &fixture.root,
+            &GitHubRepoKey::new("fixture.invalid", None, "owner", "repo").unwrap(),
+            "feature",
+            &CancellationToken::new(),
+        )
+        .unwrap()
+}
+
+#[test]
+#[cfg(feature = "ui")]
+fn a_pr_checkout_interrupted_before_its_worktree_can_be_repeated() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::a_pr_checkout_interrupted_before_its_worktree_can_be_repeated"
+    )) {
+        return;
+    }
+    let (fixture, mut request, head, store) = interrupted_checkout("add");
+    request.operation_id = OperationId::new();
+    let consent = reviewed_head(&head, true);
+    let report = create_reviewed(&fixture, &request, &consent, &store);
+    assert_eq!(report.state, WorktreeOperationState::LeaseConflict);
+
+    assert_eq!(release_interrupted(&fixture, &store), None);
+    let report = create_reviewed(&fixture, &request, &consent, &store);
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    assert_eq!(
+        git_text(&request.destination, &["rev-parse", "HEAD"]),
+        head.as_str()
+    );
+}
+
+#[test]
+#[cfg(feature = "ui")]
+fn a_pr_checkout_interrupted_before_its_branch_moved_can_be_opened() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::a_pr_checkout_interrupted_before_its_branch_moved_can_be_opened"
+    )) {
+        return;
+    }
+    let (fixture, request, head, store) = interrupted_checkout("merge");
+    let existing = ExistingPrCheckoutRequest {
+        worktree: request.destination.clone(),
+        branch: request.branch.clone(),
+        ..fixture.request(head.clone())
+    };
+    let refused = fixture
+        .service
+        .prepare_existing_pr_checkout(&existing, &CancellationToken::new())
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("is locked"), "{refused}");
+
+    assert_eq!(release_interrupted(&fixture, &store), None);
+    fixture.apply(&fixture.prepare(&existing)).unwrap();
+    assert_eq!(
+        git_text(&request.destination, &["rev-parse", "HEAD"]),
+        head.as_str()
+    );
+    assert_eq!(
+        fs::read(request.destination.join("file")).unwrap(),
+        b"pushed\n"
+    );
+
+    // The branch and folder are free for another creation once it is deleted.
+    let destination = request.destination.to_str().unwrap();
+    run_git(&fixture.root, &["worktree", "remove", destination]);
+    let mut again = request.clone();
+    again.operation_id = OperationId::new();
+    let report = create_reviewed(&fixture, &again, &reviewed_head(&head, true), &store);
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+}
+
+/// What a person, a hook or a stopped Git left stays, and so does the lock
+/// unless the worktree is complete and nobody is creating it any more.
+#[test]
+#[cfg(feature = "ui")]
+fn an_interrupted_pr_checkout_keeps_everything_in_its_folder() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::an_interrupted_pr_checkout_keeps_everything_in_its_folder"
+    )) {
+        return;
+    }
+    for case in [
+        "their work",
+        "running",
+        "unfinished",
+        "somebody else's lock",
+    ] {
+        let (fixture, request, _, store) = interrupted_checkout("merge");
+        let destination = &request.destination;
+        fs::write(destination.join("file"), "their edit\n").unwrap();
+        fs::write(destination.join("notes"), "theirs\n").unwrap();
+        let admin = PathBuf::from(git_text(
+            destination,
+            &["rev-parse", "--path-format=absolute", "--git-dir"],
+        ));
+        let mut running = None;
+        match case {
+            "running" => {
+                let lease = fixture.root.join(format!(
+                    ".git/cagents-operation-{}.lease",
+                    request.operation_id
+                ));
+                let lease = open_worktree_lease(&lease, false).unwrap();
+                running = Some(lock_worktree_lease(lease, Duration::ZERO).unwrap());
+            }
+            "unfinished" => fs::rename(admin.join("index"), admin.join("index.lock")).unwrap(),
+            "somebody else's lock" => fs::write(admin.join("locked"), "mine\n").unwrap(),
+            _ => {}
+        }
+        let kept = release_interrupted(&fixture, &store);
+        drop(running);
+        let place = destination.to_str().unwrap();
+        match case {
+            "running" | "unfinished" => {
+                let kept = kept.unwrap();
+                assert!(kept.contains(place), "{case}: {kept}");
+            }
+            _ => assert_eq!(kept, None, "{case}"),
+        }
+        assert_eq!(
+            admin.join("locked").exists(),
+            case != "their work",
+            "{case}"
+        );
+        assert_eq!(
+            fs::read(destination.join("file")).unwrap(),
+            b"their edit\n",
+            "{case}"
+        );
+        assert_eq!(
+            fs::read(destination.join("notes")).unwrap(),
+            b"theirs\n",
+            "{case}"
+        );
+        assert_eq!(
+            git_text(&fixture.root, &["rev-parse", "refs/heads/reviewed"]),
+            fixture.original.as_str(),
+            "{case}"
+        );
+    }
+}
+
 #[test]
 #[cfg(feature = "ui")]
 fn new_pr_creation_retains_unknown_after_delayed_source_change() {

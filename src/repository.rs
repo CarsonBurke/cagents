@@ -57,13 +57,13 @@ use worktree_journal::{
     WorktreeJournal, canonical_future_path, canonical_managed_directory,
     destination_within_managed_root, inherited_worktree_lease, journal_identity,
 };
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 use worktree_journal::{lease_file_identity, lock_worktree_lease, open_worktree_lease};
 mod private_index;
 pub use private_index::{IndexCopy, PrivateIndexes};
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 mod stale_worktree_lock;
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 pub use stale_worktree_lock::WorktreeLockStatus;
 mod stashed_work;
 mod worktree_setup_intent;
