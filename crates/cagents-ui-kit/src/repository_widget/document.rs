@@ -716,9 +716,10 @@ impl EditorDocument {
         }
     }
 
-    /// Gives up the copy of the unsaved text once there is none.
+    /// Gives up the copy of the unsaved text once there is none, unless the
+    /// disk didn't confirm the last save: a power cut can still undo that.
     fn settle_unsaved_copy(&mut self) {
-        if !self.dirty {
+        if !self.dirty && self.durability_warning.is_none() {
             self.unsaved_copy.clear();
         }
     }
@@ -796,7 +797,7 @@ impl EditorDocument {
         &mut self,
         recovered: crate::editor::unsaved::Recovered,
     ) -> Vec<Option<LspTextEdit>> {
-        let base = recovered.base(self.disk_hash);
+        let base = recovered.base(Some(self.disk_hash));
         let edits = self.carry_text_made_from(&recovered.text, base, true);
         self.unsaved_copy = crate::editor::unsaved::UnsavedCopy::recovered(recovered);
         self.settle_unsaved_copy();
@@ -934,8 +935,8 @@ impl EditorDocument {
         self.saved_snapshot = self.content.text_snapshot();
         self.saved_history_revision = self.history.revision();
         self.dirty = false;
-        self.settle_unsaved_copy();
         self.durability_warning = None;
+        self.settle_unsaved_copy();
         self.resolve_disk_state();
         self.history.set_basis(self.file_basis.clone());
         edits

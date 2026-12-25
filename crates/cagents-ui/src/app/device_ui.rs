@@ -123,7 +123,7 @@ fn editor_loaded(
     let unsaved = read
         .as_ref()
         .ok()
-        .and_then(|read| unsaved::find_other_than(&read.text, place));
+        .and_then(|read| unsaved::find_other_than(&read.text, None, place));
     Action::EditorLoaded {
         generation,
         result: read.map(editor::Reply::Read),

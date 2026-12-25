@@ -116,6 +116,8 @@ impl FileHost {
                         path,
                         result.as_ref().map(|(file, _)| file),
                         |path| Place::new(Some(name.clone()), worktree.join(path)),
+                        // The device's clock may differ from this one's.
+                        |_| None,
                     )
                 });
                 Ok(FileRead::from_device(worktree, result, unsaved))
@@ -137,6 +139,9 @@ impl FileHost {
                 if directory_only {
                     load_directory_files(worktree).map(|files| FileListRead::Listed(None, files))
                 } else {
+                    if let Ok(root) = crate::fs_safety::Root::open(worktree) {
+                        crate::editor::retained_save::interrupted::finish(&root, Path::new(""));
+                    }
                     read_repository_files(worktree, previous, cancellation)
                 }
             }

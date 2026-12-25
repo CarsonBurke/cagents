@@ -288,7 +288,7 @@ impl State {
     /// loaded.
     pub(super) fn recover_unsaved(&mut self, left: unsaved::Recovered) {
         let now = blake3::hash(self.original.as_bytes());
-        let base = left.base(now);
+        let base = left.base(Some(now));
         self.edited_older = (base != now).then_some(base);
         self.content = text_editor::Content::with_text(&left.text);
         self.sync_content_dirty();
