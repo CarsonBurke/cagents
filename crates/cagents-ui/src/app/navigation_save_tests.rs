@@ -582,3 +582,91 @@ async fn an_update_waits_for_a_changed_setting_that_could_not_be_saved() {
     assert_eq!(prepare_update(&mut app).await, "ok");
     assert_eq!(settings::load(&path).unwrap().terminal_font_size, 18.0);
 }
+
+/// Somebody can keep settings.toml read-only, so an update waits only for
+/// what is changed in Settings. A choice made anywhere else isn't worth
+/// going without updates.
+#[tokio::test]
+async fn an_update_does_not_wait_for_a_choice_made_outside_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let (session, _) = SessionRuntime::open(
+        directory.path().join("window.sqlite3"),
+        crate::model::BootId::new("update-with-unsaved-choices"),
+    )
+    .unwrap();
+    let mut app = context_inspector_test_app(true);
+    let path = writable_settings(&mut app, directory.path());
+    app.session = Some(session);
+    // Nothing can be written where a directory is.
+    std::fs::create_dir(&path).unwrap();
+
+    drop(app.update(Message::AccountUi(account_ui::Action::History(
+        crate::agent::Provider::Claude,
+    ))));
+    assert_ne!(
+        app.settings.usage_history,
+        app.settings_persistence.base.usage_history
+    );
+    app.settings.usage_history_days = 7;
+    app.settings.expand_description_sections = !app.settings.expand_description_sections;
+    app.settings.candidates_pull_request_filter = settings::PullRequestFilter::Without;
+    app.settings.work_pull_request_filter = settings::PullRequestFilter::With;
+    assert_eq!(prepare_update(&mut app).await, "ok");
+    app.window_exit.cancel_update_prepare();
+
+    let wraps = app.settings.editor_wrap_lines;
+    drop(app.apply_setting_input(SettingsField::EditorWrapLines, (!wraps).to_string()));
+    let answer = prepare_update(&mut app).await;
+    assert!(
+        answer.starts_with("error: ") && answer.contains("setting you changed"),
+        "{answer}"
+    );
+
+    drop(app.apply_setting_input(SettingsField::EditorWrapLines, wraps.to_string()));
+    assert_eq!(prepare_update(&mut app).await, "ok");
+}
+
+/// A default for new chats that can't be saved holds an update until it is
+/// removed again, though the choice it was made of stays the one last used.
+#[tokio::test]
+async fn an_update_waits_for_an_unsaved_default_until_it_is_removed() {
+    use chat_ui::{Action, DefaultPart, tests::draft_chat_for_provider};
+
+    let directory = tempfile::tempdir().unwrap();
+    let (session, _) = SessionRuntime::open(
+        directory.path().join("window.sqlite3"),
+        crate::model::BootId::new("update-with-unsaved-default"),
+    )
+    .unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.session = Some(session);
+    // Nothing can be written where a directory is.
+    std::fs::create_dir(&path).unwrap();
+    let provider = crate::agent::Provider::Claude;
+    let card = draft_chat_for_provider(&mut app, provider);
+    let target = chat_ui::tests::chat_runtime_mut(&mut app, card).target;
+    drop(app.update(Message::ChatUi(Action::DraftModel(
+        target,
+        provider,
+        Some("default-model".into()),
+    ))));
+
+    drop(app.update(Message::ChatUi(Action::MakeDefault(
+        target,
+        DefaultPart::Model,
+    ))));
+    assert!(app.new_chat_defaults().sets_start());
+    let answer = prepare_update(&mut app).await;
+    assert!(
+        answer.starts_with("error: ") && answer.contains("setting you changed"),
+        "{answer}"
+    );
+
+    drop(app.update(Message::ChatUi(Action::RemoveDefault(
+        target,
+        DefaultPart::Model,
+    ))));
+    assert!(!app.new_chat_defaults().are_set());
+    assert_eq!(prepare_update(&mut app).await, "ok");
+}

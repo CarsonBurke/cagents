@@ -1,6 +1,7 @@
 //! Utility cards, window-view persistence, theme appearance, and settings drafts for [`Cagents`].
 
 use super::*;
+use crate::new_agents::Defaults;
 use cosmic::app::Task;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -467,30 +468,29 @@ impl Cagents {
     }
 
     /// Why an update would lose a setting the person changed in this window,
-    /// which starts again from settings.toml. A width is in the window's
-    /// layout too, and what was only used last is no setting they changed.
+    /// which starts again from settings.toml. Those are what Settings shows
+    /// and what "Make default" made one, so changing it back ends the wait. A
+    /// choice made anywhere else, such as a filter or what was used last,
+    /// isn't worth going without updates.
     pub(super) fn unsaved_setting(&self) -> Option<&'static str> {
-        let saved = &self.settings_persistence.base;
-        let mut settings = AppSettings {
-            palette_recents: saved.palette_recents.clone(),
-            sidebar_width: saved.sidebar_width,
+        let saved: &AppSettings = &self.settings_persistence.base;
+        let shown = SettingsDraft::from_settings(&AppSettings {
+            // The window's layout keeps this one too.
             inspector_width: saved.inspector_width,
-            inspector_fit: saved.inspector_fit,
-            chat_permission_modes: saved.chat_permission_modes.clone(),
-            chat_model_preferences: saved.chat_model_preferences.clone(),
             ..self.settings.clone()
+        });
+        // Settings lists these beside its draft, as trusted or not.
+        let trusts = |settings: &AppSettings, project: &str| {
+            settings.trusts_project(Path::new(project)) == Some(true)
         };
-        settings
-            .new_agents
-            .harness
-            .clone_from(&saved.new_agents.harness);
-        // A default for new chats is told from what a chat last used only by
-        // the save it still waits for.
-        let changed = settings != **saved
+        let changed = shown != SettingsDraft::from_settings(saved)
             || self
-                .settings_persistence
-                .pending_chat_preferences
-                .contains_key(&settings::ChatPreference::NewAgents);
+                .settings
+                .project_trust
+                .keys()
+                .chain(saved.project_trust.keys())
+                .any(|project| trusts(&self.settings, project) != trusts(saved, project))
+            || Defaults::of(&self.settings).set_choices() != Defaults::of(saved).set_choices();
         let refused = self.settings_write_blocked
             || self
                 .settings_persistence
