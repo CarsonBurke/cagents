@@ -39,11 +39,13 @@ const FACETS: &[&str] = &[
     places::PLACES,
     looks::PLACES,
     looks::LOOK,
+    open::CLONE,
     open::FILES,
     open::WORKTREE,
     open::PULL_REQUEST,
     open::RESUME,
     open::QUICK_CHAT,
+    open::RENAME,
     open::PALETTE,
     open::AUTOMATIONS,
 ];

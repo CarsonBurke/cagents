@@ -36,12 +36,14 @@ mod fixture_hold;
 mod fixture_startup_recovery;
 #[cfg(test)]
 mod fixture_test;
+mod kept;
 mod lifecycle;
 mod lock;
 mod model;
 pub mod next_version;
 mod notifications;
 mod on_copies;
+mod parting;
 mod phone_access;
 mod private_store;
 #[cfg(all(test, target_os = "linux"))]
@@ -97,7 +99,7 @@ use thiserror::Error;
 
 use crate::{
     daemon::{self, HostLease, PlatformError, RuntimePaths},
-    supervisor::Supervision,
+    supervisor::{self, Supervision},
     terminal_ipc::{
         PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, ServerEnvelope, ServerMessage,
         write_frame,
@@ -1467,19 +1469,32 @@ fn workspace_reopening(_host: &SharedHost) -> bool {
     false
 }
 
+/// What a start does about a saved workspace that it can't open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnopenedWorkspace {
+    /// It repairs a damaged one, and otherwise serves without it.
+    Repaired,
+    /// It serves without it, and leaves it to the version that comes back.
+    Left,
+    /// It fails.
+    Refused,
+}
+
 /// Prepare the registry and its independent writers before publishing any of
 /// them. Linux updates need usable writers. Darwin also validates the effects
 /// of the strict workspace initialization used by its cutover.
 fn open_workspace(
     require_durable_workspace: bool,
     managed_candidate: bool,
+    unopened: UnopenedWorkspace,
 ) -> io::Result<(state::WorkspaceConnections, bool)> {
     // An update or its way back needs the registry as it was left.
-    let opened = if require_durable_workspace || managed_candidate {
-        model::Registry::open()
-    } else {
-        model::Registry::open_or_repair()
-    };
+    let opened =
+        if require_durable_workspace || managed_candidate || unopened == UnopenedWorkspace::Left {
+            model::Registry::open()
+        } else {
+            model::Registry::open_or_repair()
+        };
     let mut registry = opened.map_err(|error| {
         io::Error::other(format!("Cannot reopen the shared workspace model: {error}"))
     })?;
@@ -1612,7 +1627,7 @@ fn initialize_serving_host(
     first_this_boot: bool,
     require_durable_workspace: bool,
     managed_candidate: bool,
-    require_workspace: bool,
+    unopened: UnopenedWorkspace,
     notification_application: crate::notifications::Application,
 ) -> Result<
     (
@@ -1671,7 +1686,8 @@ fn initialize_serving_host(
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("opening workspace model", None);
     steps::done("settings");
-    let durable_model = match open_workspace(require_durable_workspace, managed_candidate) {
+    let opened = open_workspace(require_durable_workspace, managed_candidate, unopened);
+    let durable_model = match opened {
         Ok((workspace, durable)) => {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             state.install_workspace(workspace);
@@ -1681,7 +1697,9 @@ fn initialize_serving_host(
             }
             durable
         }
-        Err(error) if require_durable_workspace || require_workspace => return Err(error.into()),
+        Err(error) if require_durable_workspace || unopened == UnopenedWorkspace::Refused => {
+            return Err(error.into());
+        }
         Err(error) => {
             tracing::error!(%error, "the shared workspace is unavailable; the daemon can still host sessions");
             false
@@ -1948,18 +1966,14 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let mut local_publication = standby
         .as_mut()
         .and_then(daemon::standby::Activated::take_local_publication);
-    // Inherited Ready custody must reserve its listener before selecting a
-    // staged build or claiming permission to change the workspace.
-    #[cfg(target_os = "macos")]
-    let reserved_listener = ready_admission
-        .as_ref()
-        .map(|_| reserve_serving_listener(&paths))
-        .transpose()?;
-    #[cfg(not(target_os = "macos"))]
-    let reserved_listener = supervision
-        .successor()
-        .map(|place| place.listener(&paths, || reserve_serving_listener(&paths)))
-        .transpose()?;
+    let reserved_listener = match supervision.successor() {
+        Some(place) => Some(place.listener(&paths, || reserve_serving_listener(&paths))?),
+        // Inherited Ready custody must reserve its listener before selecting a
+        // staged build or claiming permission to change the workspace.
+        #[cfg(target_os = "macos")]
+        None if ready_admission.is_some() => Some(reserve_serving_listener(&paths)?),
+        None => None,
+    };
     #[cfg(target_os = "macos")]
     let mut parked_installed = if let Some(ready) = &ready_admission
         && local_publication.is_some()
@@ -2021,13 +2035,25 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg(not(target_os = "macos"))]
     let require_durable_workspace = false;
     // The version this one replaces comes back if this one can't open the
-    // saved workspace, which is better than running without it.
+    // saved workspace, which is better than running without it. On trial it
+    // says so once it serves, since the other may not be able to either.
+    let unopened = if supervision
+        .successor()
+        .is_some_and(supervisor::Successor::on_trial)
+    {
+        UnopenedWorkspace::Left
+    } else {
+        UnopenedWorkspace::Repaired
+    };
     #[cfg(target_os = "linux")]
-    let require_workspace = standby
+    let unopened = if standby
         .as_ref()
-        .is_some_and(|standby| standby.ended().is_some());
-    #[cfg(not(target_os = "linux"))]
-    let require_workspace = false;
+        .is_some_and(|standby| standby.ended().is_some())
+    {
+        UnopenedWorkspace::Refused
+    } else {
+        unopened
+    };
     steps::done("own records");
     let next_client_id = Arc::new(AtomicU64::new(1));
     let client_capacity = Arc::new(ClientCapacity::new(MAX_ACTIVE_CLIENTS));
@@ -2060,6 +2086,45 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
         reception
     };
+    // From when it answers clients, another is started should it end, and
+    // another version can take its place.
+    let supervise = |supervision: Supervision, listener: &UnixListener| {
+        let arguments = if editor_requested {
+            vec![crate::instance::CEDITOR_NOTIFICATION_ARGUMENT.to_owned()]
+        } else {
+            Vec::new()
+        };
+        let line = host.services().supervisor();
+        let expected = supervision
+            .successor()
+            .and_then(supervisor::Successor::expects);
+        let supervised = supervision.serve(
+            listener,
+            &lease,
+            supervisor::Duties {
+                arguments,
+                line: Arc::clone(&line),
+                part: Box::new({
+                    let host = Arc::clone(&host);
+                    move || parting::let_go(&host)
+                }),
+                kept: Box::new({
+                    let line = Arc::clone(&line);
+                    move || kept::stays(&line)
+                }),
+            },
+        );
+        if let Some(expected) = expected
+            && let Err(error) = parting::watch_health(&host, expected, line)
+        {
+            // During a trial the supervisor hears nothing, and has the version
+            // from before back.
+            tracing::error!(%error, "nobody sees whether everything goes on in this daemon");
+        }
+        supervised
+    };
+    let mut supervision = Some(supervision);
+    let mut supervised = None;
     // Who serves and how far the start has come needs nothing from the saved
     // workspace. An update's checkpoint says first which way its sessions come
     // back, and not each of them has clients let in before the end.
@@ -2071,6 +2136,11 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 None => reserve_serving_listener(&paths)?,
             };
             reception = let_in(&listener);
+            if reception.is_some() {
+                supervised = supervision
+                    .take()
+                    .and_then(|supervision| supervise(supervision, &listener));
+            }
             steps::done("listener");
             Some(listener)
         } else {
@@ -2082,7 +2152,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         first_this_boot,
         require_durable_workspace,
         managed_candidate,
-        require_workspace,
+        unopened,
         notification_application,
     );
     #[cfg(target_os = "linux")]
@@ -2176,6 +2246,11 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             observe_fixture_startup("restore ordinary", None);
             if serves_first && reception.is_none() {
                 reception = let_in(listener);
+                if reception.is_some() {
+                    supervised = supervision
+                        .take()
+                        .and_then(|supervision| supervise(supervision, listener));
+                }
             }
             #[cfg(target_os = "macos")]
             let ordinary = cutover_checkpoint
@@ -2570,6 +2645,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .unwrap_or_else(|p| p.into_inner())
             .request_shutdown();
     }
+    // One that ends before this couldn't start, though it answered clients.
+    // Whoever sees that the start is finished can rely on this being said.
+    host.services().supervisor().started();
     host.lifecycle().taking_up().open();
     taking_up::again::start(&host);
 
@@ -2615,12 +2693,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
     #[cfg(target_os = "linux")]
     acknowledge_standby(standby.take());
-    let arguments = if editor_requested {
-        vec![crate::instance::CEDITOR_NOTIFICATION_ARGUMENT.to_owned()]
-    } else {
-        Vec::new()
-    };
-    let _supervised = supervision.serve(&listener, &lease, arguments);
+    let _supervised = supervised
+        .or_else(|| supervision.and_then(|supervision| supervise(supervision, &listener)));
     // The settlement thread authenticates the serving socket. Start it only
     // when synchronous startup work is done and the accept loop can answer.
     #[cfg(not(target_os = "macos"))]
@@ -2866,6 +2940,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
             continue;
         }
+        // Whoever connects from now on waits at the socket for the next daemon.
+        if host.control_gate().is_closed() {
+            parting::shut_out();
+        }
         let fatal = match accept_client(
             &listener,
             &host,
@@ -3074,18 +3152,10 @@ fn begin_ordinary_exit(host: &SharedHost, listener_available: bool) -> OrdinaryE
 }
 
 fn close_shutdown_deliveries(host: &SharedHost, deliveries: &[Arc<delivery::DeliveryQueue>]) {
-    let proof = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .proof()
-        .clone();
     for delivery in deliveries {
-        let _ = delivery.push(ServerEnvelope {
-            version: PROTOCOL_VERSION,
-            request_id: None,
-            proof: proof.clone(),
-            message: ServerMessage::HostShuttingDown,
-        });
+        // A client with a request still in hand doesn't hear that it was left
+        // undone.
+        delivery.part(host.proof());
         delivery.close_after_drain();
     }
 }
