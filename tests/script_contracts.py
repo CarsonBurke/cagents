@@ -220,7 +220,8 @@ class RepositoryManifest(unittest.TestCase):
             self.assertIn(f'scripts/script-contracts plan --job {number}',
                           steps["Plan this job"])
             run = steps["Run this job's suites"]
-            self.assertIn('scripts/script-contracts run --units "$UNITS"', run)
+            # A signal reaches only the step's own process, which must be the one that stops the suites.
+            self.assertIn('        run: exec python3 -I -B scripts/script-contracts run --units "$UNITS"\n', run)
             self.assertIn("UNITS: ${{ steps.plan.outputs.units }}", run)
 
     def conditions(self, steps):

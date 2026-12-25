@@ -1193,6 +1193,10 @@ impl Cagents {
                     None => Task::none(),
                 }
             }
+            SidebarAction::CopyCommand { command, .. } => {
+                chat_ui::invalidate_copy_intent();
+                iced::clipboard::write(command).map(cosmic::Action::App)
+            }
             // The publish form opens in the changes list; a chat's summary
             // shows the list, and the form takes focus, so it is in view.
             SidebarAction::OpenPublish { key, .. } => {
