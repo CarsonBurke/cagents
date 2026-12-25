@@ -84,21 +84,21 @@ pub(in crate::app) fn resolve_model_label_parts<'a>(
             return (Cow::Borrowed(&listed.label), None);
         }
     }
-    for models in &lists {
-        for listed in *models {
-            if listed.id == "default" {
-                continue;
-            }
-            let matches_base = |base: &str| base.eq_ignore_ascii_case(&listed.id);
-            let split = if !listed.reasoning.is_empty() {
-                crate::chat::acp_levels::split(trimmed, &listed.reasoning, matches_base)
-            } else if provider.speaks_acp() {
-                crate::chat::acp_levels::split(trimmed, KNOWN_EFFORTS, matches_base)
-            } else {
-                None
-            };
-            if let Some((_, level)) = split {
-                return (Cow::Borrowed(&listed.label), Some(level));
+    if provider.speaks_acp() {
+        for models in &lists {
+            for listed in *models {
+                if listed.id == "default" {
+                    continue;
+                }
+                let matches_base = |base: &str| base.eq_ignore_ascii_case(&listed.id);
+                let split = if !listed.reasoning.is_empty() {
+                    crate::chat::acp_levels::split(trimmed, &listed.reasoning, matches_base)
+                } else {
+                    crate::chat::acp_levels::split(trimmed, KNOWN_EFFORTS, matches_base)
+                };
+                if let Some((_, level)) = split {
+                    return (Cow::Borrowed(&listed.label), Some(level));
+                }
             }
         }
     }

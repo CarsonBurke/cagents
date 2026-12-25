@@ -1271,7 +1271,7 @@ impl Runtime {
             self.snapshot.items.len(),
         );
 
-        let key = TranscriptKey {
+        let mut key = TranscriptKey {
             global: global.clone(),
             prefix: prefix_key,
             suffix: suffix_key,
@@ -1891,6 +1891,11 @@ impl Runtime {
         memo.agent_addresses_id.record(&self.agent_addresses);
         memo.activity_id.record(&self.activity);
 
+        key.model_catalogs_version = if memo.turns.iter().any(|turn| turn.has_coordinating) {
+            self.model_catalogs.borrow().version()
+        } else {
+            0
+        };
         memo.key = Some(key);
         self.mark_snapshot_synced();
         self.mark_cache_synced();
@@ -3727,5 +3732,52 @@ mod tests {
             "smooth wheel glide must mount earlier turns inside RetainedSubtree, saw: {:?}",
             after_prose.iter().take(6).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn coordinating_turn_hits_fast_path_on_second_frame_with_catalogs() {
+        let items = vec![
+            text_item("p-0", chat::Role::User, "Start neon2", 10_000),
+            tool_item(
+                "t-0",
+                "cagents agent spawn --provider agy --model gemini-4-neon-xhigh --name neon2 'check'",
+                11_000,
+            ),
+            text_item("a-0", chat::Role::Assistant, "Started.", 12_000),
+        ];
+        let (runtime, _handle) = frame_cost::live_runtime(&items);
+        let mut by_provider = std::collections::BTreeMap::new();
+        by_provider.insert(
+            crate::agent::Provider::Antigravity,
+            vec![chat::Model {
+                id: "gemini-4-neon".into(),
+                label: "Gemini 4 Neon".into(),
+                reasoning: vec!["xhigh".into()],
+            }],
+        );
+        runtime
+            .model_catalogs
+            .replace(Arc::new(super::model_picker::ModelCatalogs::new(
+                1,
+                by_provider,
+            )));
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let renderer = crate::app::tests::headless_renderer();
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(720.0, 600.0));
+
+        // Frame 1 populates the coordinating turn and records catalog version 1.
+        let mut elem1 = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+        let mut tree = Tree::new(&elem1);
+        let _ = elem1.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 1);
+        assert_eq!(runtime.transcript_memo.borrow().fast_hits, 0);
+
+        // Frame 2 with unchanged catalogs must hit the O(1) fast path without
+        // rebuilding the coordinating turn a second time.
+        let mut elem2 = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+        tree.diff(elem2.as_widget_mut());
+        let _ = elem2.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 1);
+        assert_eq!(runtime.transcript_memo.borrow().fast_hits, 1);
     }
 }

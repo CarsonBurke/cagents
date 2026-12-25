@@ -15481,6 +15481,22 @@ fn resolve_model_label_names_acp_combined_and_concrete_claude_ids() {
         resolve_model_label(Provider::Claude, "opus[1m]", [claude_models.as_slice()]),
         "Opus 4.6"
     );
+
+    // Non-ACP providers never embed reasoning effort in model IDs, so an
+    // unknown ID ending in an effort word is kept verbatim rather than split.
+    let codex_models = vec![chat::Model {
+        id: "gpt-5.1-codex".into(),
+        label: "GPT-5.1 Codex".into(),
+        reasoning: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+    }];
+    assert_eq!(
+        resolve_model_label(
+            Provider::Codex,
+            "gpt-5.1-codex-max",
+            [codex_models.as_slice()],
+        ),
+        "gpt-5.1-codex-max"
+    );
 }
 
 #[test]

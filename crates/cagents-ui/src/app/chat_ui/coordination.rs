@@ -1559,7 +1559,7 @@ fn last_line(output: &str) -> &str {
 }
 
 /// What a launch reported about the agent it started, for the row's
-/// tooltip: how it was started, what it runs on ([`runs_on`]) and where.
+/// tooltip: how it was started, what it runs on ([`runs_on_with`]) and where.
 fn spawn_details(reading: &Coordination, spawn: &Spawn, runs_on: &[String]) -> String {
     let mut parts: Vec<String> = Vec::new();
     if reading.cli {
@@ -1615,7 +1615,11 @@ fn runs_on_with(
             |provider| provider.label().to_owned(),
         ));
     }
-    let effective_provider = parsed_provider.or(fallback_provider);
+    let effective_provider = if provider_raw.is_empty() {
+        fallback_provider
+    } else {
+        parsed_provider
+    };
     let mut split_effort = None;
     if let Some(model) = observed_model
         .map(str::trim)
@@ -3323,9 +3327,13 @@ impl Runtime {
             let fallback_provider = spawned
                 .map(|child| child.provider)
                 .unwrap_or(self.session.launch.provider);
-            let parsed = Provider::from_program(spawn.provider.trim());
-            let own_models = if parsed.unwrap_or(fallback_provider) == self.session.launch.provider
-            {
+            let provider_raw = spawn.provider.trim();
+            let effective_provider = if provider_raw.is_empty() {
+                Some(fallback_provider)
+            } else {
+                Provider::from_program(provider_raw)
+            };
+            let own_models = if effective_provider == Some(self.session.launch.provider) {
                 self.snapshot.models.as_slice()
             } else {
                 &[]

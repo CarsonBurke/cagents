@@ -2027,6 +2027,25 @@ fn runs_on_uses_human_provider_model_and_effort_names() {
         runs_on_with(&omp, None, &catalogs, &[], None),
         ["Oh My Pi", "custom-model", "Medium effort"]
     );
+
+    // An unrecognized explicit provider must not fall back to the parent
+    // provider's catalog.
+    let unknown_provider = Spawn {
+        provider: "custom-cli".into(),
+        model: "gemini-4-neon-xhigh".into(),
+        effort: String::new(),
+        ..Spawn::default()
+    };
+    assert_eq!(
+        runs_on_with(
+            &unknown_provider,
+            None,
+            &catalogs,
+            &[],
+            Some(Provider::Antigravity),
+        ),
+        ["custom-cli", "gemini-4-neon-xhigh"]
+    );
 }
 
 #[test]
