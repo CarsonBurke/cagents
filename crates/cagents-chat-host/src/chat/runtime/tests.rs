@@ -14315,10 +14315,117 @@ fn a_message_that_meets_a_turn_just_begun_waits_for_the_next_one() {
     assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Queue);
     assert_eq!(goes(&state, "next", PromptMode::Steer), PromptMode::Steer);
     // Only between turns does a command mean what it was sent for.
+    state.commands = vec![crate::chat::SlashCommand {
+        name: "clear".into(),
+        description: String::new(),
+    }];
     assert_eq!(goes(&state, " /clear", PromptMode::Send), PromptMode::Send);
+    // A path only looks like one.
+    for path in ["/srv/logs is full", "/clearance is missing", "// a comment"] {
+        assert_eq!(goes(&state, path, PromptMode::Send), PromptMode::Queue);
+    }
     // Nothing would hold it, so the provider says why it can't go.
     state.capabilities.queue = false;
     assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Send);
+}
+
+/// Where the provider keeps no queue, whoever sent such a message is told. The
+/// turn it met hasn't failed, so the conversation shows no error.
+#[test]
+fn a_message_refused_for_a_turn_just_begun_is_no_error_of_the_conversation() {
+    use crate::chat::failure::delivery::TURN_BEGAN;
+    struct Refusing;
+    impl Adapter for Refusing {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Err(TURN_BEGAN.into())
+        }
+        fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle =
+        LocalHandle::start(spec, Box::new(Refusing), initial, store, None, |_| {}).unwrap();
+    let refused = handle.command(Command::Prompt {
+        text: "more".into(),
+        attachments: Vec::new(),
+        mode: super::super::PromptMode::Send,
+    });
+    assert_eq!(refused, Err(TURN_BEGAN.into()));
+    assert_eq!(handle.snapshot(None).unwrap().error, None);
+    handle.close().unwrap();
+}
+
+/// A move to another account learns the goal from the chat it stopped, and has
+/// the one it opened say that the goal stayed behind.
+#[test]
+fn a_stopped_chat_keeps_the_goal_that_the_next_one_is_told_of() {
+    struct WithGoal;
+    impl Adapter for WithGoal {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn stopped_continuity(&self) -> super::super::protocol::StoppedContinuity {
+            super::super::protocol::StoppedContinuity::Codex {
+                policy: None,
+                unfinished_goal: Some("Fix the build".into()),
+            }
+        }
+        fn goal_stayed_behind(&mut self, goal: String) -> Step {
+            Step {
+                events: vec![Event::Error {
+                    message: goal,
+                    fatal: false,
+                }],
+                ..Step::default()
+            }
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = Handle::start(spec, Box::new(WithGoal), initial, store, None, |_| {}).unwrap();
+    assert_eq!(handle.unfinished_goal(), None, "it still runs");
+    handle.goal_stayed_behind("Check the logs".into()).unwrap();
+    crate::test_timing::eventually("the chat being told", || {
+        handle.snapshot(None).unwrap().error.as_deref() == Some("Check the logs")
+    });
+    handle.close().unwrap();
+    crate::test_timing::eventually("the chat stopping", || handle.is_completed());
+    assert_eq!(handle.unfinished_goal().as_deref(), Some("Fix the build"));
 }
 
 /// A provider that has yet to answer a stop can have begun another turn, which
@@ -14327,6 +14434,10 @@ fn a_message_that_meets_a_turn_just_begun_waits_for_the_next_one() {
 fn a_message_sent_while_a_stop_is_unconfirmed_waits_in_the_queue() {
     use super::super::PromptMode;
     let mut state = Snapshot::default();
+    state.commands = vec![crate::chat::SlashCommand {
+        name: "clear".into(),
+        description: String::new(),
+    }];
     for (queue, text, mode, goes) in [
         (true, "next", PromptMode::Send, PromptMode::Queue),
         (true, "next", PromptMode::Steer, PromptMode::Queue),
