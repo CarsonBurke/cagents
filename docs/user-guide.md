@@ -589,8 +589,10 @@ The Source control, Files and Search views:
   history. Its views are **Uncommitted** (staged, unstaged, and untracked files),
   **Branch** (everything changed since the merge base with the default branch), and
   **History** (commits, their changed files, and diffs against the first parent, or
-  the empty tree for an initial commit). Uncommitted and Branch show their file
-  counts. The commit form has separate subject and optional description fields.
+  the empty tree for an initial commit). Right-click a commit in History to copy
+  its ID or its whole message, or to open the **New worktree** dialog with that
+  commit as the base. Uncommitted and Branch show their file counts. The commit
+  form has separate subject and optional description fields.
   Drafts stay with their worktree when you navigate elsewhere. You can edit the next
   draft while a commit runs; success clears only the submitted draft. **Amend**
   fills an empty message with the last commit's. If the last commit changes after
@@ -624,9 +626,11 @@ The Source control, Files and Search views:
 
 File lists support **Tree** and **Flat** modes, and filters open from their
 search icons. Change rows color their status and line counts and swap them for
-action buttons on hover. **Untracked** leaves out ignored files. Lists and
-counts update by themselves; where cagents can't watch the files, as on a
-network drive, they can be a minute behind.
+action buttons on hover. **Untracked** leaves out ignored files. **Add to
+.gitignore**, in an untracked file's right-click menu, adds that one file or folder
+to the `.gitignore` at the top of the checkout. If another rule still includes it, a
+notice names that rule. Lists and counts update by themselves; where cagents can't
+watch the files, as on a network drive, they can be a minute behind.
 
 ### Create a pull request
 

@@ -3392,6 +3392,20 @@ pub(super) fn change_menu(
         };
         entries.push(Some((label, command.icon, command.action, Some(shown))));
     }
+    // No line of a `.gitignore` can name a file with a line break in its name.
+    if !several && row.entry.kind == ChangeKind::Untracked && !path.as_bytes().contains(&b'\n') {
+        let ignore = SidebarAction::FileCommand {
+            key: key.clone(),
+            path: path.clone(),
+            command: FileCommand::AddToGitignore,
+        };
+        entries.push(Some((
+            "Add to .gitignore".to_owned(),
+            Icon::Hide,
+            gated(ignore, source.busy()),
+            None,
+        )));
+    }
     if area != ChangeArea::Conflict {
         let gesture = |label: &str, gesture, shown| {
             let select = SidebarAction::SelectChanges {
@@ -3433,7 +3447,10 @@ pub(super) fn change_menu(
             FileCommand::CopyPath | FileCommand::CopyRelativePath => true,
             // A deleted file is nowhere to show.
             FileCommand::RevealInFileManager => row.entry.kind != ChangeKind::Deleted,
-            FileCommand::Rename | FileCommand::CopyFile | FileCommand::Delete => false,
+            FileCommand::Rename
+            | FileCommand::CopyFile
+            | FileCommand::Delete
+            | FileCommand::AddToGitignore => false,
         });
         entries.extend(paths.map(|(label, icon, command)| {
             let action = SidebarAction::FileCommand {
@@ -5135,7 +5152,7 @@ fn history_section_scoped<'a>(
     let mut rows = widget::column::with_capacity(source.history.len());
     for row in &source.history {
         let chrome = &row.chrome;
-        rows = rows.push(crate::interaction::keyboard_list_row(
+        let commit = crate::interaction::keyboard_list_row(
             button::custom(
                 widget::row::with_children(vec![
                     widget::container(Icon::Commit.handle().icon().size(ROW_ICON_SIZE))
@@ -5163,7 +5180,12 @@ fn history_section_scoped<'a>(
                 modal_open,
             ))
             .width(Length::Fill),
-        ));
+        );
+        rows = rows.push(if modal_open {
+            commit
+        } else {
+            change_context_controls(commit, move || commit_menu(key, &row.oid))
+        });
     }
     column = column.push(rows);
     column = column.push(slot((!source.history_complete && !source.unborn).then(
@@ -5194,6 +5216,34 @@ fn history_section_scoped<'a>(
         },
     )));
     column.into()
+}
+
+/// The entries of a commit's menu in `History`.
+pub(super) fn commit_menu(key: &ActiveWorktreeKey, oid: &Oid) -> Vec<ChangeEntry> {
+    let entry = |label: &str, icon, command| {
+        let action = SidebarAction::CommitCommand {
+            key: key.clone(),
+            oid: oid.clone(),
+            command,
+        };
+        Some((label.to_owned(), icon, Some(action), None))
+    };
+    let open = SidebarAction::OpenCommit {
+        key: key.clone(),
+        oid: oid.clone(),
+    };
+    vec![
+        Some(("Open".to_owned(), Icon::Commit, Some(open), None)),
+        None,
+        entry("Copy commit ID", Icon::Copy, CommitCommand::CopyId),
+        entry("Copy message", Icon::Copy, CommitCommand::CopyMessage),
+        None,
+        entry(
+            "New worktree from here…",
+            Icon::WorktreeAdd,
+            CommitCommand::NewWorktree,
+        ),
+    ]
 }
 
 /// What the `History` section says instead of, or above, its commit rows.
