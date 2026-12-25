@@ -10429,6 +10429,122 @@ fn an_opened_deliverys_heading_is_selected_as_drawn() {
     }
 }
 
+/// An open launch is selected as its detail draws it: a brief its agents
+/// share above their prompts, then what came back, but for the reason a
+/// refused launch gives, which its row says.
+#[test]
+fn an_open_launch_is_selected_as_drawn() {
+    use chat::ToolStatus::{Failed, Succeeded};
+    let audit = r#"{"description":"Audit","prompt":"Audit it."}"#;
+    let shared = r#"{"context":"Shared notes","tasks":[{"name":"Docs","agent":"task","task":"Write docs"},{"name":"Tests","agent":"task","task":"Write tests"}]}"#;
+    let refusal = "Agent type 'reviewer' not found";
+    for (provider, name, input, output, status, expected) in [
+        (
+            Provider::Claude,
+            "Agent",
+            audit,
+            refusal,
+            Failed,
+            vec!["Audit it."],
+        ),
+        (
+            Provider::Claude,
+            "Agent",
+            audit,
+            "All clear.",
+            Succeeded,
+            vec!["Audit it.", "All clear."],
+        ),
+        (
+            Provider::Omp,
+            "task",
+            shared,
+            "",
+            Succeeded,
+            vec!["Shared notes", "Write docs", "Write tests"],
+        ),
+    ] {
+        let item = chat::Item {
+            id: "launch".into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Tool {
+                name: name.into(),
+                input: input.into(),
+                output: output.into(),
+                status,
+            },
+            started_at: None,
+            at: None,
+        };
+        let (mut runtime, _handle) =
+            frame_cost::live_runtime_of(provider, std::slice::from_ref(&item));
+        runtime.expanded.edit().insert(item.id.clone());
+        let mut catalog = selection::Source::default();
+        runtime.selection_item(&mut catalog, &item, turn::Slot::Card, true);
+        let selected: Vec<_> = catalog
+            .build(None)
+            .search_blocks()
+            .into_iter()
+            .map(|(identity, text)| (identity, text.to_string()))
+            .collect();
+        assert_eq!(
+            selected.iter().map(|(_, text)| text).collect::<Vec<_>>(),
+            expected
+        );
+        let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
+        let renderer = crate::app::tests::headless_renderer();
+        let cached = &runtime.cache[&item.id];
+        let coordinated = cached.coordination.as_deref().expect("a launch");
+        let mut card = runtime.coordination_card(&item, cached, coordinated, settings);
+        let (mut tree, node) = laid_out(&mut card, &renderer, iced::Size::new(600.0, 4000.0));
+        let drawn = operated(
+            &mut card,
+            &mut tree,
+            &node,
+            &renderer,
+            PlacedInSelection::default(),
+        );
+        assert_eq!(drawn.0, selected);
+    }
+}
+
+/// A command that only waited for an agent draws the messages that arrived
+/// above its output, and leaves the agent's answer to the output.
+#[test]
+fn a_lone_waits_result_is_selected_in_its_output() {
+    let item = chat::Item {
+        id: "wait".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "cagents agent wait 1a2b3c4d".into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: None,
+            output: "agent 1a2b3c4d (codex) run 5e6f7a8b Succeeded\n\nAll green.\n\n\n\
+                     Messages arrived while waiting:\n\nab12  from the user\n  hi\n\n\
+                     hint: `cagents reply ab12 MESSAGE` answers it; \
+                     `cagents agent wait 1a2b3c4d` waits again"
+                .into(),
+        },
+        started_at: None,
+        at: None,
+    };
+    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+    runtime.expanded.edit().insert(item.id.clone());
+    let coordinated = runtime.cache[&item.id].coordination.as_deref().unwrap();
+    assert!(!coordinated.is_card());
+    assert_eq!(coordinated.contents().count(), 2);
+    let mut catalog = selection::Source::default();
+    runtime.selection_item(&mut catalog, &item, turn::Slot::Card, true);
+    let blocks = catalog.build(None).search_blocks();
+    let holds = |said: &str| blocks.iter().any(|(_, text)| text.as_ref() == said);
+    assert!(holds("hi"));
+    assert!(!holds("All green."));
+}
+
 #[test]
 fn queued_and_notice_widgets_copy_through_logical_catalog() {
     use iced::advanced::{layout, widget::Tree};

@@ -571,6 +571,48 @@ fn find_opens_the_compact_cli_spawn_before_revealing_its_prompt() {
     assert_eq!(groups[0].1[0].parts, vec!["spawn#prompt-0"]);
 }
 
+/// The reason a refused launch gives is drawn in its call, not as a result:
+/// a match there opens the call. An agent's own answer opens as the result.
+#[test]
+fn find_opens_the_call_for_a_refused_launchs_reason() {
+    for (status, part) in [
+        (chat::ToolStatus::Failed, "launch#call"),
+        (chat::ToolStatus::Succeeded, "launch#result"),
+    ] {
+        let item = Arc::new(chat::Item {
+            id: "launch".into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Tool {
+                name: "Agent".into(),
+                input: r#"{"description":"Audit","prompt":"Audit it."}"#.into(),
+                output: "Agent type 'reviewer' not found".into(),
+                status,
+            },
+            at: None,
+            started_at: None,
+        });
+        let input = RawInput {
+            query: "reviewer".into(),
+            provider: Provider::Claude,
+            labels: Arc::default(),
+            directory: std::path::PathBuf::new(),
+            home: None,
+            metadata: metadata_capacity(),
+            groups: vec![(
+                "group".into(),
+                vec![RawItem {
+                    item,
+                    raw_disclosure: true,
+                    tools: Vec::new(),
+                    report: None,
+                }],
+            )],
+        };
+        let (groups, _, _, _) = raw_scan(&input, "reviewer", &|| true).unwrap();
+        assert_eq!(groups[0].1[0].parts, [part], "{status:?}");
+    }
+}
+
 /// #8210: a match in one of several messages opens that message alone,
 /// under its own row; one only in the command they share opens its
 /// fold, at the first step's detail.

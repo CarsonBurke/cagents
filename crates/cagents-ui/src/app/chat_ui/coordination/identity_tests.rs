@@ -1924,14 +1924,14 @@ fn a_refused_launchs_reason_is_not_also_its_result() {
         let item = tool("Agent", input, said, status);
         let coordinated = Coordinated::of(chat::coordination::recognize(&item, Provider::Claude));
         assert_eq!(
-            told_as_failure(&item, &coordinated.steps()[0], said),
+            told_as_failure(&item, &coordinated.steps()[0].reading, said),
             told,
             "{status:?}"
         );
         // What the row's one line leaves out is still shown.
         assert!(!told_as_failure(
             &item,
-            &coordinated.steps()[0],
+            &coordinated.steps()[0].reading,
             "More. And why."
         ));
     }
