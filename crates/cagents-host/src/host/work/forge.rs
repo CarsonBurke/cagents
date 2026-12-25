@@ -16,10 +16,13 @@ use super::{removal::several_repositories, scan::ForgeHints};
 use crate::{
     github::{
         GitHubError, GitHubRepoKey, GitHubService, ProbeOutcome, ProbeState as Probe, PullRequest,
-        RemoteValue, issues_probe_path,
+        RemoteValue, issues_probe_path, polling,
     },
     repository::{CancellationToken, RemoteRecord, RepositoryService},
-    work::Read,
+    work::{
+        Read,
+        next_step::{FRESH_FOR_MS, turns_on_checks},
+    },
 };
 
 /// The user's most recently updated pull requests, in any state.
@@ -32,6 +35,14 @@ const OPEN: u16 = 50;
 const OTHERS_CHECKS_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long one whose checks went unread waits to be asked about again.
 const OTHERS_UNREAD_FOR: Duration = Duration::from_secs(5 * 60);
+/// How old the checks of someone else's open pull request may get while
+/// someone reads the project and the next step turns on them. They are read
+/// again a poll or two before the board would call them unread.
+const OTHERS_CHECKS_STAND_FOR_MS: u64 = FRESH_FOR_MS - 60 * 1000;
+/// How old they are when they take room another read leaves. Of two read out
+/// of step, one is always this old when the other is due, so they fall into
+/// step and share their requests from then on.
+const OTHERS_CHECKS_JOIN_AFTER_MS: u64 = OTHERS_CHECKS_STAND_FOR_MS / 2;
 /// How long GitHub is given to work out whether someone else's pull request
 /// merges before it is asked again: usually it knows within seconds.
 const OTHERS_MERGE_KNOWN_AFTER: Duration = Duration::from_secs(10);
@@ -267,6 +278,9 @@ pub(super) struct Memory {
     asked_where_merged: BTreeMap<String, String>,
     /// Which of those pull requests' checks went unread, and when.
     unread: BTreeMap<u64, Instant>,
+    /// Reading some that weren't due with the last batch failed it, so the
+    /// next has only those that are.
+    only_due: bool,
     /// Those GitHub was still working out the merging of. Asking is what sets
     /// it to work, so each is asked about up to `MERGES_SETTLE_IN` times
     /// more, `OTHERS_MERGE_KNOWN_AFTER` apart.
@@ -288,6 +302,7 @@ impl Memory {
             unanswered: BTreeMap::new(),
             asked_where_merged: BTreeMap::new(),
             unread: BTreeMap::new(),
+            only_due: false,
             unsettled: BTreeMap::new(),
             restored_for: None,
             catching_up: false,
@@ -1034,7 +1049,7 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
         };
         let read = reading.finish();
         for (head, (answer, shared_at)) in ask.into_iter().zip(answers) {
-            let read = shared_at.map_or(read, |at| read.map(|read| read.shared_at(at)));
+            let mut read = shared_at.map_or(read, |at| read.map(|read| read.shared_at(at)));
             let merged = memory
                 .others
                 .get(&head.branch)
@@ -1067,7 +1082,14 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
                     if merge_unsettled(&found) {
                         memory.unsettled.insert(found.number, (Instant::now(), 0));
                     }
-                    if let Some((_, _, Some((held, _)))) = memory.others.get(&head.branch) {
+                    if let Some((_, _, Some((held, held_read)))) = memory.others.get(&head.branch) {
+                        // Another process can have asked before this one last
+                        // read the checks.
+                        if found.take_newer_checks(read, held, *held_read)
+                            && let (Some(read), Some(at)) = (&mut read, found.checks_read_at)
+                        {
+                            read.checks_at_unix_ms = at;
+                        }
                         keep_details(&mut found, held);
                     }
                     Some((*found, read))
@@ -1087,16 +1109,21 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
             memory.unanswered.remove(&head.branch);
             // Waits out the ordinary interval when GitHub answers nothing.
             memory.catching_up = waiting;
+            // Another process's answer stands for what is left of its time.
+            let now = Instant::now();
+            let answered = shared_at.map_or(now, |at| {
+                polling::shared_instant(now, super::now_unix_ms(), at)
+            });
             memory.others.insert(
                 head.branch.clone(),
-                (Instant::now(), head.head_oid, found.clone()),
+                (answered, head.head_oid, found.clone()),
             );
             if let Some((found, read)) = found {
                 snapshot.insert_other(&head.branch, found, read);
             }
         }
     }
-    list_other_checks(gh, memory, snapshot, unsettled, cancellation);
+    list_other_checks(gh, memory, freshness, snapshot, unsettled, cancellation);
 }
 
 /// Reads each check of someone else's open pull requests, which the board
@@ -1104,10 +1131,16 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
 /// one whose checks went unread before, alone, since it may be what fails a
 /// batch. Until read, each shows what its branch's answer said. Those an
 /// earlier poll left `unsettled` are read in the room left, a few times each
-/// and those read least first.
+/// and those read least first. Last come those whose checks are about to be
+/// too old for the next step, which only someone reading the project sees, so
+/// they wait while nobody does or little of GitHub's quota is left. The next
+/// oldest of those fill the batch, if there is one. Should it fail, they may
+/// be why: only they count as unread, and the others are read without them at
+/// the next poll.
 fn list_other_checks<E: crate::repository::ProcessExecutor>(
     gh: &GitHubService<E>,
     memory: &mut Memory,
+    freshness: Freshness,
     snapshot: &mut Snapshot,
     mut unsettled: Unsettled,
     cancellation: &CancellationToken,
@@ -1122,25 +1155,56 @@ fn list_other_checks<E: crate::repository::ProcessExecutor>(
     };
     let lacking = numbers(&lacks_checks);
     let listed = numbers(&|found| found.state.0 == "OPEN" && !lacks_checks(found));
+    let now_unix_ms = super::now_unix_ms();
+    let oldest_first = aging_checks(snapshot, now_unix_ms, OTHERS_CHECKS_STAND_FOR_MS);
+    let next_oldest = aging_checks(snapshot, now_unix_ms, OTHERS_CHECKS_JOIN_AFTER_MS);
+    let aging = next_oldest
+        .iter()
+        .map(|(_, number)| *number)
+        .collect::<BTreeSet<_>>();
+    let rereads =
+        freshness != Freshness::Unwatched && !polling::runs_low(&snapshot.repository.authority());
     unsettled.retain(|number, _| listed.contains(number));
-    memory
-        .unread
-        .retain(|number, _| lacking.contains(number) || unsettled.contains_key(number));
+    memory.unread.retain(|number, _| {
+        lacking.contains(number) || unsettled.contains_key(number) || aging.contains(number)
+    });
     let mut settled = unsettled
         .iter()
         .filter(|(_, (at, _))| at.elapsed() >= OTHERS_MERGE_KNOWN_AFTER)
         .map(|(number, (_, again))| (*again, *number))
         .collect::<Vec<_>>();
     settled.sort_unstable();
-    let first = lacking
-        .into_iter()
+    let mut wanted = BTreeSet::new();
+    let mut first = lacking
+        .iter()
+        .copied()
         .chain(settled.into_iter().map(|(_, number)| number))
-        .filter(|number| !memory.unread.contains_key(number))
+        .chain(
+            oldest_first
+                .into_iter()
+                .filter(|_| rereads)
+                .map(|(_, number)| number),
+        )
+        .filter(|number| !memory.unread.contains_key(number) && wanted.insert(*number))
         .take(crate::github::PULL_REQUEST_CHECKS_BATCH)
         .collect::<Vec<_>>();
+    let mut along = BTreeSet::new();
+    if !first.is_empty() && !std::mem::take(&mut memory.only_due) && rereads {
+        let room = crate::github::PULL_REQUEST_CHECKS_BATCH - first.len();
+        along = next_oldest
+            .into_iter()
+            .map(|(_, number)| number)
+            .filter(|number| !memory.unread.contains_key(number) && !wanted.contains(number))
+            .take(room)
+            .collect();
+        first.extend(&along);
+    }
     let again = memory
         .unread
         .iter()
+        .filter(|&(number, _)| {
+            rereads || lacking.contains(number) || unsettled.contains_key(number)
+        })
         .min_by_key(|(_, at)| **at)
         .filter(|(_, at)| at.elapsed() >= OTHERS_UNREAD_FOR)
         .map(|(number, _)| *number)
@@ -1158,14 +1222,26 @@ fn list_other_checks<E: crate::repository::ProcessExecutor>(
             cancellation,
         );
         let read = reading.finish();
+        let failed = answers
+            .iter()
+            .all(|answer| matches!(answer, crate::github::Numbered::Unanswered));
+        let blames_along = failed && numbers.iter().any(|number| along.contains(number));
+        memory.only_due |= blames_along;
         for (number, answer) in numbers.into_iter().zip(answers) {
             let crate::github::Numbered::PullRequest(mut full) = answer else {
-                memory.unread.insert(number, Instant::now());
+                if !blames_along || along.contains(&number) {
+                    memory.unread.insert(number, Instant::now());
+                }
                 continue;
             };
             memory.unread.remove(&number);
-            memory.unsettled.remove(&number);
-            let again = unsettled.remove(&number).map_or(0, |(_, again)| again + 1);
+            let looked_up = memory.unsettled.remove(&number).is_some();
+            let again = match unsettled.remove(&number) {
+                Some((_, again)) => again + 1,
+                // Read only for its checks, it had its turns for the merge.
+                None if !lacking.contains(&number) && !looked_up => MERGES_SETTLE_IN,
+                None => 0,
+            };
             if again < MERGES_SETTLE_IN && merge_unsettled(&full) {
                 memory.unsettled.insert(number, (Instant::now(), again));
             }
@@ -1182,6 +1258,23 @@ fn list_other_checks<E: crate::repository::ProcessExecutor>(
     }
     // The rest wait their turn, or to be asked about again.
     memory.unsettled.append(&mut unsettled);
+}
+
+/// Someone else's pull requests whose next step turns on checks that are at
+/// least `age_ms` old at `now_unix_ms`, by when those were read. One whose
+/// checks were never listed is asked about apart.
+fn aging_checks(snapshot: &Snapshot, now_unix_ms: u64, age_ms: u64) -> BTreeSet<(u64, u64)> {
+    snapshot
+        .others
+        .values()
+        .filter(|found| !lacks_checks(found))
+        .filter_map(|found| {
+            let shown = snapshot.to_work(found, false);
+            let read_at = shown.read?.checks_at_unix_ms;
+            let old = now_unix_ms.saturating_sub(read_at) >= age_ms;
+            (old && turns_on_checks(&shown)).then_some((read_at, found.number))
+        })
+        .collect()
 }
 
 /// Leaves `found`, a branch's answer, what `held` has beyond it until that is
@@ -1539,6 +1632,8 @@ mod tests {
     struct Others {
         requests: Mutex<Vec<String>>,
         mergeable: Mutex<Option<&'static str>>,
+        /// What every open one's checks come to, unless they fail.
+        verdict: Mutex<Option<&'static str>>,
         /// Whether reads by number fail.
         unreadable: Mutex<bool>,
         /// Whether lookups say what each merged into.
@@ -1570,6 +1665,7 @@ mod tests {
                     })),
                 })
             };
+            let verdict = self.verdict.lock().unwrap().unwrap_or("FAILURE");
             let checks = arguments
                 .iter()
                 .any(|argument| argument.contains("contexts("));
@@ -1583,16 +1679,16 @@ mod tests {
                     open["__typename"] = "PullRequest".into();
                     open["body"] = "What it does. The rest of it.".into();
                     open["commits"] = serde_json::json!({"nodes": [{"commit": {"statusCheckRollup": {
-                    "state": "FAILURE", "contexts": {
+                    "state": verdict, "contexts": {
                         "totalCount": 2, "pageInfo": {"hasNextPage": false}, "nodes": [
                             {"__typename": "StatusContext", "context": "a", "state": "SUCCESS"},
-                            {"__typename": "StatusContext", "context": "b", "state": "FAILURE"},
+                            {"__typename": "StatusContext", "context": "b", "state": verdict},
                         ]}}}}]});
                     open
                 } else if let Some(number) = value.strip_prefix("open-") {
                     let mut open = node(number.parse().unwrap(), value, "OPEN");
                     open["headRef"] = serde_json::json!({"target": {
-                        "oid": "a", "statusCheckRollup": {"state": "FAILURE"}}});
+                        "oid": "a", "statusCheckRollup": {"state": verdict}}});
                     serde_json::json!({"nodes": [open]})
                 } else if value.starts_with("merged-") {
                     serde_json::json!({"nodes": [node(1, value, "MERGED")]})
@@ -1936,21 +2032,56 @@ mod tests {
         assert!(gone.others.is_empty() && gone.others_read.is_empty());
     }
 
+    /// A directory of answers this process shares with others, for this
+    /// thread until it is dropped.
+    struct SharedAnswers {
+        directory: tempfile::TempDir,
+        before: Option<PathBuf>,
+    }
+
+    impl SharedAnswers {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().join("gh-shared");
+            Self {
+                directory,
+                before: polling::set_test_shared_root(Some(root)),
+            }
+        }
+
+        /// Makes every branch's answer another window's from `answered`, with
+        /// one check in `state` that it read at `checks_at`, in Unix seconds.
+        fn answered_elsewhere(&self, answered: u64, state: &str, checks_at: u64) {
+            let path = self.directory.path().join("gh-shared/branch-heads.json");
+            let mut cache: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            for entry in cache["entries"].as_object_mut().unwrap().values_mut() {
+                entry["recorded_at"] = answered.into();
+                // As long as an open one's answer is shared.
+                entry["expires_at"] = (answered + 5 * 60).into();
+                let found = &mut entry["pull_request"];
+                found["statusCheckState"] = state.into();
+                found["statusCheckRollup"] = serde_json::json!([
+                    {"__typename": "StatusContext", "context": "b", "state": state},
+                ]);
+                found["checksReadAt"] = (checks_at * 1000).into();
+            }
+            std::fs::write(&path, cache.to_string()).unwrap();
+        }
+    }
+
+    impl Drop for SharedAnswers {
+        fn drop(&mut self) {
+            polling::set_test_shared_root(self.before.take());
+        }
+    }
+
     /// Another process's answer for a branch can have checks from an earlier
     /// read of its own. They count as that old, and aren't asked for on every
     /// poll because of it.
     #[test]
     fn a_shared_answers_checks_are_as_old_as_their_own_read() {
-        use crate::github::polling;
-        struct Restore(Option<PathBuf>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                polling::set_test_shared_root(self.0.take());
-            }
-        }
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("gh-shared");
-        let _restore = Restore(polling::set_test_shared_root(Some(root.clone())));
+        let shared = SharedAnswers::new();
         let executor = Arc::new(Others::default());
         let gh = GitHubService::new("gh", executor.clone());
         let checked_out = checkouts(["open-2".to_owned()]);
@@ -1958,20 +2089,8 @@ mod tests {
         // Another window's listing, a minute old, with checks it had read
         // nine minutes before.
         let answered = polling::now() - 60;
-        let checks_at = (answered - 9 * 60) * 1000;
-        let path = root.join("branch-heads.json");
-        let mut cache: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        for entry in cache["entries"].as_object_mut().unwrap().values_mut() {
-            entry["recorded_at"] = answered.into();
-            let found = &mut entry["pull_request"];
-            found["statusCheckState"] = "FAILURE".into();
-            found["statusCheckRollup"] = serde_json::json!([
-                {"__typename": "StatusContext", "context": "b", "state": "FAILURE"},
-            ]);
-            found["checksReadAt"] = checks_at.into();
-        }
-        std::fs::write(&path, cache.to_string()).unwrap();
+        let checks_at = answered - 9 * 60;
+        shared.answered_elsewhere(answered, "FAILURE", checks_at);
         executor.requests.lock().unwrap().clear();
 
         let mut memory = Memory::default();
@@ -1980,9 +2099,237 @@ mod tests {
             let shown = snapshot.to_work(&snapshot.others["open-2"], false);
             let read = shown.read.unwrap();
             assert_eq!(read.at_unix_ms, answered * 1000);
-            assert_eq!(read.checks_at_unix_ms, checks_at);
+            assert_eq!(read.checks_at_unix_ms, checks_at * 1000);
         }
         assert!(executor.requests.lock().unwrap().is_empty());
+    }
+
+    /// It stands for as long as if this process had asked when the other did.
+    #[test]
+    fn a_shared_answer_expires_by_when_it_was_given() {
+        let shared = SharedAnswers::new();
+        let executor = Arc::new(Others::default());
+        let gh = GitHubService::new("gh", executor.clone());
+        let checked_out = checkouts(["open-2".to_owned()]);
+        look_up(&gh, &checked_out, &mut Memory::default(), vec![]);
+        let age = Duration::from_secs(4 * 60);
+        let now = polling::now();
+        let answered = now - age.as_secs();
+        shared.answered_elsewhere(answered, "FAILURE", answered);
+        executor.requests.lock().unwrap().clear();
+        let mut memory = Memory::default();
+        look_up(&gh, &checked_out, &mut memory, vec![]);
+        assert!(executor.requests.lock().unwrap().is_empty());
+
+        // Its fifteen minutes are over eleven after this process took it.
+        for (at, ..) in memory.others.values_mut() {
+            *at = at.checked_sub(OTHERS_FOUND_FOR - age).unwrap();
+        }
+        let expired = now - OTHERS_FOUND_FOR.as_secs();
+        shared.answered_elsewhere(expired, "FAILURE", expired);
+        look_up(&gh, &checked_out, &mut memory, vec![]);
+        let requests = executor.requests.lock().unwrap();
+        assert_eq!(requests.first().map(String::as_str), Some("lookup 1"));
+    }
+
+    /// The board calls checks unread once they are eight minutes old, while a
+    /// branch's answer stands for fifteen.
+    #[test]
+    fn checks_the_next_step_turns_on_are_read_again_before_they_are_too_old() {
+        let shared = SharedAnswers::new();
+        let executor = Arc::new(Others::default());
+        *executor.verdict.lock().unwrap() = Some("SUCCESS");
+        let gh = GitHubService::new("gh", executor.clone());
+        let checked_out = checkouts((2..14).map(|number| format!("open-{number}")));
+        look_up(&gh, &checked_out, &mut Memory::default(), vec![]);
+        let answered = polling::now() - 60;
+        shared.answered_elsewhere(answered, "SUCCESS", answered - 9 * 60);
+        let requests = || std::mem::take(&mut *executor.requests.lock().unwrap());
+        requests();
+        let old = |snapshot: &Snapshot| {
+            let now = crate::host::work::now_unix_ms();
+            aging_checks(snapshot, now, OTHERS_CHECKS_STAND_FOR_MS)
+        };
+
+        // Nobody would see them.
+        let mut memory = Memory::default();
+        let unwatched = Freshness::Unwatched;
+        let snapshot = look_up_as(&gh, &checked_out, &mut memory, unwatched, vec![]);
+        assert_eq!(old(&snapshot).len(), 12);
+        assert!(requests().is_empty());
+
+        // A batch a poll, each once.
+        for (expected, left) in [(vec!["checks 10"], 2), (vec!["checks 2"], 0), (vec![], 0)] {
+            let snapshot = look_up(&gh, &checked_out, &mut memory, vec![]);
+            assert_eq!(requests(), expected);
+            assert_eq!(old(&snapshot).len(), left);
+        }
+
+        // One that can't be read waits as any other does. Those reads were
+        // shared too.
+        shared.answered_elsewhere(answered, "SUCCESS", answered - 9 * 60);
+        *executor.unreadable.lock().unwrap() = true;
+        let one = &checked_out[..1];
+        let mut memory = Memory::default();
+        let mut poll = || {
+            look_up(&gh, one, &mut memory, vec![]);
+            for at in memory.unread.values_mut() {
+                *at = at.checked_sub(OTHERS_UNREAD_FOR / 2).unwrap();
+            }
+            requests()
+        };
+        assert_eq!(poll(), ["checks 1"]);
+        assert!(poll().is_empty());
+        assert_eq!(poll(), ["checks 1"]);
+    }
+
+    /// Makes the checks held for `branch` that much older, and says when they
+    /// then were read.
+    fn age_checks(memory: &mut Memory, branch: &str, minutes: u64) -> u64 {
+        let (.., found) = memory.others.get_mut(branch).unwrap();
+        let read = found.as_mut().unwrap().1.as_mut().unwrap();
+        read.checks_at_unix_ms -= minutes * 60 * 1000;
+        read.checks_at_unix_ms
+    }
+
+    /// Those read a little apart would otherwise each cost a request of their
+    /// own every few minutes.
+    #[test]
+    fn checks_read_again_take_along_the_next_oldest() {
+        let _shared = SharedAnswers::new();
+        let executor = Arc::new(Others::default());
+        *executor.verdict.lock().unwrap() = Some("SUCCESS");
+        let gh = GitHubService::new("gh", executor.clone());
+        let checked_out = checkouts((2..5).map(|number| format!("open-{number}")));
+        let mut memory = Memory::default();
+        let poll = |memory: &mut Memory| {
+            let snapshot = look_up(&gh, &checked_out, memory, vec![]);
+            let requests = std::mem::take(&mut *executor.requests.lock().unwrap());
+            (requests, snapshot)
+        };
+        assert_eq!(poll(&mut memory).0, ["lookup 3", "checks 3"]);
+        // None is due yet.
+        let halfway = age_checks(&mut memory, "open-3", 4);
+        let lately = age_checks(&mut memory, "open-4", 1);
+        assert!(poll(&mut memory).0.is_empty());
+        age_checks(&mut memory, "open-2", 7);
+        let (requests, snapshot) = poll(&mut memory);
+        assert_eq!(requests, ["checks 2"]);
+        let read_at = |branch: &str| snapshot.others_read[branch].checks_at_unix_ms;
+        assert!(read_at("open-2") > halfway && read_at("open-3") > halfway);
+        assert_eq!(read_at("open-4"), lately);
+        assert!(poll(&mut memory).0.is_empty());
+    }
+
+    /// One that wasn't due and can't be read holds up none that is.
+    #[test]
+    fn a_failed_read_is_blamed_on_those_it_took_along() {
+        let shared = SharedAnswers::new();
+        let executor = Arc::new(Others::default());
+        *executor.verdict.lock().unwrap() = Some("SUCCESS");
+        let gh = GitHubService::new("gh", executor.clone());
+        let poll = |memory: &mut Memory, checked_out: &[(PathBuf, String, String)]| {
+            look_up(&gh, checked_out, memory, vec![]);
+            std::mem::take(&mut *executor.requests.lock().unwrap())
+        };
+        // Another window has just read the checks of each.
+        let read_elsewhere = |checked_out: &[(PathBuf, String, String)]| {
+            poll(&mut Memory::default(), checked_out);
+            let now = polling::now();
+            shared.answered_elsewhere(now, "SUCCESS", now);
+            let mut memory = Memory::default();
+            assert!(poll(&mut memory, checked_out).is_empty());
+            memory
+        };
+
+        let some = checkouts([2, 3, 90].map(|number| format!("open-{number}")));
+        let mut memory = read_elsewhere(&some);
+        age_checks(&mut memory, "open-2", 7);
+        age_checks(&mut memory, "open-90", 4);
+        assert_eq!(poll(&mut memory, &some), ["checks 2"]);
+        assert_eq!(poll(&mut memory, &some), ["checks 1"]);
+        assert!(poll(&mut memory, &some).is_empty());
+        // Nor does it fail the next.
+        age_checks(&mut memory, "open-2", 7);
+        age_checks(&mut memory, "open-3", 4);
+        assert_eq!(poll(&mut memory, &some), ["checks 2"]);
+        assert_eq!(memory.unread.keys().copied().collect::<Vec<_>>(), [90]);
+
+        // While GitHub answers nothing, one more goes out, however many could
+        // be taken along, and then none until the wait is over.
+        let many = checkouts((2..22).map(|number| format!("open-{number}")));
+        let mut memory = read_elsewhere(&many);
+        age_checks(&mut memory, "open-2", 7);
+        for number in 3..22 {
+            age_checks(&mut memory, &format!("open-{number}"), 4);
+        }
+        *executor.unreadable.lock().unwrap() = true;
+        assert_eq!(poll(&mut memory, &many), ["checks 10"]);
+        assert_eq!(poll(&mut memory, &many), ["checks 1"]);
+        for _ in 0..3 {
+            assert!(poll(&mut memory, &many).is_empty());
+        }
+    }
+
+    /// Another window's answer can be from before this process last read the
+    /// checks, which a branch's answer outlives.
+    #[test]
+    fn a_shared_answer_leaves_checks_read_after_it() {
+        let shared = SharedAnswers::new();
+        let executor = Arc::new(Others::default());
+        *executor.verdict.lock().unwrap() = Some("SUCCESS");
+        let gh = GitHubService::new("gh", executor.clone());
+        let checked_out = checkouts(["open-2".to_owned()]);
+        let mut memory = Memory::default();
+        let before = look_up(&gh, &checked_out, &mut memory, vec![]);
+        let answered = polling::now() - 4 * 60;
+        shared.answered_elsewhere(answered, "FAILURE", answered);
+        for (at, ..) in memory.others.values_mut() {
+            *at = at.checked_sub(OTHERS_FOUND_FOR).unwrap();
+        }
+        executor.requests.lock().unwrap().clear();
+        let after = look_up(&gh, &checked_out, &mut memory, vec![]);
+        assert!(executor.requests.lock().unwrap().is_empty());
+        let shown = after.to_work(&after.others["open-2"], false);
+        let read = shown.read.unwrap();
+        assert_eq!(read.at_unix_ms, answered * 1000);
+        assert_eq!(
+            read.checks_at_unix_ms,
+            before.others_read["open-2"].checks_at_unix_ms
+        );
+        assert_eq!(
+            after.others["open-2"].check_outcome(),
+            Some(crate::work::CheckOutcome::Passing)
+        );
+    }
+
+    /// Reading its checks again doesn't start over asking whether it merges.
+    #[test]
+    fn checks_read_again_leave_a_merge_github_never_answers() {
+        let _shared = SharedAnswers::new();
+        let executor = Arc::new(Others::default());
+        *executor.verdict.lock().unwrap() = Some("SUCCESS");
+        *executor.mergeable.lock().unwrap() = Some("UNKNOWN");
+        let gh = GitHubService::new("gh", executor.clone());
+        let checked_out = checkouts(["open-2".to_owned()]);
+        let mut memory = Memory::default();
+        let polls = |memory: &mut Memory| {
+            for _ in 0..6 {
+                look_up(&gh, &checked_out, memory, vec![]);
+                for (at, _) in memory.unsettled.values_mut() {
+                    *at = at.checked_sub(OTHERS_MERGE_KNOWN_AFTER).unwrap();
+                }
+            }
+            std::mem::take(&mut *executor.requests.lock().unwrap())
+        };
+        assert_eq!(
+            polls(&mut memory),
+            ["lookup 1", "checks 1", "checks 1", "checks 1", "checks 1"]
+        );
+        let (.., found) = memory.others.get_mut("open-2").unwrap();
+        let read = found.as_mut().unwrap().1.as_mut().unwrap();
+        read.checks_at_unix_ms -= FRESH_FOR_MS;
+        assert_eq!(polls(&mut memory), ["checks 1"]);
     }
 
     /// What someone merged, reopened or opened since shows on a refresh,

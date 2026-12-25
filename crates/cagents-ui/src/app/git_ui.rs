@@ -152,7 +152,7 @@ fn retain_archived_pr(
     // could not prove which PR belongs to the checkout.
     let (latest, read) = latest.unwrap_or((pr, old.read));
     let mut pull_request = latest.clone();
-    pull_request.keep_listed_checks(pr, old.read.map(|read| read.at_unix_ms));
+    pull_request.keep_newer_checks(read, pr, old.read);
     if pull_request.head_ref_oid != pr.head_ref_oid
         || pull_request.head_ref_name != lookup.branch
         || !pull_request.belongs_to_head(&lookup.source)
