@@ -400,24 +400,6 @@ fn a_device_that_says_it_was_replaced_is_reached_by_another_session() {
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
 }
 
-/// One that was replaced and finds no daemon leaves it to the new one to start
-/// it.
-#[test]
-fn a_replaced_bridge_starts_no_daemon() {
-    let bridge = Bridge::start(|session| {
-        let open: Open = if session == 0 {
-            Arc::new(|| Err(Refusal::Stale))
-        } else {
-            Arc::new(echo_daemon)
-        };
-        device(open)
-    });
-    for _ in 0..2 {
-        round_trip(&mut bridge.connect(), b"started by the new cagents");
-    }
-    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
-}
-
 /// What an update does to a device: the daemon behind the session is another
 /// one, and the session with the window stays.
 #[test]
@@ -1033,7 +1015,7 @@ fn an_unattended_replacement_on_an_explicit_bridge_honors_down_backoff() {
         Some(destination()),
         false,
         move |session| {
-            let link = device(Arc::new(echo_daemon), false);
+            let link = device(Arc::new(echo_daemon));
             Ok(if session == 0 {
                 stalling(link, stalled.clone())
             } else {

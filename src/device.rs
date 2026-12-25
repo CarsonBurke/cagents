@@ -3124,8 +3124,19 @@ fn bridge_preflight() -> io::Result<()> {
 
 /// The device's daemon socket for one bridged connection, starting the
 /// daemon unless `--no-start` says not to.
+///
+/// While an update waits for the windows of the version before it, the daemon
+/// is theirs, and looking for them brings that one back.
 fn bridge_daemon_socket() -> io::Result<PathBuf> {
-    if crate::control::daemon_autostart_disabled() {
+    if crate::control::daemon_autostart_disabled()
+        || crate::install_guard::staged_owner_bin(
+            &crate::process::current_executable()?,
+            true,
+            #[cfg(target_os = "macos")]
+            None,
+        )?
+        .is_some()
+    {
         crate::terminal::ipc::daemon_socket_path()
     } else {
         crate::terminal::ensure_daemon_ready().map_err(io::Error::other)

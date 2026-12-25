@@ -14,9 +14,11 @@
 //!
 //! The device side passes bytes and reads none of them, so it serves whatever
 //! version of cagents runs at either end. An update of the device ends the
-//! streams whose daemon ended, and never the session: the next stream reaches
+//! streams whose daemon ended, and leaves the session: the next stream reaches
 //! the daemon that took over. Once another cagents is installed, the bridge
-//! hands the session with its open streams on to it ([`carry`]).
+//! hands the session with its open streams on to it ([`carry`]). Only where it
+//! couldn't yet, and no daemon listens, does the session end, so that the
+//! installed version starts one.
 use super::shared_ssh::{Admission, DIAL_POLL, Plan};
 use super::*;
 use crate::descriptor::transient_accept_error;
@@ -139,8 +141,10 @@ pub(super) enum Refusal {
     Transitioning {
         reservation_only: bool,
     },
-    /// The device's cagents was replaced since this session started; a new
-    /// session runs the new one. Said by 0.2.19 and older.
+    /// The device's cagents was replaced since this session started, and a new
+    /// session runs the new one. 0.2.19 and older say it whenever that is so,
+    /// newer ones only where no daemon listens and they would have to start
+    /// one.
     Stale,
     Failed(String),
 }

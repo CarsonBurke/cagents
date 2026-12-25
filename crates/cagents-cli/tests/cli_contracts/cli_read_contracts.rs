@@ -8,10 +8,19 @@ use serde_json::Value;
 use std::{
     ffi::OsStr,
     fs,
-    os::unix::fs::PermissionsExt,
+    io::{self, Read, Write},
+    os::{
+        fd::OwnedFd,
+        unix::{
+            fs::{PermissionsExt, symlink},
+            net::{UnixListener, UnixStream},
+        },
+    },
     path::{Path, PathBuf},
+    process::{Child, Stdio},
     sync::{Mutex, MutexGuard},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 // A concurrent child spawn can inherit another fixture's still-writable
@@ -289,7 +298,7 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
         },
         work::{Column, Request as WorkRequest, Scope},
     };
-    use std::{io, os::unix::net::UnixListener, sync::mpsc, thread, time::Instant};
+    use std::sync::mpsc;
 
     if !user_fixture::enter() {
         return;
@@ -1022,65 +1031,92 @@ exec /bin/sh -c "$last"
     );
 }
 
+/// What a window on another computer says to a bridge, and hears from it, in
+/// the frames any two versions speak: a kind, a stream, a length, and that
+/// many bytes.
+struct Window(UnixStream);
+impl Window {
+    const HELLO: u8 = 1;
+    const OPEN: u8 = 2;
+    const OPENED: u8 = 3;
+    const REFUSED: u8 = 4;
+    const DATA: u8 = 5;
+    const PING: u8 = 9;
+    const PONG: u8 = 10;
+    const GO_AWAY: u8 = 11;
+
+    /// Starts `program` as a bridge, with `options` before the command.
+    fn on(fixture: &Fixture, program: &Path, options: &[&str]) -> (Self, Child) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        // The builder holds the bridge's end of the session until it is gone.
+        let bridge = fixture
+            .process(program)
+            .args(options)
+            .args(["daemon", "bridge", "--multiplex"])
+            .stdin(OwnedFd::from(theirs.try_clone().unwrap()))
+            .stdout(OwnedFd::from(theirs))
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut window = Self(ours);
+        window.say(Self::HELLO, 0, b"cagents-multiplex\0\x01");
+        window.hears(Self::HELLO);
+        (window, bridge)
+    }
+    fn say(&mut self, kind: u8, stream: u32, payload: &[u8]) {
+        let mut frame = vec![kind];
+        frame.extend(stream.to_be_bytes());
+        frame.extend((payload.len() as u32).to_be_bytes());
+        frame.extend(payload);
+        self.0.write_all(&frame).unwrap();
+    }
+    fn hears(&mut self, expected: u8) -> Vec<u8> {
+        loop {
+            let mut header = [0; 9];
+            self.0.read_exact(&mut header).unwrap();
+            let length = u32::from_be_bytes(header[5..].try_into().unwrap());
+            let mut payload = vec![0; length as usize];
+            self.0.read_exact(&mut payload).unwrap();
+            if header[0] == expected {
+                return payload;
+            }
+        }
+    }
+    fn ping(&mut self) {
+        self.say(Self::PING, 0, &[0; 8]);
+        self.hears(Self::PONG);
+    }
+    fn echoes(&mut self, stream: u32, words: &str) {
+        self.say(Self::DATA, stream, words.as_bytes());
+        assert_eq!(self.hears(Self::DATA), words.as_bytes());
+    }
+}
+
+/// The command a fixture's bridges are started as, which an update repoints.
+struct Installed<'a>(&'a Path);
+impl Installed<'_> {
+    fn path(&self) -> PathBuf {
+        self.0.join("installed")
+    }
+    fn becomes(&self, program: &Path) {
+        symlink(program, self.0.join("next")).unwrap();
+        fs::rename(self.0.join("next"), self.path()).unwrap();
+    }
+    fn becomes_script(&self, name: &str, script: &str) {
+        let program = self.0.join(name);
+        fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        self.becomes(&program);
+    }
+}
+
 /// An update of a device repoints the command its bridges were started as. A
 /// bridge goes on as the new version, in the same process and with its streams
 /// open, and doesn't become one that couldn't.
 #[test]
 fn a_bridge_becomes_the_installed_version_with_its_streams_open() {
-    use std::{
-        io::{self, Read, Write},
-        os::{
-            fd::OwnedFd,
-            unix::{
-                fs::symlink,
-                net::{UnixListener, UnixStream},
-            },
-        },
-        process::Stdio,
-        thread,
-        time::Instant,
-    };
-
-    // The frames any two versions speak: a kind, a stream, a length, and that
-    // many bytes.
-    const HELLO: u8 = 1;
-    const OPEN: u8 = 2;
-    const OPENED: u8 = 3;
-    const DATA: u8 = 5;
-    const PING: u8 = 9;
-    const PONG: u8 = 10;
-
-    struct Window(UnixStream);
-    impl Window {
-        fn say(&mut self, kind: u8, stream: u32, payload: &[u8]) {
-            let mut frame = vec![kind];
-            frame.extend(stream.to_be_bytes());
-            frame.extend((payload.len() as u32).to_be_bytes());
-            frame.extend(payload);
-            self.0.write_all(&frame).unwrap();
-        }
-        fn hears(&mut self, expected: u8) -> Vec<u8> {
-            loop {
-                let mut header = [0; 9];
-                self.0.read_exact(&mut header).unwrap();
-                let length = u32::from_be_bytes(header[5..].try_into().unwrap());
-                let mut payload = vec![0; length as usize];
-                self.0.read_exact(&mut payload).unwrap();
-                if header[0] == expected {
-                    return payload;
-                }
-            }
-        }
-        fn ping(&mut self) {
-            self.say(PING, 0, &[0; 8]);
-            self.hears(PONG);
-        }
-        fn echoes(&mut self, stream: u32, words: &str) {
-            self.say(DATA, stream, words.as_bytes());
-            assert_eq!(self.hears(DATA), words.as_bytes());
-        }
-    }
-
     if !user_fixture::enter() {
         return;
     }
@@ -1099,44 +1135,16 @@ fn a_bridge_becomes_the_installed_version_with_its_streams_open() {
         }
     });
 
-    let install = |program: &Path| {
-        symlink(program, root.join("next")).unwrap();
-        fs::rename(root.join("next"), root.join("installed")).unwrap();
-    };
-    let version = |name: &str, script: &str| {
-        let program = root.join(name);
-        fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-        program
-    };
     let told = |name: &str| fs::read_to_string(root.join(name)).unwrap_or_default();
-    install(&fixture.cli);
-
-    let (ours, theirs) = UnixStream::pair().unwrap();
-    ours.set_read_timeout(Some(Duration::from_secs(15)))
-        .unwrap();
-    let mut command = fixture.process(&root.join("installed"));
-    let mut bridge = command
-        .args(["--no-start", "daemon", "bridge", "--multiplex"])
-        .stdin(OwnedFd::from(theirs.try_clone().unwrap()))
-        .stdout(OwnedFd::from(theirs))
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    // The builder still holds the bridge's end of the session.
-    drop(command);
-    let mut window = Window(ours);
-    window.say(HELLO, 0, b"cagents-multiplex\0\x01");
-    window.hears(HELLO);
-    window.say(OPEN, 1, &[]);
-    window.hears(OPENED);
+    let installed = Installed(root);
+    installed.becomes(&fixture.cli);
+    let (mut window, mut bridge) = Window::on(&fixture, &installed.path(), &["--no-start"]);
+    window.say(Window::OPEN, 1, &[]);
+    window.hears(Window::OPENED);
     window.echoes(1, "before any update");
 
     // As a version that doesn't know the argument answers.
-    install(&version(
-        "older",
-        r#"echo "$*" >> "${0%/*}/refused"; exit 2"#,
-    ));
+    installed.becomes_script("older", r#"echo "$*" >> "${0%/*}/refused"; exit 2"#);
     let deadline = Instant::now() + Duration::from_secs(15);
     while told("refused").is_empty() {
         assert!(
@@ -1160,7 +1168,7 @@ fn a_bridge_becomes_the_installed_version_with_its_streams_open() {
         r#"echo "$$" >> "${{0%/*}}/became"; exec '{}' "$@""#,
         fixture.cli.display()
     );
-    install(&version("newer", &next));
+    installed.becomes_script("newer", &next);
     let process = bridge.id().to_string();
     let deadline = Instant::now() + Duration::from_secs(15);
     while !told("became").lines().any(|line| line == process) {
@@ -1169,11 +1177,34 @@ fn a_bridge_becomes_the_installed_version_with_its_streams_open() {
         thread::sleep(Duration::from_millis(20));
     }
     window.echoes(1, "the same stream");
-    window.say(OPEN, 2, &[]);
-    window.hears(OPENED);
+    window.say(Window::OPEN, 2, &[]);
+    window.hears(Window::OPENED);
     window.echoes(2, "another stream");
     // Once in a process of its own, then in the bridge's.
     assert_eq!(told("became").lines().count(), 2);
+
+    drop(window);
+    assert!(bridge.wait().unwrap().success());
+}
+
+/// A bridge that is no longer the installed version, and can't become it,
+/// would start the service of the version before the update. It has the window
+/// connect again, which starts the installed one.
+#[test]
+fn a_replaced_bridge_leaves_starting_the_service_to_the_installed_version() {
+    if !user_fixture::enter() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let installed = Installed(fixture.root.path());
+    installed.becomes(&fixture.cli);
+    let (mut window, mut bridge) = Window::on(&fixture, &installed.path(), &[]);
+
+    installed.becomes_script("other", "exit 2");
+    window.say(Window::OPEN, 1, &[]);
+    assert_eq!(window.hears(Window::REFUSED), [4]);
+    window.hears(Window::GO_AWAY);
+    assert!(!fixture.root.path().join("spawned").exists());
 
     drop(window);
     assert!(bridge.wait().unwrap().success());
@@ -1283,14 +1314,9 @@ fn no_start_daemon_start_still_requires_a_protocol_handshake() {
     if !user_fixture::enter() {
         return;
     }
-    use std::{
-        os::unix::net::UnixListener,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
-        thread,
-        time::Instant,
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
     };
     let fixture = Fixture::new();
     let runtime = fixture
