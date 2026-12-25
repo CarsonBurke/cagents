@@ -117,7 +117,7 @@ fn read(
 /// read can get past, a daemon that is stopping included.
 #[test]
 fn only_a_lasting_refusal_ends_the_reads() {
-    use crate::terminal::ipc::{DAEMON_DRAINING, ProtocolError};
+    use crate::terminal::ipc::{DAEMON_DRAINING, ProtocolError, ProtocolErrorCode};
     for (code, message, retryable, lasts) in [
         (ProtocolErrorCode::Internal, "not allowed", false, true),
         (ProtocolErrorCode::Internal, "the disk is full", true, false),

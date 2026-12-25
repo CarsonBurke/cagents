@@ -28,9 +28,6 @@ const WRITE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 // Shorter than the control client's read timeout. The worker wakes readers
 // immediately, so no polling delay is added to an ordinary reopen.
 const READ_WAIT: Duration = Duration::from_secs(2);
-const INTERRUPTED: &str = "The daemon stopped before it recorded whether this chat closed.";
-const UNREADABLE: &str =
-    "The record of this stop is damaged, so Cagents can't tell whether the chat stopped.";
 
 pub(in crate::host) struct Journal {
     directory: PathBuf,
@@ -68,10 +65,18 @@ struct Receipt {
     result: Option<Result<(), String>>,
 }
 
+impl Receipt {
+    /// Whether it says how its close ended. One still pending or damaged
+    /// doesn't, and gives way to a copy that does.
+    fn tells(&self) -> bool {
+        self.chat.is_some() && self.result.is_some()
+    }
+}
+
 pub(in crate::host) fn journal(host: &SharedHost) -> Result<Arc<Journal>, ProtocolError> {
     host.services()
         .background_chat_closes()
-        .ok_or_else(|| store_error(io::Error::other("its storage is unavailable")))
+        .ok_or_else(|| storage_failed(&io::Error::other("its storage is unavailable")))
 }
 
 impl Journal {
@@ -283,7 +288,9 @@ impl Journal {
                     return Ok(ChatCloseOutcome::Finished(result));
                 }
                 if let Some(receipt) = self.load(id)? {
-                    let result = receipt.result.unwrap_or_else(|| Err(INTERRUPTED.into()));
+                    let result = receipt
+                        .result
+                        .unwrap_or_else(|| Err(ChatCloseOutcome::INTERRUPTED.into()));
                     return Ok(ChatCloseOutcome::Finished(result));
                 }
                 if state.missing.contains(&id) {
@@ -324,15 +331,12 @@ impl Journal {
             Some(receipt)
         } else {
             stored = Self::load_at(&self.directory, id)?;
-            if stored
-                .as_ref()
-                .is_some_and(|receipt| receipt.result.is_some())
-            {
+            if stored.as_ref().is_some_and(Receipt::tells) {
                 stored.as_ref()
             } else if Self::load_at(&acknowledged, id)?.is_some() {
                 // A previous attempt may have published the exact outcome
                 // while leaving a pending active name. Finish its move.
-                sync_directory(&acknowledged).map_err(store_error)?;
+                sync_directory(&acknowledged).map_err(|error| store_error(&acknowledged, error))?;
                 None
             } else if stored.is_none() {
                 return Ok(());
@@ -346,9 +350,9 @@ impl Journal {
         match fs::remove_file(self.directory.join(id.to_string())) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(store_error(error)),
+            Err(error) => return Err(store_error(&self.directory, error)),
         }
-        sync_directory(&self.directory).map_err(store_error)?;
+        sync_directory(&self.directory).map_err(|error| store_error(&self.directory, error))?;
         state.unwritten.remove(&id);
         if let Err(error) = prune_acknowledged(&acknowledged) {
             tracing::warn!(%error, "could not trim acknowledged chat close outcomes");
@@ -358,14 +362,11 @@ impl Journal {
 
     fn load(&self, id: Uuid) -> Result<Option<Receipt>, ProtocolError> {
         let active = Self::load_at(&self.directory, id)?;
-        if active
-            .as_ref()
-            .is_some_and(|receipt| receipt.result.is_some())
-        {
+        if active.as_ref().is_some_and(Receipt::tells) {
             return Ok(active);
         }
-        // A still-present pending name must not shadow a durable outcome
-        // after an acknowledgement was interrupted during removal.
+        // A still-present pending or damaged name must not shadow a durable
+        // outcome after an acknowledgement was interrupted during removal.
         Ok(Self::load_at(&self.directory.join("acknowledged"), id)?.or(active))
     }
 
@@ -375,16 +376,16 @@ impl Journal {
         let file = match fs::File::open(directory.join(id.to_string())) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(store_error(error)),
+            Err(error) => return Err(store_error(directory, error)),
         };
         match serde_json::from_reader(file) {
             Ok(receipt) => Ok(Some(receipt)),
-            Err(error) if error.is_io() => Err(store_error(error)),
+            Err(error) if error.is_io() => Err(store_error(directory, error)),
             Err(error) => {
                 tracing::error!(%id, %error, "a chat close receipt is damaged");
                 Ok(Some(Receipt {
                     chat: None,
-                    result: Some(Err(UNREADABLE.into())),
+                    result: Some(Err(ChatCloseOutcome::UNREADABLE.into())),
                 }))
             }
         }
@@ -392,26 +393,30 @@ impl Journal {
 
     fn save_at(directory: &Path, id: Uuid, receipt: &Receipt) -> Result<(), ProtocolError> {
         Self::publish_at(directory, id, receipt)?;
-        sync_directory(directory).map_err(store_error)
+        sync_directory(directory).map_err(|error| store_error(directory, error))
     }
 
     fn publish_at(directory: &Path, id: Uuid, receipt: &Receipt) -> Result<(), ProtocolError> {
+        let parent = directory.parent();
         match fs::create_dir(directory) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(store_error(error)),
+            // It is the parent that doesn't take it.
+            Err(error) => return Err(store_error(parent.unwrap_or(directory), error)),
         }
         // Also sync a directory that a previous attempt may have created
         // before its parent could be synced.
-        if let Some(parent) = directory.parent() {
-            sync_directory(parent).map_err(store_error)?;
+        if let Some(parent) = parent {
+            sync_directory(parent).map_err(|error| store_error(parent, error))?;
         }
-        let mut file = tempfile::NamedTempFile::new_in(directory).map_err(store_error)?;
-        serde_json::to_writer(file.as_file_mut(), receipt).map_err(store_error)?;
-        file.as_file().sync_all().map_err(store_error)?;
-        file.persist(directory.join(id.to_string()))
-            .map_err(store_error)?;
-        Ok(())
+        let write = || -> io::Result<()> {
+            let mut file = tempfile::NamedTempFile::new_in(directory)?;
+            serde_json::to_writer(file.as_file_mut(), receipt)?;
+            file.as_file().sync_all()?;
+            file.persist(directory.join(id.to_string()))?;
+            Ok(())
+        };
+        write().map_err(|error| store_error(directory, error))
     }
 }
 
@@ -445,22 +450,30 @@ fn invalid(message: &str) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
 }
 
-/// Storage that is full or busy may take the next try. Storage that may not
-/// be used stays so until someone changes that.
-fn store_error(error: impl Into<io::Error>) -> ProtocolError {
+/// Why the receipts in `directory` can't be used. Storage that is full or
+/// busy may take the next try. Storage that may not be used stays so until
+/// someone changes that, so it says where.
+fn store_error(directory: &Path, error: impl Into<io::Error>) -> ProtocolError {
     let error = error.into();
-    let lasting = matches!(
-        error.kind(),
-        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
-    );
-    let message = if lasting {
-        format!(
-            "Cagents isn't allowed to use the folder where it records which chats it stopped. Check that folder's permissions. ({error})"
-        )
-    } else {
-        format!("Cagents couldn't use its record of which chats it stopped: {error}")
+    let folder = directory.display();
+    let message = match error.kind() {
+        io::ErrorKind::PermissionDenied => format!(
+            "Cagents isn't allowed to use {folder}, where it records which chats it stopped. Check that folder's permissions. ({error})"
+        ),
+        io::ErrorKind::ReadOnlyFilesystem => format!(
+            "Cagents records which chats it stopped in {folder}, and that disk is read-only. Make it writable, then try again. ({error})"
+        ),
+        _ => return storage_failed(&error),
     };
-    ProtocolError::new(ProtocolErrorCode::Internal, message, !lasting)
+    ProtocolError::new(ProtocolErrorCode::Internal, message, false)
+}
+
+fn storage_failed(error: &io::Error) -> ProtocolError {
+    ProtocolError::new(
+        ProtocolErrorCode::Internal,
+        format!("Cagents couldn't use its record of which chats it stopped: {error}"),
+        true,
+    )
 }
 
 fn capture(host: &SharedHost, source: &Session) -> Result<Option<CloseTarget>, String> {
@@ -798,7 +811,7 @@ mod tests {
             let id = Uuid::new_v4();
             let path = journal.directory.join(id.to_string());
             fs::write(&path, damaged).unwrap();
-            let unknown = ChatCloseOutcome::Finished(Err(UNREADABLE.into()));
+            let unknown = ChatCloseOutcome::Finished(Err(ChatCloseOutcome::UNREADABLE.into()));
 
             assert_eq!(journal.read(id).unwrap(), unknown, "{damaged:?}");
             journal.acknowledge(id).unwrap();
@@ -819,20 +832,55 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// Only storage that can work again by itself is worth another try.
+    /// An acknowledgement cut short leaves the outcome beside the active
+    /// name. Damage to that name neither hides nor replaces the outcome.
+    #[test]
+    fn a_damaged_receipt_gives_way_to_its_intact_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let (host, source, _retry) = host(root.path());
+        let journal = journal(&host).unwrap();
+        let id = Uuid::new_v4();
+        let finished = Receipt {
+            chat: Some(source.id),
+            result: Some(Ok(())),
+        };
+        Journal::save_at(&journal.directory, id, &finished).unwrap();
+        Journal::save_at(&journal.directory.join("acknowledged"), id, &finished).unwrap();
+        let active = journal.directory.join(id.to_string());
+        fs::write(&active, "").unwrap();
+
+        let stopped = ChatCloseOutcome::Finished(Ok(()));
+        assert_eq!(journal.read(id).unwrap(), stopped);
+        journal.acknowledge(id).unwrap();
+        assert!(!active.exists());
+        assert_eq!(journal.read(id).unwrap(), stopped);
+    }
+
+    /// Only storage that can work again by itself is worth another try. What
+    /// the person has to put right names the folder and what is wrong.
     #[test]
     fn storage_cagents_may_not_use_is_not_worth_another_try() {
-        for (kind, retryable) in [
-            (io::ErrorKind::PermissionDenied, false),
-            (io::ErrorKind::ReadOnlyFilesystem, false),
-            (io::ErrorKind::StorageFull, true),
-            (io::ErrorKind::Interrupted, true),
+        let folder = Path::new("/state/chat-closes");
+        for (kind, said) in [
+            (io::ErrorKind::PermissionDenied, Some("permissions")),
+            (io::ErrorKind::ReadOnlyFilesystem, Some("read-only")),
+            (io::ErrorKind::StorageFull, None),
+            (io::ErrorKind::Interrupted, None),
         ] {
-            assert_eq!(
-                store_error(io::Error::from(kind)).retryable,
-                retryable,
-                "{kind:?}"
-            );
+            let error = store_error(folder, io::Error::new(kind, "why"));
+            assert_eq!(error.retryable, said.is_none(), "{kind:?}");
+            if let Some(said) = said {
+                assert!(error.message.contains(said), "{}", error.message);
+                assert!(
+                    error.message.contains("/state/chat-closes"),
+                    "{}",
+                    error.message
+                );
+                assert_eq!(
+                    error.message.contains("isn't allowed"),
+                    kind == io::ErrorKind::PermissionDenied
+                );
+            }
         }
     }
 
