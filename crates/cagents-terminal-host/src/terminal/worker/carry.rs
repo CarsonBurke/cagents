@@ -21,6 +21,8 @@ pub(super) fn screen(terminal: &mut Terminal<'_>, budget: usize) -> Result<Vec<u
     // Read first: leaving the alternate screen ends it. One too long to have
     // been kept is left out, and what remains of it shows as text.
     let unfinished = terminal.unfinished_input().unwrap_or_default();
+    // So is the title, which an unfinished one would then replace.
+    let title = title(terminal);
     let alternate = match terminal.active_screen().map_err(failed)? {
         Screen::Primary => None,
         Screen::Alternate => {
@@ -43,7 +45,6 @@ pub(super) fn screen(terminal: &mut Terminal<'_>, budget: usize) -> Result<Vec<u
         }
     };
     let primary = active(terminal).map_err(failed)?;
-    let title = title(terminal);
     let drawn =
         primary.len() + alternate.as_ref().map_or(0, Vec::len) + title.len() + unfinished.len();
     let rows = terminal.rows().map_err(failed)?;
@@ -463,6 +464,9 @@ mod tests {
             let (before, after) = output.split_at(split);
             assert_carried(before, after);
         }
+        // A title begun on the alternate screen is not the title yet.
+        let (_, carried, _) = carried(b"\x1b]2;old\x1b\\\x1b[?1049h\x1b]2;ne", b"");
+        assert_eq!(carried.title, "old");
         // Too long to have been kept, it does not stop the carry.
         let mut original = carried_terminal();
         original.vt_write(b"shown\x1b]52;c;");
