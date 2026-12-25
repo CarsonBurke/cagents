@@ -40,6 +40,7 @@ mod kept;
 mod lifecycle;
 mod lock;
 mod model;
+mod network;
 pub mod next_version;
 mod notifications;
 mod on_copies;
@@ -2645,8 +2646,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     // One that ends before this couldn't start, though it answered clients.
     // Whoever sees that the start is finished can rely on this being said.
     host.services().supervisor().started();
-    host.lifecycle().taking_up().open();
     taking_up::again::start(&host);
+    host.lifecycle().taking_up().open();
 
     let mut runtime_error = None;
     let mut ordinary_exit_drain: Option<crate::daemon::child_reaper::ExitDrain> = None;
@@ -2692,6 +2693,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     acknowledge_standby(standby.take());
     let _supervised = supervised
         .or_else(|| supervision.and_then(|supervision| supervise(supervision, &listener)));
+    // It goes by what the supervisor's line says from its first look on.
+    if let Err(error) = network::start(&host) {
+        tracing::warn!(%error, "this computer won't go on to new versions by itself");
+    }
     // The settlement thread authenticates the serving socket. Start it only
     // when synchronous startup work is done and the accept loop can answer.
     #[cfg(not(target_os = "macos"))]

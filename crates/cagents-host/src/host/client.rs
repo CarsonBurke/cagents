@@ -327,6 +327,28 @@ fn serve_with<R: Into<Answer>>(
     host: SharedHost,
     handle: fn(&SharedHost, ClientId, ClientRequest) -> Result<RequestOutcome<R>, ProtocolError>,
 ) {
+    serve_connection_inner(
+        stream,
+        client_id,
+        host,
+        |host, client, request, _, _| handle(host, client, request).map_err(WireFailure::from),
+        |_| false,
+        // A named request wouldn't reach `handle`, which is to see what is typed.
+        Some(Capability::TerminalTyping),
+    );
+}
+
+#[cfg(test)]
+pub(in crate::host) fn serve_with_handler(
+    stream: UnixStream,
+    client_id: ClientId,
+    host: SharedHost,
+    handle: impl Fn(
+        &SharedHost,
+        ClientId,
+        ClientRequest,
+    ) -> Result<(ServerResponse, Vec<ServerMessage>, bool), ProtocolError>,
+) {
     serve_connection(stream, client_id, host, |host, client, request, _, _| {
         handle(host, client, request).map_err(WireFailure::from)
     });
@@ -351,6 +373,8 @@ fn serve_connection<R: Into<Answer>>(
         handle,
         #[cfg(test)]
         |_| false,
+        #[cfg(test)]
+        None,
     );
 }
 
@@ -378,6 +402,7 @@ pub(super) fn serve_with_fixture_user(
             answer_wire_request(host, client, request, Some(reader), transcript)
         },
         fixture_user,
+        None,
     );
 }
 
@@ -466,6 +491,7 @@ fn serve_connection_inner<R: Into<Answer>>(
         Option<&std::path::Path>,
     ) -> Result<RequestOutcome<R>, WireFailure>,
     #[cfg(test)] fixture_user: impl Fn(crate::daemon::PeerCredentials) -> bool,
+    #[cfg(test)] withheld: Option<Capability>,
 ) {
     let registration = Registration::new(Arc::clone(&host), client_id);
     let delivery = Arc::clone(&registration.delivery);
@@ -690,6 +716,9 @@ fn serve_connection_inner<R: Into<Answer>>(
                 // Any offer shows that the client reads what follows a reply.
                 offer.ok().flatten().map(|offer| resumable.intersect(offer))
             };
+            #[cfg(test)]
+            let capabilities = capabilities
+                .map(|agreed| withheld.map_or(agreed, |capability| agreed.without(capability)));
             let device_id = capabilities
                 .filter(|capabilities| capabilities.contains(Capability::DeviceIdentity))
                 .and_then(|_| host.device_id());
@@ -870,6 +899,12 @@ fn serve_connection_inner<R: Into<Answer>>(
         let transcript = pending_transcript
             .as_ref()
             .and_then(|recording| recording.for_request(&request));
+        let mut peer_request = (!matches!(
+            &request,
+            ClientRequest::PeerChallenge | ClientRequest::PeerAuthenticate { .. }
+        ))
+        .then(|| super::device_trust::begin_request(&host, client_id, &delivery))
+        .flatten();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             handle(&host, client_id, request, &reader, transcript)
         }))
@@ -895,7 +930,14 @@ fn serve_connection_inner<R: Into<Answer>>(
                 let response = match response.into() {
                     Answer::Now(response) => response,
                     Answer::Later(unanswered) => {
-                        answer_later(&host, client_id, &delivery, request_id, unanswered);
+                        answer_later(
+                            &host,
+                            client_id,
+                            &delivery,
+                            request_id,
+                            unanswered,
+                            peer_request.take(),
+                        );
                         continue;
                     }
                 };
@@ -913,7 +955,11 @@ fn serve_connection_inner<R: Into<Answer>>(
                     ) {
                         Ok(response) => response.into(),
                         Err(error) => {
-                            if push_error(&delivery, &host, request_id, error).is_err() {
+                            if push_error(&delivery, &host, request_id, error).is_err()
+                                || peer_request
+                                    .take()
+                                    .is_some_and(super::device_trust::InFlightRequest::finish)
+                            {
                                 break;
                             }
                             continue;
@@ -966,6 +1012,13 @@ fn serve_connection_inner<R: Into<Answer>>(
                     break;
                 }
             }
+        }
+        drop(hold);
+        if peer_request
+            .take()
+            .is_some_and(super::device_trust::InFlightRequest::finish)
+        {
+            break;
         }
     }
 
@@ -2881,6 +2934,7 @@ fn answer_later(
     delivery: &Arc<DeliveryQueue>,
     request_id: u64,
     unanswered: super::chat::Unanswered,
+    peer_request: Option<super::device_trust::InFlightRequest>,
 ) {
     // Here too, until the client heard about a thread that didn't start.
     let in_hand = Arc::new(parting::hand_over());
@@ -2891,6 +2945,7 @@ fn answer_later(
         // saved all the same, for whoever asks for the message next.
         move || {
             let _in_hand = in_hand;
+            let _peer_request = peer_request;
             let _ = match unanswered.settle() {
                 Ok(response) => {
                     push_response(&delivery, &current_proof(&host), request_id, response)

@@ -24,8 +24,9 @@ use crate::terminal_ipc::named::{
     ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
     StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
     TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport,
-    UsageReportReply, WatchFiles, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
-    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
+    UsageReportReply, WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack,
+    WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
+    WorktreeCreation,
 };
 
 mod accounts;
@@ -88,10 +89,9 @@ pub(super) fn serve(
         )
         .is_ok();
     }
-    if let Err(error) = host
-        .lifecycle()
-        .taking_up()
-        .wait_for(host, needs(&frame, capability))
+    let taking_up = host.lifecycle().taking_up();
+    if !taking_up.has_everything()
+        && let Err(error) = taking_up.wait_for(host, needs(&frame, capability))
     {
         return push_error(delivery, host, frame.request_id, error).is_ok();
     }
@@ -109,6 +109,7 @@ pub(super) fn serve(
     } else {
         None
     };
+    let peer_request = super::super::device_trust::begin_request(host, client_id, delivery);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         dispatch(
             host,
@@ -127,7 +128,7 @@ pub(super) fn serve(
             false,
         ))
     });
-    match result {
+    let keep_open = match result {
         Ok((reply, extras)) => {
             #[cfg(feature = "development")]
             if capability == Some(AutomationOpenPane::CAPABILITY) {
@@ -136,7 +137,7 @@ pub(super) fn serve(
                 reply_fixture::delay_open_pane_reply(|| host.client_standing().peer_pid(client_id));
             }
             let reply = super::super::delivery::Outbound::named(reply);
-            if let Some(replay) = replay {
+            if let Some(replay) = &replay {
                 replay.push(reply).is_ok()
                     && extras.into_iter().all(|message| {
                         replay
@@ -154,7 +155,10 @@ pub(super) fn serve(
             }
         }
         Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
-    }
+    };
+    drop(replay);
+    let lapsed = peer_request.is_some_and(super::super::device_trust::InFlightRequest::finish);
+    keep_open && !lapsed
 }
 
 /// Whether a connection that relays a linked computer's mail may ask this: it
@@ -319,6 +323,7 @@ fn dispatch(
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)
         }
+        Some(WorkFetch::CAPABILITY) => worktrees::fetch(host, client_id, frame, proof),
         Some(device_service::file_upload::TerminalFilePart::CAPABILITY) => {
             device::receive_terminal_file(host, client_id, frame, proof)
         }

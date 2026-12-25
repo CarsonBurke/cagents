@@ -1050,16 +1050,8 @@ impl Independence {
         self.allocations.contains(&id)
     }
 
-    fn insert(&mut self, id: TerminalId) {
+    pub(in crate::host) fn insert(&mut self, id: TerminalId) {
         self.allocations.insert(id);
-    }
-
-    /// A replacement that takes over an independent conversation, such as the
-    /// terminal it returns to, is as independent of recovery as it was.
-    pub(in crate::host) fn extend(&mut self, source: TerminalId, replacement: TerminalId) {
-        if self.contains(source) {
-            self.insert(replacement);
-        }
     }
 
     fn contains_conversation(&self, provider: Provider, id: &str) -> bool {

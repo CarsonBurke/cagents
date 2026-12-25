@@ -98,14 +98,20 @@ impl OwedPlaces {
         owed.focused = None;
     }
 
-    /// Leaves all of them, and forgets those that never appeared.
-    fn give_up(&self) {
+    /// Leaves all of them, and forgets those that never appeared, as when
+    /// another page opens whose lists may share their names.
+    pub fn give_up(&self) {
         let mut owed = self.0.borrow_mut();
         owed.lists.retain(|_, list| {
             list.released = true;
             list.found
         });
         owed.focused = None;
+    }
+
+    /// Whether any carried list has yet to appear.
+    pub fn has_unfound(&self) -> bool {
+        self.0.borrow().lists.values().any(|list| !list.found)
     }
 
     fn owes(&self) -> bool {
@@ -128,6 +134,18 @@ pub fn window_places<'a, Message: 'a>(
         owed: owed.clone(),
         skips,
         report: Box::new(report),
+    })
+}
+
+/// `content`, drawn outside [`window_places`] (such as a dialog or popup
+/// surface), whose input still lets `owed` know the person has moved on.
+pub fn watch_places_input<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    owed: &OwedPlaces,
+) -> Element<'a, Message> {
+    Element::new(WatchPlacesInput {
+        content: content.into(),
+        owed: owed.clone(),
     })
 }
 
@@ -386,12 +404,6 @@ fn may_move(event: &Event) -> bool {
         }
 }
 
-/// Whether another page may open by `event`. Its lists can have the names of
-/// those that were still to appear.
-fn may_lead_elsewhere(event: &Event) -> bool {
-    may_move(event) && !matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }))
-}
-
 impl<Message> Widget<Message, Theme, Renderer> for WindowPlaces<'_, Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
@@ -474,8 +486,6 @@ impl<Message> Widget<Message, Theme, Renderer> for WindowPlaces<'_, Message> {
                     self.owed.give_up();
                 }
             }
-        } else if may_lead_elsewhere(event) {
-            self.owed.give_up();
         } else if uses(event) {
             self.owed.release();
         }
@@ -557,13 +567,18 @@ impl<Message> Widget<Message, Theme, Renderer> for WindowPlaces<'_, Message> {
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        self.content.as_widget_mut().overlay(
-            &mut tree.children[0],
-            layout,
-            renderer,
-            viewport,
-            translation,
-        )
+        let look_at = &mut tree.state.downcast_mut::<State>().look_at;
+        let owed = self.owed.clone();
+        self.content
+            .as_widget_mut()
+            .overlay(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                viewport,
+                translation,
+            )
+            .map(|content| PlacesOverlay::wrap(content, owed, Some(look_at)))
     }
     fn a11y_nodes(
         &self,
@@ -575,6 +590,264 @@ impl<Message> Widget<Message, Theme, Renderer> for WindowPlaces<'_, Message> {
             .as_widget()
             .a11y_nodes(layout, &tree.children[0], cursor)
     }
+    fn drag_destinations(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        destinations: &mut cosmic::iced::advanced::clipboard::DndDestinationRectangles,
+    ) {
+        self.content.as_widget().drag_destinations(
+            &tree.children[0],
+            layout,
+            renderer,
+            destinations,
+        );
+    }
+}
+
+/// Watches events that reach an overlay, and every overlay nested in it: the
+/// runtime hands an event to the deepest overlay first and withholds it from
+/// the window beneath once the overlay captures it.
+struct PlacesOverlay<'a, Message> {
+    content: overlay::Element<'a, Message, Theme, Renderer>,
+    owed: OwedPlaces,
+    look_at: Option<&'a mut Option<Instant>>,
+}
+
+impl<'a, Message: 'a> PlacesOverlay<'a, Message> {
+    fn wrap(
+        content: overlay::Element<'a, Message, Theme, Renderer>,
+        owed: OwedPlaces,
+        look_at: Option<&'a mut Option<Instant>>,
+    ) -> overlay::Element<'a, Message, Theme, Renderer> {
+        overlay::Element::new(Box::new(Self {
+            content,
+            owed,
+            look_at,
+        }))
+    }
+}
+
+impl<Message> overlay::Overlay<Message, Theme, Renderer> for PlacesOverlay<'_, Message> {
+    fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
+        self.content.as_overlay_mut().layout(renderer, bounds)
+    }
+
+    fn draw(
+        &self,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+    ) {
+        self.content
+            .as_overlay()
+            .draw(renderer, theme, style, layout, cursor);
+    }
+
+    fn operate(&mut self, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+        self.content
+            .as_overlay_mut()
+            .operate(layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if uses(event) {
+            self.owed.release();
+        }
+        self.content
+            .as_overlay_mut()
+            .update(event, layout, cursor, renderer, clipboard, shell);
+        if may_move(event)
+            && let Some(look_at) = self.look_at.as_deref_mut()
+        {
+            let due = Instant::now() + LOOK_AFTER;
+            let due = look_at.map_or(due, |at| at.min(due));
+            *look_at = Some(due);
+            shell.request_redraw_at(due);
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.content
+            .as_overlay()
+            .mouse_interaction(layout, cursor, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        let owed = self.owed.clone();
+        let look_at = self.look_at.as_deref_mut();
+        self.content
+            .as_overlay_mut()
+            .overlay(layout, renderer)
+            .map(|nested| PlacesOverlay::wrap(nested, owed, look_at))
+    }
+
+    fn index(&self) -> f32 {
+        self.content.as_overlay().index()
+    }
+}
+
+struct WatchPlacesInput<'a, Message> {
+    content: Element<'a, Message>,
+    owed: OwedPlaces,
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for WatchPlacesInput<'_, Message> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if uses(event) {
+            self.owed.release();
+        }
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        let owed = self.owed.clone();
+        self.content
+            .as_widget_mut()
+            .overlay(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                viewport,
+                translation,
+            )
+            .map(|content| PlacesOverlay::wrap(content, owed, None))
+    }
+
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        tree: &Tree,
+        cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        self.content
+            .as_widget()
+            .a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
     fn drag_destinations(
         &self,
         tree: &Tree,
@@ -608,6 +881,8 @@ mod tests {
         cache: Cache,
         renderer: Renderer,
         now: Instant,
+        overlay: Option<bool>,
+        show_list: bool,
     }
 
     impl Window {
@@ -618,6 +893,8 @@ mod tests {
                 cache: Cache::new(),
                 renderer: crate::ui_controls::accessibility_probe::headless_renderer(),
                 now: Instant::now(),
+                overlay: None,
+                show_list: true,
             }
         }
 
@@ -633,13 +910,17 @@ mod tests {
             };
             let told = self.told.clone();
             let quote = list("quote", 100, None).height(40.0).into();
-            let mut shown = vec![
-                list("list", rows, None).into(),
-                list("transcript", 100, Some(quote)).into(),
-            ];
+            let mut shown = Vec::new();
+            if self.show_list {
+                shown.push(list("list", rows, None).into());
+            }
+            shown.push(list("transcript", 100, Some(quote)).into());
             if rows > 0 {
                 shown.push(field("other"));
                 shown.push(field("field"));
+            }
+            if let Some(nested) = self.overlay {
+                shown.push(Element::new(CapturingOverlay { nested }));
             }
             window_places(
                 widget::row::with_children(shown),
@@ -760,6 +1041,112 @@ mod tests {
         })
     }
 
+    fn click() -> Event {
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+    }
+
+    fn key(named: keyboard::key::Named) -> Event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(named),
+            modified_key: keyboard::Key::Named(named),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    }
+
+    /// A child widget whose overlay (optionally nested) captures every press
+    /// and key, just as a menu or dialog does.
+    struct CapturingOverlay {
+        nested: bool,
+    }
+
+    struct CapturingLayer {
+        nested: bool,
+    }
+
+    impl overlay::Overlay<(), Theme, Renderer> for CapturingLayer {
+        fn layout(&mut self, _: &Renderer, bounds: Size) -> layout::Node {
+            layout::Node::new(bounds)
+        }
+
+        fn draw(
+            &self,
+            _: &mut Renderer,
+            _: &Theme,
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+        ) {
+        }
+
+        fn update(
+            &mut self,
+            event: &Event,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Renderer,
+            _: &mut dyn Clipboard,
+            shell: &mut Shell<'_, ()>,
+        ) {
+            if matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(_))
+                    | Event::Keyboard(keyboard::Event::KeyPressed { .. })
+            ) {
+                shell.capture_event();
+            }
+        }
+
+        fn overlay<'a>(
+            &'a mut self,
+            _: Layout<'a>,
+            _: &Renderer,
+        ) -> Option<overlay::Element<'a, (), Theme, Renderer>> {
+            self.nested
+                .then(|| overlay::Element::new(Box::new(CapturingLayer { nested: false })))
+        }
+    }
+
+    impl Widget<(), Theme, Renderer> for CapturingOverlay {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Shrink, Length::Shrink)
+        }
+
+        fn layout(&mut self, _: &mut Tree, _: &Renderer, _: &layout::Limits) -> layout::Node {
+            layout::Node::new(Size::ZERO)
+        }
+
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut Renderer,
+            _: &Theme,
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+
+        fn overlay<'a>(
+            &'a mut self,
+            _: &'a mut Tree,
+            _: Layout<'a>,
+            _: &Renderer,
+            _: &Rectangle,
+            _: Vector,
+        ) -> Option<overlay::Element<'a, (), Theme, Renderer>> {
+            Some(overlay::Element::new(Box::new(CapturingLayer {
+                nested: self.nested,
+            })))
+        }
+    }
+
     #[test]
     fn a_list_opens_where_it_was_and_stays_there_until_the_person_moves_it() {
         let mut window = Window::open(left(200.0));
@@ -793,34 +1180,154 @@ mod tests {
     }
 
     #[test]
-    fn a_list_that_appears_once_the_person_went_elsewhere_is_left_alone() {
-        let click = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
-        let key = |key| {
-            Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(key),
-                modified_key: keyboard::Key::Named(key),
-                physical_key: keyboard::key::Physical::Unidentified(
-                    keyboard::key::NativeCode::Unidentified,
-                ),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            })
-        };
-        for (used, place) in [
-            (wheel(), Some(200.0)),
-            (key(keyboard::key::Named::Control), Some(200.0)),
-            (key(keyboard::key::Named::Enter), None),
-            (click, None),
+    fn a_click_or_key_before_a_list_appears_keeps_its_carried_place_but_yields_focus() {
+        for (used, keeps_focus) in [
+            (wheel(), false),
+            (key(keyboard::key::Named::Control), true),
+            (key(keyboard::key::Named::Enter), false),
+            (click(), false),
         ] {
             let mut window = Window::open(Places {
-                scrolled: Scrolled::from([("page".to_owned(), 200.0)]),
-                focused: None,
+                scrolled: Scrolled::from([("list".to_owned(), 200.0)]),
+                focused: Some("field".to_owned()),
             });
-            window.frames(1, None, &[used]);
-            let owed = window.owed.0.borrow();
-            assert_eq!(owed.lists.get("page").map(|list| list.offset), place);
+            window.show_list = false;
+            window.frames(0, None, &[used]);
+            {
+                let owed = window.owed.0.borrow();
+                assert_eq!(owed.lists.get("list").map(|list| list.offset), Some(200.0));
+                assert_eq!(
+                    owed.focused.as_deref(),
+                    keeps_focus.then_some("field"),
+                    "focus yielded on user input",
+                );
+            }
+            window.show_list = true;
+            assert_eq!(window.frames(50, None, &[]).to_bits(), 200.0_f32.to_bits());
+            assert_eq!(
+                window.told_focus().as_deref(),
+                keeps_focus.then_some("field"),
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_that_appears_once_another_page_opens_is_left_alone() {
+        let mut window = Window::open(left(200.0));
+        window.show_list = false;
+        window.frames(0, None, &[]);
+        assert!(window.owed.has_unfound());
+
+        window.owed.give_up();
+        assert!(!window.owed.has_unfound());
+        window.show_list = true;
+        assert_eq!(window.frames(50, None, &[]).to_bits(), 0.0_f32.to_bits());
+    }
+
+    #[test]
+    fn an_overlays_press_or_key_stops_a_later_control_taking_the_keyboard() {
+        for nested in [false, true] {
+            for (event, yields_focus) in [
+                (click(), true),
+                (key(keyboard::key::Named::Enter), true),
+                (key(keyboard::key::Named::Control), false),
+            ] {
+                let mut window = Window::open(Places {
+                    scrolled: Scrolled::from([("page".to_owned(), 200.0)]),
+                    focused: Some("field".to_owned()),
+                });
+                window.overlay = Some(nested);
+                window.frames(0, None, &[]);
+
+                let view = window.view(0);
+                let cache = std::mem::take(&mut window.cache);
+                let mut ui = UserInterface::build(view, VIEW, cache, &mut window.renderer);
+                let (_, statuses) = ui.update(
+                    &[event],
+                    mouse::Cursor::Available(cosmic::iced::Point::new(20.0, 50.0)),
+                    &mut window.renderer,
+                    &mut clipboard::Null,
+                    &mut Vec::new(),
+                );
+                assert_eq!(statuses, [cosmic::iced::event::Status::Captured]);
+                window.cache = ui.into_cache();
+
+                {
+                    let owed = window.owed.0.borrow();
+                    assert_eq!(owed.lists.get("page").map(|list| list.offset), Some(200.0));
+                    assert_eq!(
+                        owed.focused.as_deref(),
+                        (!yields_focus).then_some("field"),
+                        "nested={nested}",
+                    );
+                }
+
+                window.overlay = None;
+                window.now += OPENS_WITHIN;
+                window.frames(1, None, &[]);
+                assert_eq!(
+                    window.told_focus().as_deref(),
+                    (!yields_focus).then_some("field"),
+                    "nested={nested}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_dialog_surface_press_or_key_stops_a_later_control_taking_the_keyboard() {
+        for in_overlay in [false, true] {
+            for (event, yields_focus) in [
+                (click(), true),
+                (key(keyboard::key::Named::Enter), true),
+                (key(keyboard::key::Named::Control), false),
+            ] {
+                let mut window = Window::open(Places {
+                    scrolled: Scrolled::from([("page".to_owned(), 200.0)]),
+                    focused: Some("field".to_owned()),
+                });
+                window.frames(0, None, &[]);
+
+                let dialog_content: Element<'static, ()> = if in_overlay {
+                    Element::new(CapturingOverlay { nested: true })
+                } else {
+                    widget::Space::new()
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .into()
+                };
+                let dialog = watch_places_input(dialog_content, &window.owed);
+                let mut dialog_ui =
+                    UserInterface::build(dialog, VIEW, Cache::new(), &mut window.renderer);
+                let (_, statuses) = dialog_ui.update(
+                    &[event],
+                    mouse::Cursor::Available(cosmic::iced::Point::new(20.0, 50.0)),
+                    &mut window.renderer,
+                    &mut clipboard::Null,
+                    &mut Vec::new(),
+                );
+                if in_overlay {
+                    assert_eq!(statuses, [cosmic::iced::event::Status::Captured]);
+                }
+
+                {
+                    let owed = window.owed.0.borrow();
+                    assert_eq!(owed.lists.get("page").map(|list| list.offset), Some(200.0));
+                    assert_eq!(
+                        owed.focused.as_deref(),
+                        (!yields_focus).then_some("field"),
+                        "in_overlay={in_overlay}",
+                    );
+                }
+
+                window.now += OPENS_WITHIN;
+                window.frames(1, None, &[]);
+                assert_eq!(
+                    window.told_focus().as_deref(),
+                    (!yields_focus).then_some("field"),
+                    "in_overlay={in_overlay}",
+                );
+            }
         }
     }
 

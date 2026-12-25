@@ -135,6 +135,19 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + timeout)
     }
 
+    /// Fetches the remotes of the project `scope` names so work that landed
+    /// upstream counts as landed. `Ok(None)` from a daemon that predates it.
+    pub fn work_fetch(
+        &mut self,
+        scope: crate::work::Scope,
+        timeout: Duration,
+    ) -> Result<Option<()>, ControlError> {
+        self.request_named_until(
+            crate::terminal_ipc::named::WorkFetch { scope },
+            Instant::now() + timeout,
+        )
+    }
+
     /// Makes a removed worktree again. `Ok(None)` from a daemon that predates
     /// it.
     pub fn restore_worktree(

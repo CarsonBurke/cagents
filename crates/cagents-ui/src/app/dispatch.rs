@@ -398,6 +398,7 @@ impl Cagents {
             }
             Message::DeviceUpdate(action) => self.update_device_update(action),
             Message::Phone(action) => self.update_phone(action),
+            Message::Succession(event) => self.update_succession(event),
             Message::Start(action) => self.update_start(action),
             Message::QuickChat(action) => {
                 if action.stays_in_box() {
@@ -1363,6 +1364,7 @@ impl Cagents {
                 // Read the daemon's receipts for closes left by the previous
                 // window and restore any notices it had already received.
                 let report = Task::batch([
+                    self.begin_succession(),
                     self.begin_startup_gate(),
                     self.resume_stopping_chats(),
                     self.release_owed_terminals(),
@@ -1412,6 +1414,7 @@ impl Cagents {
                         );
                         return Task::none();
                     }
+                    self.succession.closes();
                     iced::exit()
                 }
             },
@@ -3364,7 +3367,10 @@ impl Cagents {
             Message::Lsp(event) => {
                 let effect = self.apply_lsp_event(event);
                 if let Some(lsp_ui::LspEffect::Edited(card)) = effect {
-                    return self.drain_lsp_intents(card);
+                    return Task::batch([
+                        self.drain_lsp_intents(card),
+                        self.note_editor_place(card),
+                    ]);
                 }
                 if let Some(lsp_ui::LspEffect::Definition(card, locations)) = effect {
                     if locations.len() == 1

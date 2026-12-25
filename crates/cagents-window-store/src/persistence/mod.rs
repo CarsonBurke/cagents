@@ -1,4 +1,6 @@
 mod carried;
+#[cfg(feature = "ui")]
+mod carried_files;
 #[cfg(any(feature = "ui", test))]
 mod chat_terminal_handoff;
 #[cfg(feature = "ui")]
@@ -74,6 +76,9 @@ use transcripts::{
 };
 
 include!("core.rs");
+
+#[cfg(feature = "ui")]
+pub use carried_files::{CarriedFile, CarriedFiles};
 
 #[cfg(test)]
 mod tests;

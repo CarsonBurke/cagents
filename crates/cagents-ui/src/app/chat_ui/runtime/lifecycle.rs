@@ -134,16 +134,21 @@ impl Runtime {
         .then_some(self.target)
     }
 
-    pub(in crate::app) fn set_disconnected(&mut self, disconnected: bool) {
+    pub(in crate::app) fn set_disconnected(&mut self, disconnected: bool) -> bool {
+        let was_disconnected = self.disconnected;
         self.disconnected = disconnected;
         if disconnected {
             self.deferred_hold = false;
             // Reconnecting comes before any other send.
             self.withdraw_send_answer();
+            if !was_disconnected {
+                return self.abandon_waiting_commands();
+            }
         } else {
             self.saved_view = None;
             self.connect = saved_view::Connect::default();
         }
+        false
     }
 
     /// The conversation's own transcript goes out of the reader's sight, with
@@ -876,6 +881,17 @@ impl Runtime {
             self.attachment_inserts
                 .owes_device()
                 .then_some(UNSENT_ATTACHMENT_BLOCKER)
+        })
+    }
+    /// As [`Self::restart_blocker`], for an update after which the window has
+    /// what it `carries` of the attachments.
+    pub(in crate::app) fn update_blocker(
+        &self,
+        carries: impl Fn(&attachment_inserts::Owed<'_>) -> bool,
+    ) -> Option<&'static str> {
+        self.unfinished_blocker().or_else(|| {
+            let owed = self.owed_to_device()?;
+            (!carries(&owed)).then_some(UNSENT_ATTACHMENT_BLOCKER)
         })
     }
     /// What is under way here that a restart would cut off.

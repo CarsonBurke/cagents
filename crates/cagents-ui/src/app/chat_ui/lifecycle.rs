@@ -812,6 +812,7 @@ impl Cagents {
                 }
             }
         }
+        self.carry_editor_places();
         self.carried.mark(&mut self.durable);
         let mut admission_sources = self
             .chat_ui
@@ -3392,6 +3393,16 @@ impl Cagents {
     }
     /// Why the window can't go for a chat whose pane isn't live to say so.
     pub(in crate::app) fn parked_chat_restart_blocker(&self) -> Option<&'static str> {
+        self.parked_chat_blocker(|_| false)
+    }
+    /// Why an update must wait for one; see [`Self::pane_update_blocker`].
+    pub(in crate::app) fn parked_chat_update_blocker(&self) -> Option<&'static str> {
+        self.parked_chat_blocker(|owed| self.carried.keeps(owed))
+    }
+    fn parked_chat_blocker(
+        &self,
+        carries: impl Fn(&attachment_inserts::Owed<'_>) -> bool,
+    ) -> Option<&'static str> {
         self.chat_ui
             .parked
             .iter()
@@ -3411,15 +3422,16 @@ impl Cagents {
                         }
                     })
                 } else {
-                    runtime.restart_blocker()
+                    runtime.update_blocker(&carries)
                 }
             })
             .or_else(|| {
                 // An open chat between runtimes holds them for its next one.
                 self.chat_ui
                     .unsent_attachments
-                    .keys()
-                    .any(|card| {
+                    .iter()
+                    .filter(|(_, unsent)| !carries(&unsent.owed()))
+                    .any(|(card, _)| {
                         !self.returned_close_is_hidden(*card)
                             && self.card_state(*card).is_some_and(|state| {
                                 state.existence.is_open() && matches!(state.kind, CardKind::Chat(_))

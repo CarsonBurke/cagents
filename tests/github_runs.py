@@ -1133,7 +1133,8 @@ not ok 4 - a title
             ".github/workflows/mobile.yml": {"test": {"Test the shared protocol client and the app", "Build the minified preview"}},
             WEBSITE: {"build": {"Install dependencies", "Test and build website", "List the pages this deployment changes"},
                       "deploy": {"Deploy to GitHub Pages"}},
-            MAC: {"behavior": {"Files, folders, ports and tools", "Processes", "The interface and the Trash", "Open the app"}}}
+            MAC: {"behavior": {"Files, folders, ports and tools", "Processes", "Coming back and changing versions",
+                               "The interface and the Trash", "Open the app"}}}
         self.assertEqual(set(limited), set(github_runs.WORKFLOWS) - set(github_runs.LANE_JOBS))
         for path, expected in limited.items():
             found = {}

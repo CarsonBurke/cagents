@@ -262,6 +262,14 @@ impl Shared {
 #[derive(Clone)]
 pub(in crate::host) struct Handle(Arc<Shared>);
 
+#[cfg(test)]
+impl Handle {
+    /// One that nobody looks for.
+    pub(in crate::host) fn idle() -> Self {
+        Self(Arc::default())
+    }
+}
+
 impl Handle {
     /// Looks now, whatever the settings say; for `version` before others, if
     /// that one is to be ready here. It only gets ready, unless
@@ -301,7 +309,6 @@ impl Handle {
 
     /// Wakes whenever [`Handle::next`] or [`Handle::preparing`] may answer
     /// something else, and stops with the service.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the other computers"))]
     pub(in crate::host) fn changed(&self) -> &Wake {
         &self.0.changed
     }
