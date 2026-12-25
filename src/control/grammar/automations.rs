@@ -3,22 +3,48 @@ use super::standard_input;
 use super::{PathBuf, Subcommand};
 use uuid::Uuid;
 
+/// A definition with only what `create` and `propose` can't fill in, the
+/// JSON of which the CLI's tests read, followed by what else it takes.
+macro_rules! definition_help {
+    () => {
+        r#"A definition:
+
+{
+  "name": "Daily review",
+  "prompt": "Review the changes and summarize risks.",
+  "agent": { "provider": "claude" },
+  "schedule": {
+    "pattern": { "daily": { "hour": 9, "minute": 0 } },
+    "timezone": "America/Vancouver"
+  }
+}
+
+Its agent works in the current folder, in a new chat for each run, unless you say otherwise:
+- "agent" also takes "account", "model", "permission_mode", "reasoning_effort", "surface" ("chat" or "terminal") and "target" ({"repository": PATH, "directory": PATH}).
+- "session_mode" is "fresh" or "reuse", which keeps to one chat.
+- "pattern" is also {"hourly": {"minute": 0}}, {"weekdays": {"hour": 9, "minute": 0}}, {"weekly": {"weekday": 1, "hour": 9, "minute": 0}} or {"cron": {"expression": "0 9 * * 1-5"}}."#
+    };
+}
+
 #[derive(Debug, Subcommand)]
 #[command(defer = true)]
 pub enum AutomationCommand {
     /// Propose launch settings for approval in cagents.
-    #[command(after_help = "Saves the exact settings for approval without creating a schedule.")]
+    #[command(after_help = concat!(
+        "Saves the exact settings for approval without creating a schedule.\n\n",
+        definition_help!()
+    ))]
     Propose {
         #[arg(long)]
-        #[arg(help = "Stable retry UUID; reuse it when retrying the same request.")]
-        request_id: Uuid,
+        #[arg(help = "Reuse this ID if you retry a proposal.")]
+        request_id: Option<Uuid>,
         #[arg(long)]
         #[arg(help = "JSON definition file; use - for standard input.")]
         definition: PathBuf,
         /// Wait for the decision. Exit: 0 approved, 3 timeout, 4 declined.
         #[arg(long)]
         wait: bool,
-        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        #[arg(long, alias = "timeout", default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=3600))]
         #[arg(help = "Maximum seconds to wait (1 through 3600).")]
         wait_seconds: u64,
     },
@@ -30,11 +56,12 @@ pub enum AutomationCommand {
         #[arg(long)]
         #[arg(help = "Wait for the user decision before returning.")]
         wait: bool,
-        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        #[arg(long, alias = "timeout", default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=3600))]
         #[arg(help = "Maximum seconds to wait (1 through 3600).")]
         wait_seconds: u64,
     },
     /// Create a disabled automation from a JSON definition.
+    #[command(after_help = definition_help!())]
     Create {
         #[arg(long)]
         #[arg(help = "JSON definition file; use - for standard input.")]
@@ -56,7 +83,7 @@ pub enum AutomationCommand {
     },
     /// Replace a definition at the exact revision shown by `show`, or save it unchanged.
     #[command(
-        after_help = "Without --definition, saves the automation as it is with the folder now at its path, which confirms that folder. If the folder is not the one saved before, the automation is paused until you enable it."
+        after_help = "Without --definition, saves the automation as it is with the folder now at its path, which confirms that folder. If the folder is not the one saved before, the automation is paused until you enable it.\n\nA definition replaces every field: start from the one `show` prints with --json."
     )]
     Edit {
         #[arg(help = "The stable resource ID.")]
