@@ -3009,8 +3009,8 @@ mod tests {
                 make(
                     "builtin-search",
                     chat::CommandAction::Search,
-                    "refresh_token",
-                    "refresh_token",
+                    "backoff_delay",
+                    "backoff_delay",
                     "/project",
                     ToolStatus::Succeeded,
                     None,
