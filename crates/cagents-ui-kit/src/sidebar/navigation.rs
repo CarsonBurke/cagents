@@ -69,6 +69,8 @@ struct Heading {
 /// it always lists.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Listed {
+    /// A search shows its matches there, folded or not.
+    pub search: bool,
     /// Its checkouts have rows.
     pub checkouts: bool,
     /// An open pane has a row: its own, or its checkout's.
@@ -95,7 +97,8 @@ impl ProjectPrimary {
             None => {}
         }
         // The heading stands for the project's own checkout, so with no other
-        // row under it there is nothing to fold.
+        // row under it there is nothing to fold. Nor is there in a search,
+        // where folding would show only once the search ends.
         let empty = project.channels.is_empty()
             && (!listed.panes || project.panes.is_empty())
             && project.operations.is_empty()
@@ -104,7 +107,13 @@ impl ProjectPrimary {
                     .worktrees
                     .iter()
                     .all(|worktree| project.is_primary_worktree(&worktree.path)));
-        Some(if empty { Self::OpenFolder } else { Self::Fold })
+        if !empty && !listed.search {
+            return Some(Self::Fold);
+        }
+        if project.read_failure().is_some() {
+            return (!project.reloading).then_some(Self::Retry);
+        }
+        Some(Self::OpenFolder)
     }
 
     fn action(self, project: &SidebarProject) -> SidebarAction {

@@ -35,7 +35,7 @@ use crate::{
         HeadState, InProgressOperation, Oid, OperationKind, PathSelection, PullHow, PushTarget,
         RemoteRecord, RepoPath, RepositoryId, RepositorySnapshot, SavedDiscard, SnapshotDigest,
         Stash, StatusSnapshot, TrackingState, ValidatedBranchName, ValidatedRefName,
-        WorktreeRecord, build_change_tree, build_file_tree_with_directories,
+        WorktreeRecord, build_change_tree, build_file_tree_with_directories, force_push_command,
     },
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
@@ -3813,6 +3813,7 @@ impl NavigationListState {
     /// checkout's. A folder's has one only where the Attention list names it.
     fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
         navigation::Listed {
+            search: self.has_search_query(),
             checkouts: self.shows_checkouts(project.id),
             panes: project.kind == ProjectKind::Git
                 || (self.filter == SidebarFilter::Attention

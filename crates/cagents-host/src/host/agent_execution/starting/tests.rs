@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    agent::Provider,
-    agent_execution::{Surface, Target},
-};
+use crate::agent_execution::{Surface, Target};
 
 fn spec(provider: Provider, directory: &std::path::Path) -> Spec {
     Spec {
@@ -76,8 +73,78 @@ fn a_new_agent_starts_on_the_chosen_model_effort_and_mode() {
     assert_eq!(spec.permission_mode.as_deref(), Some("acceptEdits"));
 }
 
+/// An effort the model doesn't take is dropped alone, and said.
 #[test]
-fn what_the_account_no_longer_offers_gives_way_and_is_said() {
+fn an_effort_the_model_does_not_take_gives_way_and_is_said() {
+    let home = tempfile::tempdir().unwrap();
+    let account = claude(home.path(), "{}");
+    let starting = Starting {
+        mode: false,
+        ..everything(chosen(Provider::Claude, Some("opus"), None))
+    };
+    let mut catalog = catalog(&["sonnet", "opus"]);
+    catalog.catalog.models[1].reasoning = vec!["low".into()];
+    let mut spec = spec(Provider::Claude, home.path());
+    starting.name_model(&mut spec);
+    let replaced = starting
+        .settle(&mut spec, &account, Some(&catalog))
+        .unwrap();
+    assert_eq!(spec.model.as_deref(), Some("opus"));
+    assert_eq!(spec.reasoning_effort, None);
+    let said: Vec<_> = replaced.iter().map(Replaced::sentence).collect();
+    assert_eq!(
+        said,
+        ["Claude Code doesn't list high effort for opus, so this chat uses its default effort."]
+    );
+}
+
+/// An effort the request names is checked against the model it goes to, also
+/// where that is the person's default.
+#[test]
+fn a_named_effort_is_checked_with_a_default_model() {
+    let home = tempfile::tempdir().unwrap();
+    let account = claude(home.path(), "{}");
+    let starting = Starting {
+        effort: false,
+        mode: false,
+        ..everything(chosen(Provider::Claude, Some("opus"), None))
+    };
+    let catalog = catalog(&["sonnet", "opus"]);
+    let mut spec = Spec {
+        reasoning_effort: Some("max".into()),
+        ..spec(Provider::Claude, home.path())
+    };
+    starting.name_model(&mut spec);
+    let replaced = starting
+        .settle(&mut spec, &account, Some(&catalog))
+        .unwrap();
+    assert!(replaced.is_empty(), "{replaced:?}");
+    assert_eq!(spec.reasoning_effort.as_deref(), Some("max"));
+    assert_eq!(
+        unlisted(&spec, Some(&catalog)).as_deref(),
+        Some(
+            "Claude Code doesn't list max effort for opus, so the agent may run at another. It lists: low, high."
+        )
+    );
+}
+
+/// With no list of the account's own to go by, what the person chose is
+/// passed on rather than swapped.
+#[test]
+fn a_default_no_list_speaks_against_is_kept() {
+    let home = tempfile::tempdir().unwrap();
+    let account = claude(home.path(), "{}");
+    let starting = everything(chosen(Provider::Claude, Some("opus-old"), None));
+    let mut spec = spec(Provider::Claude, home.path());
+    starting.name_model(&mut spec);
+    let replaced = starting.settle(&mut spec, &account, None).unwrap();
+    assert!(replaced.is_empty(), "{replaced:?}");
+    assert_eq!(spec.model.as_deref(), Some("opus-old"));
+    assert_eq!(spec.reasoning_effort.as_deref(), Some("high"));
+}
+
+#[test]
+fn what_the_account_does_not_offer_gives_way_and_is_said() {
     let home = tempfile::tempdir().unwrap();
     let account = claude(
         home.path(),
@@ -145,4 +212,59 @@ fn a_named_model_keeps_its_own_effort_and_a_missing_one_can_mean_the_providers()
     assert_eq!(spec.model, None);
     assert_eq!(spec.reasoning_effort, None);
     assert_eq!(spec.permission_mode.as_deref(), Some("manual"));
+}
+
+/// A model or effort a request names that the account's list lacks is passed
+/// on and said, except a Claude name that needs no listing.
+#[test]
+fn a_named_model_or_effort_the_account_does_not_list_is_said() {
+    let directory = std::path::Path::new("/project");
+    let said = |provider, model: &str, effort: Option<&str>, listed: &[&str]| {
+        let named = Spec {
+            model: Some(model.into()),
+            reasoning_effort: effort.map(str::to_owned),
+            ..spec(provider, directory)
+        };
+        unlisted(&named, Some(&catalog(listed)))
+    };
+    let codex = ["gpt-a", "gpt-b"];
+    assert_eq!(
+        said(Provider::Codex, "gpt-c", Some("high"), &codex).as_deref(),
+        Some(
+            "Codex doesn't list gpt-c for this account, so the agent may stop or run on another model. It lists: gpt-a, gpt-b."
+        )
+    );
+    assert_eq!(said(Provider::Codex, "gpt-b", Some("high"), &codex), None);
+    assert_eq!(
+        said(Provider::Codex, "gpt-b", Some("max"), &codex).as_deref(),
+        Some(
+            "Codex doesn't list max effort for gpt-b, so the agent may run at another. It lists: low, high."
+        )
+    );
+    let claude = ["default", "opus"];
+    for model in ["default", "opus", "opus[1m]", "opusplan", "claude-old-1"] {
+        assert_eq!(
+            said(Provider::Claude, model, None, &claude),
+            None,
+            "{model}"
+        );
+    }
+    assert!(said(Provider::Claude, "opuss", None, &claude).is_some());
+    // Its default's label alone can name the model that `sonnet` means.
+    let mut only_default = catalog(&["default"]);
+    only_default.catalog.models[0].label = "Default (Sonnet)".into();
+    for model in ["sonnet", "sonnet[1m]", "haiku", "fable", "best", "best[1m]"] {
+        let named = Spec {
+            model: Some(model.into()),
+            ..spec(Provider::Claude, directory)
+        };
+        assert_eq!(unlisted(&named, Some(&only_default)), None, "{model}");
+    }
+    // An ACP chat refuses one itself, and no list says nothing.
+    assert_eq!(said(Provider::Muse, "gone", None, &["spark"]), None);
+    let named = Spec {
+        model: Some("gpt-c".into()),
+        ..spec(Provider::Codex, directory)
+    };
+    assert_eq!(unlisted(&named, None), None);
 }

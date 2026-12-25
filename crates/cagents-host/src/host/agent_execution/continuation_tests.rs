@@ -497,6 +497,52 @@ impl Limited {
         self
     }
 
+    /// The person opens the conversation again. Its new process knows of no
+    /// limit.
+    fn open_again(&self) {
+        let session = self.wait().unwrap().session;
+        let opened = resume::reopen(&self.host, &session, resume::Basis::Prompt)
+            .unwrap()
+            .session
+            .id;
+        assert_eq!(opened, self.chat.id, "a direct process keeps its ID");
+        let handle = self.handle(opened);
+        eventually("it taking a prompt", || handle.takes_courier());
+        assert_eq!(handle.failure(), None);
+    }
+
+    /// Another session's message for the conversation.
+    fn mail(&self) -> crate::agent_execution::mailbox::Message {
+        let sent = super::super::process(
+            &self.host,
+            Authority::default(),
+            Operation::SendMessage(Outgoing {
+                to: To::Session(self.chat.id.to_string()),
+                body: "from another session".into(),
+                wait_ms: None,
+            }),
+        );
+        let Reply::Sent(mail) = sent.unwrap() else {
+            panic!("sent receipt");
+        };
+        mail.message
+    }
+
+    fn is_pending(&self, mail: &crate::agent_execution::mailbox::Message) -> bool {
+        use crate::agent_execution::mailbox::State;
+        let stored = with_registry(&self.host, |registry| registry.message(mail.id));
+        stored.unwrap().unwrap().state == State::Pending
+    }
+
+    /// The message begins a turn, now that nothing goes before it.
+    fn assert_given(&self, mail: &crate::agent_execution::mailbox::Message) {
+        eventually("the message being given", || {
+            self.scan();
+            !self.is_pending(mail) && self.prompts().len() == 2
+        });
+        assert!(self.prompts()[1].contains(&mail.body));
+    }
+
     /// Several looks later, the conversation is where it was and has been
     /// asked nothing more than `prompts`.
     fn assert_stays(&self, prompts: usize) {
@@ -555,6 +601,22 @@ impl Limited {
     fn waiting_behind_a_follow_up() -> Self {
         let chat = Self::held("0", |_, _| {});
         chat.window_holds(true);
+        chat.run_out();
+        chat.settled();
+        assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+        chat
+    }
+
+    /// The conversation waits for either account, so the daemon chooses between
+    /// them once it is to start. A window may hold what the person `lined_up`
+    /// before the limit.
+    fn waiting_for_either(lined_up: bool) -> Self {
+        let chat = Self::held("1", |accounts, _| {
+            accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+        });
+        if lined_up {
+            chat.window_holds(true);
+        }
         chat.run_out();
         chat.settled();
         assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
@@ -676,10 +738,19 @@ impl Limited {
     }
 
     /// Shows the window the process the conversation moved to, as its pane
-    /// does once that names it.
+    /// does once that names it. A test can learn the name before the process
+    /// is published, which the daemon refuses as something to ask again.
     fn show(&self, successor: TerminalId) {
-        let session = self.session(successor);
-        process_request(&self.host, WINDOW, ClientRequest::ChatAttach { session }).unwrap();
+        eventually("the pane showing the conversation", || {
+            let session = self.session(successor);
+            match process_request(&self.host, WINDOW, ClientRequest::ChatAttach { session }) {
+                Ok(_) => true,
+                Err(error) => {
+                    assert!(error.retryable, "{error:?}");
+                    false
+                }
+            }
+        });
     }
 }
 
@@ -1199,6 +1270,62 @@ fn a_wait_outlives_a_reboot_and_is_asked_once() {
     chat.assert_goes_on_where_it_is();
     let handle = chat.handle(chat.running()[0].0);
     assert_eq!(handle.permission_mode().as_deref(), Some("plan"));
+}
+
+/// A message from another session doesn't come instead of the stopped turn in
+/// a process that was opened since, which reports no limit. It follows.
+#[test]
+fn a_message_from_another_session_waits_for_usage_after_a_reboot() {
+    if isolated("host::agent_execution::continuation::tests::a_message_from_another_session_waits_for_usage_after_a_reboot").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    let mail = chat.mail();
+    chat.assert_rests();
+    assert!(chat.is_pending(&mail));
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+    chat.account_is_back();
+    eventually("the message following", || {
+        chat.scan();
+        !chat.is_pending(&mail) && chat.prompts().len() == 3
+    });
+    let prompts = chat.prompts();
+    assert!(
+        prompts[1].contains(chat::CONTINUE_PAST_LIMIT),
+        "{prompts:?}"
+    );
+    assert!(prompts[2].contains(&mail.body), "{prompts:?}");
+}
+
+/// Once the person has the conversation stay stopped, nothing goes before the
+/// message.
+#[test]
+fn a_message_from_another_session_waits_for_no_conversation_that_stays_stopped() {
+    if isolated("host::agent_execution::continuation::tests::a_message_from_another_session_waits_for_no_conversation_that_stays_stopped").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    let mail = chat.mail();
+    chat.assert_rests();
+    assert!(chat.is_pending(&mail));
+    chat.plan(Some(LimitWaitChange::Stop));
+    chat.assert_given(&mail);
+}
+
+/// Nor where its usage has been back for so long that only the person starts
+/// it.
+#[test]
+fn a_message_from_another_session_waits_for_no_wait_long_over() {
+    if isolated("host::agent_execution::continuation::tests::a_message_from_another_session_waits_for_no_wait_long_over").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.open_again();
+    chat.reset_passed(Duration::from_secs(25 * 60 * 60));
+    let mail = chat.mail();
+    chat.assert_given(&mail);
 }
 
 #[test]
@@ -2067,7 +2194,7 @@ fn start_goes_ahead_of_what_the_person_lined_up() {
     {
         return;
     }
-    let chat = Limited::waiting_behind_a_follow_up();
+    let chat = Limited::waiting_for_either(true);
     chat.started_while_accounts_are_read(|| chat.window_holds(true));
     chat.assert_goes_on_where_it_is();
 }
@@ -2094,7 +2221,7 @@ fn a_message_sent_after_start_comes_instead_of_the_old_task() {
     if isolated("host::agent_execution::continuation::tests::a_message_sent_after_start_comes_instead_of_the_old_task").is_some() {
         return;
     }
-    let chat = Limited::waiting();
+    let chat = Limited::waiting_for_either(false);
     chat.started_while_accounts_are_read(|| chat.prompt(chat.chat.id, "something else"));
     eventually("the wait ending", || {
         chat.scan();
@@ -2169,7 +2296,8 @@ fn an_agents_stopped_run_waits_for_what_a_person_lined_up() {
     assert_eq!(agent.chat.prompts().len(), 3, "it is asked to go on once");
 }
 
-/// The same where the limit was gone again before the stop was followed.
+/// The same where the limit was gone again before the stop was followed. A
+/// window that never sends the message doesn't leave the run waiting for good.
 #[test]
 fn a_held_run_no_limit_stops_any_more_waits_for_what_a_person_lined_up() {
     if isolated("host::agent_execution::continuation::tests::a_held_run_no_limit_stops_any_more_waits_for_what_a_person_lined_up").is_some() {
@@ -2191,8 +2319,14 @@ fn a_held_run_no_limit_stops_any_more_waits_for_what_a_person_lined_up() {
     let until = after(stopped, FOLLOW_UP_FIRST);
     assert_eq!(look(after(stopped, RETRY)), Some(until));
     assert!(agent.is_held(run));
-    look(until);
+    // The message is still lined up. The run goes on, rather than ending at
+    // the limit it was held for.
+    assert_eq!(look(until), None);
     assert!(!agent.is_held(run));
+    agent.assert_succeeded(run);
+    let prompts = agent.chat.prompts();
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert!(prompts[2].contains(chat::CARRY_ON), "{prompts:?}");
 }
 
 /// A window sends what it holds at a model's limit, which another model can
@@ -3013,7 +3147,8 @@ impl Limited {
     }
 
     /// The person has the conversation start now, and does `meanwhile` while
-    /// the daemon looks for an account.
+    /// the daemon looks for an account, which it does only where it may choose
+    /// another.
     fn started_while_accounts_are_read(&self, meanwhile: impl FnOnce()) {
         let reservations = Arc::clone(self.host.account_reservations());
         let routing = account_selection::Routing::lock(&reservations);
@@ -4237,6 +4372,14 @@ fn a_run_goes_on_where_it_was_once_no_limit_stops_it() {
     let sure = after(since, RETRY);
     assert_eq!(look(since), Some(sure), "the limit may not have been read");
     assert!(agent.is_held(run));
+    assert_eq!(
+        look(sure),
+        Some(after(since, FOLLOW_UP_FIRST)),
+        "what the person lined up goes first"
+    );
+    assert!(agent.is_held(run));
+    let chat = agent.chat.chat.id;
+    agent.chat.host.held_followups().clear_chat(chat);
     assert_eq!(look(sure), None);
     assert!(!agent.is_held(run));
     let ended = run_ended(&agent.chat.host, run);

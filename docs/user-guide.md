@@ -243,7 +243,7 @@ last column.
 | Next / previous review file | `Alt+Down` / `Alt+Up` | `Cmd+Option+Down` / `Cmd+Option+Up` |
 | Next / previous pull request, in the list the open one was opened from | `Alt+PageDown` / `Alt+PageUp` | `Cmd+Option+Shift+PageDown` / `Cmd+Option+Shift+PageUp` |
 | Next unviewed review file | `Alt+Shift+Down` | `Cmd+Option+Shift+Down` |
-| Next / previous change in a diff, going on to the next file's in a repository pane | `Alt+J` / `Alt+K` | `Cmd+Option+J` / `Cmd+Option+K` |
+| Next / previous change in a diff, going on to the next file's | `Alt+J` / `Alt+K` | `Cmd+Option+J` / `Cmd+Option+K` |
 | Stage / unstage the open file | `Ctrl+Shift+S` | `Cmd+Shift+S` |
 | Save file | `Ctrl+S` | `Cmd+S` |
 | Make Tab move focus out of file editors, or indent again | `Ctrl+Shift+M` | `Cmd+Ctrl+M` |
@@ -468,9 +468,13 @@ the first one there is to review.
 
 What you are reading stays where it is while agents work. If one stages or
 commits the change, its diff goes on as **Staged** or **Committed**, on the line
-you were on, and the next file is still the one that followed it. A file opened
-from **Branch** goes on to the branch's new commits. If the change is discarded,
-the pane says **No changes left**.
+you were on, and the next file is still the one that followed it, also when you
+come back to it with **Back**. If the commit is amended or rebased, the diff goes
+on to the new one, and if it is undone, back to the staged or unstaged change. It
+says **Not on this branch** while the branch that's checked out doesn't have the
+commit, as after a switch to another one or while a rebase waits for a conflict
+to be resolved. A file opened from **Branch** goes on to the branch's new commits.
+If the change is discarded, the pane says **No changes left**.
 
 The Source control, Files and Search views:
 
@@ -510,8 +514,8 @@ The Source control, Files and Search views:
   A running Git command keeps its progress and blocks another command in that
   worktree until it finishes, including after leaving and returning. Files you
   stage or unstage during a push or fetch, or while others are being staged,
-  wait their turn instead. **Cancel** stops a commit, push or fetch, though not
-  yet in a worktree on another device. Cancelling a pull stops its fetch; once
+  wait their turn instead. **Cancel** stops a commit, push, pull or fetch, though
+  not yet in a worktree on another device. Cancelling a pull stops its fetch; once
   the commits have arrived, Git has ten seconds to finish joining them. After
   that it is stopped, and a rebase or merge left half done is undone, unless
   tracked files changed during a rebase, which undoing would reset. If only a
@@ -623,7 +627,9 @@ again** for the same requests.
 Large reviews mount only visible file rows and their folder ancestors. Viewed
 marks load in pages as you scroll or navigate; unfetched marks stay visibly
 unknown and cannot be toggled. **Load more viewed states** also fetches a page
-on demand. A failed page can be retried without losing the open diff.
+on demand. A failed page can be retried without losing the open diff. A file
+GitHub doesn't list can't be marked viewed; the list says how many there are,
+and **Next unviewed file** passes them over.
 
 Previously opened reviews retain their file list, viewed marks, and selected
 file locally. If GitHub is unavailable, enter `#123` in the browser and choose
@@ -645,7 +651,10 @@ reconciled on refresh. The cache retains up to 32 recent reviews within a
   it says so and shows all of its changes, as it does for a file renamed since.
   Comments go on the new lines there.
 - **Alt+V** marks the open file viewed and goes to the next one that isn't; **Alt+Down** and
-  **Alt+Up** step through files.
+  **Alt+Up** step through files. **Alt+J** and **Alt+K** go to the next and
+  previous change, and past a file's last or first change to the file after or
+  before it. If you are writing a comment on the file, they stay there until you
+  send or cancel it.
 - The file toolbar switches between tree and flat lists, hides viewed files,
   and jumps to the next unviewed file. Navigation reveals collapsed ancestors
   and skips hidden viewed files. Each file shows its comment and unresolved
@@ -679,7 +688,11 @@ button, `Ctrl+Enter` adds to the draft, and **Comment now** posts at once. Repli
 work the same way. **Preview** renders the Markdown first. Existing discussions
 appear below their lines, with file and outdated threads above the file.
 Resolved threads collapse. You can reply, resolve or reopen a thread, and edit
-or delete your own pending comments. Threads whose lines are unavailable,
+or delete your own pending comments. After you cancel or delete a comment,
+**Undo** opens its text again as a draft until you leave the pull request, the
+latest one first. A reply or an edit whose thread is gone comes back as a new
+comment on its line or file. Discarding a pending review can't be undone.
+Threads whose lines are unavailable,
 including non-text files, also appear above the file so their replies and
 resolution controls remain reachable.
 
@@ -689,9 +702,12 @@ comments the button becomes **Finish review** with their count. Save or cancel
 an open composer first. **Submit review** then confirms the repository, pull
 request, exact commit, event, comment, and pending count. The app rechecks the
 repository, signed-in account, commit, and pending comment contents before
-sending. If a request's answer is lost, the pane asks you to check GitHub
-rather than silently posting it again. The same controls are available in
-ceditor's Pull requests panel.
+sending. After a push, a pending review can still be submitted on the commit it
+was written on, and the question says that it doesn't cover the newer ones. If
+a request's answer is lost, the pane asks you to check GitHub rather than
+silently posting it again. While the pane hides its files, the question and the
+review's notices are above the description or the file. The same controls are
+available in ceditor's Pull requests panel.
 
 ### Merge a pull request
 
@@ -702,18 +718,23 @@ running. When GitHub hasn't said whether it can be merged, the page says that.
 
 Merging asks first. The question names the branch, the commit and everything
 that stands against it, and shows the commit message, which you can edit. Lines
-crediting an AI are left out; **Put back** adds them again. When something
-stands against it, choose **Merge anyway** as well. Commits that came after the
-page or row was read count as that too. So does a change in the last ten minutes
-while GitHub lists no checks, because some may still start. After that, the
-question says "No checks". The merge uses the way your repository offers first: a
-squash, a merge commit or a rebase.
+crediting an AI are left out; **Put back** adds them again. Closing the question
+keeps your edit until the pull request has merged, also through a restart, and
+shows it when you ask again. **Use GitHub's text** leaves it for what GitHub
+suggests. If GitHub has changed what you edited, its text shows instead and
+**Use your edit** brings yours back.
+
+When something stands against it, choose **Merge anyway** as well. Commits that
+came after the page or row was read count as that too. So does a change in the
+last ten minutes while GitHub lists no checks, because some may still start.
+After that, the question says "No checks". The merge uses the way your
+repository offers first: a squash, a merge commit or a rebase.
 
 The question reads the checks and reviews from GitHub as it opens, and again
 right before it merges. If they can't be read, it says so and merges nothing.
 When nothing stands against the merge, `Enter` merges and `Escape` cancels.
-Otherwise, or when you pressed a key before GitHub answered, the keyboard starts
-on the way out.
+Otherwise, when an earlier edit of the message is back or offered, or when you
+pressed a key before GitHub answered, the keyboard starts on **Cancel**.
 
 What you confirmed is what merges. If commits, a different base branch, a new
 failure or a new request for changes came in the meantime, nothing is merged and
@@ -1406,6 +1427,8 @@ It never saves or discards anything. A worktree stays if:
 - a terminal, chat or process is in it, or a run is about to start there
 - its work landed in a branch other than the default one, such as that of
   another pull request
+- changes are stashed on its branch. Git keeps a stash when a worktree goes,
+  but its place to come back to would be gone
 - it was worked in within the last 3 hours, since an agent may still be using
   it from another directory. Such an agent shows only through its last commit
   and its uncommitted files, not through what it reads
@@ -1431,7 +1454,8 @@ A worktree goes only if all of this holds:
 - no pane, agent or automation opens in it, even one that is stopped or turned
   off, and none of your programs on that computer is in it
 - `cagents work rm --landed` would remove it: there are no uncommitted changes,
-  untracked files or ignored files outside folders that tools recreate
+  untracked files, stashed changes or ignored files outside folders that tools
+  recreate
 
 Its branch always stays, so `git worktree add` brings the worktree back. Files
 in folders that tools recreate, such as `node_modules`, `build` or `dist`, are
@@ -1619,8 +1643,22 @@ and pauses the automation, also with a notification.
 The automation's directory and account are checked before anything is created
 for a run. If the directory or the account is gone, the run fails without a new
 agent or channel, and the automation is paused until you fix it. Its page says
-which of the two to check. After a folder was moved or replaced, save the
-automation again under **Edit** before you enable it.
+which of the two to check. After a folder was moved or deleted, choose where it
+runs under **Edit** and save it before you enable it.
+
+An automation runs only in the folder it was saved with. If a different folder
+is at that path, or a restart leaves cagents unable to tell that it is the same
+one, the automation is paused and its page says which of the two happened. If
+the folder there is the right one, press **Use this folder and resume**: the
+automation is saved as it is, with that folder, and turned on again. If it can't
+be turned on again, the page says why, and **Enable…** does so once that is
+fixed. If you had paused the automation yourself, or something else paused it,
+**Enable…** says what is wrong with the folder and the button is **Use this
+folder**, which leaves the automation paused. cagents looks at the folder again
+before it saves: if what it finds isn't what the page said, nothing is saved
+until you press again. An automation that answers permission prompts isn't
+paused: its runs fail until you press **Use this folder**, and it stays on.
+Agents can't confirm a folder.
 
 A run moves to another account only where the automation's account is **Auto**,
 or one saved before Auto was offered is on your default account, and its project
@@ -1681,9 +1719,10 @@ A run's page also lists what its chat worked on: the pull requests it opened,
 pushed to or reviewed, with their state and checks, and the worktrees it edited,
 with what is uncommitted there now. What it did after the run is listed too, and
 work whose branch or worktree can no longer be told is left out. **Show prompt**
-shows exactly what its agent was sent. The list is read from the chat of a Claude
-or Codex run. An automation that keeps one chat lists the work of all that chat's
-runs.
+shows exactly what its agent was sent. The list is read from the chat of a
+Claude or Codex run. An automation that keeps one chat lists the work of all
+that chat's runs. Below them are the issues the chat named, the latest first,
+whether it filed them or only read them.
 
 Each automation keeps up to 500 finished entries. Runs still in progress or
 needing your attention stay however old they are. A removed automation's
@@ -1731,6 +1770,12 @@ Moving a definition does not move its earlier audit receipts into the new
 project; management inspection retains the complete retained chain. Run history
 follows the same rule: a hosted chat sees only the runs that ran in its
 project.
+
+When an automation is paused because of its folder, `show` says so, and with
+`--json` in `paused_because`. If the folder now at its path is the right one,
+`cagents automation edit AUTOMATION_ID --revision REVISION`, without
+`--definition`, saves the automation as it is with that folder;
+`cagents automation enable` then turns it on.
 
 Read both revisions from `show`. Reuse the same request UUID when retrying a
 manual request whose response was lost; a new UUID means a new run. `list`, `history`
@@ -2248,12 +2293,21 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   lines the new version doesn't have. **Copy without removed lines** appears
   when a selection has both. **Open in editor** goes to the line in the file.
   An entry that can't be used says why beneath its name.
+- **Stage 3 added and 1 removed line** in that menu, or **Space**, stages only
+  the selected lines; in the staged comparison it unstages them. **Revert**, or
+  **Delete**, takes only those changes out of the file, and Undo brings them
+  back. In a split diff a row counts with both its lines. A new or deleted file
+  is staged whole.
 - **Ask about these lines** puts the selected lines, and where they
-  are, in the message box of the chat you opened the diff from. Otherwise they
-  go to an open chat known to have worked on that worktree's branch, or on the
-  pull request, wherever that chat was started. With none known, they go to
-  the chat you used last among the panes beside the diff that work in the same
-  folder, or to a new one. If you go to another pane before the chat is found,
+  are, in the message box of a chat. When you opened the diff from a change a
+  chat reported, that chat gets them. Otherwise they go to an open chat known
+  to have worked on that worktree's branch, or on the pull request, wherever
+  that chat was started. With none known, they go to the chat whose **Changes**
+  you opened the diff from, to the chat you used last among the panes beside
+  the diff that work in the same folder, or to a new one. The status bar says
+  while the chat is being found. If you go on to another file meanwhile, the
+  lines are added and you stay where you are, unless they need a new chat,
+  which opens with them. If you go to another pane,
   nothing is added and a notice says so. They stand folded above what you
   write, each quote as one chip: press it to see the lines, and its **×** or
   Delete to take it off. Several can go in one message, and so can lines
@@ -2462,6 +2516,13 @@ managed images explains when an attached image's inline reference is missing
 before sending. Text may also refer to earlier images by label; a label alone
 does not select or attach an image.
 
+Opening an image shows it over the chat. An outline shows that a key brought the
+keyboard to it, and the line below the image says which keys act there. **Left**
+and **Right** go through the images beside it, and **Tab** goes on to the
+commands above it. **Escape** closes it, from the message box too. Closed with a
+key, it returns the keyboard to the thumbnail a key opened it from, and brings
+that back into view.
+
 Owned image assets persist separately from disposable preview caches. The
 physical-device store is bounded to 4096 images and 2 GiB; accepted images and
 persisted drafts are not silently removed to admit new images. Preview memory
@@ -2612,7 +2673,8 @@ Choosing a managed or linked Claude/Codex account uses that home's stored login.
 Cagents removes inherited credential overrides from its account probes, sign-in
 commands, new chats and terminals, and preserves those removals on resume and
 daemon upgrade. The provider's own login (shown as, for example, **Codex's own
-login**) keeps the environment behavior of the provider CLI. Only variable names are saved; cagents does not inspect credential values.
+login**) keeps the environment behavior of the provider CLI. Only variable names
+are saved. cagents never keeps or shows a credential's value.
 Older saved recipes that name a managed home inside this installation's account
 directory receive the same protection when a child is restarted. Older recipes
 for linked directories need an explicit account selection to record the policy;
@@ -2628,6 +2690,13 @@ credentials ahead of a stored `/login` according to Claude's
 [authentication precedence](https://code.claude.com/docs/en/iam#authentication-precedence)
 and [environment reference](https://code.claude.com/docs/en/env-vars).
 The refresh-token pair also bypasses browser account selection during sign-in.
+
+Claude reads the same variables, and `apiKeyHelper`, from an account's
+`settings.json`. A Claude account you add starts with a copy of your settings
+without them, and without a gateway address, its headers or a required sign-in method
+other than a plan's, so its work goes to the sign-in you choose. A Codex account you
+add leaves out another model provider, address or required key sign-in in your
+`config.toml` the same way.
 
 For Codex, the removed variables are `OPENAI_API_KEY`, `CODEX_API_KEY`,
 `CODEX_ACCESS_TOKEN`, `OPENAI_FEDERATION_RULE_ID`, `OPENAI_IDENTITY_TOKEN_FILE`,
@@ -2882,6 +2951,16 @@ Unsupported controls are not offered, and are never imitated with terminal
 keystrokes.
 Usage and cost come from provider reports.
 
+In a Codex chat, `/goal` followed by what to finish gives Codex a goal, which it
+keeps working on turn after turn until it is done. `/goal` alone shows the goal,
+and `/goal pause`, `/goal resume` and `/goal clear` pause it, carry on and drop
+it; each also works while Codex is busy. A new goal replaces the old one.
+Stopping Codex pauses its goal too, as does an update that interrupts it or a
+message that does, until you send `/goal resume`. Closing the chat doesn't.
+A goal belongs to the account it was set on: after moving the chat to another
+account, send the whole goal again.
+Goals need a Codex version that has them, and the chat says so when it doesn't.
+
 ### Files and images in an agent's answers
 
 When asking for feedback on generated artifacts, agents should provide one
@@ -2901,8 +2980,7 @@ provider image block or a file explicitly selected in the composer. For remote
 chats, local paths belong to the selected device; a matching filename
 on the UI computer does not identify the same artifact.
 Concrete remote image links open a read-only gallery on the selected device's
-bytes. Loading can be cancelled, and remote files cannot be opened in a local
-external viewer. Missing files and preview-capacity errors report the device
+bytes. Loading can be cancelled. Missing files and preview-capacity errors report the device
 and path so the producer can supply a concrete supported image.
 
 ### Copy, find and attach in a chat
@@ -2921,6 +2999,9 @@ and path so the producer can supply a concrete supported image.
   Escape closes find. The match you are at opens if it is folded, and folds
   again when you move on. A line below the text says when part of the chat isn't
   searched.
+- Right-click the text of a chat to **Copy** it or to **Quote in your message**,
+  which puts it there as a quotation to write under. The menu is for what is
+  selected, or for the paragraph you clicked where nothing is.
 - **Home** and **End** go to the start and end of the chat while the
   message field is empty; with a draft they move the cursor, and `Ctrl+Home`
   and `Ctrl+End` (`Cmd+Home` and `Cmd+End` on macOS) move the chat.
@@ -2941,10 +3022,11 @@ and path so the producer can supply a concrete supported image.
   **New activity** indicates messages received while reading earlier history.
 - Relative file links resolve from the chat's working directory.
   Links such as `src/main.rs:42:5` open the editor at that line and column.
-- **Tab** and **Shift+Tab** also move through links in messages. **Enter**
-  opens the focused link. On a pull request, **Space** or the **Menu** key shows
-  its card and moves to the card's buttons; **Escape** closes it and returns to
-  the link.
+- **Tab** and **Shift+Tab** also move through links in messages, and in plans,
+  side answers, comments and previewed files. **Enter** opens the focused link.
+  On a pull request in a message, **Space** or the **Menu** key shows its card
+  and moves to the card's buttons; **Escape** closes it and returns to the link.
+  **Space** opens any other link.
 - Drop files anywhere on a chat, or choose them from the composer's **+** menu,
   to attach them. In a device window, files from this computer are sent to the
   device first. A folder can't be sent there, so the composer names it as left out.
@@ -3018,8 +3100,9 @@ provider keeps no queue and the chat was holding it, it is sent once the chat
 is ready, as after **Reconnect**. A chat whose provider had already stopped is
 not started again unasked, and neither is the chat of an agent started with
 `cagents agent spawn`: its pane rejoins the agent when the daemon still runs
-it, and keeps **Reconnect** otherwise. A window opened on another device does
-not reconnect its chats by itself; use **Reconnect** there.
+it, and keeps **Reconnect** otherwise. A window opened on another device
+reconnects by itself only the chats that device still runs; use **Reconnect**
+for the others.
 Transcripts use a private disk-backed cache and pageable display windows; use
 **Load earlier history** to go back and **New activity**, shown when something
 arrives below where you are reading, to jump to the latest. The cache is not a

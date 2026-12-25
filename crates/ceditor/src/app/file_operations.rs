@@ -298,7 +298,7 @@ impl Editor {
         if kind.changes_source()
             && let Some(reason) = self.file_operation_blocked(&absolute)
         {
-            self.notice = Some(reason.into());
+            self.push_notice(reason.into());
             return Task::none();
         }
         let delete_candidates = if matches!(kind, FileOperationKind::Delete { .. })

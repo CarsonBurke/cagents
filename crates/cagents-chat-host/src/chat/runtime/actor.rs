@@ -463,8 +463,8 @@ impl Actor {
             if consumed != 0 {
                 self.output.drain(..consumed);
             }
-            if self.output.len() > FRAME_LIMIT {
-                return Err("Provider stdout frame exceeds 32 MiB".into());
+            if self.output.len() > READ_LIMIT {
+                return Err("Provider stdout frame exceeds 128 MiB".into());
             }
             // A complete reply already in the buffer can still settle its
             // outcome, even if it takes another pass to reach it.
@@ -807,7 +807,7 @@ impl Actor {
             // continuous stream of short frames could otherwise keep an
             // outcome waiting indefinitely.
             if !frames_ready && (fds[1].revents != 0 || (provider_exited && stdout.limit() != 0)) {
-                let available = buffer.len().min(FRAME_LIMIT + 1 - self.output.len());
+                let available = buffer.len().min(READ_LIMIT + 1 - self.output.len());
                 match stdout.read(&mut buffer[..available]) {
                     Ok(0) => stdout.set_limit(0),
                     Ok(n) => {
@@ -1022,7 +1022,7 @@ impl Actor {
                 &command,
                 ActorCommand::Provider {
                     run: None,
-                    command: Command::Prompt { .. },
+                    command: Command::Prompt { .. } | Command::Slash { .. },
                     ..
                 }
             );
@@ -1422,6 +1422,12 @@ impl Actor {
             } else {
                 None
             };
+            let command = if interactive_prompt {
+                let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                meets_turn(&state, command)
+            } else {
+                command
+            };
             // A prompt made during a turn steers or queues into it; only one
             // made between turns starts a turn, and only that one may say the
             // conversation is waiting for it over what the provider last said.
@@ -1503,6 +1509,9 @@ impl Actor {
             } else {
                 match run {
                     Some(run) => self.adapter.command_for_run(run, command),
+                    None if matches!(command, Command::Interrupt) => {
+                        self.adapter.interrupt_for_daemon()
+                    }
                     None => self.adapter.command(command),
                 }
             };
@@ -1843,7 +1852,7 @@ impl Actor {
         let ended = loop {
             match stdout.read(&mut buffer) {
                 Ok(0) => break true,
-                Ok(read) if self.output.len() + read <= FRAME_LIMIT => {
+                Ok(read) if self.output.len() + read <= READ_LIMIT => {
                     self.output.extend_from_slice(&buffer[..read]);
                 }
                 Ok(_) => break false,

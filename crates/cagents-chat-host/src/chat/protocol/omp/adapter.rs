@@ -190,6 +190,9 @@ impl Adapter for Omp {
                 if self.activity.is_busy() && mode == PromptMode::Send {
                     return Err("OMP is busy; steer or queue instead of sending another prompt".into());
                 }
+                // Written for a turn that has just ended, it starts the next
+                // one: OMP would hold it until something else did.
+                let mode = if self.activity.is_busy() { mode } else { PromptMode::Send };
                 let kind=match mode {PromptMode::Send=>"prompt",PromptMode::Steer=>"steer",PromptMode::Queue=>"follow_up"};
                 let mut request=self.request(kind);
                 let ordered = super::super::image_references::ordered(&message, &attachments)?;

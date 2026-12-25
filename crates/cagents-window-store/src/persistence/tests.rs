@@ -2067,6 +2067,59 @@ fn workspace_chat_drafts_commit_and_restore_with_terminal_cards() {
     );
 }
 
+/// The cleanup of closed device windows goes by these fields to tell whether
+/// a store holds something typed in a chat, so a new one belongs in a list.
+#[test]
+fn every_saved_chat_field_says_whether_it_holds_what_was_typed() {
+    const WITHOUT_TEXT: [&str; 8] = [
+        "chat_draft_deliveries",
+        "chat_drafts_sending",
+        "chat_draft_models",
+        "stopping_chats",
+        "pending_chat_close_acknowledgements",
+        "pending_chat_pane_removals",
+        "pending_chat_admissions",
+        "history_chat_readers",
+    ];
+    let directory = tempdir().unwrap();
+    let boot_id = boot("chat-fields");
+    let store = StateStore::open(directory.path().join("fields.sqlite3"), boot_id.clone()).unwrap();
+    SaveLane::default()
+        .save(&store, &workspace_with_terminal(&boot_id))
+        .unwrap();
+    let inner = store.lock_inner().unwrap();
+    let mut statement = inner
+        .connection
+        .prepare("SELECT key, value FROM metadata WHERE key LIKE '%:navigation:%'")
+        .unwrap();
+    let saved = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .map(|row| {
+            let (key, value) = row.unwrap();
+            (key.rsplit(':').next().unwrap().to_owned(), value)
+        })
+        .collect::<BTreeMap<_, _>>();
+    for field in crate::model::UNSENT_CHAT_FIELDS {
+        assert!(
+            matches!(saved[field].as_str(), "{}" | "[]"),
+            "{field} is saved, and empty when nothing was typed"
+        );
+    }
+    for field in saved.keys() {
+        assert!(
+            !["chat", "draft", "prompt"]
+                .iter()
+                .any(|word| field.contains(word))
+                || crate::model::UNSENT_CHAT_FIELDS.contains(&field.as_str())
+                || WITHOUT_TEXT.contains(&field.as_str()),
+            "can {field} hold what was typed in a chat?"
+        );
+    }
+}
+
 /// What was typed on a candidate or for a saved command is restored with the
 /// window, down to the request nobody confirmed, and goes once it is sent.
 #[test]
@@ -2152,12 +2205,91 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
             candidate: None,
             sent: true,
         }],
+        merges: vec![crate::model::UnsentMerge {
+            pull_request: crate::github::PullRequestKey::from_url(
+                "https://github.com/acme/app/pull/7",
+            )
+            .unwrap(),
+            suggested: crate::github::merging::MergeMessage {
+                title: "Fix startup (#7)".into(),
+                body: String::new(),
+            },
+            message: crate::github::merging::MergeMessage {
+                title: "Answer before the window opens (#7)".into(),
+                body: "The daemon answers first.".into(),
+            },
+            earlier: vec![crate::model::MergeEdit {
+                suggested: crate::github::merging::MergeMessage::default(),
+                message: crate::github::merging::MergeMessage {
+                    title: "Start faster (#7)".into(),
+                    body: String::new(),
+                },
+            }],
+        }],
         answers: vec![crate::model::UnsentAnswer {
             chat: TerminalId::new(),
             request: "1".into(),
             field: "report".into(),
             asked: "Which report?".into(),
             values: vec!["The second".into()],
+            typed: Some(0),
+            sent: true,
+        }],
+        automations: vec![crate::automations::UnsentAutomation {
+            base: Some((uuid::Uuid::from_u128(5), 2)),
+            builtin: None,
+            name: "Morning review".into(),
+            prompt: "Read the failed checks.".into(),
+            agent: crate::commands::UnsentAgent {
+                provider: crate::agent::Provider::Claude,
+                model: "opus".into(),
+                custom_model: false,
+                effort: Some("high".into()),
+                permission: String::new(),
+            },
+            account: None,
+            account_chosen: false,
+            target: Some(crate::agent_execution::Target {
+                repository: "/work/app".into(),
+                directory: "/work/app".into(),
+                placement: None,
+            }),
+            trigger: "On a schedule".into(),
+            schedule: "Every day".into(),
+            scope: crate::automations::PromptScope::Everywhere,
+            at_once: 1,
+            timezone: "UTC".into(),
+            time: "09:".into(),
+            minute: "0".into(),
+            cron: String::new(),
+            weekday: 0,
+            visibility: crate::automations::Visibility::Headfull,
+            reuse: true,
+            reuse_minutes: Some(30),
+            precheck: false,
+            shell: String::new(),
+            timeout: "30".into(),
+        }],
+        commands: vec![crate::commands::UnsentCommand {
+            base: None,
+            name: "Triage".into(),
+            description: String::new(),
+            accepts: crate::commands::Accepts::Issue,
+            asks: false,
+            input_label: String::new(),
+            prompt: "Sort {{issue.url}}".into(),
+            agents: vec![crate::commands::UnsentAgent {
+                provider: crate::agent::Provider::Claude,
+                model: "opus".into(),
+                custom_model: false,
+                effort: Some("high".into()),
+                permission: String::new(),
+            }],
+            automatic: true,
+            pinned: Vec::new(),
+            background: false,
+            request: uuid::Uuid::from_u128(6),
+            attempted: None,
         }],
         chat: None,
         chat_picture: Some("b".repeat(64)),
@@ -2223,7 +2355,7 @@ fn unsent_text_this_build_cannot_read_does_not_keep_the_window_from_loading() {
 }
 
 /// A closed chat's draft is restored for reopening its conversation,
-/// after a restart too; the window holds a bounded number of them.
+/// after a restart too, however many others the window keeps.
 #[test]
 fn kept_chat_drafts_survive_a_restart() {
     use crate::model::{KeptChatDraft, SentAfter};
@@ -2273,7 +2405,8 @@ fn kept_chat_drafts_survive_a_restart() {
         ..draft("unsent", now)
     };
     workspace.kept_chat_drafts.insert(closed, returned.clone());
-    for index in 0..KeptChatDraft::LIMIT {
+    let others = 2 * KeptChatDraft::RECEIPT_LIMIT;
+    for index in 0..others {
         workspace
             .kept_chat_drafts
             .insert(CardId::new(), draft("older", now - 1 - index as i64));
@@ -2286,7 +2419,7 @@ fn kept_chat_drafts_survive_a_restart() {
     let mut lane = SaveLane::default();
     lane.save(&store, &workspace).unwrap();
     let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
-    assert_eq!(restored.kept_chat_drafts.len(), KeptChatDraft::LIMIT);
+    assert_eq!(restored.kept_chat_drafts.len(), others + 1);
     assert_eq!(restored.kept_chat_drafts[&closed], returned);
     let saved = store.saved_conversations().unwrap();
     assert_eq!(saved[0].card, closed);
@@ -2295,13 +2428,6 @@ fn kept_chat_drafts_survive_a_restart() {
     assert!(
         !restored.kept_chat_drafts.contains_key(&expired),
         "a draft past its retention is not kept"
-    );
-    assert!(
-        !restored
-            .kept_chat_drafts
-            .values()
-            .any(|kept| kept.closed_at_unix_ms == now - KeptChatDraft::LIMIT as i64),
-        "the oldest gives way"
     );
 
     workspace.kept_chat_drafts.clear();
@@ -2334,7 +2460,9 @@ fn a_closed_chats_unconfirmed_messages_outlive_an_older_builds_save() {
             sending: crate::model::MessageSending {
                 key: crate::chat::DeliveryKey::new_v4(),
                 service: None,
+                lost: false,
             },
+            distinct: false,
             earlier: Vec::new(),
         }],
         closed_at_unix_ms: now_unix_ms(),
