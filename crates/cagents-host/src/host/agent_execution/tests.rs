@@ -4963,7 +4963,7 @@ fn codex_upgrade_relaunch(relaunch: CodexUpgradeRelaunch) {
                 let thread =
                     json!({"id":THREAD,"canAcceptDirectInput":true,"status":{"type":"idle"}});
                 let result = match method.as_str() {
-                    // A version outside VERIFIED_CODEX_VERSIONS, as in production.
+                    // Not a version a holder keeps its server for.
                     "initialize" => {
                         json!({"userAgent":"codex/0.166.0", "codexHome":server_root.join("home/.codex")})
                     }
