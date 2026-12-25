@@ -7,7 +7,11 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{Answer, Command, DENIAL_NOTE, DENY, Request, RequestKind};
+use super::{
+    ACP_REJECT_ONCE_DESCRIPTION, Answer, Choice, Command, DENIAL_NOTE, DENY, DENY_AND_STOP,
+    Request, RequestKind,
+};
+use crate::agent::Provider;
 
 /// The longest choice label offered as a one-tap answer to a question.
 pub const QUICK_LABEL_CHARS: usize = 24;
@@ -169,6 +173,30 @@ impl Request {
         self.actions.iter().any(|choice| {
             choice.id == action && crate::automations::prompts::may_choose(self, choice)
         })
+    }
+
+    /// Whether `choice` turns this request of `provider`'s down, as far as
+    /// the request says. The provider's adapter, which may run in an older
+    /// helper, decides whether an answer does; this says which to offer where
+    /// only a refusal is accepted, and leaves out one it can't tell.
+    pub fn refused_by(&self, provider: Provider, choice: &Choice) -> bool {
+        let named = self.subject.as_ref().and_then(|it| it.refuses.as_ref());
+        if named == Some(&choice.id) {
+            return true;
+        }
+        if provider.speaks_acp() && self.kind == RequestKind::Approval {
+            // The agent's own IDs and names say nothing.
+            return choice.description == ACP_REJECT_ONCE_DESCRIPTION;
+        }
+        if provider == Provider::Codex && choice.id.starts_with("decision-") {
+            // Codex's decisions are numbered, and named by the adapter. The
+            // second name is an older helper's.
+            return matches!(
+                choice.label.as_str(),
+                "Deny" | "Deny and cancel" | DENY_AND_STOP
+            );
+        }
+        super::declines(&choice.id)
     }
 
     /// The plain reading of `action` for a provider whose action IDs say
