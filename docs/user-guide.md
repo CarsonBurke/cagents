@@ -2984,6 +2984,8 @@ A model you pick while Codex works on a goal counts from the goal's next turn.
 Stopping Codex pauses its goal too, as does **Deny and stop the turn** on a
 request, an update that interrupts it or a message that does, until you send
 `/goal resume`. Closing the chat doesn't.
+A chat joined to a shared Codex daemon can leave its goal working there after it
+is closed.
 Choosing a permission mode that allows less pauses an active goal for a moment,
 until the chat has that mode. If another program pauses the same goal in that
 moment, cagents can't tell the two pauses apart and sets the goal going again.

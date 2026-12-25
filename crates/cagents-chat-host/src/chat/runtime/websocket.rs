@@ -508,7 +508,9 @@ impl Actor {
             // Our close frame goes out only once nothing runs. A turn that starts
             // after it can't be interrupted here any more, and the peer hanging
             // up then loses nothing that closing waited for.
-            let busy = !close_sent && self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+            let busy = !close_sent
+                && self.state.lock().unwrap_or_else(|p| p.into_inner()).busy
+                && !(interrupt_sent && self.only_a_later_turn_runs());
             if closing.is_some()
                 && !close_sent
                 && !peer_closed
