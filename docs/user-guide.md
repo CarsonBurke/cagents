@@ -768,6 +768,11 @@ Its uncommitted changes are saved first, and you can
 [restore them](#restore-what-a-removal-kept).
 [Removing a worktree](#removing-a-worktree) covers doing it from a terminal.
 
+A worktree locked with `git worktree lock` stays. Its lock badge shows the
+reason on hover, and deleting it says the reason and the command that unlocks
+it; cagents never lifts a lock you set. It also locks worktrees itself for a
+moment while it creates, deletes or restores them, and says so instead.
+
 ### Names and locations for new worktrees
 
 Enter a branch name, a Linear issue ID such as

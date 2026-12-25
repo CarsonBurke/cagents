@@ -524,10 +524,86 @@ fn a_nested_repository_goes_only_when_losing_it_is_confirmed() {
 #[test]
 fn a_blocked_worktree_is_kept_with_its_reason() {
     isolated(|fixture| {
-        git(&fixture.root, &["worktree", "lock", ".worktrees/feature"]);
+        std::fs::create_dir_all(fixture.root.join(".git/worktrees/feature/rebase-merge")).unwrap();
         let review = fixture.review();
         assert_eq!(review.token(), None);
-        assert!(review.refusal().unwrap().contains("locked"));
+        assert!(review.refusal().unwrap().contains("in progress"));
+    });
+}
+
+#[test]
+fn a_persons_lock_keeps_the_worktree_and_says_why_and_how_to_lift_it() {
+    isolated(|fixture| {
+        let confirmed = fixture.confirm(&fixture.review());
+        let lock = |reason: &str| {
+            git(
+                &fixture.root,
+                &["worktree", "lock", "--reason", reason, ".worktrees/feature"],
+            );
+        };
+        let unlock = || git(&fixture.root, &["worktree", "unlock", ".worktrees/feature"]);
+        let refusal = || review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+
+        lock("a container uses it");
+        for error in [refusal(), fixture.delete(&confirmed).unwrap_err()] {
+            assert!(error.contains("locked: a container uses it."), "{error}");
+            assert!(error.contains("worktree unlock -- "), "{error}");
+        }
+        assert!(fixture.worktree.exists() && fixture.registered());
+        unlock();
+
+        // The window that made it may take this one back, so it still hears of
+        // it as a review.
+        lock("cagents:6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a4a");
+        let creating = fixture.review();
+        assert_eq!(creating.token(), None);
+        let error = creating.refusal().unwrap();
+        assert!(error.contains("still creating it"), "{error}");
+        unlock();
+
+        fixture.deleted(&confirmed);
+    });
+}
+
+#[test]
+fn a_lock_of_cagents_is_waited_for_and_not_lifted_by_hand() {
+    use std::os::fd::AsRawFd;
+    isolated(|fixture| {
+        let id = "6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a4c";
+        let reason = format!("cagents is restoring this worktree ({id})");
+        git(
+            &fixture.root,
+            &[
+                "worktree",
+                "lock",
+                "--reason",
+                &reason,
+                ".worktrees/feature",
+            ],
+        );
+        let records = fixture.root.join(".git/cagents/removals");
+        std::fs::create_dir_all(&records).unwrap();
+        std::fs::write(records.join(id), "damaged").unwrap();
+        let refusal = || review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+
+        let running = std::fs::File::open(records.join(id)).unwrap();
+        // SAFETY: the descriptor is open for the whole call.
+        assert_eq!(
+            unsafe { libc::flock(running.as_raw_fd(), libc::LOCK_EX) },
+            0
+        );
+        let error = refusal();
+        assert!(error.contains("right now"), "{error}");
+        assert!(!error.contains("unlock"), "{error}");
+        drop(running);
+
+        let error = refusal();
+        assert!(error.contains("still has to finish"), "{error}");
+        std::fs::remove_file(records.join(id)).unwrap();
+        let error = refusal();
+        assert!(error.contains("cut short"), "{error}");
+        assert!(error.contains("worktree unlock -- "), "{error}");
+        assert!(fixture.worktree.exists() && fixture.registered());
     });
 }
 
@@ -556,7 +632,8 @@ fn a_missing_worktree_cagents_can_still_put_back_is_not_to_be_unlocked() {
         assert!(error.contains(&id.replace('-', "")), "{error}");
         std::fs::remove_file(records.join(id)).unwrap();
         let error = refusal();
-        assert!(error.starts_with("This worktree is locked"), "{error}");
+        assert!(error.contains("cut short"), "{error}");
+        assert!(error.contains("worktree unlock -- "), "{error}");
         assert!(fixture.registered());
     });
 }

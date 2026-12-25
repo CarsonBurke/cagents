@@ -234,6 +234,32 @@ fn a_clearing_plan_leaves_what_a_person_might_miss() {
     assert_eq!(stays("landed"), None);
     assert!(stays("feature").unwrap().contains("no landing target"));
 
+    git(
+        &fixture.repository,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "a container uses it",
+            ".worktrees/landed",
+        ],
+    );
+    let planned = fixture
+        .process(Request::RemovalPlan {
+            scope: Scope::All,
+            item: "landed".into(),
+            fetch: false,
+        })
+        .unwrap_err();
+    for locked in [stays("landed").unwrap(), planned] {
+        assert!(locked.contains("locked: a container uses it."), "{locked}");
+        assert!(locked.contains("worktree unlock -- "), "{locked}");
+    }
+    git(
+        &fixture.repository,
+        &["worktree", "unlock", ".worktrees/landed"],
+    );
+
     std::fs::create_dir(landed.join("build")).unwrap();
     std::fs::write(landed.join("build/output"), "generated\n").unwrap();
     assert_eq!(stays("landed"), None);

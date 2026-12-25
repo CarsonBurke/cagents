@@ -1243,11 +1243,11 @@ fn recreate_worktree_command(
     }
     // The folder is gone, so a record of it is a missing one, which the
     // recreated worktree takes over. A locked record is kept as Git keeps it.
-    if recorded.is_some_and(|worktree| worktree.locked) {
-        return Err(format!(
-            "Git keeps a locked record of a worktree at {path}. Unlock it with `git worktree \
-             unlock {path}`, then recreate it again.",
-            path = path.display()
+    if let Some(worktree) = recorded.filter(|worktree| worktree.locked) {
+        return Err(locked_worktree(
+            &root,
+            path,
+            worktree.lock_reason.as_deref(),
         ));
     }
     let replaces_missing = recorded.is_some_and(|worktree| !worktree.bare);
@@ -1422,6 +1422,26 @@ fn managed_worktree_path(root: &std::path::Path, name: &str) -> Result<PathBuf, 
         .join(name))
 }
 
+/// Why the worktree at `path` stays while it is locked for `reason`.
+#[cfg(feature = "host")]
+fn locked_worktree(root: &std::path::Path, path: &std::path::Path, reason: Option<&str>) -> String {
+    use crate::worktree_cleanup::{Progress, underway};
+    match reason.and_then(|reason| underway(root, path, reason)) {
+        // Unlocked by hand, it could no longer be finished.
+        Some(
+            Progress::Running
+            | Progress::Unfinished(_)
+            | Progress::Decided(_)
+            | Progress::Unmade(_),
+        ) => format!(
+            "cagents hasn't finished deleting or restoring the worktree at {}. Try again in a \
+             moment.",
+            path.display()
+        ),
+        Some(Progress::Abandoned) | None => crate::repository::worktree_locked(root, path, reason),
+    }
+}
+
 /// Check without changing anything, both before closing sessions and again
 /// before removing the checkout.
 ///
@@ -1447,7 +1467,11 @@ fn check_removable_worktree(
         .find(|record| record.path == destination && !record.bare)
         .ok_or(WORKTREE_CHANGED)?;
     if record.lock.locked {
-        return Err("the worktree is locked; unlock it in Git on the device first".into());
+        return Err(locked_worktree(
+            root,
+            destination,
+            record.lock.reason.as_deref(),
+        ));
     }
     // Git marks a registration whose checkout is gone. Preserve it so the
     // user can recover a moved checkout or its detached commits.

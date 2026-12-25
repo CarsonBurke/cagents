@@ -46,7 +46,8 @@ impl Handle {
         let default = repository
             .default_branch_ref(path, cancellation)
             .map_err(|error| error.to_string())?;
-        let stays = loses(&plan, default.as_deref())
+        let stays = super::restore::lock_of(&subject.item.project, &plan.inspection, cancellation)?
+            .or_else(|| loses(&plan, default.as_deref()))
             .map(Stays::Lasting)
             .or_else(|| {
                 let inspection = &plan.inspection;

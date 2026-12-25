@@ -10,10 +10,10 @@ use std::{
 
 use crate::{
     process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
-    repository::{RepositoryService, WorktreeRecord},
+    repository::{RepositoryService, WorktreeRecord, worktree_locked},
     work::{Restore, Restored},
     worktree_cleanup::{Progress, underway},
-    worktree_content::SNAPSHOT_REFS,
+    worktree_content::{Blocker, Inspection, SNAPSHOT_REFS, Verdict},
 };
 
 use super::branch::{git_command, git_read_command};
@@ -225,6 +225,68 @@ pub(super) fn unfinished(repository: &Path, path: &Path, progress: &Progress) ->
     })
 }
 
+/// What to say of a worktree that is there while an earlier removal or restore
+/// of it isn't finished.
+fn unended(repository: &Path, path: &Path) -> String {
+    format!(
+        "cagents still has to finish an earlier restore or deletion of this worktree. Nothing was lost, but it stays locked until then. If it still is when you try again, check that you can write in the project's repository and run `git -C {} worktree unlock -- {}`",
+        shell_word(repository),
+        shell_word(path)
+    )
+}
+
+fn cut_short(repository: &Path, path: &Path) -> String {
+    format!(
+        "The worktree at {} is still locked by a restore or deletion that was cut short. Run `git -C {} worktree unlock -- {}` and try again",
+        path.display(),
+        shell_word(repository),
+        shell_word(path)
+    )
+}
+
+/// Why the worktree at `path`, which is `there` or not, stays while it is
+/// locked for `reason`: one that cagents set may only be waited for.
+pub(super) fn locked(
+    repository: &Path,
+    path: &Path,
+    reason: Option<&str>,
+    there: bool,
+    cancellation: &CancellationToken,
+) -> Result<String, String> {
+    Ok(match progress(repository, path, reason, cancellation)? {
+        None => worktree_locked(repository, path, reason),
+        Some(Progress::Running) => right_now(path),
+        Some(Progress::Abandoned) => cut_short(repository, path),
+        Some(progress) if !there => {
+            unfinished(repository, path, &progress).unwrap_or_else(|| cut_short(repository, path))
+        }
+        Some(_) => unended(repository, path),
+    })
+}
+
+/// [`locked`] of an inspected worktree, if that is what keeps it.
+pub(super) fn lock_of(
+    repository: &Path,
+    inspection: &Inspection,
+    cancellation: &CancellationToken,
+) -> Result<Option<String>, String> {
+    if inspection.verdict != Verdict::Blocked(Blocker::Locked) {
+        return Ok(None);
+    }
+    let path = &inspection.path;
+    match registration(repository, path, cancellation)? {
+        Some(record) if record.lock.locked => locked(
+            repository,
+            path,
+            record.lock.reason.as_deref(),
+            true,
+            cancellation,
+        )
+        .map(Some),
+        _ => Ok(None),
+    }
+}
+
 /// What Git has on record of a worktree at `path`.
 fn registration(
     repository: &Path,
@@ -312,11 +374,8 @@ fn ensure_free(
             "{shown} is a worktree already. To put the unsaved work into it, run `git -C {} stash apply --index {snapshot}`. {}",
             shell_word(path),
             match progress {
-                Some(Progress::Unfinished(_) | Progress::Decided(_) | Progress::Unmade(_)) => format!(
-                    "cagents still has to finish an earlier restore or deletion of it. Nothing was lost, but it stays locked until then. If it still is when you try again, check that you can write in the project's repository and run `git -C {} worktree unlock -- {}`",
-                    shell_word(repository),
-                    shell_word(path)
-                ),
+                Some(Progress::Unfinished(_) | Progress::Decided(_) | Progress::Unmade(_)) =>
+                    unended(repository, path),
                 progress => start_over(repository, path, progress.is_some()),
             }
         )),
@@ -324,13 +383,8 @@ fn ensure_free(
             "{shown} exists already. Move it away and try again"
         )),
         (false, true) => Err(match progress {
-            Some(progress) => unfinished(repository, path, &progress).unwrap_or_else(|| {
-                format!(
-                    "The worktree at {shown} is still locked by a restore or deletion that was cut short. Run `git -C {} worktree unlock -- {}` and try again",
-                    shell_word(repository),
-                    shell_word(path)
-                )
-            }),
+            Some(progress) => unfinished(repository, path, &progress)
+                .unwrap_or_else(|| cut_short(repository, path)),
             None => format!(
                 "Git still has a record of a worktree at {shown}, whose folder is gone. Run `git -C {} worktree remove -- {}` and try again",
                 shell_word(repository),

@@ -5237,7 +5237,7 @@ pub(super) fn worktree_view(
         if worktree.locked {
             content = content.push(status_icon(
                 Icon::Lock,
-                "Locked worktree",
+                worktree.lock_label(),
                 BadgeTone::Neutral,
             ));
             followed_by(icon);

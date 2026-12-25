@@ -17,7 +17,7 @@ use crate::{
         state::{ClientId, SharedHost},
         worktree_removal::{Reservation, ensure_left},
     },
-    repository::{RepositoryService, WorktreeRecord, refuse_nested_worktrees},
+    repository::{CREATION_LOCK, RepositoryService, WorktreeRecord, refuse_nested_worktrees},
     worktree_cleanup::{
         FencedTarget, WORKTREE_CHANGED, WRITTEN_MEANWHILE, recover_now, remove_confirmed,
         running_windows, survey, underway,
@@ -70,9 +70,22 @@ fn locate(
     if !repository.is_absolute() || !path.is_absolute() {
         return Err("The worktree path must be absolute".into());
     }
-    let records = service()
-        .list_worktrees(repository, cancellation)
-        .map_err(|error| error.to_string())?;
+    let list = || {
+        service()
+            .list_worktrees(repository, cancellation)
+            .map_err(|error| error.to_string())
+    };
+    let mut records = list()?;
+    // As for a restore, asking again tries again, which may end the lock.
+    if records
+        .iter()
+        .find(|record| record.path == path)
+        .and_then(|record| record.lock.reason.as_deref())
+        .is_some_and(|reason| underway(repository, path, reason).is_some())
+    {
+        recover_now(repository);
+        records = list()?;
+    }
     let index = records
         .iter()
         .position(|record| record.path == path)
@@ -96,20 +109,22 @@ fn locate(
             Some(path.canonicalize().map_err(|error| error.to_string())?)
         }
     };
+    let reason = record.lock.reason.as_deref();
+    // The window that asks may own the creation whose lock this is, and clear
+    // it, so the inspection reports it.
+    let creating =
+        folder.is_some() && reason.is_some_and(|reason| reason.starts_with(CREATION_LOCK));
+    if record.lock.locked && !creating {
+        // One that can still be put back couldn't be once it is unlocked.
+        return Err(restore::locked(
+            repository,
+            path,
+            reason,
+            folder.is_some(),
+            cancellation,
+        )?);
+    }
     if folder.is_none() {
-        if record.lock.locked {
-            let reason = record.lock.reason.as_deref();
-            // As for a restore, asking again tries again.
-            if reason.is_some_and(|reason| underway(repository, path, reason).is_some()) {
-                recover_now(repository);
-            }
-            // One that can still be put back couldn't be once it is unlocked.
-            return Err(restore::progress(repository, path, reason, cancellation)?
-                .and_then(|progress| restore::unfinished(repository, path, &progress))
-                .unwrap_or_else(|| {
-                    "This worktree is locked. Unlock it with git worktree unlock first.".into()
-                }));
-        }
         refuse_nested_worktrees(path, &records)?;
     }
     Ok(Located {
