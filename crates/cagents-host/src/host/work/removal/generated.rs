@@ -41,12 +41,19 @@ const WRITTEN_KINDS: [&str; 57] = [
     "jsx", "vue", "svelte", "toml", "yaml", "yml", "ini", "conf", "env", "pem", "key", "patch",
     "diff", "drawio", "psd", "fig", "sketch",
 ];
-/// Files of those kinds that tools do leave there.
-const MADE_ANYWAY: [&str; 4] = [
+/// Files of those kinds that tools do leave there. People use such names too,
+/// so they cast no doubt on a folder but show nothing either.
+const MADE_ANYWAY: [&str; 8] = [
     "robots.txt",
     "3rdpartylicenses.txt",
     "install_manifest.txt",
     "config.h",
+    // electron-builder
+    "builder-debug.yml",
+    "latest.yml",
+    // GoReleaser
+    "config.yaml",
+    "checksums.txt",
 ];
 
 /// Why a build folder in the worktree at `path` may hold a person's files. A
@@ -107,7 +114,10 @@ fn doubt(folder: &Path, cancellation: &CancellationToken) -> io::Result<Option<D
             .iter()
             .any(|other| name == other.as_str() && !AMBIGUOUS.contains(&other.as_str()))
     };
-    let mut made = analysis::ignores_all(folder);
+    // coverage.py has its folder ignore itself. In the others, that is how a
+    // person keeps their own files out of Git.
+    let mut made =
+        folder.file_name() == Some(OsStr::new("coverage")) && analysis::ignores_all(folder);
     let mut empty = true;
     let mut left = LIMIT;
     let mut top = true;
@@ -175,7 +185,11 @@ fn is_hash(part: &str) -> bool {
 
 /// Whether a file by this `name` is of a kind that people write.
 fn is_written(name: &str) -> bool {
-    if MADE_ANYWAY.contains(&name) || name.ends_with(".LICENSE.txt") {
+    if MADE_ANYWAY.contains(&name)
+        || name.ends_with(".LICENSE.txt")
+        || name.ends_with("_checksums.txt")
+        || (name.starts_with("latest-") && name.ends_with(".yml"))
+    {
         return false;
     }
     name.starts_with(".env")
@@ -214,6 +228,18 @@ mod tests {
             &["lib/app/main.py", "bdist.linux-x86_64/wheel/x"],
             &["classes/com/acme/App.class"],
             &["index.html", "lcov-report/index.html", "lcov.info"],
+            &[
+                "builder-debug.yml",
+                "latest.yml",
+                "latest-mac.yml",
+                "win/a.o",
+            ],
+            &[
+                "config.yaml",
+                "checksums.txt",
+                "app_1.0_checksums.txt",
+                "a.o",
+            ],
         ] {
             assert_eq!(doubt_of(made), None, "{made:?}");
         }
@@ -229,6 +255,8 @@ mod tests {
             &["world.map"],
             &["chapter-20260101.js", "photo-background.css"],
             &["deep/er/notes.md"],
+            // Names a tool uses, and a person may.
+            &["latest-mac.yml", "config.yaml", "metadata.json"],
             // What is installed in it vouches for nothing else.
             &["poster.png", "node_modules/left-pad/index.d.ts"],
         ] {
@@ -247,14 +275,28 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_that_ignores_itself_was_made_by_a_tool() {
+    fn only_a_coverage_report_shows_its_tool_by_ignoring_itself() {
         let directory = tempfile::tempdir().unwrap();
-        fs::write(directory.path().join("output"), "").unwrap();
-        fs::write(directory.path().join(".gitignore"), "*\n").unwrap();
+        let folder = |name: &str| {
+            let folder = directory.path().join(name);
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("poster.png"), "").unwrap();
+            fs::write(folder.join(".gitignore"), "*\n").unwrap();
+            folder
+        };
         let cancellation = CancellationToken::new();
-        assert_eq!(doubt(directory.path(), &cancellation).unwrap(), None);
+        let coverage = folder("coverage");
+        assert_eq!(doubt(&coverage, &cancellation).unwrap(), None);
+        // A person's own files, kept out of Git the easy way.
+        for name in ["build", "dist", "target"] {
+            assert_eq!(
+                doubt(&folder(name), &cancellation).unwrap(),
+                Some(Doubt::Unknown),
+                "{name}"
+            );
+        }
         cancellation.cancel();
-        assert!(doubt(directory.path(), &cancellation).is_err());
+        assert!(doubt(&coverage, &cancellation).is_err());
     }
 
     #[test]
