@@ -1916,7 +1916,90 @@ fn an_unanswered_permission_settings_read_is_retired_after_its_grace() {
         retried.events.as_slice(),
         [Event::Error { message, fatal: false }]
             if message.starts_with("Claude didn't confirm the permission settings change")
+                && chat::failure::permission::is_reported(message)
     ));
+}
+
+/// A change that waited for the settings to be read, and can't be made to what
+/// they turn out to be, says that it is the change that failed.
+#[test]
+fn a_deferred_permission_change_that_cannot_be_made_is_reported_as_one() {
+    let mut adapter = Claude::default();
+    let read = adapter.command(Command::RefreshPermissions).unwrap();
+    let deferred = adapter
+        .command(Command::UpdatePermissionSettings {
+            update: chat::PermissionSettingsUpdate::RemoveRule {
+                behavior: chat::PermissionBehavior::Allow,
+                rule: "Read(./docs/**)".into(),
+            },
+        })
+        .unwrap();
+    assert!(deferred.writes.is_empty() && deferred.events.is_empty());
+    let reported = adapter
+        .receive(json!({"type":"control_response","response":{
+            "subtype":"success","request_id":read.writes[0]["request_id"],
+            "response":{"effective":{},"sources":[]}
+        }}))
+        .unwrap();
+    assert!(reported.writes.is_empty());
+    let [
+        Event::PermissionSettings(_),
+        Event::Error {
+            message,
+            fatal: false,
+        },
+    ] = reported.events.as_slice()
+    else {
+        panic!("{:?}", reported.events);
+    };
+    assert_eq!(
+        message,
+        "Claude couldn't change its permission settings: \
+         Only this conversation's permission entries can be removed"
+    );
+    assert!(chat::failure::permission::is_reported(message));
+}
+
+/// A permission mode Claude refused is told from another setting it refused.
+#[test]
+fn only_a_refused_permission_mode_is_reported_as_one_of_permissions() {
+    for (command, of_permissions) in [
+        (
+            Command::SetPermissionMode {
+                mode: "acceptEdits".into(),
+            },
+            true,
+        ),
+        (Command::SetFastMode { enabled: true }, false),
+    ] {
+        let mut adapter = Claude {
+            ready: true,
+            fast_mode: Some(chat::FastMode::default()),
+            ..Claude::default()
+        };
+        let asked = adapter.command(command).unwrap();
+        let refused = adapter
+            .receive(json!({"type":"control_response","response":{
+                "subtype":"error","request_id":asked.writes[0]["request_id"],
+                "error":"unavailable"
+            }}))
+            .unwrap();
+        let [
+            Event::Error {
+                message,
+                fatal: false,
+            },
+        ] = refused.events.as_slice()
+        else {
+            panic!("{:?}", refused.events);
+        };
+        assert!(message.ends_with(": unavailable"), "{message}");
+        assert_eq!(
+            chat::failure::permission::is_reported(message),
+            of_permissions,
+            "{message}"
+        );
+    }
 }
 
 /// A read that fails says so plainly and leaves the settings last reported
@@ -2158,6 +2241,7 @@ fn silently_ignored_permission_edits_report_actual_metadata_and_actionable_error
             "did not apply"
         }));
         assert!(message.contains("actual settings"));
+        assert!(chat::failure::permission::is_reported(message), "{message}");
         assert!(adapter.permissions.is_some());
     }
 }

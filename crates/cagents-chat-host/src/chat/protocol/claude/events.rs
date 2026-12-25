@@ -819,25 +819,19 @@ impl Claude {
                         // The panel keeps the settings last reported, which
                         // the next read replaces.
                         self.permissions_asked = None;
-                        let what = if request.get("_cagents_permission_update").is_some()
-                            || request.get("_cagents_deferred_update").is_some()
-                        {
-                            "Claude couldn't change its permission settings"
-                        } else {
-                            "Claude couldn't report its permission settings"
-                        };
                         step.events.push(Event::Error {
-                            message: format!("{what}: {}", string(response, "error")),
+                            message: permission_failure(&request, string(response, "error")),
                             fatal: false,
                         });
                     } else if request["_cagents_automatic"] != true {
-                        let what = if request["send_now"] == true {
-                            "send now"
-                        } else {
-                            string(&request, "subtype")
+                        let error = string(response, "error");
+                        let message = match string(&request, "subtype") {
+                            _ if request["send_now"] == true => format!("Claude send now: {error}"),
+                            "set_permission_mode" => chat::failure::permission::mode_refused(error),
+                            subtype => format!("Claude {subtype}: {error}"),
                         };
                         step.events.push(Event::Error {
-                            message: format!("Claude {what}: {}", string(response, "error")),
+                            message,
                             fatal: string(&request, "subtype") == "initialize",
                         });
                     }
@@ -944,8 +938,10 @@ impl Claude {
                                             let next = self.ask_permissions(json!({"subtype":"apply_flag_settings", "settings":settings, "_cagents_permissions":true, "_cagents_permission_update":update}))?;
                                             step.writes.extend(next.writes);
                                         }
-                                        Some(Err(message)) => step.events.push(Event::Error {
-                                            message,
+                                        Some(Err(error)) => step.events.push(Event::Error {
+                                            message: chat::failure::permission::change_failed(
+                                                error,
+                                            ),
                                             fatal: false,
                                         }),
                                         None => {}
@@ -956,16 +952,8 @@ impl Claude {
                                     // example from a background settings-watcher refresh)
                                     // must not fatally tear down the live conversation.
                                     self.permissions_asked = None;
-                                    let what =
-                                        if request.get("_cagents_permission_update").is_some()
-                                            || request.get("_cagents_deferred_update").is_some()
-                                        {
-                                            "Claude couldn't change its permission settings"
-                                        } else {
-                                            "Claude couldn't report its permission settings"
-                                        };
                                     step.events.push(Event::Error {
-                                        message: format!("{what}: {error}"),
+                                        message: permission_failure(&request, &error),
                                         fatal: false,
                                     });
                                 }

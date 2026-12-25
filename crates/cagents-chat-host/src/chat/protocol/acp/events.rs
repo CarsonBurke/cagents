@@ -43,10 +43,11 @@ impl Acp {
                             if (self.profile.sign_in_required)(error) || no_allowance(error) {
                                 self.failure(error)
                             } else {
-                                format!(
-                                    "{} did not change its {what} to {value:?}: {}",
+                                setting::not_changed(
                                     self.profile.label,
-                                    rpc::error_message(error)
+                                    what,
+                                    value,
+                                    &rpc::error_message(error),
                                 )
                             };
                         self.setting_failed(&setting, message, step);

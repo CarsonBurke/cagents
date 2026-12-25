@@ -116,7 +116,7 @@ impl Claude {
         });
         if changed {
             step.events.push(Event::Error {
-                message: "Claude didn't confirm the permission settings change; the panel shows the settings it reports now".into(),
+                message: chat::failure::permission::change_unconfirmed(),
                 fatal: false,
             });
         }

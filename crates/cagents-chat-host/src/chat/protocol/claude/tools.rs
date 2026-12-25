@@ -685,6 +685,18 @@ pub(super) fn permission_control(request: &Value) -> bool {
         || request["_cagents_permissions"].as_bool() == Some(true)
 }
 
+/// What the failure of such a `request` is reported as: a read made for a
+/// change fails the change.
+pub(super) fn permission_failure(request: &Value, why: &str) -> String {
+    if request.get("_cagents_permission_update").is_some()
+        || request.get("_cagents_deferred_update").is_some()
+    {
+        chat::failure::permission::change_failed(why)
+    } else {
+        chat::failure::permission::read_failed(why)
+    }
+}
+
 pub(super) fn interrupt_generation(request: &Value) -> Option<u64> {
     if request["subtype"] == "interrupt" {
         request["_cagents_turn"].as_u64()

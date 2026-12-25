@@ -33,6 +33,7 @@
 use super::{Adapter, HeldPrompt, MetadataWake, ProcessSpec, QueuedInput, Step};
 use crate::agent::background::Tasks;
 use crate::chat::activity::{ParentActivity, RunActivity, TurnBoundary};
+use crate::chat::failure::{permission, setting};
 use crate::chat::json_size::encoded_len;
 use crate::chat::{
     self, Capabilities, Choice, Command, Event, Item, ItemContent, Launch, PlanState, PlanStep,
@@ -417,7 +418,7 @@ impl Setting {
         match self {
             Self::Model { model, .. } => ("model", model),
             Self::Reasoning(level) => ("reasoning level", level),
-            Self::Mode(mode) => ("mode", mode),
+            Self::Mode(mode) => (setting::MODE, mode),
         }
     }
 }
@@ -1102,9 +1103,7 @@ impl Acp {
             // Should the new process never confirm it, the saved receipt
             // already asks, so a reopened conversation does not bypass.
             self.guard_antigravity_mode_change(self.profile.own_mode(target))
-                .map_err(|error| {
-                    format!("Could not protect Antigravity's saved permission mode: {error}. The mode change was not made.")
-                })?;
+                .map_err(permission::mode_unprotected)?;
         }
         let mut startup = (self.profile.launch)(&launch)?;
         startup.bypass = bypass;
@@ -1266,15 +1265,12 @@ impl Acp {
             } else if records.invalidate_permission_mode(session).is_ok() && fallback == "default" {
                 self.last_saved_antigravity_mode = None;
             } else {
-                self.fail_settings(
-                    format!("Antigravity stopped because its saved permission mode could not be updated safely: {error}. Repair access to cagents' local data before reopening the conversation."),
-                    step,
-                );
+                self.fail_settings(permission::mode_unsafe(error), step);
                 return;
             }
         }
         step.events.push(Event::Error {
-            message: format!("Antigravity could not save its current permission mode: {error}. The conversation will reopen in a safer mode."),
+            message: permission::mode_not_saved(error),
             fatal: false,
         });
     }
@@ -1346,10 +1342,7 @@ impl Acp {
                 Setting::Mode(mode) => (self.config.mode_setter(), self.config.offers_mode(mode)),
             };
             let Some(setter) = setter.filter(|_| offered) else {
-                let message = format!(
-                    "{} does not offer the {what} {value:?} in this conversation.",
-                    self.profile.label
-                );
+                let message = setting::not_offered(self.profile.label, what, value);
                 if let Setting::Reasoning(level) = &setting {
                     // The initial catalog can omit a requested level. It
                     // becomes required if the provider offers it before send.
@@ -1369,11 +1362,7 @@ impl Acp {
                 && (self.stage == Stage::Ready || self.resume.is_some())
                 && let Err(error) = self.guard_antigravity_mode_change(requested)
             {
-                self.setting_failed(
-                    &setting,
-                    format!("Could not protect Antigravity's saved permission mode: {error}. The mode change was not sent."),
-                    step,
-                );
+                self.setting_failed(&setting, permission::mode_unprotected(error), step);
                 continue;
             }
             let session = self.session_id().to_owned();
@@ -1498,7 +1487,7 @@ impl Acp {
     }
 
     fn unconfirmed_setting(&self, what: &str, value: &str) -> String {
-        format!("{} did not confirm {what} {value:?}.", self.profile.label)
+        setting::not_confirmed(self.profile.label, what, value)
     }
 
     fn setting_applied(
@@ -1597,7 +1586,7 @@ impl Acp {
         if !confirmed {
             let (what, value) = setting.choice();
             let what = if matches!(setting, Setting::Mode(_)) {
-                "permission mode"
+                setting::PERMISSION_MODE
             } else {
                 what
             };

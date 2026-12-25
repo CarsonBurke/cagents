@@ -195,6 +195,175 @@ pub fn omp_prompt_returned(reason: &str) -> bool {
     reason.starts_with(OMP_PROMPT_REFUSED) || reason == OMP_PROMPT_STOPPED
 }
 
+/// What an ACP conversation reports of a setting its agent didn't take. The
+/// sentences are the same for a model, a reasoning level and a mode, which
+/// `what` names.
+pub mod setting {
+    pub(super) const NOT_CHANGED: &str = "did not change its";
+    pub(super) const NOT_CONFIRMED: &str = "did not confirm";
+    pub(super) const NOT_OFFERED: &str = "does not offer the";
+    /// What [`not_changed`] and [`not_offered`] call a permission mode.
+    pub const MODE: &str = "mode";
+    /// What [`not_confirmed`] calls one.
+    pub const PERMISSION_MODE: &str = "permission mode";
+
+    /// The agent refused the change, saying `why`.
+    pub fn not_changed(agent: &str, what: &str, value: &str, why: &str) -> String {
+        format!("{agent} {NOT_CHANGED} {what} to {value:?}: {why}")
+    }
+
+    /// The agent answered without the new value.
+    pub fn not_confirmed(agent: &str, what: &str, value: &str) -> String {
+        format!("{agent} {NOT_CONFIRMED} {what} {value:?}.")
+    }
+
+    /// The agent lists no such value.
+    pub fn not_offered(agent: &str, what: &str, value: &str) -> String {
+        format!("{agent} {NOT_OFFERED} {what} {value:?} in this conversation.")
+    }
+}
+
+/// What a chat reports of its permissions. cagents words it all, around what
+/// the provider said, so the window can tell it from a failure of a turn. That
+/// holds in a window that didn't ask for the change, and for a daemon older
+/// than the window, so an opening once used stays recognized.
+///
+/// Codex's refusal of a mode is not among them: it opens as Codex's refusal
+/// of any request does, and only the window that asked knows it.
+pub mod permission {
+    use super::{provider_marker, setting};
+    use crate::agent::Provider;
+    use std::fmt::Display;
+
+    const CHANGE_FAILED: &str = "Claude couldn't change its permission settings";
+    const READ_FAILED: &str = "Claude couldn't report its permission settings";
+    const CHANGE_UNCONFIRMED: &str = "Claude didn't confirm the permission settings change";
+    const NOT_APPLIED: &str = "Claude did not apply the";
+    const NOT_REMOVED: &str = "Claude did not remove the";
+    const MODE_REFUSED: &str = "Claude set_permission_mode";
+    const MODE_NOT_SAVED: &str = "Antigravity could not save its current permission mode";
+    const MODE_UNSAFE: &str =
+        "Antigravity stopped because its saved permission mode could not be updated safely";
+    const MODE_UNPROTECTED: &str = "Could not protect Antigravity's saved permission mode";
+    const MODE_NOT_PRESERVED: &str = "Cannot preserve Antigravity's chosen permission mode";
+    const ACCOUNT_SETTINGS_UNREAD: &str = "Antigravity's account settings could not be read safely";
+    /// As [`mode_not_preserved`], with no account directory to start it from.
+    pub const NO_ACCOUNT_DIRECTORY: &str =
+        "Antigravity needs an absolute account directory to keep the chosen permission mode.";
+    const OPENINGS: [&str; 12] = [
+        CHANGE_FAILED,
+        READ_FAILED,
+        CHANGE_UNCONFIRMED,
+        NOT_APPLIED,
+        NOT_REMOVED,
+        MODE_REFUSED,
+        MODE_NOT_SAVED,
+        MODE_UNSAFE,
+        MODE_UNPROTECTED,
+        MODE_NOT_PRESERVED,
+        ACCOUNT_SETTINGS_UNREAD,
+        NO_ACCOUNT_DIRECTORY,
+    ];
+
+    /// Claude refused a change to its settings, or one was no longer possible.
+    pub fn change_failed(why: impl Display) -> String {
+        format!("{CHANGE_FAILED}: {why}")
+    }
+
+    /// Claude didn't say what its settings are.
+    pub fn read_failed(why: impl Display) -> String {
+        format!("{READ_FAILED}: {why}")
+    }
+
+    /// Claude never answered a change to its settings.
+    pub fn change_unconfirmed() -> String {
+        format!("{CHANGE_UNCONFIRMED}; the panel shows the settings it reports now")
+    }
+
+    /// Claude took a new `entry` and then didn't list it.
+    pub fn not_applied(entry: &str) -> String {
+        format!(
+            "{NOT_APPLIED} {entry}. Check the entry's syntax and Claude's policy, then try again. The panel shows Claude's actual settings."
+        )
+    }
+
+    /// Claude took the removal of `entry` and then still listed it.
+    pub fn not_removed(entry: &str) -> String {
+        format!(
+            "{NOT_REMOVED} {entry}; it may be set by a settings file the conversation cannot change. The panel shows Claude's actual settings."
+        )
+    }
+
+    /// Claude refused a mode.
+    pub fn mode_refused(why: impl Display) -> String {
+        format!("{MODE_REFUSED}: {why}")
+    }
+
+    /// The mode an Antigravity conversation is in wasn't saved for reopening it.
+    pub fn mode_not_saved(why: impl Display) -> String {
+        format!("{MODE_NOT_SAVED}: {why}. The conversation will reopen in a safer mode.")
+    }
+
+    /// As [`mode_not_saved`], where a broader mode may still be saved.
+    pub fn mode_unsafe(why: impl Display) -> String {
+        format!(
+            "{MODE_UNSAFE}: {why}. Repair access to cagents' local data before reopening the conversation."
+        )
+    }
+
+    /// The saved mode could not be narrowed ahead of a change, so the change
+    /// was not made.
+    pub fn mode_unprotected(why: impl Display) -> String {
+        format!("{MODE_UNPROTECTED}: {why}. The mode change was not made.")
+    }
+
+    /// Antigravity's process could not be given its mode to start in.
+    pub fn mode_not_preserved(why: impl Display) -> String {
+        format!("{MODE_NOT_PRESERVED}: {why}. The conversation was not started.")
+    }
+
+    /// As [`mode_not_preserved`], for the account's own rules.
+    pub fn account_settings_unread(why: impl Display) -> String {
+        format!("{ACCOUNT_SETTINGS_UNREAD}: {why}. The conversation was not started.")
+    }
+
+    /// `message` after `opening`, where that ends with a whole word of it:
+    /// "its mode" does not open "its model".
+    fn after<'a>(message: &'a str, opening: &str) -> Option<&'a str> {
+        message
+            .strip_prefix(opening)
+            .filter(|rest| !rest.starts_with(char::is_alphanumeric))
+    }
+
+    /// Whether `message` reports that permissions could not be changed, read
+    /// or saved, rather than a failure of a turn or of the conversation.
+    pub fn is_reported(message: &str) -> bool {
+        OPENINGS
+            .iter()
+            .any(|opening| after(message, opening).is_some())
+            || Provider::ALL
+                .into_iter()
+                .filter(|provider| provider.speaks_acp())
+                .filter_map(|provider| after(message, provider_marker(provider).1))
+                .any(|report| {
+                    [
+                        (setting::NOT_CHANGED, setting::MODE),
+                        (setting::NOT_OFFERED, setting::MODE),
+                        (setting::NOT_CONFIRMED, setting::PERMISSION_MODE),
+                    ]
+                    .into_iter()
+                    .any(|(fault, what)| {
+                        report
+                            .strip_prefix(' ')
+                            .and_then(|report| after(report, fault))
+                            .and_then(|report| report.strip_prefix(' '))
+                            .and_then(|report| after(report, what))
+                            .is_some()
+                    })
+                })
+    }
+}
+
 /// Daemon refusals for cache reads when the requester's chat view changes.
 pub mod cache_read {
     pub const HIDDEN: &str = "Make the chat visible before reading its cached content";
@@ -1430,6 +1599,52 @@ impl DeliveryOutcome {
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests {
     use super::*;
+
+    /// Every report of permissions is told as one, and what else the same
+    /// adapters report in nearly the same words is not.
+    #[test]
+    fn only_reports_of_permissions_are_told_as_such() {
+        let why = "not now";
+        let mut of_permissions = vec![
+            permission::change_failed(why),
+            permission::read_failed(why),
+            permission::change_unconfirmed(),
+            permission::not_applied("permission rule"),
+            permission::not_removed("Auto context entry"),
+            permission::mode_refused(why),
+            permission::mode_not_saved(why),
+            permission::mode_unsafe(why),
+            permission::mode_unprotected(why),
+            permission::mode_not_preserved(why),
+            permission::account_settings_unread(why),
+            permission::NO_ACCOUNT_DIRECTORY.to_owned(),
+        ];
+        let mut of_others = vec![
+            "Claude set_model: not now".to_owned(),
+            "API Error: 529 overloaded_error".to_owned(),
+            format!("{}{why}", super::super::CODEX_REFUSED_PREFIX),
+        ];
+        for agent in ["Antigravity", "Muse"] {
+            of_permissions.extend([
+                setting::not_changed(agent, setting::MODE, "plan", why),
+                setting::not_offered(agent, setting::MODE, "plan"),
+                setting::not_confirmed(agent, setting::PERMISSION_MODE, "plan"),
+            ]);
+            for what in ["model", "reasoning level"] {
+                of_others.extend([
+                    setting::not_changed(agent, what, "high", why),
+                    setting::not_offered(agent, what, "high"),
+                    setting::not_confirmed(agent, what, "high"),
+                ]);
+            }
+        }
+        for message in of_permissions {
+            assert!(permission::is_reported(&message), "{message}");
+        }
+        for message in of_others {
+            assert!(!permission::is_reported(&message), "{message}");
+        }
+    }
 
     #[test]
     fn missing_transcript_diagnostic_round_trips_without_claiming_unrelated_messages() {

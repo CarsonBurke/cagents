@@ -124,6 +124,14 @@ impl Runtime {
         }
         controls
     }
+    /// What went wrong with this conversation's permissions, of the errors it
+    /// reports. The others, such as a turn that failed, the chat itself says.
+    fn permission_error(&self) -> Option<&str> {
+        self.reported_errors().find(|error| {
+            chat::failure::permission::is_reported(error)
+                || self.commands.permission_error() == Some(*error)
+        })
+    }
     /// The conversation's permissions popover. `prompt_answering` says
     /// which automation answers its approvals, as the transcript's prompts
     /// say.
@@ -169,7 +177,7 @@ impl Runtime {
             })
             .into(),
         ];
-        if let Some(error) = self.reported_errors().next() {
+        if let Some(error) = self.permission_error() {
             content.push(
                 widget::container(
                     design::caption(error)
@@ -701,6 +709,87 @@ mod tests {
             reason_type: Some("classifier".into()),
             agent_id: None,
         }
+    }
+
+    /// The panel says what went wrong with the permissions, whichever way it
+    /// was reported, and leaves a turn's failure to the chat.
+    #[test]
+    fn the_panel_shows_only_errors_of_permissions() {
+        use super::super::tests::{chat_runtime, live_app_for, publish, settle};
+        use chat::failure::{permission, setting};
+        let (mut app, card, target) = live_app_for(Provider::Claude, Some("permissions"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .set_visible(true)
+            .unwrap();
+        let shows = |app: &Cagents, error: &str| {
+            let runtime = chat_runtime(app, card);
+            assert!(runtime.reported_errors().any(|reported| reported == error));
+            let mut panel = runtime.permissions_view(true, 520.0, None, None);
+            super::super::test_support::texts(&mut panel, iced::Size::new(520.0, 1600.0))
+                .iter()
+                .any(|text| text == error)
+        };
+
+        let overloaded = "API Error: 529 overloaded_error";
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.ready = true;
+            snapshot.error = Some(overloaded.into());
+        });
+        assert!(!shows(&app, overloaded));
+
+        // What the chat host reports of permissions, though this window
+        // asked for no change, as when the chat is open in another one.
+        for reported in [
+            permission::change_failed("no such rule"),
+            permission::read_failed("no reply"),
+            permission::change_unconfirmed(),
+            permission::not_applied("permission rule"),
+            permission::not_removed("permission rule"),
+            permission::mode_refused("unavailable"),
+            permission::mode_not_saved("disk full"),
+            permission::mode_unprotected("disk full"),
+            setting::not_changed("Muse", setting::MODE, "onRequest", "unavailable"),
+        ] {
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.error = Some(reported.clone());
+            });
+            assert!(shows(&app, &reported), "{reported}");
+        }
+        let model = setting::not_changed("Muse", "model", "spark", "unavailable");
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.error = Some(model.clone());
+        });
+        assert!(!shows(&app, &model));
+
+        // A mode refused in the provider's own words alone.
+        publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
+        let mode = Command::SetPermissionMode {
+            mode: "acceptEdits".into(),
+        };
+        drop(app.chat_send(target, mode, false));
+        settle(&mut app, card, Ok(()));
+        let refused = "Your organization manages the permission mode";
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.error = Some(refused.into());
+        });
+        assert!(shows(&app, refused));
+
+        // A change nobody answered, until something else fails the same way.
+        let unanswered = chat::failure::COMMAND_UNACKNOWLEDGED;
+        let rule = Command::UpdatePermissionSettings {
+            update: chat::PermissionSettingsUpdate::AddRule {
+                behavior: chat::PermissionBehavior::Allow,
+                rule: "Bash(ls)".into(),
+            },
+        };
+        drop(app.chat_send(target, rule, false));
+        settle(&mut app, card, Err(unanswered.into()));
+        assert!(shows(&app, unanswered));
+        drop(app.chat_send(target, Command::Compact, false));
+        settle(&mut app, card, Err(unanswered.into()));
+        assert!(!shows(&app, unanswered));
     }
 
     #[test]

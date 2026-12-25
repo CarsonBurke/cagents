@@ -229,7 +229,7 @@ impl Acp {
                     return Err(format!("{label} is still starting its conversation."));
                 }
                 if !self.config.offers_model(&model) {
-                    return Err(format!("{label} does not offer the model {model:?}."));
+                    return Err(setting::not_offered(label, "model", &model));
                 }
                 if self.first_model_pending() {
                     return Err(format!("{label} is still applying the first model choice."));
@@ -262,7 +262,7 @@ impl Acp {
                                 "{label} was started to approve every action itself and can't be put back to asking. Start a new conversation to change that."
                             )
                         } else {
-                            format!("{label} does not offer the mode {mode:?}.")
+                            setting::not_offered(label, setting::MODE, &mode)
                         });
                     }
                     if mode != BYPASS
@@ -272,7 +272,7 @@ impl Acp {
                             .iter()
                             .any(|(_, meaning)| *meaning == mode)
                     {
-                        return Err(format!("{label} does not offer the mode {mode:?}."));
+                        return Err(setting::not_offered(label, setting::MODE, &mode));
                     }
                     // The new process records the choice once it confirms it.
                     self.restart_to = Some(mode);
@@ -298,7 +298,7 @@ impl Acp {
                 }
                 let own = self.profile.own_mode(&mode).to_owned();
                 if !self.config.offers_mode(&own) {
-                    return Err(format!("{label} does not offer the mode {mode:?}."));
+                    return Err(setting::not_offered(label, setting::MODE, &mode));
                 }
                 self.settings.push_back(Setting::Mode(own));
                 self.advance_settings(&mut step);

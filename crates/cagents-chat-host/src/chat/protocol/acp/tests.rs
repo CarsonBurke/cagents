@@ -9806,6 +9806,185 @@ fn a_failed_antigravity_mode_write_cannot_revive_the_broader_receipt() {
     assert_eq!(explicit.settings.mode.as_deref(), Some("auto"));
 }
 
+/// Whichever way a change of mode fails, its report is told from a failed
+/// turn's, by a window that didn't ask for the change too.
+#[test]
+fn every_failure_of_a_permission_mode_is_reported_as_one() {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let launch = antigravity_launch(home.path(), &[]);
+    let records = antigravity_records(data.path(), home.path());
+    let startup =
+        antigravity::startup_following_choice(&launch, Some(&records), false, false).unwrap();
+    let (_, mut acp) =
+        prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
+    let session = ready(&mut acp);
+    let fail_writes = |acp: &Acp, writes| {
+        acp.antigravity_records
+            .as_ref()
+            .unwrap()
+            .fail_permission_writes
+            .set(writes);
+    };
+    let mode_update = |mode| {
+        update(
+            &session,
+            json!({"sessionUpdate":"current_mode_update","currentModeId":mode}),
+        )
+    };
+    let set_mode = |mode: &str| Command::SetPermissionMode { mode: mode.into() };
+    let reports = |step: &Step, says: &str, ends: bool| {
+        let error = step.events.iter().find_map(|event| match event {
+            Event::Error { message, fatal } => Some((message, *fatal)),
+            _ => None,
+        });
+        let Some((message, fatal)) = error else {
+            panic!("no error that {says}: {:?}", step.events);
+        };
+        assert!(message.contains(says), "{message}");
+        assert_eq!(fatal, ends, "{message}");
+        assert!(chat::failure::permission::is_reported(message), "{message}");
+    };
+    acp.receive(mode_update("auto")).unwrap();
+
+    fail_writes(&acp, 1);
+    let unprotected = acp.command(set_mode("acceptEdits")).unwrap();
+    reports(&unprotected, "Could not protect", false);
+
+    let change = acp.command(set_mode("acceptEdits")).unwrap();
+    let refused = acp
+        .receive(refusal(only_write(&change), -32602, "Not now"))
+        .unwrap();
+    reports(&refused, "did not change its mode", false);
+
+    let change = acp.command(set_mode("acceptEdits")).unwrap();
+    let ignored = acp
+        .receive(reply(
+            only_write(&change),
+            json!({"configOptions": agy_new()["configOptions"].clone()}),
+        ))
+        .unwrap();
+    reports(&ignored, "did not confirm permission mode", false);
+
+    let missing = acp.command(set_mode("invented")).unwrap_err();
+    assert!(
+        chat::failure::permission::is_reported(&missing),
+        "{missing}"
+    );
+
+    acp.receive(mode_update("auto")).unwrap();
+    fail_writes(&acp, 1);
+    let unsaved = acp.receive(mode_update("accept-edits")).unwrap();
+    reports(&unsaved, "could not save its current", false);
+
+    // Plan can't be saved over the broader mode, so the chat can't go on.
+    acp.receive(mode_update("auto")).unwrap();
+    fail_writes(&acp, 2);
+    let unsafe_receipt = acp.receive(mode_update("plan")).unwrap();
+    reports(&unsafe_receipt, "could not be updated safely", true);
+}
+
+/// An agent's report of a mode it didn't take, and of a model, differ in
+/// little more than that word, and only the first is of permissions.
+#[test]
+fn a_model_an_agent_did_not_take_is_not_reported_as_a_permission_mode() {
+    let mut muse = muse_new();
+    muse["configOptions"][0]["options"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "Ask when unmatched", "value": "promptUnmatched"}));
+    for (profile, initialized, opened, mode, model) in [
+        (
+            &antigravity::PROFILE,
+            agy_initialize(),
+            agy_new(),
+            "accept-edits",
+            "gemini-3.8-flash",
+        ),
+        (
+            &muse::PROFILE,
+            muse_initialize(),
+            muse,
+            "promptUnmatched",
+            "muse-spark-1.2",
+        ),
+    ] {
+        let mut acp = Acp {
+            cwd: "/work/project".into(),
+            ..Acp::new(profile)
+        };
+        let initialize = acp.initialize().unwrap();
+        let open = acp
+            .receive(reply(only_write(&initialize), initialized))
+            .unwrap();
+        let unchanged = json!({"configOptions": opened["configOptions"]});
+        let mut step = acp.receive(reply(only_write(&open), opened)).unwrap();
+        while let Some(setting) = step.writes.first().cloned() {
+            step = acp.receive(reply(&setting, unchanged.clone())).unwrap();
+        }
+        assert_eq!(acp.stage, Stage::Ready);
+        // What the agent doesn't take then leaves the chat going.
+        acp.first_prompt_started = true;
+
+        let set_mode = |mode: &str| Command::SetPermissionMode { mode: mode.into() };
+        let set_model = |model: &str| Command::SetModel {
+            model: model.into(),
+            reasoning: None,
+        };
+        let mode = profile.mode_meaning(mode);
+        for (command, unlisted, of_permissions, refused, ignored) in [
+            (
+                set_mode(mode),
+                set_mode("invented"),
+                true,
+                "did not change its mode to",
+                "did not confirm permission mode",
+            ),
+            (
+                set_model(model),
+                set_model("invented"),
+                false,
+                "did not change its model to",
+                "did not confirm model",
+            ),
+        ] {
+            let asked = acp.command(command.clone()).unwrap();
+            let refusal = acp
+                .receive(refusal(only_write(&asked), -32602, "Not now"))
+                .unwrap();
+            let asked = acp.command(command).unwrap();
+            let unconfirmed = acp
+                .receive(reply(only_write(&asked), unchanged.clone()))
+                .unwrap();
+            let unlisted = acp.command(unlisted).unwrap_err();
+            let error = |step: &Step| {
+                step.events
+                    .iter()
+                    .find_map(|event| match event {
+                        Event::Error {
+                            message,
+                            fatal: false,
+                        } => Some(message.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{:?}", step.events))
+            };
+            for (message, says) in [
+                (error(&refusal), refused),
+                (error(&unconfirmed), ignored),
+                (unlisted, "does not offer the mod"),
+            ] {
+                assert!(message.contains(says), "{message}");
+                assert_eq!(
+                    chat::failure::permission::is_reported(&message),
+                    of_permissions,
+                    "{message}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn an_approval_says_how_many_answers_it_leaves_out() {
     let asked = |options: Vec<Value>| {

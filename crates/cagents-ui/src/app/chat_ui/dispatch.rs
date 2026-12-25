@@ -3389,6 +3389,7 @@ impl Cagents {
                         // A page that didn't come leaves a chat as
                         // unconnected as it was, for the reason it was.
                         } else if !(reading && runtime.disconnected) {
+                            runtime.commands.failed_with(&pending, &error);
                             runtime.note(error.clone());
                             runtime.error = Some(error);
                         }
