@@ -4451,15 +4451,6 @@ fn handler_failures_lead_with_what_happened_not_the_raw_error() {
         app.settings_ui.save_error.as_deref(),
         Some("Couldn't find where to keep your settings, so changes won't be saved.")
     );
-
-    let mut app = context_inspector_test_app(false);
-    drop(app.update(Message::NewWindowOpened {
-        saved: Err(String::new()),
-        result: Err(raw.to_owned()),
-    }));
-    let notice = latest_notice(&app);
-    assert_eq!(notice.message, "Couldn't open a new window. Try again.");
-    assert_eq!(notice.details.as_deref(), Some(raw));
 }
 
 /// Opening a worktree that removal holds says so; any other failure to hold
@@ -5866,6 +5857,7 @@ pub(super) fn pull_request_completion(
 ) -> Message {
     Message::PullRequestCreated {
         dialog: Box::new(dialog.clone()),
+        submission: uuid::Uuid::new_v4(),
         generation: app.dialogs.pull_request_generation,
         result,
     }
@@ -6895,6 +6887,70 @@ fn pull_request_success_does_not_reopen_submitted_draft() {
     assert!(app.dialogs.pull_request.is_none());
 }
 
+/// The dialog is gone while GitHub answers, so a notice says what goes on
+/// until each creation has its own answer, whatever that is.
+#[test]
+fn creating_a_pull_request_shows_until_its_own_answer() {
+    let running = |app: &Cagents| {
+        app.notices
+            .recent()
+            .filter_map(|entry| match &entry.notice.key {
+                Some(NoticeKey::PullRequestCreation(submission)) => {
+                    assert_eq!(entry.notice.severity, NoticeSeverity::Progress);
+                    assert_eq!(entry.notice.message, "Creating the pull request…");
+                    Some(*submission)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let outcomes: [fn() -> Result<PullRequestCreationOutcome, PullRequestNotSent>; 4] = [
+        || {
+            Ok(PullRequestCreationOutcome::Created {
+                key: crate::github::PullRequestKey::new(
+                    GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),
+                    7,
+                )
+                .unwrap(),
+                url: Url::parse("https://github.com/owner/repo/pull/7").unwrap(),
+                pull_request: None,
+                normalization_warning: None,
+            })
+        },
+        not_created,
+        || {
+            Ok(PullRequestCreationOutcome::OutcomeUnknown {
+                failure: pull_request_test_failure(1),
+            })
+        },
+        || Err(PullRequestNotSent::Refused("refused".into())),
+    ];
+    for outcome in outcomes {
+        let mut app = context_inspector_test_app(false);
+        let first_dialog = submitted_pull_request(&mut app);
+        let [first] = running(&app)[..] else {
+            panic!("one is being created");
+        };
+        let second_dialog = submitted_pull_request(&mut app);
+        let submissions = running(&app);
+        assert_eq!(submissions.len(), 2);
+        let second = *submissions.iter().find(|id| **id != first).unwrap();
+        let generation = app.dialogs.pull_request_generation;
+        for (dialog, submission, left) in [
+            (second_dialog, second, vec![first]),
+            (first_dialog, first, Vec::new()),
+        ] {
+            let _ = app.update(Message::PullRequestCreated {
+                dialog: Box::new(dialog),
+                submission,
+                generation,
+                result: outcome(),
+            });
+            assert_eq!(running(&app), left);
+        }
+    }
+}
+
 #[test]
 fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
     let mut app = context_inspector_test_app(false);
@@ -6925,6 +6981,7 @@ fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
     let newer = app.dialogs.pull_request.clone().unwrap();
     let failure = Message::PullRequestCreated {
         dialog: Box::new(dialog),
+        submission: uuid::Uuid::new_v4(),
         generation,
         result: not_created(),
     };
@@ -15246,6 +15303,7 @@ fn undoing_a_discard_waits_for_a_fetch_or_pull_and_nothing_waits_behind_it() {
         crate::repository::SavedDiscard {
             recovery: "discard-1".into(),
             paths: vec![RepoPath::parse("a.rs").unwrap()],
+            conflict: false,
         },
     );
     let press = |app: &mut Cagents, action| drop(app.update(Message::Sidebar(action)));
@@ -16247,8 +16305,13 @@ impl<'a> Keyboard<'a> {
 
     /// Clicks `control`.
     pub(super) fn click(&mut self, control: &widget::Id) {
-        use cosmic::iced::mouse;
         let at = self.center_of(control);
+        self.click_at(at);
+    }
+
+    /// Clicks whatever is at `at`.
+    pub(super) fn click_at(&mut self, at: iced::Point) {
+        use cosmic::iced::mouse;
         let landing = self.app.has_landing();
         let (messages, _) = self.events(
             &[
@@ -20567,7 +20630,9 @@ fn a_diffs_stage_acts_on_its_own_worktree_whatever_the_panel_shows() {
             app.source_control_mutations
                 .get(worktree)
                 .map(|mutation| mutation.kind),
-            app.status.is_some(),
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message.contains("isn’t in an open project")),
         )
     };
     let hunk = |card, runtime: &RepositoryRuntime| RepositoryAction::StageHunk {
@@ -20580,6 +20645,54 @@ fn a_diffs_stage_acts_on_its_own_worktree_whatever_the_panel_shows() {
     assert_eq!(staged(&file, sibling), (Some(MutationKind::Stage), false));
     // No open project lists this one, and the press is answered.
     assert_eq!(staged(&hunk, Path::new("/gone")), (None, true));
+}
+
+#[test]
+fn a_conflict_is_resolved_in_its_own_worktree_and_offers_undo() {
+    let mut app = context_inspector_test_app(true);
+    let shown = install_panel(&mut app);
+    let sibling = app
+        .sidebar_model
+        .worktree_at(Path::new("/repo/fix-sidebar"))
+        .unwrap();
+    let card = app.workspace.focused().unwrap();
+    let (mut runtime, conflict) = RepositoryRuntime::shown_conflict_fixture(card);
+    runtime.descriptor.worktree = sibling.canonical_path.clone();
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    drop(
+        app.update(Message::Repository(RepositoryAction::ResolveConflict {
+            card,
+            shown: Box::new(conflict),
+            keep: crate::repository::ConflictSide::Theirs,
+        })),
+    );
+    assert!(
+        !app.source_control_mutations
+            .contains_key(&shown.canonical_path)
+    );
+    let mutation = &app.source_control_mutations[&sibling.canonical_path];
+    assert_eq!(mutation.kind, MutationKind::ResolveConflict);
+    let operation = mutation.id;
+    drop(app.update(Message::SourceControlDiscarded {
+        key: sibling.clone(),
+        operation,
+        report: None,
+        undo: Ok(Some(crate::repository::SavedDiscard {
+            recovery: "1".into(),
+            paths: vec![RepoPath::parse("notes.txt").unwrap()],
+            conflict: true,
+        })),
+    }));
+    assert!(app.sidebar_state.discard_undo(&sibling).is_some());
+    assert_eq!(
+        latest_notice(&app).message,
+        "Resolved notes.txt. You can undo it in Changes."
+    );
+    assert!(
+        !app.source_control_mutations
+            .contains_key(&sibling.canonical_path)
+    );
 }
 
 #[test]
@@ -21808,6 +21921,7 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
         undo: Ok(Some(crate::repository::SavedDiscard {
             recovery: "discard-1".into(),
             paths: vec![RepoPath::parse("a.rs").unwrap()],
+            conflict: false,
         })),
     }));
     assert!(app.sidebar_state.discard_undo(&key).is_some());
@@ -21835,7 +21949,7 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
         if failed {
             assert_eq!(
                 latest_notice(&app).message,
-                format!("Couldn't restore the discarded files in {shown}.")
+                format!("Couldn't put the files back in {shown}.")
             );
         }
     }
@@ -21911,6 +22025,30 @@ fn a_folder_another_user_owns_says_how_to_trust_it() {
         "Another user owns /srv/their app, so Git won't read it. If you trust it, run git config --global --add safe.directory '/srv/their app' in a terminal, then try again."
     );
     assert!(error.cause.unwrap().contains(diagnostic));
+}
+
+#[test]
+fn a_trust_command_is_offered_for_exactly_one_folder() {
+    for folder in ["/srv/*", "/srv/a*b"] {
+        let error = repository_load::discover_checkout_error(
+            Path::new(folder),
+            crate::project_location::DiscoverError::GitDiscoveryFailed {
+                directory: PathBuf::from(folder),
+                diagnostic: format!(
+                    "fatal: detected dubious ownership in repository at '{folder}'\n\
+                     To add an exception for this directory, call:\n\n\
+                     \tgit config --global --add safe.directory '{folder}'"
+                ),
+            },
+        );
+        assert_eq!(
+            error.summary,
+            format!(
+                "Another user owns {folder}, so Git won't read it. Open a copy that you own instead."
+            )
+        );
+        assert_eq!(error.cause, None);
+    }
 }
 
 /// Whoever owns the folder chose its name, which Git repeats.

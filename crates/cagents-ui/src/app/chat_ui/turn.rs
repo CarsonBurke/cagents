@@ -18,7 +18,7 @@
 use super::coordination::{Coordinated, MessageRun};
 use super::disclosure::Status;
 use super::tool_title::Title;
-use crate::chat::command_reading::{self, Reading};
+use crate::chat::command_reading::{self, Kind, Reading};
 use crate::chat::step_title::{self, Tally};
 use crate::chat::{self, Item, ItemContent, Phase, Role, ToolStatus};
 use std::{
@@ -97,6 +97,14 @@ pub(super) struct Turn {
     /// reader set it to work again, such as a background command ending or a
     /// helper's report: what it said here ended a turn.
     pub(super) handed_back: bool,
+    /// Whether this group goes on with the work of the one before it, with
+    /// nothing said between them: a command ran after that group's edits,
+    /// so it stands beneath their cards.
+    continues: bool,
+    /// Whether the agent is still writing a command after this group's edits.
+    /// It has no row until it is whole and says whether that belongs with
+    /// them or beneath their cards.
+    pub(super) writing: bool,
     /// A failure anywhere in the group, or its last resolved state otherwise.
     /// Collapsing the group must not hide a failed step behind later success.
     pub(super) outcome: Option<ToolStatus>,
@@ -274,6 +282,8 @@ impl Turn {
             newest_running: false,
             live: false,
             handed_back: false,
+            continues: false,
+            writing: false,
             outcome: None,
             failed: 0,
             denied: 0,
@@ -288,6 +298,45 @@ impl Turn {
             helpers: Vec::new(),
             fold: None,
         }
+    }
+
+    /// Opens the group of the command at `index`, which ran after this
+    /// group's edits and so stands beneath their cards.
+    ///
+    /// What the agent thought since this group's last step led to the
+    /// command, so it leaves with it, and so does the time it took: listed
+    /// here, it would stand above the edits it followed.
+    fn continued_by<T: Borrow<Item>>(&mut self, items: &[T], index: usize) -> Self {
+        let mut opened = Self::opened(items, index, false);
+        opened.continues = true;
+        // Thoughts after a picture stand beneath it rather than among the
+        // steps, whose own thoughts and pauses came before the picture.
+        if self.prose.is_empty() {
+            opened.steps = trailing_thoughts(&mut self.steps);
+            let kept = self.steps.len();
+            let since = self.pauses.partition_point(|pause| pause.after < kept);
+            opened.pauses = self.pauses.split_off(since);
+            for pause in &mut opened.pauses {
+                pause.after -= kept;
+            }
+        } else {
+            opened.steps = trailing_thoughts(&mut self.prose);
+        }
+        let kept = || {
+            self.prompt
+                .iter()
+                .copied()
+                .chain(self.steps.iter().chain(&self.prose).map(|p| p.index))
+        };
+        let since = kept().max().map_or(index, |last| last + 1);
+        let end = kept().filter_map(|at| items[at].borrow().at).max();
+        self.span.end = end;
+        for item in items[since..index].iter().map(Borrow::borrow) {
+            if matches!(item.content, ItemContent::Text { thinking: true, .. }) {
+                opened.span.takes_in(Span::of(item));
+            }
+        }
+        opened
     }
 
     /// The glyph and tone a collapsed strip reports for this group.
@@ -653,6 +702,59 @@ pub(super) fn is_carded_edit(item: &Item) -> bool {
     )
 }
 
+/// Whether `item` changes files, so that a card may show it once it
+/// succeeds. Claude's adapter turns an edit that failed back into the tool
+/// call it was, and Oh My Pi's edits are their tool calls until they end. A
+/// plan's draft has no card; see [`is_carded_edit`].
+fn edits_files(item: &Item) -> bool {
+    match &item.content {
+        ItemContent::Changes { changes, .. } => !changes
+            .iter()
+            .all(|change| chat::plan::is_draft(&change.path)),
+        ItemContent::Tool { name, .. } => ["edit", "multiedit", "write"]
+            .iter()
+            .any(|edit| name.eq_ignore_ascii_case(edit)),
+        _ => false,
+    }
+}
+
+/// Whether `command`, which came after `edit`, stands beneath its card.
+///
+/// It does so while the edit is still under way, as when the agent asked
+/// for both at once, so that the edit succeeding does not move it. An edit
+/// that ended without a card does not part the work, unless the command was
+/// already there beneath it: it then stays where the reader saw it.
+fn stands_beneath(edit: &Item, command: &Item) -> bool {
+    edits_files(edit)
+        && (is_carded_edit(edit)
+            || edit.content.status() == Some(ToolStatus::Running)
+            || edit
+                .at
+                .zip(command.started_at)
+                .is_some_and(|(ended, listed)| listed < ended))
+}
+
+/// Whether the shell command `item` does more than read, search or list, as
+/// a test does.
+fn runs_something<'c>(item: &Item, presented: &impl Presented<'c>) -> bool {
+    match (&item.content, presented.reading(item)) {
+        (_, Some(reading)) => reading.kind == Kind::Run,
+        (ItemContent::Command { command, .. }, None) => {
+            command_reading::read(command).kind == Kind::Run
+        }
+        _ => false,
+    }
+}
+
+/// Takes the thoughts at the end of `placed` out of it.
+fn trailing_thoughts(placed: &mut Vec<Placed>) -> Vec<Placed> {
+    let from = placed
+        .iter()
+        .rposition(|placed| placed.slot != Slot::Thinking)
+        .map_or(0, |at| at + 1);
+    placed.split_off(from)
+}
+
 /// Whether the agent has said something after `turn`'s steps: anything
 /// among its prose but thoughts and pictures, which work after them joins.
 fn said<T: Borrow<Item>>(turn: &Turn, items: &[T]) -> bool {
@@ -702,15 +804,16 @@ pub(super) fn command_outcome(heading: &str) -> Option<(&str, &str)> {
 }
 
 /// Whether `items[index]` is the notice that a background command ended
-/// whose launch is among `open`'s steps, with a row that already shows the
-/// same ending. The notice names the command by what was run, or by its
-/// description when the chat host knew no more; the latest launch so named
-/// is the one it is taken to settle.
+/// whose launch is among the steps of the last of `turns`, or of the groups
+/// it continues, with a row that already shows the same ending. The notice
+/// names the command by what was run, or by its description when the chat
+/// host knew no more; the latest launch so named is the one it is taken to
+/// settle.
 ///
 /// While a turn goes on, Claude Code can tell of one command ending twice:
 /// as it ends, and again as the news reaches the model. Drawn, the notice
 /// then appeared twice between the steps it split apart.
-fn settles_launch_in<T: Borrow<Item>>(open: &Turn, items: &[T], index: usize) -> bool {
+fn settles_launch_in<T: Borrow<Item>>(turns: &[Turn], items: &[T], index: usize) -> bool {
     let ItemContent::Delivery {
         kind: chat::DeliveryKind::Notice,
         from,
@@ -728,9 +831,13 @@ fn settles_launch_in<T: Borrow<Item>>(open: &Turn, items: &[T], index: usize) ->
     if !from.is_empty() || ran.is_empty() {
         return false;
     }
-    open.steps
+    let Some(first) = turns.iter().rposition(|turn| !turn.continues) else {
+        return false;
+    };
+    turns[first..]
         .iter()
         .rev()
+        .flat_map(|turn| turn.steps.iter().rev())
         .find_map(|step| match &items[step.index].borrow().content {
             ItemContent::Command {
                 action: chat::CommandAction::Run,
@@ -785,6 +892,12 @@ enum Open {
 /// something to the reader or asks them something; tool calls, commands,
 /// reasoning and narration join the group that is open. A tool after prose
 /// opens another group, so the tool strip never jumps ahead of earlier text.
+/// So does a command that runs something after an edit: a group's edits are
+/// drawn as cards beneath its other steps, and a test in that group would
+/// read as having run before the edit it tested. Reads, searches and more
+/// edits stay in the edit's group, so ordinary editing is not cut up. While
+/// the agent writes a command after an edit, it is left out, so that its row
+/// is first drawn where it stays.
 ///
 /// The item that closes a group is the last item *in* that group rather than
 /// the first item of the next one, because that is the order the view draws:
@@ -842,6 +955,9 @@ pub(super) fn group<'c, T: Borrow<Item>>(
     // draws nothing, so that those words ended no turn.
     let mut worked_on = false;
     let mut newest_running = None;
+    // The newest group that holds an edit. Only a command after one looks
+    // through its group's steps.
+    let mut edited: Option<usize> = None;
     // Reasoning that draws nothing still took time. While a group is taking
     // work, it counts toward that group; once the agent has handed control
     // back, by speaking or asking, toward the group the work it led to opens.
@@ -918,9 +1034,7 @@ pub(super) fn group<'c, T: Borrow<Item>>(
         // message does.
         if state == Open::Taking
             && !asked_after.contains(item.id.as_str())
-            && turns
-                .last()
-                .is_some_and(|open| settles_launch_in(open, items, index))
+            && settles_launch_in(&turns, items, index)
         {
             continue;
         }
@@ -931,6 +1045,34 @@ pub(super) fn group<'c, T: Borrow<Item>>(
             worked_on = true;
             continue;
         }
+        let asked = asked_after.contains(item.id.as_str());
+        // Whether this is a command that goes beneath the edits before it.
+        let after_edit = state == Open::Taking
+            && edited.is_some_and(|at| at + 1 == turns.len())
+            && matches!(
+                item.content,
+                ItemContent::Command {
+                    action: chat::CommandAction::Run,
+                    ..
+                }
+            )
+            && !coordinated(item).is_some_and(Coordinated::is_card)
+            && turns.last().is_some_and(|turn| {
+                !said(turn, items)
+                    && turn
+                        .steps
+                        .iter()
+                        .any(|step| stands_beneath(items[step.index].borrow(), item))
+            });
+        // Until it is whole it may yet be either a read, which stays with
+        // the edits, or a run, which goes beneath them.
+        if after_edit && presented.being_written(item) {
+            if let Some(turn) = turns.last_mut() {
+                turn.writing = true;
+            }
+            continue;
+        }
+        let follows_edit = after_edit && runs_something(item, &presented);
         thinking_in = None;
         if !renders(&item.content) {
             if matches!(item.content, ItemContent::Text { thinking: true, .. }) {
@@ -969,7 +1111,7 @@ pub(super) fn group<'c, T: Borrow<Item>>(
             // A question asked after it still ends the group, though the
             // item draws nothing, and ends the thinking listed in it: the
             // reader's answer was not.
-            if asked_after.contains(item.id.as_str()) {
+            if asked {
                 state = Open::Closed;
                 if let Some(Thinking {
                     lies: Lies::Among(at),
@@ -987,7 +1129,6 @@ pub(super) fn group<'c, T: Borrow<Item>>(
             }
             continue;
         }
-        let asked = asked_after.contains(item.id.as_str());
         // Thinking among a group's steps lies where it fell, whatever group
         // this item goes on to join.
         let ahead = thinking.take().and_then(|run| match run.lies {
@@ -1106,7 +1247,10 @@ pub(super) fn group<'c, T: Borrow<Item>>(
         // one per thought.
         let resumes_tools =
             slot == Slot::Step && turns.last().is_some_and(|turn| said(turn, items));
-        if state == Open::Closed
+        if follows_edit && let Some(turn) = turns.last_mut() {
+            let opened = turn.continued_by(items, index);
+            turns.push(opened);
+        } else if state == Open::Closed
             || (state == Open::Spoke && !speech)
             || resumes_tools
             || leaves_messages
@@ -1115,12 +1259,7 @@ pub(super) fn group<'c, T: Borrow<Item>>(
             // last, open its group rather than trailing the words before.
             let led = match turns.last_mut() {
                 Some(turn) if resumes_tools || leaves_messages => {
-                    let from = turn
-                        .prose
-                        .iter()
-                        .rposition(|placed| placed.slot != Slot::Thinking)
-                        .map_or(0, |at| at + 1);
-                    let led = turn.prose.split_off(from);
+                    let led = trailing_thoughts(&mut turn.prose);
                     // Their time leaves with them.
                     if !led.is_empty() {
                         turn.span = turn.before_thoughts;
@@ -1215,7 +1354,12 @@ pub(super) fn group<'c, T: Borrow<Item>>(
             && turn.prose.is_empty();
         match slot {
             Slot::Thinking if among_steps => turn.steps.push(Placed { index, slot }),
-            Slot::Step => turn.steps.push(Placed { index, slot }),
+            Slot::Step => {
+                turn.steps.push(Placed { index, slot });
+                if edits_files(item) {
+                    edited = Some(at);
+                }
+            }
             Slot::Card if joins_messages => turn.steps.push(Placed { index, slot }),
             Slot::Thinking | Slot::Commentary | Slot::Prose | Slot::Card => {
                 if slot == Slot::Thinking
@@ -1699,6 +1843,10 @@ pub(super) trait Presented<'c> {
     /// Whether the agent is still at work on the newest of these items, so a
     /// thought with nothing to read at the end is thinking still going on.
     fn working(&self) -> bool {
+        false
+    }
+    /// Whether the agent is still writing the shell command `item`.
+    fn being_written(&self, _item: &Item) -> bool {
         false
     }
     /// Whether the exchange whose fold is stored under `key` was already

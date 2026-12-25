@@ -85,6 +85,9 @@ const AGENT_SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
 // A prompt or message for an agent whose process stopped first reopens its
 // conversation, which waits for the provider to confirm it, then submits.
 const AGENT_RESUME_TIMEOUT: Duration = Duration::from_secs(90);
+// A page of a conversation's transcript can need its whole file read, which for
+// one of hundreds of megabytes takes longer than an ordinary reply.
+const TRANSCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
 // Close is acknowledged only after interruption and process teardown. Allow
 // those grace periods plus time to schedule the worker and deliver its reply.
 const CHAT_CLOSE_TIMEOUT: Duration = crate::chat::INTERRUPT_TIMEOUT
@@ -3849,7 +3852,7 @@ impl ControlClient {
     /// [`Self::device_operation`] answered by `deadline`, or failed with a
     /// timeout.
     #[cfg(feature = "ui")]
-    pub(crate) fn device_operation_until(
+    pub fn device_operation_until(
         &mut self,
         operation: crate::device_service::Operation,
         deadline: Instant,

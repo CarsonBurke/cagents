@@ -121,6 +121,17 @@ impl Runtime {
     pub(in crate::app) fn is_visible(&self) -> bool {
         self.visible.load(Ordering::Relaxed)
     }
+    /// This chat, where it is on screen with messages of the provider's
+    /// `conversation` that Find can go through.
+    pub(in crate::app) fn shows_conversation(&self, conversation: &str) -> Option<Target> {
+        (self.is_visible()
+            && self.session.launch.session_id.as_deref() == Some(conversation)
+            && self.selected_subagent.is_none()
+            && !self.awaiting_admission()
+            && !self.snapshot.items.is_empty()
+            && self.can_page())
+        .then_some(self.target)
+    }
 
     pub(in crate::app) fn set_disconnected(&mut self, disconnected: bool) {
         self.disconnected = disconnected;
@@ -424,7 +435,7 @@ impl Runtime {
         self.release_transcript_caches();
         self.held_results = Default::default();
         self.logical_prose.release();
-        Arc::make_mut(&mut self.snapshot).evict_transcript();
+        Snapshot::evict_shared_transcript(&mut self.snapshot);
         self.prose_layout = Arc::default();
         self.history.release_if_idle();
         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_runtime", chat_id = %self.session.id,
