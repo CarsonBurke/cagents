@@ -1586,6 +1586,8 @@ mod tests {
         let (mut app, _) = pull_request_test_app(&[7]);
         drop(app.workspace.resize_viewport(3000.0));
         let cards = [open_review(&mut app), open_review(&mut app)];
+        // A pane still sliding in is too narrow to show its files.
+        app.workspace.tick(std::time::Duration::from_secs(1));
         for card in cards {
             app.workspace.focus(card).unwrap();
             let action = Action::SelectFile(RepoPath::parse("a.rs").unwrap());
