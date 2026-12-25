@@ -3,7 +3,7 @@
 use super::*;
 use crate::host::agent_execution::console_operator::{Ends, typing};
 use crate::terminal::{
-    InputClaim, InputNumber, TerminalHandle, TerminalSendError, typing::TypedInput,
+    Claimed, InputClaim, InputNumber, TerminalHandle, TerminalSendError, typing::TypedInput,
 };
 
 pub(super) fn agent_activity(
@@ -129,24 +129,29 @@ pub(super) fn type_unnumbered(
 }
 
 /// Types `input` into a terminal the client is attached to, unless its number
-/// says that this has happened already.
+/// says that this has happened already. Returns whether the terminal has it:
+/// not if it lacks the input before, or knows nothing of the writer.
 pub(in crate::host::client) fn type_in(
     host: &SharedHost,
     client_id: ClientId,
     terminal_id: TerminalId,
     input: TypedInput,
     number: Option<InputNumber>,
-) -> Result<TerminalHandle, ProtocolError> {
+) -> Result<(TerminalHandle, bool), ProtocolError> {
     ensure_typeable(&input)?;
     let handle = host.presentation().surface_handle(client_id, terminal_id)?;
     let claim = match number {
-        Some(number) => handle
-            .claim_input(number)
-            .map_err(|error| refusal(host, error))?,
-        None => Some(InputClaim::default()),
-    };
-    let Some(claim) = claim else {
-        return Ok(handle);
+        Some(number) => {
+            let claimed = handle
+                .claim_input(number)
+                .map_err(|error| refusal(host, error))?;
+            match claimed {
+                Claimed::New(claim) => claim,
+                Claimed::Taken => return Ok((handle.clone(), true)),
+                Claimed::Missing => return Ok((handle.clone(), false)),
+            }
+        }
+        None => InputClaim::default(),
     };
     let ends = match &input {
         TypedInput::Bytes(bytes) => Some(Ends::bytes(bytes)),
@@ -165,7 +170,7 @@ pub(in crate::host::client) fn type_in(
         // The worker moves only its own view, which a scrolled client left.
         host.presentation().return_to_bottom(client_id, terminal_id);
     }
-    Ok(handle)
+    Ok((handle, true))
 }
 
 /// Why nothing came of typing into a terminal. A daemon that is ending lets go

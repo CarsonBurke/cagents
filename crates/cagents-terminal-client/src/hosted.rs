@@ -3497,9 +3497,29 @@ fn serve_connection(
                         carriage = Carriage::Numbered;
                         typist.met(reply)
                     }
-                    Some(PendingRequest::Typed(number)) => {
+                    Some(PendingRequest::Typed(number)) if reply.taken => {
                         published.accept_input();
                         typist.answered(number, reply.known)
+                    }
+                    Some(PendingRequest::Typed(number)) => {
+                        if let Some(command) = typist.missing(number) {
+                            published.typing_settled(usize::from(command.is_typed()));
+                            published.reject_input(
+                                events,
+                                command.operation(),
+                                InputRejectionReason::Refused(TerminalCommandRefusal::Busy),
+                            );
+                        } else if connection.finishing.is_some() {
+                            // The one before was turned away too, and this
+                            // one waits with it for the next daemon.
+                            pending.insert(frame.request_id, PendingRequest::TypedAway);
+                        } else if carriage == Carriage::Numbered {
+                            // The daemon made room for others and has to be
+                            // met again, once for all that is on its way.
+                            in_sight = false;
+                            carriage = Carriage::Unknown;
+                        }
+                        continue;
                     }
                     _ => return ConnectionEnd::Retry,
                 };

@@ -45,8 +45,8 @@ impl Frame {
         self.kind = Kind::Finish;
     }
 
-    fn typed(&self) -> &[Arc<Typed>] {
-        self.permit.as_ref().map_or(&[], |permit| permit.typed())
+    fn typed(&self) -> Option<&Arc<Typed>> {
+        self.permit.as_ref()?.typed()
     }
 
     fn end(&self) -> u64 {
@@ -182,15 +182,12 @@ impl PendingInput {
     }
     /// An earlier daemon may have written the frame's beginning, or all of it.
     fn leave_out_written(&mut self, frame: &mut Frame) {
+        let Some(typed) = frame.typed() else {
+            return;
+        };
         let length = frame.bytes.len();
-        // Every number of a permit names the same bytes.
-        let mut before = 0;
-        for typed in frame.typed() {
-            before = typed.encoded(length);
-        }
-        let owed = frame.typed().first().map_or(Owed::From(0), |typed| {
-            typed.owed(before, before + length as u64)
-        });
+        let before = typed.encoded(length);
+        let owed = typed.owed(before, before + length as u64);
         frame.before = before;
         match owed {
             Owed::From(0) => return,
@@ -239,7 +236,7 @@ impl PendingInput {
                     (None, None) => true,
                     // Numbered bytes stay in the frame they were counted in.
                     (Some(left), Some(right)) => {
-                        Arc::ptr_eq(left, right) && left.typed().is_empty()
+                        Arc::ptr_eq(left, right) && left.typed().is_none()
                     }
                     _ => false,
                 }
@@ -281,6 +278,23 @@ impl PendingInput {
         bytes: &[u8],
         permit: Option<Arc<admission::Permit>>,
     ) -> bool {
+        self.admit_whole(bytes, Kind::Packet, permit)
+    }
+    /// A release whose press has no owner here. An interrupt doesn't cancel
+    /// it, or the program would hold that key or button down for good.
+    pub(super) fn admit_owed_release(
+        &mut self,
+        bytes: &[u8],
+        permit: Option<Arc<admission::Permit>>,
+    ) -> bool {
+        self.admit_whole(bytes, Kind::Finish, permit)
+    }
+    fn admit_whole(
+        &mut self,
+        bytes: &[u8],
+        kind: Kind,
+        permit: Option<Arc<admission::Permit>>,
+    ) -> bool {
         if !self.fits(
             bytes.len(),
             usize::from(!bytes.is_empty()),
@@ -288,7 +302,7 @@ impl PendingInput {
         ) {
             return false;
         }
-        self.append(bytes, Kind::Packet, true, permit);
+        self.append(bytes, kind, true, permit);
         true
     }
     pub(super) fn admit_key(
@@ -468,17 +482,17 @@ impl PendingInput {
     /// Says that the front frame is about to be written, and must be followed
     /// by [`Self::consume`] or [`Self::wrote_nothing`].
     pub(super) fn writing(&self) {
-        if let Some(frame) = self.frames.front() {
-            for typed in frame.typed() {
-                typed.writing(frame.written(), frame.end());
-            }
+        if let Some(frame) = self.frames.front()
+            && let Some(typed) = frame.typed()
+        {
+            typed.writing(frame.written(), frame.end());
         }
     }
     pub(super) fn wrote_nothing(&self) {
-        if let Some(frame) = self.frames.front() {
-            for typed in frame.typed() {
-                typed.wrote(frame.written(), frame.end());
-            }
+        if let Some(frame) = self.frames.front()
+            && let Some(typed) = frame.typed()
+        {
+            typed.wrote(frame.written(), frame.end());
         }
     }
     pub(super) fn consume(&mut self, count: usize) {
@@ -490,7 +504,7 @@ impl PendingInput {
         let partial = count < frame.bytes.len() - frame.offset;
         let written_start = frame.offset;
         frame.offset += count;
-        for typed in frame.typed() {
+        if let Some(typed) = frame.typed() {
             typed.wrote(frame.written(), frame.end());
         }
         self.bytes -= count;

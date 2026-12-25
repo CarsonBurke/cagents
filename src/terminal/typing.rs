@@ -46,8 +46,8 @@ impl TypedInput {
 /// What a daemon knows of a writer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Known {
-    /// The writer has written here before. If it has and this is false, the
-    /// record of it was lost, and what it already sent may have arrived.
+    /// An input of the writer is on record here. If the writer sent some and
+    /// this is false, the record was lost, and they may have arrived.
     pub before: bool,
     /// Every input up to this number is settled: written to the program, or
     /// dropped for good, as Ctrl+C drops what waits before it.
@@ -71,9 +71,9 @@ pub struct Typing {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NumberedInput {
     pub number: u64,
-    /// The one typed before it that the writer still keeps, 0 for none. If
-    /// the daemon turned that one away, it does the same with this one, which
-    /// would otherwise overtake it.
+    /// The one typed before it that the writer still keeps, 0 for none. A
+    /// daemon that lacks that one doesn't take this one either, which would
+    /// overtake it.
     pub after: u64,
     /// What the terminal ran when this was typed, for which alone it is
     /// meant. None is whatever the terminal runs now.
@@ -85,6 +85,10 @@ pub struct NumberedInput {
 pub struct TypingReply {
     /// Names what the terminal runs, alike for every daemon that takes it up.
     pub execution: Uuid,
+    /// Whether the daemon has the input now. If it hasn't, it lacks the one
+    /// typed before, or knows nothing of the writer, which then has to meet
+    /// it again. Always true for a meeting.
+    pub taken: bool,
     pub known: Known,
 }
 
@@ -185,6 +189,7 @@ mod tests {
         assert_eq!(recording["requests"], serde_json::json!(requests));
         let reply = TypingReply {
             execution,
+            taken: true,
             known: Known {
                 before: true,
                 through: 299,

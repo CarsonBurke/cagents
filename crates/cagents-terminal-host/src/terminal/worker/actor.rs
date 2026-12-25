@@ -995,13 +995,7 @@ impl Worker {
                 break;
             }
             if self.published.interrupt_requested.load(Ordering::Acquire) {
-                let boundary = self.interrupt_input_with_carried(carried_command.as_ref());
-                if carried_command
-                    .as_ref()
-                    .is_some_and(|command| is_cancelable_input_before(command, boundary))
-                {
-                    carried_command = None;
-                }
+                self.interrupt_input_with_carried(&mut carried_command);
             }
             let close = self
                 .published
@@ -2174,7 +2168,7 @@ impl Worker {
                 self.flush_pty_input();
                 if !self
                     .pending_input
-                    .admit_packet(&encoded, self.current_admission.clone())
+                    .admit_owed_release(&encoded, self.current_admission.clone())
                 {
                     self.input_backpressure("write encoded release");
                     return;
@@ -2774,17 +2768,19 @@ impl Worker {
             if let Some(reports) = &mut self.conversation_reports {
                 reports.suspend();
             }
+            // The next daemon reads the record as soon as the holder is free.
+            self.published.freeze_typed();
             if let Err(error) = self
                 .holder
                 .detach(socket, &screen, Some(self.applied_parser_size))
             {
+                self.published.thaw_typed();
                 if let Some(reports) = &mut self.conversation_reports {
                     reports.resume();
                 }
                 return Err(error);
             }
             self.carried = true;
-            self.published.freeze_typed();
             self.complete_input_handoff();
             Ok(Carried {
                 size: self.current_size,
@@ -3836,10 +3832,11 @@ impl Worker {
 
     #[cfg(test)]
     pub(super) fn interrupt_input(&mut self) -> u64 {
-        self.interrupt_input_with_carried(None)
+        self.interrupt_input_with_carried(&mut None)
     }
 
-    pub(super) fn interrupt_input_with_carried(&mut self, carried: Option<&Command>) -> u64 {
+    /// `carried` is the loop's own next command, dropped if it is older input.
+    pub(super) fn interrupt_input_with_carried(&mut self, carried: &mut Option<Command>) -> u64 {
         let (boundary, mut key, interrupt_claim, _interrupt_ticket, typed) = {
             let mut order = self
                 .published
@@ -3854,7 +3851,7 @@ impl Worker {
                 order.interrupt_key.take(),
                 order.interrupt_claim.take(),
                 order.interrupt_ticket.take(),
-                std::mem::take(&mut order.interrupt_typed),
+                order.interrupt_typed.take(),
             )
         };
         if let Some(input) = &mut key
@@ -3877,10 +3874,12 @@ impl Worker {
         let can_flush_kernel = self.pending_input.can_flush_kernel();
         let pending_before_cancel = self.pending_input.len();
         self.pending_input.cancel();
-        // The loop drops its coalesced local owner after this call. Account
-        // for that exact older-generation input without moving its custody.
-        let mut discarded_unsent = self.pending_input.len() < pending_before_cancel
-            || carried.is_some_and(|command| is_cancelable_input_before(command, boundary));
+        // All of it goes before the interrupt is sent: what is still there
+        // when this daemon dies would be typed after it.
+        let older = carried.take_if(|command| is_cancelable_input_before(command, boundary));
+        let mut discarded_unsent =
+            self.pending_input.len() < pending_before_cancel || older.is_some();
+        drop(older);
         self.retained_commands.retain(|command| {
             let keep = !is_cancelable_input_before(command, boundary);
             discarded_unsent |= !keep;
@@ -3936,8 +3935,8 @@ impl Worker {
             self.handle_command(command);
         }
         let _admitted = if conventional_interrupt {
-            // Settled once it's sent, as they are dropped after this.
-            for typed in &typed {
+            // Settled once it's sent, as it is dropped after this.
+            if let Some(typed) = &typed {
                 typed.writing(0, 1);
             }
             // Reply and cleanup sends above may have started a protocol
@@ -3949,10 +3948,10 @@ impl Worker {
             release.text = None;
             let paired = encode_key_input(&self.terminal, &mut self.key_encoder, release)
                 .is_ok_and(|bytes| !bytes.is_empty());
-            let admission = if typed.is_empty() {
-                self.current_admission.clone()
-            } else {
+            let admission = if typed.is_some() {
                 Some(self.published.priority_permit.numbered(typed))
+            } else {
+                self.current_admission.clone()
             };
             let admitted = self.pending_input.admit_key(
                 &input,

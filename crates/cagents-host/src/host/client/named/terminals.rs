@@ -3,7 +3,7 @@
 use super::*;
 use crate::terminal::{
     InputNumber,
-    typing::{TypedInput, Typing},
+    typing::{TypedInput, Typing, TypingReply},
 };
 
 pub(super) fn recover(
@@ -149,20 +149,24 @@ pub(super) fn typing(
             .presentation()
             .surface_handle(client_id, terminal)?
             .begin_typing(writer, first),
-        Some(input) => super::super::dispatch::terminals::type_in(
-            host,
-            client_id,
-            terminal,
-            input.input,
-            Some(InputNumber {
-                execution: input.execution,
-                writer,
-                number: input.number,
-                after: input.after,
-                first,
-            }),
-        )?
-        .typing(writer),
+        Some(input) => {
+            let (handle, taken) = super::super::dispatch::terminals::type_in(
+                host,
+                client_id,
+                terminal,
+                input.input,
+                Some(InputNumber {
+                    execution: input.execution,
+                    writer,
+                    number: input.number,
+                    after: input.after,
+                    first,
+                }),
+            )?;
+            handle
+                .typing(writer)
+                .map(|reply| TypingReply { taken, ..reply })
+        }
     };
     let answer =
         reached.map_err(|error| super::super::dispatch::terminals::refusal(host, error))?;

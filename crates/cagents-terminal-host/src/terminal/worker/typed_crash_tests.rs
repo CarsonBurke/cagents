@@ -110,14 +110,18 @@ fn daemon(directory: &Path) -> ! {
         };
         let reply = match input {
             Some(input) => {
-                if let Some(claim) = handle.claim_input(typing).unwrap() {
-                    handle.type_in(input, claim).unwrap();
+                match handle.claim_input(typing).unwrap() {
+                    Claimed::New(claim) => handle.type_in(input, claim).unwrap(),
+                    Claimed::Taken => {}
+                    Claimed::Missing => panic!("{typing:?} follows nothing"),
                 }
                 handle.typing(typing.writer)
             }
             None => handle.begin_typing(typing.writer, typing.first),
         };
-        let TypingReply { execution, known } = reply.unwrap();
+        let TypingReply {
+            execution, known, ..
+        } = reply.unwrap();
         let reply = (execution, known.before, known.through, known.uncertain);
         println!("\ntyped {}", serde_json::to_string(&reply).unwrap());
     }
@@ -146,7 +150,10 @@ fn measure(handle: &TerminalHandle, received: &Path) -> ! {
                     after: 0,
                     first: number,
                 };
-                handle.claim_input(number).unwrap().unwrap()
+                match handle.claim_input(number).unwrap() {
+                    Claimed::New(claim) => claim,
+                    other => panic!("{number:?}: {other:?}"),
+                }
             };
             handle.type_in(input, claim).unwrap();
             handle.typing(writer).unwrap();
@@ -217,6 +224,7 @@ impl Daemon {
         let (execution, before, through, uncertain) = serde_json::from_str(&reply).unwrap();
         TypingReply {
             execution,
+            taken: true,
             known: Known {
                 before,
                 through,
@@ -292,6 +300,7 @@ fn what_is_typed_survives_killed_daemons_exactly_once() {
         let TypingReply {
             execution: runs,
             known,
+            ..
         } = host.reply();
         assert_eq!(*execution.get_or_insert(runs), runs);
         assert_eq!(known.before, daemon > 0);

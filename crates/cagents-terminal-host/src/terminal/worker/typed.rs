@@ -77,16 +77,23 @@ impl InputNumber {
 /// which nobody would send again.
 #[derive(Debug, Default)]
 #[must_use = "its number is settled with nothing typed"]
-pub struct InputClaim(pub(super) Option<Arc<Typed>>);
+pub struct InputClaim<'a> {
+    pub(super) typed: Option<Arc<Typed>>,
+    /// Nobody else claims a number before this one is on its way or refused.
+    /// A writer has two connections for a moment, and what one of them hears
+    /// is taken must not be overtaken by what it sends next.
+    _order: Option<MutexGuard<'a, ()>>,
+}
 
-pub(super) enum Claim {
-    New(Arc<Typed>),
-    /// Written, dropped or still waiting to be written.
+/// What a terminal makes of a number.
+#[derive(Debug)]
+pub enum Claimed<'a> {
+    New(InputClaim<'a>),
+    /// Written, dropped or on its way to the program.
     Taken,
-    /// Too far ahead of what is settled or taken, or no writer's number.
-    Full,
-    /// Meant for another execution, or for the daemon after this one.
-    Closed,
+    /// The input it follows isn't here, or nothing is known of its writer,
+    /// which has to meet this terminal again.
+    Missing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +117,9 @@ struct Front {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Writer {
     id: Uuid,
+    /// An input of it was taken. Until then this says nothing: a daemon that
+    /// lost its record may have made it when it was met.
+    typed: bool,
     used: u64,
     through: u64,
     /// Settled numbers beyond `through`, by `number % WINDOW`.
@@ -124,6 +134,7 @@ impl Writer {
     fn new(id: Uuid, through: u64) -> Self {
         Self {
             id,
+            typed: false,
             used: 0,
             through,
             later: [0; WINDOW_WORDS],
@@ -179,14 +190,30 @@ impl Writer {
         self.drop_settled_fronts();
     }
 
-    fn settle(&mut self, number: u64) {
-        self.pending.remove(&number);
+    fn mark_settled(&mut self, number: u64) {
         if !self.is_settled(number) && number <= self.through + WINDOW {
             let (word, bit) = Self::bit(number);
             self.later[word] |= bit;
-            self.advance();
         }
+    }
+
+    fn settle(&mut self, number: u64) {
+        self.pending.remove(&number);
+        self.mark_settled(number);
+        self.advance();
         self.drop_settled_fronts();
+    }
+
+    /// An interrupt drops what was typed before it, also what was turned away
+    /// and would come again. The program still gets the rest of what it has
+    /// the start of.
+    fn overtake(&mut self, interrupt: u64) {
+        for number in self.through + 1..interrupt.min(self.through + WINDOW) {
+            if !self.pending.contains(&number) && self.front(number).is_none() {
+                self.mark_settled(number);
+            }
+        }
+        self.advance();
     }
 
     fn drop_settled_fronts(&mut self) {
@@ -206,23 +233,22 @@ impl Writer {
     }
 
     fn set_front(&mut self, front: Front) {
-        let index = self
+        let known = |known: &Option<Front>| known.map(|known| known.number);
+        let place = self
             .fronts
             .iter()
-            .position(|known| known.is_some_and(|known| known.number == front.number))
-            .or_else(|| self.fronts.iter().position(Option::is_none));
-        debug_assert!(
-            index.is_some(),
-            "more part-written inputs than one writer has"
-        );
-        if let Some(index) = index {
-            self.fronts[index] = Some(front);
+            .position(|place| known(place) == Some(front.number))
+            // An empty place, or that of the oldest one, which a writer that
+            // sends all it keeps again has long settled.
+            .or_else(|| (0..FRONTS).min_by_key(|index| known(&self.fronts[*index])));
+        if let Some(place) = place {
+            self.fronts[place] = Some(front);
         }
     }
 
     fn known(&self) -> Known {
         Known {
-            before: true,
+            before: self.typed,
             through: self.through,
             uncertain: self.uncertain,
         }
@@ -231,6 +257,7 @@ impl Writer {
     fn encode(&self) -> [u8; SLOT] {
         let mut slot = Encoder::new();
         slot.bytes(self.id.as_bytes());
+        slot.number(self.typed.into());
         slot.number(self.used);
         slot.number(self.through);
         slot.number(self.uncertain);
@@ -263,6 +290,7 @@ impl Writer {
             return None;
         }
         let mut writer = Self::new(id, 0);
+        writer.typed = slot.number() != 0;
         writer.used = slot.number();
         writer.through = slot.number();
         writer.uncertain = slot.number();
@@ -423,6 +451,8 @@ pub(super) struct Ledger {
     /// Names what the terminal runs. Input meant for another execution is
     /// never written to it.
     execution: Uuid,
+    /// Held from the claim of an input until it is on its way.
+    order: Mutex<()>,
     state: Mutex<State>,
 }
 
@@ -431,6 +461,7 @@ impl Ledger {
     pub(super) fn memory(execution: Uuid) -> Arc<Self> {
         Arc::new(Self {
             execution,
+            order: Mutex::default(),
             state: Mutex::new(State {
                 storage: None,
                 writers: Vec::new(),
@@ -487,17 +518,13 @@ impl Ledger {
         if state.frozen {
             return Err(TerminalSendError::Closed);
         }
-        let before = state.position(writer).is_some();
         let index = state
             .position_or_new(writer, first)
             .ok_or(TerminalSendError::Full)?;
         state.use_now(index);
         state.writers[index].forget_below(first);
         state.store(index);
-        Ok(Known {
-            before,
-            ..state.writers[index].known()
-        })
+        Ok(state.writers[index].known())
     }
 
     pub(super) fn known(&self, writer: Uuid) -> Known {
@@ -507,54 +534,68 @@ impl Ledger {
             .map_or_else(Known::default, |index| state.writers[index].known())
     }
 
-    pub(super) fn claim(self: &Arc<Self>, input: InputNumber) -> Claim {
+    pub(super) fn claim(
+        self: &Arc<Self>,
+        input: InputNumber,
+    ) -> Result<Claimed<'_>, TerminalSendError> {
         if input
             .execution
             .is_some_and(|execution| execution != self.execution)
         {
-            return Claim::Closed;
+            return Err(TerminalSendError::Closed);
         }
         if !input.is_valid() {
-            return Claim::Full;
+            return Err(TerminalSendError::Full);
         }
+        let order = self.order.lock().unwrap_or_else(|p| p.into_inner());
         let mut state = self.state();
         // The next daemon may have the file by now.
         if state.frozen {
-            return Claim::Closed;
+            return Err(TerminalSendError::Closed);
         }
-        let new = state.position(input.writer).is_none();
-        let Some(index) = state.position_or_new(input.writer, input.first.min(input.number)) else {
-            return Claim::Full;
+        // One that made room for others has to be met again: what it was told
+        // of its earlier input is all that is left of that.
+        let Some(index) = state.position(input.writer) else {
+            return Ok(Claimed::Missing);
         };
         state.use_now(index);
         let writer = &mut state.writers[index];
         writer.forget_below(input.first.min(input.number));
-        let claim = if writer.has(input.number) {
-            Claim::Taken
-        } else if input.number > writer.through + WINDOW || !writer.has(input.after) {
-            Claim::Full
-        } else {
-            writer.pending.insert(input.number);
-            Claim::New(Arc::new(Typed {
+        if writer.has(input.number) {
+            return Ok(Claimed::Taken);
+        }
+        if input.number > writer.through + WINDOW {
+            return Err(TerminalSendError::Full);
+        }
+        if !writer.has(input.after) {
+            return Ok(Claimed::Missing);
+        }
+        writer.pending.insert(input.number);
+        // From here on its record counts. What else changed is stored before
+        // it is written.
+        if !std::mem::replace(&mut writer.typed, true) {
+            state.store(index);
+        }
+        Ok(Claimed::New(InputClaim {
+            typed: Some(Arc::new(Typed {
                 ledger: Arc::clone(self),
                 writer: input.writer,
                 number: input.number,
                 encoded: AtomicU64::new(0),
                 refused: AtomicBool::new(false),
-            }))
-        };
-        // One without a record of its writer would have to be taken for lost
-        // when this daemon dies. What else changed is stored before it is
-        // written.
-        if new {
-            state.store(index);
-        }
-        claim
+            })),
+            _order: Some(order),
+        }))
     }
 
     /// Leaves everything not yet written to the next daemon.
     pub(super) fn freeze(&self) {
         self.state().frozen = true;
+    }
+
+    /// The terminal stays with this daemon after all.
+    pub(super) fn thaw(&self) {
+        self.state().frozen = false;
     }
 
     fn change(&self, writer: Uuid, change: impl FnOnce(&mut Writer) -> bool) {
@@ -600,15 +641,28 @@ impl Typed {
         self.encoded.fetch_add(length as u64, Ordering::Relaxed)
     }
 
+    /// It is an interrupt that is on its way, and drops what was typed before.
+    pub(super) fn overtake(&self) {
+        self.ledger.change(self.writer, |writer| {
+            writer.overtake(self.number);
+            false
+        });
+    }
+
+    fn front(&self) -> Option<Front> {
+        let state = self.ledger.state();
+        let index = state.position(self.writer)?;
+        state.writers[index].front(self.number)
+    }
+
+    /// An earlier daemon died writing it.
+    pub(super) fn is_torn(&self) -> bool {
+        self.front().is_some_and(|front| front.stage == Stage::Torn)
+    }
+
     /// What an earlier daemon left of the bytes from `start` to `end`.
     pub(super) fn owed(&self, start: u64, end: u64) -> Owed {
-        let front = {
-            let state = self.ledger.state();
-            state
-                .position(self.writer)
-                .and_then(|index| state.writers[index].front(self.number))
-        };
-        let Some(front) = front else {
+        let Some(front) = self.front() else {
             return Owed::From(0);
         };
         let length = (end - start) as usize;
@@ -659,11 +713,12 @@ impl Drop for Typed {
     fn drop(&mut self) {
         let refused = self.refused.load(Ordering::Acquire);
         let mut state = self.ledger.state();
-        let frozen = state.frozen;
+        // A worker that panics drops what it hasn't written.
+        let left = state.frozen || std::thread::panicking();
         let Some(index) = state.position(self.writer) else {
             return;
         };
-        if refused || frozen {
+        if refused || left {
             state.writers[index].pending.remove(&self.number);
         } else {
             state.writers[index].settle(self.number);
@@ -808,15 +863,28 @@ mod tests {
 
     fn take(ledger: &Arc<Ledger>, input: InputNumber) -> Arc<Typed> {
         match ledger.claim(input) {
-            Claim::New(typed) => typed,
-            Claim::Taken => panic!("{input:?} was taken"),
-            Claim::Full => panic!("{input:?} doesn't fit"),
-            Claim::Closed => panic!("{input:?} came too late"),
+            Ok(Claimed::New(claim)) => claim.typed.unwrap(),
+            other => panic!("{input:?}: {other:?}"),
         }
     }
 
     fn is_taken(ledger: &Arc<Ledger>, input: InputNumber) -> bool {
-        matches!(ledger.claim(input), Claim::Taken)
+        matches!(ledger.claim(input), Ok(Claimed::Taken))
+    }
+
+    fn is_missing(ledger: &Arc<Ledger>, input: InputNumber) -> bool {
+        matches!(ledger.claim(input), Ok(Claimed::Missing))
+    }
+
+    fn refusal(ledger: &Arc<Ledger>, input: InputNumber) -> Option<TerminalSendError> {
+        ledger.claim(input).err()
+    }
+
+    /// A ledger without a file that has met the writer it returns.
+    fn met() -> (Arc<Ledger>, Uuid) {
+        let (ledger, writer) = (Ledger::memory(Uuid::new_v4()), Uuid::new_v4());
+        ledger.begin(writer, 1).unwrap();
+        (ledger, writer)
     }
 
     #[test]
@@ -846,7 +914,10 @@ mod tests {
         // Leaving in good order: what is dropped now wasn't written.
         second.freeze();
         drop(again);
-        assert!(matches!(second.claim(number(writer, 2, 1)), Claim::Closed));
+        assert_eq!(
+            refusal(&second, number(writer, 2, 1)),
+            Some(TerminalSendError::Closed)
+        );
         assert_eq!(second.begin(writer, 2), Err(TerminalSendError::Closed));
 
         let third = terminal.open();
@@ -860,6 +931,7 @@ mod tests {
         let terminal = Terminal::new();
         let writer = Uuid::new_v4();
         let ledger = terminal.open();
+        ledger.begin(writer, 1).unwrap();
         let mut inputs = (1..=5)
             .map(|index| Some(take(&ledger, number(writer, index, 1))))
             .collect::<Vec<_>>();
@@ -878,8 +950,7 @@ mod tests {
 
     #[test]
     fn an_input_never_overtakes_one_that_was_turned_away() {
-        let ledger = Ledger::memory(Uuid::new_v4());
-        let writer = Uuid::new_v4();
+        let (ledger, writer) = met();
         let after = |index: u64, after: u64| InputNumber {
             after,
             ..number(writer, index, 1)
@@ -887,29 +958,72 @@ mod tests {
         let first = take(&ledger, after(1, 0));
         first.refuse();
         drop(first);
-        assert!(matches!(ledger.claim(after(2, 1)), Claim::Full));
+        assert!(is_missing(&ledger, after(2, 1)));
         let first = take(&ledger, after(1, 0));
         // On its way is far enough, and so is given up.
         let second = take(&ledger, after(2, 1));
-        assert!(matches!(ledger.claim(after(4, 3)), Claim::Full));
+        assert!(is_missing(&ledger, after(4, 3)));
         let fourth = take(&ledger, after(4, 2));
-        assert!(matches!(ledger.claim(after(5, 5)), Claim::Full));
+        assert_eq!(refusal(&ledger, after(5, 5)), Some(TerminalSendError::Full));
         drop((first, second, fourth));
         assert_eq!(ledger.known(writer).through, 2);
     }
 
     #[test]
-    fn numbers_a_writer_gave_up_dont_hold_the_window() {
-        let ledger = Ledger::memory(Uuid::new_v4());
+    fn an_interrupt_drops_what_was_turned_away_before_it() {
+        let terminal = Terminal::new();
         let writer = Uuid::new_v4();
+        let first = terminal.open();
+        first.begin(writer, 1).unwrap();
+        let paste = take(&first, number(writer, 1, 1));
+        paste.wrote(3, 9);
+        std::mem::forget(paste);
+
+        let ledger = terminal.open();
+        ledger.begin(writer, 1).unwrap();
+        let waiting = take(&ledger, number(writer, 3, 1));
+        let refused = take(&ledger, number(writer, 5, 1));
+        refused.refuse();
+        drop(refused);
+        let interrupt = take(&ledger, number(writer, 6, 1));
+        interrupt.overtake();
+        // The paste still has to be closed, and the third is on its way.
+        assert_eq!(ledger.known(writer).through, 0);
+        assert!(is_taken(&ledger, number(writer, 2, 1)));
+        assert!(is_taken(&ledger, number(writer, 4, 1)));
+        assert_eq!(
+            take(&ledger, number(writer, 1, 1)).owed(0, 9),
+            Owed::From(3)
+        );
+        assert_eq!(ledger.known(writer).through, 2);
+        drop((waiting, interrupt));
+        assert_eq!(ledger.known(writer).through, 6);
+    }
+
+    #[test]
+    fn a_claim_waits_until_the_one_before_is_on_its_way() {
+        let (ledger, writer) = met();
+        let Ok(Claimed::New(first)) = ledger.claim(number(writer, 1, 1)) else {
+            panic!("the first number is new");
+        };
+        assert!(ledger.order.try_lock().is_err());
+        let typed = first.typed.clone();
+        drop(first);
+        assert!(is_taken(&ledger, number(writer, 1, 1)));
+        drop(typed);
+    }
+
+    #[test]
+    fn numbers_a_writer_gave_up_dont_hold_the_window() {
+        let (ledger, writer) = met();
         let refused = take(&ledger, number(writer, 1, 1));
         refused.refuse();
         drop(refused);
         let last = take(&ledger, number(writer, WINDOW, 1));
-        assert!(matches!(
-            ledger.claim(number(writer, WINDOW + 1, 1)),
-            Claim::Full
-        ));
+        assert_eq!(
+            refusal(&ledger, number(writer, WINDOW + 1, 1)),
+            Some(TerminalSendError::Full)
+        );
         // Refused, so it can still be sent.
         drop(take(&ledger, number(writer, 1, 1)));
         let next = take(&ledger, number(writer, WINDOW + 1, WINDOW));
@@ -927,6 +1041,7 @@ mod tests {
         let terminal = Terminal::new();
         let writer = Uuid::new_v4();
         let first = terminal.open();
+        first.begin(writer, 1).unwrap();
         let paste = take(&first, number(writer, 1, 1));
         assert_eq!(paste.encoded(100), 0);
         assert_eq!(paste.owed(0, 100), Owed::From(0));
@@ -962,7 +1077,9 @@ mod tests {
         let terminal = Terminal::new();
         let writer = Uuid::new_v4();
         let first = terminal.open();
+        first.begin(writer, 7).unwrap();
         let key = take(&first, number(writer, 7, 7));
+        assert!(!key.is_torn());
         key.writing(0, 1);
         std::mem::forget(key);
         let next = take(&first, number(writer, 8, 7));
@@ -975,6 +1092,7 @@ mod tests {
         }
         let second = terminal.open();
         let key = take(&second, number(writer, 7, 7));
+        assert!(key.is_torn());
         assert_eq!(key.owed(0, 1), Owed::End(1));
         drop(key);
         assert_eq!(second.known(writer).through, 7);
@@ -1035,11 +1153,11 @@ mod tests {
             if input.number <= known.through {
                 continue;
             }
-            let Claim::New(typed) = ledger.claim(input) else {
+            let Ok(Claimed::New(claim)) = ledger.claim(input) else {
                 continue;
             };
             let mut permit = Budget::new(1).try_acquire().unwrap();
-            Permit::attach_typed(&mut permit, typed);
+            Permit::attach_typed(&mut permit, claim.typed.unwrap());
             assert!(if index == PASTE {
                 queue.admit_paste(bytes, true, Some(permit))
             } else {
@@ -1117,8 +1235,11 @@ mod tests {
         let mut terminal = Terminal::new();
         let writer = Uuid::new_v4();
         let ledger = terminal.open();
-        drop(take(&ledger, number(writer, 1, 1)));
-        drop(take(&ledger, number(Uuid::new_v4(), 1, 1)));
+        let neighbour = Uuid::new_v4();
+        for writer in [writer, neighbour] {
+            ledger.begin(writer, 1).unwrap();
+            drop(take(&ledger, number(writer, 1, 1)));
+        }
         assert!(terminal.open().begin(writer, 1).unwrap().before);
 
         let file = options().open(terminal.path()).unwrap();
@@ -1132,7 +1253,10 @@ mod tests {
             execution: Some(Uuid::new_v4()),
             ..number(writer, 2, 1)
         };
-        assert!(matches!(damaged.claim(elsewhere), Claim::Closed));
+        assert_eq!(
+            refusal(&damaged, elsewhere),
+            Some(TerminalSendError::Closed)
+        );
 
         terminal.holder = Uuid::new_v4();
         assert!(terminal.open().state().writers.is_empty());
@@ -1142,7 +1266,21 @@ mod tests {
         std::fs::remove_file(terminal.path()).unwrap();
         std::os::unix::fs::symlink("/dev/null", terminal.path()).unwrap();
         assert!(!terminal.open().begin(writer, 1).unwrap().before);
-        assert!(terminal.open().begin(writer, 1).unwrap().before);
+        assert!(terminal.path().symlink_metadata().unwrap().is_file());
+    }
+
+    /// The first daemon to meet a writer after its record was lost can end
+    /// before the writer hears that it was.
+    #[test]
+    fn a_writer_is_only_known_by_what_it_typed() {
+        let terminal = Terminal::new();
+        let writer = Uuid::new_v4();
+        for _ in 0..2 {
+            assert!(!terminal.open().begin(writer, 7).unwrap().before);
+        }
+        let ledger = terminal.open();
+        std::mem::forget(take(&ledger, number(writer, 7, 7)));
+        assert!(terminal.open().begin(writer, 7).unwrap().before);
     }
 
     #[test]
@@ -1152,19 +1290,29 @@ mod tests {
         let writers = (0..WRITERS).map(|_| Uuid::new_v4()).collect::<Vec<_>>();
         let mut waiting = writers
             .iter()
-            .map(|writer| take(&ledger, number(*writer, 1, 1)))
+            .map(|writer| {
+                ledger.begin(*writer, 1).unwrap();
+                take(&ledger, number(*writer, 1, 1))
+            })
             .collect::<Vec<_>>();
         let late = Uuid::new_v4();
-        assert!(matches!(ledger.claim(number(late, 1, 1)), Claim::Full));
+        assert!(is_missing(&ledger, number(late, 1, 1)));
         assert_eq!(ledger.begin(late, 1), Err(TerminalSendError::Full));
         drop(waiting.remove(5));
         drop(waiting.remove(3));
+        ledger.begin(late, 1).unwrap();
         drop(take(&ledger, number(late, 1, 1)));
         assert_eq!(ledger.known(writers[3]), Known::default());
         assert!(ledger.known(writers[5]).before);
-        let next = terminal.open();
-        assert!(next.known(late).before);
-        assert_eq!(next.state().used, WRITERS as u64 + 1);
+        assert!(terminal.open().known(late).before);
+
+        // The one that made room types on, and has to be met again first.
+        let next = InputNumber {
+            after: 1,
+            ..number(writers[3], 2, 1)
+        };
+        assert!(is_missing(&ledger, next));
+        assert!(!ledger.begin(writers[3], 1).unwrap().before);
     }
 
     #[test]
@@ -1172,6 +1320,7 @@ mod tests {
         let terminal = Terminal::new();
         let writer = Uuid::new_v4();
         let ledger = terminal.open();
+        ledger.begin(writer, 1).unwrap();
         ledger.state().storage.as_mut().unwrap().file = File::open("/dev/null").unwrap();
         drop(take(&ledger, number(writer, 1, 1)));
         assert!(is_taken(&ledger, number(writer, 1, 1)));

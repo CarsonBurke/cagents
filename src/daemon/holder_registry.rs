@@ -777,6 +777,17 @@ fn retire_previous_boot_entries(directory: &crate::fs_safety::Root) -> io::Resul
     Ok(())
 }
 
+/// Whether the daemon can have made a file of this name for a terminal.
+#[cfg(feature = "host")]
+fn is_named_for_terminal(name: &Path) -> bool {
+    name.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            stem.parse::<TerminalId>()
+                .is_ok_and(|id| id.to_string() == stem)
+        })
+}
+
 #[cfg(all(feature = "host", any(test, target_os = "macos")))]
 fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Option<fs::Metadata> {
     let staging = name
@@ -789,13 +800,7 @@ fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Optio
                     .iter()
                     .all(|&byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         });
-    let named_for_terminal = name
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| {
-            stem.parse::<TerminalId>()
-                .is_ok_and(|id| id.to_string() == stem)
-        });
+    let named_for_terminal = is_named_for_terminal(name);
     let discovery = is_discovery_record(name.as_os_str()) && named_for_terminal;
     // Its holder ended with that boot, and only a daemon of that boot read it.
     let note = named_for_terminal
@@ -1183,6 +1188,7 @@ fn remove_orphaned_ledgers(directory: &Path) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().is_some_and(|extension| extension == TYPED)
+            && is_named_for_terminal(&path)
             && path
                 .with_extension("json")
                 .symlink_metadata()

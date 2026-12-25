@@ -548,20 +548,9 @@ os.write(1, b'NEXT_INPUT_OBSERVED\n')
         );
         interrupt.modifiers.control = true;
         handle.key(interrupt).unwrap();
-        let boundary = worker.interrupt_input_with_carried(carried.as_ref());
-        if queued == Some(2) {
-            assert_eq!(handle.command_budget().used(), 1);
-            assert!(
-                carried
-                    .as_ref()
-                    .is_some_and(|command| is_cancelable_input_before(command, boundary))
-            );
-            // Match the run loop: retain the exact owner through interruption,
-            // then drop it at the same captured generation boundary.
-            carried = None;
-            assert!(carried.is_none());
-            assert_eq!(handle.command_budget().used(), 0);
-        }
+        worker.interrupt_input_with_carried(&mut carried);
+        assert!(carried.is_none());
+        assert_eq!(handle.command_budget().used(), 0);
         observe(&mut worker, b"SIGINT_OBSERVED");
         assert!(worker.pending_input.is_empty());
         assert!(!worker.pending_input.can_flush_kernel());

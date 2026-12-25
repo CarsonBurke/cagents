@@ -1083,32 +1083,36 @@ impl TerminalHandle {
         let ledger = self.ledger()?;
         Ok(TypingReply {
             execution: ledger.execution(),
+            taken: true,
             known: ledger.begin(writer, first)?,
         })
     }
 
-    /// The right to type the input of this number, or None if it was taken
-    /// before.
-    pub fn claim_input(
-        &self,
-        number: InputNumber,
-    ) -> Result<Option<InputClaim>, TerminalSendError> {
-        match self.ledger()?.claim(number) {
-            typed::Claim::New(typed) => Ok(Some(InputClaim(Some(typed)))),
-            typed::Claim::Taken => Ok(None),
-            typed::Claim::Full => Err(TerminalSendError::Full),
-            typed::Claim::Closed => Err(TerminalSendError::Closed),
-        }
+    /// The right to type the input of this number, unless it was taken before
+    /// or can't be yet.
+    pub fn claim_input(&self, number: InputNumber) -> Result<Claimed<'_>, TerminalSendError> {
+        self.ledger()?.claim(number)
     }
 
-    pub fn type_in(&self, input: TypedInput, claim: InputClaim) -> Result<(), TerminalSendError> {
-        let InputClaim(typed) = claim;
-        self.try_numbered(self.typed_command(input), typed.clone())
-            .inspect_err(|_| {
-                if let Some(typed) = &typed {
-                    typed.refuse();
-                }
-            })
+    pub fn type_in(
+        &self,
+        input: TypedInput,
+        claim: InputClaim<'_>,
+    ) -> Result<(), TerminalSendError> {
+        let interrupts = input.is_interrupt();
+        let typed = claim.typed.as_ref();
+        if interrupts && typed.is_some_and(|typed| typed.is_torn()) {
+            // The program may have it, and can take a second one as the wish
+            // to end it.
+            return Ok(());
+        }
+        let sent = self.try_numbered(self.typed_command(input), typed.cloned());
+        match typed {
+            Some(typed) if sent.is_err() => typed.refuse(),
+            Some(typed) if interrupts => typed.overtake(),
+            _ => {}
+        }
+        sent
     }
 
     /// What this terminal runs, and what it knows of `writer`.
@@ -1116,6 +1120,7 @@ impl TerminalHandle {
         let ledger = self.ledger()?;
         Ok(TypingReply {
             execution: ledger.execution(),
+            taken: true,
             known: ledger.known(writer),
         })
     }
@@ -2238,7 +2243,7 @@ impl TerminalHandle {
                     );
                     let command = match typed {
                         Some(typed) => Command::Admitted {
-                            permit: published.priority_permit.numbered(vec![typed]),
+                            permit: published.priority_permit.numbered(Some(typed)),
                             command: Box::new(command),
                         },
                         None => command,

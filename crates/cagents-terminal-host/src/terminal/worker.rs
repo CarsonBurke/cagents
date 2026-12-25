@@ -35,7 +35,7 @@ use close_processes::{FrozenFamily, ObservedFamily, RootIdentity, SessionStatus}
 pub use last_agent::LastAgentHint;
 use pty_reader::Reader;
 use transcript::{TranscriptOptions, TranscriptWriter};
-pub use typed::{InputClaim, InputNumber};
+pub use typed::{Claimed, InputClaim, InputNumber};
 pub use viewport::ViewportAnchor;
 use viewport::{ViewportAnchors, ViewportPosition};
 
@@ -785,7 +785,7 @@ struct InputOrder {
     interrupt_key: Option<KeyInput>,
     interrupt_claim: Option<Arc<admission::Cleanup>>,
     interrupt_ticket: Option<admission::QueuedPress>,
-    interrupt_typed: Vec<Arc<typed::Typed>>,
+    interrupt_typed: Option<Arc<typed::Typed>>,
     next_sequence: u64,
     pending: VecDeque<Weak<u64>>,
 }
@@ -1111,9 +1111,12 @@ impl PublishedState {
             .checked_add(1)
             .expect("terminal input generation exhausted");
         order.interrupt_key = key;
-        // One already asked for and not taken yet becomes this one.
-        order.interrupt_typed.extend(typed);
+        // One already asked for and not sent yet becomes this one, and one
+        // number stands for both.
+        let replaced = typed.and_then(|typed| order.interrupt_typed.replace(typed));
         self.interrupt_requested.store(true, Ordering::Release);
+        drop(order);
+        drop(replaced);
         let _ = self.capture_tx.try_send(());
         true
     }
@@ -1170,6 +1173,17 @@ impl PublishedState {
     fn freeze_typed(&self) {
         if let Some(typed) = self.typed.get() {
             typed.freeze();
+        }
+    }
+
+    /// Handing the terminal over failed, and this daemon goes on writing,
+    /// unless it is ending too.
+    fn thaw_typed(&self) {
+        if let Some(typed) = self.typed.get() {
+            typed.thaw();
+            if self.shutdown_requested.load(Ordering::Acquire) {
+                typed.freeze();
+            }
         }
     }
 

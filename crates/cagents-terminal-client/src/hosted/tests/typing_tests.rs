@@ -57,6 +57,15 @@ impl Service {
     }
 
     fn reply(&mut self, request_id: u64) {
+        self.answer(request_id, true);
+    }
+
+    /// The daemon can't take it, as something is missing before it.
+    fn lacks(&mut self, request_id: u64) {
+        self.answer(request_id, false);
+    }
+
+    fn answer(&mut self, request_id: u64, taken: bool) {
         let reply = NamedEnvelope::new(
             PROTOCOL_VERSION,
             request_id,
@@ -64,6 +73,7 @@ impl Service {
             Typing::CAPABILITY,
             TypingReply {
                 execution: self.program,
+                taken,
                 known: self.known,
             },
         )
@@ -128,6 +138,25 @@ impl Service {
 
     fn type_text(&self, text: &str) {
         self.type_all(&[ClientCommand::Input(text.into())]);
+    }
+
+    fn turn_away(&mut self, request_id: u64) {
+        let taking_over = ServerMessage::Error(ProtocolError::new(
+            ProtocolErrorCode::TerminalUnavailable,
+            DAEMON_TAKING_OVER,
+            true,
+        ));
+        self.mock.send(Some(request_id), taking_over);
+    }
+
+    fn expect_rejection(&mut self) {
+        assert!(matches!(
+            self.mock
+                .handle
+                .events()
+                .recv_timeout(Duration::from_secs(2)),
+            Ok(TerminalEvent::InputRejected { .. })
+        ));
     }
 
     /// Nothing more was typed, and whether the person heard that something may
@@ -479,12 +508,7 @@ fn typing_that_was_turned_away_goes_to_the_next_daemon() {
     service.end(false);
     service.resume();
     let (request, _) = service.typing();
-    let taking_over = ServerMessage::Error(ProtocolError::new(
-        ProtocolErrorCode::TerminalUnavailable,
-        DAEMON_TAKING_OVER,
-        true,
-    ));
-    service.mock.send(Some(request), taking_over);
+    service.turn_away(request);
     service.end(false);
     service.resume();
     service.meet();
@@ -510,14 +534,7 @@ fn a_refused_input_is_told_and_forgotten() {
     service
         .mock
         .refuse(Some(request), ProtocolErrorCode::QueueFull, true);
-    assert!(matches!(
-        service
-            .mock
-            .handle
-            .events()
-            .recv_timeout(Duration::from_secs(2)),
-        Ok(TerminalEvent::InputRejected { .. })
-    ));
+    service.expect_rejection();
     service.end(false);
     service.resume();
     service.meet();
@@ -528,6 +545,148 @@ fn a_refused_input_is_told_and_forgotten() {
         [
             TypedInput::Bytes(b"1".to_vec()),
             TypedInput::Bytes(b"3".to_vec())
+        ]
+    );
+    service.finish(false);
+}
+
+fn texts(texts: &[&str]) -> Vec<TypedInput> {
+    texts
+        .iter()
+        .map(|text| TypedInput::Bytes(text.as_bytes().to_vec()))
+        .collect()
+}
+
+/// A daemon can finish taking over while it reads what was typed. What it could
+/// have taken by then has to wait for what it turned away.
+#[test]
+fn nothing_goes_ahead_of_what_was_turned_away() {
+    let mut service = Service::begin();
+    for text in ["1", "2", "3"] {
+        service.type_text(text);
+    }
+    let (first, _) = service.typing();
+    let (second, _) = service.typing();
+    let (third, _) = service.typing();
+    service.turn_away(first);
+    service.lacks(second);
+    service.lacks(third);
+    service.end(false);
+    service.resume();
+    service.meet();
+    service.serve(3);
+    assert_eq!(service.got, texts(&["1", "2", "3"]));
+    service.finish(false);
+}
+
+/// What followed an input that was refused was typed for what that would have
+/// done, and is refused with it.
+#[test]
+fn what_followed_a_refused_input_is_refused_too() {
+    let mut service = Service::begin();
+    for text in ["1", "2"] {
+        service.type_text(text);
+    }
+    let (first, _) = service.typing();
+    let (second, _) = service.typing();
+    service
+        .mock
+        .refuse(Some(first), ProtocolErrorCode::QueueFull, true);
+    service.lacks(second);
+    service.expect_rejection();
+    service.expect_rejection();
+    service.type_text("3");
+    service.serve(1);
+    assert_eq!(service.got, texts(&["3"]));
+    service.finish(false);
+}
+
+/// A daemon remembers only so many writers. One that made room for others goes
+/// on over the same connection.
+#[test]
+fn a_forgotten_view_introduces_itself_again() {
+    let mut service = Service::begin();
+    service.type_text("1");
+    service.serve(1);
+    service.type_text("2");
+    service.type_text("3");
+    let (second, _) = service.typing();
+    let (third, _) = service.typing();
+    service.forget();
+    service.lacks(second);
+    service.lacks(third);
+    service.meet();
+    service.serve(2);
+    assert_eq!(service.got, texts(&["1", "2", "3"]));
+    service.finish(false);
+}
+
+/// The program holds the key down whatever became of what was typed since.
+#[test]
+fn a_release_arrives_though_something_before_it_may_be_missing() {
+    let press = pressed(TerminalKey::Character('a'), KeyModifiers::default());
+    let release = KeyInput {
+        action: KeyAction::Release,
+        ..press.clone()
+    };
+    let mut service = Service::begin();
+    service.type_all(&[ClientCommand::Key(press.clone())]);
+    service.serve(1);
+    service.type_all(&[
+        ClientCommand::Input(b"2".to_vec()),
+        ClientCommand::Key(release.clone()),
+        ClientCommand::Input(b"4".to_vec()),
+    ]);
+    for _ in 0..3 {
+        service.typing();
+    }
+    service.end(false);
+    service.known.uncertain = 2;
+    service.resume();
+    service.meet();
+    service.serve(2);
+    assert_eq!(
+        service.got,
+        [
+            TypedInput::Key(press),
+            TypedInput::Bytes(b"2".to_vec()),
+            TypedInput::HeldKey(release),
+        ]
+    );
+    service.finish(true);
+}
+
+/// Ctrl+C drops what was typed before it, but the program saw that key go down.
+#[test]
+fn a_release_arrives_though_an_interrupt_dropped_it() {
+    let press = pressed(TerminalKey::Character('a'), KeyModifiers::default());
+    let release = KeyInput {
+        action: KeyAction::Release,
+        ..press.clone()
+    };
+    let mut service = Service::begin();
+    service.type_all(&[ClientCommand::Key(press.clone())]);
+    service.serve(1);
+    service.type_all(&[
+        ClientCommand::Key(release.clone()),
+        ClientCommand::Input(vec![3]),
+    ]);
+    let (second, _) = service.typing();
+    let (third, interrupt) = service.typing();
+    service.turn_away(second);
+    service.take(interrupt);
+    service.known.through = 3;
+    service.reply(third);
+    service.end(false);
+    service.resume();
+    service.meet();
+    service.serve(1);
+    assert_eq!(
+        service.got,
+        [
+            TypedInput::Key(press),
+            TypedInput::Bytes(vec![3]),
+            TypedInput::HeldKey(release),
         ]
     );
     service.finish(false);

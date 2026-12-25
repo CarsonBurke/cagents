@@ -44,6 +44,10 @@ struct Kept {
     command: ClientCommand,
     /// The number of the press that this releases.
     press: Option<u64>,
+    /// The one before it that the daemon was told of, 0 for none.
+    after: u64,
+    /// That one was refused for good, so this one is not to arrive either.
+    orphaned: bool,
     sent: Sent,
 }
 
@@ -173,10 +177,18 @@ impl Typist {
         if self.may_miss(known) {
             account.lost = true;
             // The daemon still gets the one it is about, which can be a paste
-            // that the program has to see the end of.
-            while let Some(after) = self.kept.pop_back_if(|kept| kept.number > known.uncertain) {
-                account.settled += usize::from(after.is_open());
-                self.release(after.number);
+            // that the program has to see the end of, and what lets go of a
+            // key or button that the program may hold down.
+            let (kept, dropped): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.kept)
+                .into_iter()
+                .partition(|kept| {
+                    kept.number <= known.uncertain
+                        || kept.press.is_some_and(|press| press <= known.uncertain)
+                });
+            self.kept = kept;
+            for kept in dropped {
+                account.settled += usize::from(kept.is_open());
+                self.release(kept.number);
             }
         }
         account.settled += self.settle(known.through);
@@ -264,10 +276,16 @@ impl Typist {
             self.down.push((held, number));
             None
         });
+        self.queue(number, command, press);
+    }
+
+    fn queue(&mut self, number: u64, command: ClientCommand, press: Option<u64>) {
         self.kept.push_back(Kept {
             number,
             command,
             press,
+            after: 0,
+            orphaned: false,
             sent: Sent::No,
         });
     }
@@ -293,7 +311,8 @@ impl Typist {
             Some(before) if !input.is_interrupt() => self.kept[before].number,
             _ => 0,
         };
-        self.kept[index].sent = Sent::Unanswered;
+        let kept = &mut self.kept[index];
+        (kept.sent, kept.after) = (Sent::Unanswered, after);
         Some((
             number,
             Typing {
@@ -321,8 +340,39 @@ impl Typist {
             account.settled += usize::from(kept.is_open());
             kept.sent = Sent::Taken;
         }
+        // An interrupt dropped what this daemon had turned away before. The
+        // release of a press that wasn't dropped with it is still owed.
+        let dropped = |kept: &&Kept| kept.number <= known.through && kept.sent == Sent::No;
+        let releases: Vec<_> = self
+            .kept
+            .iter()
+            .filter(dropped)
+            .filter(|kept| {
+                kept.press.is_some_and(|press| {
+                    let mut dropped = self.kept.iter().filter(dropped);
+                    dropped.all(|dropped| dropped.number != press)
+                })
+            })
+            .map(|kept| (kept.command.clone(), kept.press))
+            .collect();
         account.settled += self.settle(known.through);
+        for (command, press) in releases {
+            let number = self.next;
+            self.next += 1;
+            self.queue(number, command, press);
+        }
         account
+    }
+
+    /// The daemon did nothing with it, as it lacks the one typed before. If
+    /// that was refused for good, so is this one, and given back as such. Else
+    /// it is sent again.
+    pub(super) fn missing(&mut self, number: u64) -> Option<ClientCommand> {
+        if self.kept[self.position(number)?].orphaned {
+            return self.refused(number);
+        }
+        self.turned_away(number);
+        None
     }
 
     /// The daemon is ending or not yet up, and did nothing with it.
@@ -337,6 +387,9 @@ impl Typist {
     pub(super) fn refused(&mut self, number: u64) -> Option<ClientCommand> {
         let index = self.position(number)?;
         self.release(number);
+        for kept in &mut self.kept {
+            kept.orphaned |= kept.sent == Sent::Unanswered && kept.after == number;
+        }
         self.kept.remove(index).map(|kept| kept.command)
     }
 
