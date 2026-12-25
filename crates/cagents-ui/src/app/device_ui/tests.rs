@@ -8090,7 +8090,8 @@ fn an_update_keeps_the_unsaved_text_of_open_files() {
     ) else {
         return;
     };
-    let left = |place: &unsaved::Place| unsaved::find_other_than("", place).map(|left| left.text);
+    let left =
+        |place: &unsaved::Place| unsaved::find_other_than("", None, place).map(|left| left.text);
     assert_eq!(
         left(&device_place(directory.join("notes.txt"))).as_deref(),
         Some("!alpha")
@@ -8101,10 +8102,7 @@ fn an_update_keeps_the_unsaved_text_of_open_files() {
         .descriptor
         .worktree
         .join(pane.selected_path().expect("the open file"));
-    assert_eq!(
-        left(&unsaved::Place::new(None, path)).as_deref(),
-        Some("unsaved\n")
-    );
+    assert_eq!(left(&device_place(path)).as_deref(), Some("unsaved\n"));
 }
 
 /// Edits of an older version of the file say so until they are saved or

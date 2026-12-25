@@ -565,10 +565,14 @@ async fn an_update_leaves_a_window_whose_unsaved_text_cannot_be_kept() {
     // Copies have no place in this process.
     assert_eq!(app.window_update_blocker(), None);
     let answer = prepare_update(&mut app).await;
-    assert!(
-        answer.starts_with("error: ") && answer.contains("unsaved text"),
-        "{answer}"
-    );
+    assert!(answer.starts_with("error: "), "{answer}");
+    let waiting = app
+        .notices
+        .recent()
+        .find(|entry| entry.notice.key == Some(NoticeKey::UpdateWaiting))
+        .expect("the window says what the update waits for");
+    let cause = waiting.notice.details.as_deref().unwrap();
+    assert!(cause.contains("unsaved text"), "{cause}");
     assert!(!app.window_exit.update_prepared);
     assert!(app.dialogs.dirty_repository_close.is_none());
     assert_eq!(
