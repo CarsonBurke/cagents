@@ -88,6 +88,8 @@ impl Waits {
         }
         self.changing = false;
         self.refused = None;
+        // Nor does word that the answer is late.
+        self.awaited = None;
     }
 
     #[cfg(test)]

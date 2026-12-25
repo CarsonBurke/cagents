@@ -5392,10 +5392,10 @@ fn find_says_what_it_came_to_once() {
     );
 
     drop(found_before_the_window(&mut app, target));
-    assert!(said(&app).starts_with("1 match"), "{}", said(&app));
+    assert!(said(&app).starts_with("1 message"), "{}", said(&app));
     drop(find_navigation::step_for_test(&mut app, target, true));
     let at = said(&app);
-    assert!(at.starts_with("1 of 1"), "{at}");
+    assert!(at.starts_with("message 1 of 1"), "{at}");
     publish(&mut app, target, &handle, |snapshot| {
         snapshot
             .items
@@ -5405,7 +5405,7 @@ fn find_says_what_it_came_to_once() {
     drop(find_navigation::settle_current_find_for_test(
         &mut app, target,
     ));
-    assert_eq!(chat_runtime(&app, card).find_count(), "2 of 2");
+    assert_eq!(chat_runtime(&app, card).find_count(), "message 2 of 2");
     assert_eq!(said(&app), at, "the reader is where they were");
 
     drop(app.handle_chat_ui(Action::Find(target, String::new())));

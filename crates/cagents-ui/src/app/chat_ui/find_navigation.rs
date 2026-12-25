@@ -109,12 +109,24 @@ pub(super) struct Spoken {
 }
 /// What has a search said again once it changes. More matches that arrive
 /// while the reader stays at theirs do not.
-#[derive(PartialEq, Eq)]
 pub(super) struct Place {
-    /// The match the reader is at.
+    /// The message or step the reader is at.
     pub(super) item: Option<String>,
+    /// Which of its matches they are at, once that is known of one that holds
+    /// several.
+    pub(super) here: Option<usize>,
     pub(super) found: bool,
     pub(super) note: Option<String>,
+}
+impl Place {
+    /// Whether `now` is to be said after this. That a message they were told
+    /// of holds several matches is found out later, and is no other place.
+    pub(super) fn left_for(&self, now: &Self) -> bool {
+        self.item != now.item
+            || self.found != now.found
+            || self.note != now.note
+            || self.here.zip(now.here).is_some_and(|(from, to)| from != to)
+    }
 }
 /// The list of matches under the field.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

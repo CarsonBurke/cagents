@@ -188,11 +188,14 @@ impl Runtime {
         if self.find_error().is_some() || (whole.settled() && !whole.awaits_first()) {
             let at = Place {
                 item: whole.current().map(|hit| hit.item.clone()),
+                here: self.find_here().map(|(at, _)| at),
                 found: whole.len() > 0,
                 note: self.find_note().map(|(says, _)| says),
             };
-            if spoken.as_ref().is_none_or(|spoken| spoken.at != at) {
-                let count = Some(self.find_count()).filter(|count| !count.is_empty());
+            if let Some(spoken) = spoken.as_mut().filter(|spoken| !spoken.at.left_for(&at)) {
+                spoken.at.here = at.here.or(spoken.at.here);
+            } else {
+                let count = Some(self.find_counted(true)).filter(|count| !count.is_empty());
                 let words = match (count, &at.note) {
                     (Some(count), Some(note)) => format!("{count}. {note}"),
                     (Some(count), None) => count,
