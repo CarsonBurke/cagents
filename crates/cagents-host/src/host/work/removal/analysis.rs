@@ -6,7 +6,7 @@ use crate::{
     process::{
         CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
     },
-    repository::{KEEPING_REFS, git_read},
+    repository::{KEEPING_REFS, RefStorage, git_read},
     worktree_content::{
         Blocker, IgnoredEntry, Inspection, Request, Snapshot, Verdict, unfinished_operation,
     },
@@ -1042,11 +1042,12 @@ fn analyze_with(
     let admin = PathBuf::from(plain.line(["rev-parse", "--path-format=absolute", "--git-dir"])?);
     let common =
         PathBuf::from(plain.line(["rev-parse", "--path-format=absolute", "--git-common-dir"])?);
-    // Files-backend locks fence removal; reftable needs its own guarantee.
-    if plain
-        .answer(["config", "--get", "extensions.refStorage"])?
-        .is_some_and(|storage| storage.as_slice() != b"files\n")
-    {
+    let ref_storage = RefStorage::from_config_value(
+        plain
+            .answer(["config", "--get", "extensions.refStorage"])?
+            .as_deref(),
+    );
+    if ref_storage == RefStorage::Unsupported {
         return Ok(blocked(path, Blocker::RefStorage));
     }
 
@@ -1089,6 +1090,31 @@ fn analyze_with(
     };
     if let Some(operation) = unfinished_operation(&admin) {
         return Ok(blocked(path, Blocker::Operation(operation)));
+    }
+    // Under reftable, `CHERRY_PICK_HEAD` and `REVERT_HEAD` live in the ref
+    // store rather than as files in `admin`. `show-ref --exists` checks exact
+    // root pseudo-refs (ignoring branches or tags with the same short name)
+    // and exits with 0 when present and 2 when absent.
+    if ref_storage == RefStorage::Reftable {
+        for (name, operation) in [
+            (
+                "CHERRY_PICK_HEAD",
+                crate::worktree_content::Operation::CherryPick,
+            ),
+            ("REVERT_HEAD", crate::worktree_content::Operation::Revert),
+        ] {
+            let output = plain.output(&plain.command(["show-ref", "--exists", name]))?;
+            match output.exit_code {
+                Some(0) => return Ok(blocked(path, Blocker::Operation(operation))),
+                Some(2) => {}
+                _ => {
+                    return Err(ContentError::Git(format!(
+                        "git show-ref --exists {name} exited with {:?}",
+                        output.exit_code
+                    )));
+                }
+            }
+        }
     }
     // Per-worktree refs live in the admin directory removal deletes.
     let own_ref = plain.read([

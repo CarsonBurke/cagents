@@ -1624,8 +1624,8 @@ mod tests {
             &mut shell,
             &viewport,
         );
-        assert!(messages.is_empty());
         assert!(shell.is_layout_invalid());
+        assert!(messages.is_empty());
         node = card.as_widget_mut().layout(&mut tree, &renderer, &limits);
         let a11y =
             card.as_widget()

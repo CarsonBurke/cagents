@@ -1845,6 +1845,129 @@ fn a_prompt_reopens_a_chat_once_the_killed_daemons_provider_has_ended() {
     crate::host::finish_chat_shutdown(&next).unwrap();
 }
 
+/// A version that ran these providers itself leaves its agents without a helper
+/// to take up again, whether an update kills it or it stops by itself. The next
+/// prompt starts each conversation in one, which the agent then belongs to.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_helper_takes_over_the_agents_of_a_daemon_that_ran_them_itself() {
+    take_over_from_a_daemon_that_ran_them_itself(false);
+}
+
+/// A provider that can't open the conversation then costs the agent nothing but
+/// that prompt.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn agents_stay_open_where_a_helper_cannot_open_their_conversations() {
+    take_over_from_a_daemon_that_ran_them_itself(true);
+}
+
+fn take_over_from_a_daemon_that_ran_them_itself(refused_first: bool) {
+    const HELPERS: &str = "CAGENTS_RETAINED_ACTOR_FIXTURE";
+    if isolated_retained() {
+        return;
+    }
+    // SAFETY: this test has its process to itself, and runs no daemon yet.
+    unsafe { std::env::remove_var(HELPERS) };
+    let (earlier, request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    std::fs::create_dir_all(root.join("home/.gemini")).unwrap();
+    install_muse_account();
+    let person = Authority::default();
+    let agents =
+        [(Provider::Antigravity, "agy"), (Provider::Muse, "muse")].map(|(provider, program)| {
+            let state = install_fixture_provider(root, program, program);
+            let mut request = request.clone();
+            request.idempotency_key = program.into();
+            let Destination::New(spec) = &mut request.destination else {
+                unreachable!()
+            };
+            spec.provider = provider;
+            let accepted = submit(&earlier, &person, request).unwrap();
+            let first = settled(&earlier, accepted.run.id);
+            assert_eq!(first.state, State::Succeeded, "{first:?}");
+            let agent = accepted.agent.id;
+            let held = || super::resume::session_of(&earlier, agent);
+            eventually(
+                || held().launch.session_id.is_some(),
+                "the conversation got no name",
+            );
+            super::resume::pane_in_a_new_channel(
+                &earlier,
+                &root.join("project"),
+                crate::model::CardId::from_uuid(agent.as_uuid()),
+                held(),
+            );
+            (agent, held(), state)
+        });
+    for (_, held, _) in &agents {
+        assert!(!held.native_continuity.retains_provider());
+        let provider = earlier.lock().unwrap().chats[&held.id].handle();
+        let process = provider.provider_process().unwrap();
+        assert_eq!(unsafe { libc::kill(process.pid, libc::SIGKILL) }, 0);
+        eventually(|| provider.is_completed(), "the provider never ended");
+    }
+
+    // SAFETY: as above. Nothing else here reads or writes the environment now.
+    unsafe { std::env::set_var(HELPERS, "1") };
+    let (next, _, _) = fixture_after_a_restart();
+    let _lease = lost_helper::leased(&next);
+    let _notifications = lost_helper::notified(&next);
+    let ask = |agent, prompt: &str| {
+        let submitted = submit(
+            &next,
+            &person,
+            Submit {
+                name: None,
+                destination: Destination::Existing(agent),
+                prompt: prompt.into(),
+                idempotency_key: format!("{agent}: {prompt}"),
+            },
+        )
+        .unwrap();
+        settled(&next, submitted.run.id)
+    };
+    for (agent, held, state) in &agents {
+        if refused_first {
+            let signed_out = state.join("signed-out");
+            std::fs::write(&signed_out, "").unwrap();
+            let refused = ask(*agent, "While signed out");
+            assert_eq!(refused.state, State::Failed, "{refused:?}");
+            std::fs::remove_file(signed_out).unwrap();
+            let kept = registry(&next)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .agent(*agent)
+                .unwrap();
+            assert!(!kept.closed, "{refused:?}");
+            assert!(
+                super::resume::panes(&next).contains(&super::resume::session_of(&next, *agent))
+            );
+        }
+        for prompt in ["Carry on", "And once more"] {
+            let answered = ask(*agent, prompt);
+            assert_eq!(answered.state, State::Succeeded, "{answered:?}");
+            assert_eq!(prompts_with(state, prompt), 1);
+        }
+        // The same conversation goes on in the same pane, under this daemon.
+        let taken = super::resume::session_of(&next, *agent);
+        assert!(refused_first || taken.id == held.id);
+        assert_eq!(taken.launch.session_id, held.launch.session_id);
+        assert_eq!(taken.proof.as_ref(), Some(next.lock().unwrap().proof()));
+        assert!(taken.native_continuity.is_retained_actor(), "{taken:?}");
+        assert!(super::resume::panes(&next).contains(&taken));
+    }
+    crate::host::finish_chat_shutdown(&next).unwrap();
+}
+
 #[test]
 fn cli_resume_retries_the_unnamed_acp_agents_initial_prompt_once() {
     resume_unnamed_acp_agent(

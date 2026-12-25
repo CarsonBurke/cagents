@@ -185,6 +185,8 @@ pub(super) use kept_draft::tests as kept_draft_tests;
 pub(super) use new_chat_scope_tests::add_project;
 use pull_request_labels::LabelSources;
 #[cfg(test)]
+pub(super) use start_line::{answer_for_test, take_every_slot_for_test};
+#[cfg(test)]
 pub(super) use test_helpers::*;
 #[cfg(test)]
 pub(super) use unsent_answers::tests::begin as begin_answers;
@@ -259,6 +261,7 @@ mod selectable_prose;
 mod selection;
 mod sending_now;
 mod side_question;
+mod start_line;
 mod status;
 mod step;
 mod stopped;
@@ -270,6 +273,7 @@ mod tool_text;
 mod turn;
 mod unanswered;
 pub(super) use request_keys::SECOND_PRESS;
+pub(super) use text_copy::copy_saying;
 pub(super) use unanswered::{AfterSignIn, send_again_id};
 mod update_held;
 mod update_recovery;
@@ -875,6 +879,8 @@ struct Attempt {
     shared_attachment: Option<SharedChatAttachment>,
     /// Scope and observer proof for an attach that does not admit the view.
     reopening_admission: Option<(crate::workspace_model::views::Scope, HostSessionProof)>,
+    /// Its place behind the chats on screen, until it is shown.
+    behind: Option<start_line::Behind>,
 }
 
 impl Attempt {
@@ -1697,10 +1703,6 @@ impl State {
         )
     }
 
-    pub(super) fn transition_pending(&self) -> bool {
-        !self.phases.is_empty() || !self.abandoned.is_empty() || !self.retiring.is_empty()
-    }
-
     /// Whether closing the window now could lose track of a conversation. One
     /// that only reconnects to what its card already names is safe to leave:
     /// the next window reconnects to it the same way.
@@ -1716,6 +1718,9 @@ impl State {
             .chain(&self.rebinding)
             .map(|target| target.card)
             .chain(self.phases.iter().filter_map(|(card, phase)| {
+                if phase.waits_in_line() {
+                    return None;
+                }
                 let holds = match phase {
                     Phase::Starting(attempt) => {
                         !matches!(
@@ -1737,7 +1742,6 @@ impl State {
                 holds.then_some(*card)
             }))
     }
-
     /// Whether a closed chat's conversation is still being stopped. Its pane
     /// is gone, so this holds nothing the reader is looking at; only work that
     /// replaces the daemon or the process hearing its answer waits for it.

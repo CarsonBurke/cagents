@@ -870,6 +870,30 @@ wrap_resource_request_handler! {
     }
 }
 
+wrap_resource_request_handler! {
+    struct WaitClearBuilder;
+
+    // Holds a loopback navigation until Chromium finishes forgetting its
+    // host-wide certificate exceptions: see `host::wait_for_clear`.
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut cef::Request>,
+            callback: Option<&mut Callback>,
+        ) -> ReturnValue {
+            match (request, callback) {
+                (Some(request), Some(callback)) => {
+                    let url = CefString::from(&request.url()).to_string();
+                    host::wait_for_clear(url, callback)
+                }
+                _ => ReturnValue::CONTINUE,
+            }
+        }
+    }
+}
+
 wrap_request_handler! {
     struct RequestBuilder {
         pane: Pane,
@@ -994,10 +1018,11 @@ wrap_request_handler! {
         }
 
         // An agent's pane hears its main frame's responses, to tell the UI
-        // of a PDF it won't show. The person's hears of nothing but what is
-        // refused: CEF gives a request that is heard its cookies itself, even
-        // one a page makes of another site without them. It asks here again
-        // where a request is redirected.
+        // of a PDF it won't show. The person's hears of nothing except what is
+        // refused or a loopback navigation waiting for Chromium to finish
+        // clearing certificate exceptions: CEF gives a request that is heard
+        // its cookies itself, even one a page makes of another site without
+        // them. It asks here again where a request is redirected.
         fn resource_request_handler(
             &self,
             _browser: Option<&mut Browser>,
@@ -1010,8 +1035,13 @@ wrap_request_handler! {
         ) -> Option<ResourceRequestHandler> {
             let main = frame.is_some_and(|frame| frame.is_main() == 1);
             if !self.pane.1 {
-                let refused = !(is_navigation != 0 && main)
-                    && host::has_exceptions()
+                if is_navigation != 0 && main {
+                    let waits = request.is_some_and(|request| {
+                        host::waits_for_clear(&CefString::from(&request.url()).to_string())
+                    });
+                    return waits.then(WaitClearBuilder::new);
+                }
+                let refused = host::has_exceptions()
                     && request.is_some_and(|request| {
                         host::overreaching(&CefString::from(&request.url()).to_string())
                     });

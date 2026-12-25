@@ -7395,7 +7395,15 @@ fn shared_websocket_disconnect_preserves_unfinished_steps_and_edits() {
 
     disconnect.send(()).unwrap();
     let after = until(&handle, |snapshot| snapshot.exited && handle.is_completed());
+    assert!(
+        !handle.provider_confirmed_stopped(),
+        "a shared websocket disconnect does not prove the shared server stopped"
+    );
     handle.close().unwrap();
+    assert!(
+        !handle.provider_confirmed_stopped(),
+        "closing a disconnected shared websocket client still does not prove the shared server stopped"
+    );
     finish.send(()).unwrap();
     server.join().unwrap();
 
@@ -9688,6 +9696,15 @@ fn a_pending_answer_goes_only_to_the_request_as_read_and_only_once() {
             ]),
         })
     );
+    assert_eq!(handle.answer_declines(&request.id, "cancel"), Some(true));
+    assert_eq!(
+        handle.answer_declines(&request.id, "proceed_once"),
+        Some(false)
+    );
+    assert_eq!(
+        handle.answer_declines(&request.id, "proceed_always"),
+        Some(false)
+    );
     assert!(handle.request_summary(None).unwrap().quick.is_empty());
     let answer = |expected: super::super::Request, action: &str| crate::chat::PendingAnswer {
         answer: Command::Answer {
@@ -9738,6 +9755,7 @@ fn a_pending_answer_goes_only_to_the_request_as_read_and_only_once() {
         !snapshot.busy && snapshot.requests.is_empty()
     });
     assert!(answered.request_readings.is_empty());
+    assert!(answered.request_declines.is_empty());
     // Sent again, as by a retry, it finds nothing to answer.
     assert!(matches!(
         handle.answer_pending(answer(request.clone(), "proceed_once")),
@@ -10552,6 +10570,109 @@ fn a_reviewer_answers_with_a_decision_codex_lists() {
             .unwrap();
         until(&handle, |snapshot| snapshot.requests.is_empty());
     }
+}
+
+/// The actor records the provider adapter's exact `answer_declines` reading on
+/// each pending request, including opaque Codex `cancel` decisions and ACP
+/// options whose IDs or labels mislead by themselves.
+#[test]
+fn actor_records_exact_adapter_answer_declines() {
+    let directory = tempfile::tempdir().unwrap();
+    let (codex, request) = codex_asked(
+        directory.path(),
+        "item/commandExecution/requestApproval",
+        json!({"command": "make", "availableDecisions": ["accept", "decline", "cancel"]}),
+    );
+    let (handle, _) = asking(codex, &request);
+    let shown = handle.requests()[0].clone();
+    assert_eq!(handle.answer_declines(&shown.id, "decision-0"), Some(false));
+    assert_eq!(handle.answer_declines(&shown.id, "decision-1"), Some(true));
+    assert_eq!(handle.answer_declines(&shown.id, "decision-2"), Some(true));
+    assert_eq!(handle.plain_answer(&shown.id, "decision-2"), None);
+
+    let launch = super::super::Launch {
+        provider: crate::agent::Provider::Omp,
+        recipe: crate::model::LaunchRecipe {
+            program: "/opt/fake-acp-agent".into(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        },
+        session_id: None,
+        draft_model: None,
+    };
+    let (_spec, mut adapter) =
+        super::super::protocol::acp::create(&super::super::protocol::acp::TEST_PROFILE, &launch)
+            .unwrap();
+    let init = adapter.initialize().unwrap();
+    let opened = adapter
+        .receive(json!({
+            "jsonrpc": "2.0",
+            "id": init.writes[0]["id"],
+            "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}
+        }))
+        .unwrap();
+    adapter
+        .receive(json!({
+            "jsonrpc": "2.0",
+            "id": opened.writes[0]["id"],
+            "result": {"sessionId": "acp-session-1"}
+        }))
+        .unwrap();
+    adapter
+        .command(Command::Prompt {
+            text: "go".into(),
+            attachments: Vec::new(),
+            mode: super::super::PromptMode::Send,
+        })
+        .unwrap();
+    let step = adapter
+        .receive(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "acp-session-1",
+                "toolCall": {"toolCallId": "t1"},
+                "options": [
+                    {"optionId": "cancel", "name": "Always allow", "kind": "allow_always"},
+                    {"optionId": "always_refuse", "name": "Always refuse", "kind": "reject_once"},
+                    {"optionId": "reject_forever", "name": "Reject always", "kind": "reject_always"}
+                ]
+            }
+        }))
+        .unwrap();
+    let Some(Event::Request(request)) = step
+        .events
+        .into_iter()
+        .find(|event| matches!(event, Event::Request(_)))
+    else {
+        panic!("expected ACP permission request");
+    };
+    let (handle, _) = asking(adapter, &request);
+    let shown = handle.requests()[0].clone();
+    assert_eq!(handle.answer_declines(&shown.id, "cancel"), Some(false));
+    assert_eq!(
+        handle.answer_declines(&shown.id, "always_refuse"),
+        Some(true)
+    );
+    assert_eq!(
+        handle.answer_declines(&shown.id, "reject_forever"),
+        Some(true)
+    );
+    let always_refuse = shown
+        .actions
+        .iter()
+        .find(|choice| choice.id == "always_refuse")
+        .unwrap();
+    let reject_forever = shown
+        .actions
+        .iter()
+        .find(|choice| choice.id == "reject_forever")
+        .unwrap();
+    assert!(!crate::automations::prompts::outlasts_chat(always_refuse));
+    assert!(crate::automations::prompts::outlasts_chat(reject_forever));
 }
 
 /// An agent gives the answers that hold for one request, never one that lasts.
@@ -15335,6 +15456,54 @@ fn staged_flush_target_prefers_last_non_expendable_write() {
     pending.push_back(write(b"metadata", true));
     let target = Actor::staged_flush_target(&mut pending, pending_before).unwrap();
     assert_eq!(target.bytes, b"second");
+}
+
+#[test]
+fn provider_confirmed_stopped_tracks_confirmed_exit_and_excludes_history() {
+    let directory = tempfile::tempdir().unwrap();
+
+    let history_spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::History,
+        program: "unused-history-reader".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&history_spec, &mut initial).unwrap();
+    let history =
+        Handle::start(history_spec, Box::new(Echo), initial, store, None, |_| {}).unwrap();
+    assert!(!history.provider_confirmed_stopped());
+    history.close().unwrap();
+    assert!(
+        !history.provider_confirmed_stopped(),
+        "read-only history attachments must never report a confirmed provider stop"
+    );
+
+    let direct_spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&direct_spec, &mut initial).unwrap();
+    let direct = Handle::start(direct_spec, Box::new(Echo), initial, store, None, |_| {}).unwrap();
+    assert!(!direct.provider_confirmed_stopped());
+    direct.close().unwrap();
+    assert!(direct.is_completed());
+    assert!(direct.provider_confirmed_stopped());
 }
 
 #[test]

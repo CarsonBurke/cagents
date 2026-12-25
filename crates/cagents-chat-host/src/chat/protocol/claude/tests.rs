@@ -1922,7 +1922,93 @@ fn an_unanswered_permission_settings_read_is_retired_after_its_grace() {
         retried.events.as_slice(),
         [Event::Error { message, fatal: false }]
             if message.starts_with("Claude didn't confirm the permission settings change")
+                && chat::failure::permission::is_reported(message)
     ));
+}
+
+/// A change that waited for the settings to be read, and can't be made to what
+/// they turn out to be, says that it is the change that failed.
+#[test]
+fn a_deferred_permission_change_that_cannot_be_made_is_reported_as_one() {
+    let mut adapter = Claude::default();
+    let read = adapter.command(Command::RefreshPermissions).unwrap();
+    let deferred = adapter
+        .command(Command::UpdatePermissionSettings {
+            update: chat::PermissionSettingsUpdate::RemoveRule {
+                behavior: chat::PermissionBehavior::Allow,
+                rule: "Read(./docs/**)".into(),
+            },
+        })
+        .unwrap();
+    assert!(deferred.writes.is_empty() && deferred.events.is_empty());
+    let reported = adapter
+        .receive(json!({"type":"control_response","response":{
+            "subtype":"success","request_id":read.writes[0]["request_id"],
+            "response":{"effective":{},"sources":[]}
+        }}))
+        .unwrap();
+    assert!(reported.writes.is_empty());
+    let [
+        Event::PermissionSettings(_),
+        Event::Error {
+            message,
+            fatal: false,
+        },
+    ] = reported.events.as_slice()
+    else {
+        panic!("{:?}", reported.events);
+    };
+    assert_eq!(
+        message,
+        "Claude couldn't change its permission settings: \
+         Only this conversation's permission entries can be removed"
+    );
+    assert!(chat::failure::permission::is_reported(message));
+}
+
+/// A permission mode Claude refused is told from another setting it refused.
+#[test]
+fn only_a_refused_permission_mode_is_reported_as_one_of_permissions() {
+    for (command, of_permissions) in [
+        (
+            Command::SetPermissionMode {
+                mode: "acceptEdits".into(),
+            },
+            true,
+        ),
+        (Command::SetFastMode { enabled: true }, false),
+    ] {
+        let mut adapter = Claude {
+            ready: true,
+            fast_mode: Some(chat::FastMode::default()),
+            ..Claude::default()
+        };
+        let asked = adapter.command(command).unwrap();
+        let refused = adapter
+            .receive(json!({"type":"control_response","response":{
+                "subtype":"error","request_id":asked.writes[0]["request_id"],
+                "error":"unavailable"
+            }}))
+            .unwrap();
+        // The refused mode is told first, for the choice to go back.
+        let [
+            ..,
+            Event::Error {
+                message,
+                fatal: false,
+            },
+        ] = refused.events.as_slice()
+        else {
+            panic!("{:?}", refused.events);
+        };
+        assert_eq!(errors(&refused.events).len(), 1);
+        assert!(message.ends_with(": unavailable"), "{message}");
+        assert_eq!(
+            chat::failure::permission::is_reported(message),
+            of_permissions,
+            "{message}"
+        );
+    }
 }
 
 /// A read that fails says so plainly and leaves the settings last reported
@@ -2211,6 +2297,7 @@ fn a_permission_change_claude_took_but_could_not_confirm_is_not_called_refused()
         failed.events.as_slice(),
         [Event::Error { message, fatal: false }]
             if message == "Claude took the permission settings change but couldn't confirm it: settings file is busy"
+                && chat::failure::permission::is_reported(message)
     ));
 
     let next = adapter.command(allow_rule("Read(./src/**)")).unwrap();
@@ -2621,6 +2708,7 @@ fn silently_ignored_permission_edits_report_actual_metadata_and_actionable_error
             "did not apply"
         }));
         assert!(message.contains("actual settings"));
+        assert!(chat::failure::permission::is_reported(message), "{message}");
         assert!(adapter.permissions.is_some());
     }
 }
@@ -16003,6 +16091,38 @@ fn converted_chat_applies_configured_auto_before_its_first_prompt() {
 }
 
 #[test]
+fn a_chat_is_ready_once_it_shows_its_mode_and_models() {
+    let mut adapter = Claude::default();
+    let initialized = adapter.initialize().unwrap();
+    let step = adapter
+        .receive(reply(
+            initialized.writes[0]["request_id"].as_str().unwrap(),
+            json!({
+                "current_permission_mode": "plan",
+                "models": [{"value": "opus", "displayName": "Opus"}],
+            }),
+        ))
+        .unwrap();
+    let ready = step
+        .events
+        .iter()
+        .position(|event| *event == Event::Ready(true));
+    let (shown, later) = step.events.split_at(ready.unwrap());
+    assert!(shown.contains(&Event::PermissionMode(Some("plan".into()))));
+    assert!(
+        shown
+            .iter()
+            .any(|event| matches!(event, Event::Models { models, .. } if models.len() == 1))
+    );
+    assert!(!later.iter().any(|event| {
+        matches!(
+            event,
+            Event::PermissionMode(_) | Event::Models { .. } | Event::ActiveModel(_)
+        )
+    }));
+}
+
+#[test]
 fn auto_and_yolo_modes_are_advertised_and_sent_to_claude() {
     let mut adapter = Claude::default();
     let initialized = adapter.initialize().unwrap();
@@ -22584,7 +22704,7 @@ fn a_reset_forgets_the_discarded_conversations_correlations() {
         awaiting_courier: true,
         compaction_failed: true,
         trying_again: Some("Can't reach Claude".into()),
-        history_error: Some("unreadable".into()),
+        history_missing: Some(history_notice("unreadable", String::new())),
         refused_calls: vec![ScopedId::new(None, "call")],
         addressed_agents: HashSet::from(["agent-call".into()]),
         command_task_calls: VecDeque::from([("task".into(), "call".into())]),
@@ -22607,7 +22727,7 @@ fn a_reset_forgets_the_discarded_conversations_correlations() {
     assert!(!adapter.busy_only_for_courier());
     assert!(!adapter.compaction_failed);
     assert!(adapter.trying_again.is_none());
-    assert!(adapter.history_error.is_none());
+    assert!(adapter.history_missing.is_none());
     assert!(adapter.refused_calls.is_empty());
     assert!(adapter.addressed_agents.is_empty());
     assert!(adapter.command_task_calls.is_empty());
