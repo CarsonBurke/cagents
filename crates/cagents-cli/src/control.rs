@@ -71,6 +71,7 @@ use cagents::{
     model::{
         ChannelId, HostSessionProof, LaunchRecipe, TerminalContinuity, TerminalId, TerminalSession,
     },
+    serving_version,
     terminal::{
         self, TerminalSpawnOptions,
         ipc::{
@@ -597,6 +598,16 @@ where
         .as_deref()
         .is_none_or(|name| name == "local")
         && !cagents::device::is_remote();
+    // The service may have been replaced by a version that no longer reads this
+    // one's messages, while what started this command goes on. The serving
+    // version's CLI then does all of it: what this one would refuse, read or
+    // ask from here on, it can no longer do.
+    if local
+        && asks_the_service(&cli.command)
+        && let Some(serving) = serving_version::cli(serving_version::WAIT)
+    {
+        serving_version::become_cli(&serving, &arguments[1..]);
+    }
     if hosted
         && let Some(error) = match &cli.command {
             TopCommand::Account { command } => accounts::hosted_refusal(command),
@@ -1218,6 +1229,16 @@ where
             emit_error(cli.global.json, &error);
             error_exit_code(&error)
         }
+    }
+}
+
+/// Whether `command` is one the running service answers, rather than one that
+/// starts, ends or replaces it.
+fn asks_the_service(command: &TopCommand) -> bool {
+    match command {
+        TopCommand::Daemon { .. } | TopCommand::Ui { .. } => false,
+        TopCommand::Linear(_) => true,
+        command => staged_command_requires_daemon(command),
     }
 }
 

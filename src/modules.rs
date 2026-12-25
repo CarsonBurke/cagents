@@ -151,6 +151,7 @@ pub mod revision;
 #[doc(hidden)]
 pub use cagents_os::secure_file;
 mod selected_file_path;
+pub mod serving_version;
 #[cfg(feature = "host")]
 pub mod session_environment;
 pub mod settings;

@@ -441,7 +441,13 @@ restores already in progress retain their attachment-only intent.
 ## Older CLIs across an update
 
 A session carried across an update keeps running the `cagents` CLI it was
-launched with. The daemon still serves that CLI when its protocol is listed as
+launched with. Before a command asks anything of the daemon, that CLI asks which
+protocols the daemon reads. If its own isn't among them, the CLI of the version
+that serves takes its place, with the same arguments, input and environment, and
+the session's hooks and its scheduling tools do the same. Commands that start,
+stop, update or describe the daemon stay with the CLI they were given to.
+
+The daemon still serves an older CLI itself when its protocol is listed as
 an older client: currently protocol 128, the 0.1.3+local.c68275e94 line. Only
 a peer running the `cagents` executable is served this way, and not one
 running `cagents daemon bridge`, which relays a remote device's window. An
