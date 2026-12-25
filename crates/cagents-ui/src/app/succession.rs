@@ -573,11 +573,12 @@ impl Cagents {
             return true;
         }
         // In `Stage::Settled` with a wanted successor: hide the banner only
-        // when nothing is holding this window open (e.g. a brief retry after a
-        // key or single slow save), not when a dirty editor, download, or
-        // repeated save failure is keeping the window from changing on its own.
+        // when nothing lasting is holding this window open (a brief pause after
+        // a key or a single slow save shouldn't flash the mismatch banner), not
+        // when a dirty editor, download, or repeated save failure keeps the
+        // window from changing on its own.
         succession.following.wanted().is_some()
-            && !self.keeps_program()
+            && !self.keeps_program_other_than_typing()
             && succession.save_put_offs <= 1
     }
 
@@ -710,15 +711,19 @@ impl Cagents {
     /// Whether the person would lose something with this program that isn't
     /// carried over, or a change is under way that has to end here.
     fn keeps_program(&self) -> bool {
-        self.window_exit.update_prepared
-            || self.window_exit.exit.is_some()
-            || self.update_ui.updating()
-            || self.changes_under_way()
+        self.keeps_program_other_than_typing()
             // Otherwise it would go in the middle of a word.
             || TYPED
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_some_and(|typed| typed.elapsed() < TYPES)
+    }
+
+    fn keeps_program_other_than_typing(&self) -> bool {
+        self.window_exit.update_prepared
+            || self.window_exit.exit.is_some()
+            || self.update_ui.updating()
+            || self.changes_under_way()
             || self.chat_ui.dictation.listening()
             || self.a_download_holds_a_file()
             // The next program opens files while this one still runs, and only
