@@ -59,13 +59,15 @@ pub struct CopyRequest {
     pub(super) document: find_navigation::DocumentEpoch,
     pub(super) intent: text_copy::Intent,
     range: CopyRange,
-    purpose: Purpose,
+    pub(super) purpose: Purpose,
 }
 
 /// What selected text is wanted for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
     Copy,
+    /// To offer to a middle click, as text selected elsewhere is on Linux.
+    Primary,
     /// To write about, in the chat's own message.
     Quote,
 }
@@ -84,10 +86,14 @@ impl CopyRequest {
         document: find_navigation::DocumentEpoch,
         purpose: Purpose,
     ) -> Option<Self> {
+        let range = bookmark.range()?;
         Some(Self {
             document,
-            intent: text_copy::Intent::begin(),
-            range: bookmark.range()?,
+            intent: match purpose {
+                Purpose::Copy | Purpose::Quote => text_copy::Intent::begin(),
+                Purpose::Primary => text_copy::Intent::begin_primary(),
+            },
+            range,
             purpose,
         })
     }
@@ -128,6 +134,7 @@ impl CopyRequest {
         })
         .then(move |ready| match (ready, purpose) {
             (Some((intent, text)), Purpose::Copy) => intent.write_literal(text),
+            (Some((intent, text)), Purpose::Primary) => intent.write_primary(text),
             (Some((_, text)), Purpose::Quote) => {
                 cosmic::task::message(action(Action::QuoteWords(target, text)))
             }
@@ -1704,6 +1711,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
             self.request_catalog(shell);
         }
         let mut captured = false;
+        let mut finished = false;
         let visible = layout.bounds().intersection(viewport).unwrap_or_default();
         if state
             .pointer
@@ -1840,6 +1848,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                     state.extend(&read, block);
                 }
                 if release {
+                    finished = true;
                     state.dragging = false;
                     state.next_scroll = None;
                     if !state.moved
@@ -1899,31 +1908,32 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 state.link = None;
             }
             self.save_bookmark(state, &read);
-            if command == Some('c') {
+            let wanted = if command == Some('c') {
+                Some(Purpose::Copy)
+            } else {
+                (finished && state.anchor != state.end).then_some(Purpose::Primary)
+            };
+            if let Some(purpose) = wanted {
                 if let Some(request) = self.request {
-                    let range = self
-                        .bookmark
-                        .as_ref()
-                        .and_then(|bookmark| bookmark.borrow().range());
-                    if let Some(range) = range
+                    let copy = self.bookmark.as_ref().and_then(|bookmark| {
+                        CopyRequest::of(*bookmark.borrow(), request.document, purpose)
+                    });
+                    if let Some(copy) = copy
                         && let Some((target, _)) = &self.context
                     {
-                        shell.publish(action(Action::SelectionRequested(
-                            *target,
-                            Some(CopyRequest {
-                                document: request.document,
-                                intent: text_copy::Intent::begin(),
-                                range,
-                                purpose: Purpose::Copy,
-                            }),
-                        )));
+                        shell.publish(action(Action::SelectionRequested(*target, Some(copy))));
                         captured = true;
                     }
                 } else if let Some(ranges) = &ranges {
                     let text = read.copy(ranges);
                     if !text.is_empty() {
-                        text_copy::invalidate();
-                        clipboard.write(iced::advanced::clipboard::Kind::Standard, text);
+                        let kind = if purpose == Purpose::Primary {
+                            iced::advanced::clipboard::Kind::Primary
+                        } else {
+                            text_copy::invalidate();
+                            iced::advanced::clipboard::Kind::Standard
+                        };
+                        clipboard.write(kind, text);
                         captured = true;
                     }
                 }

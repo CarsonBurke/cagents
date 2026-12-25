@@ -4254,6 +4254,8 @@ struct SelectionBuild {
     job: u64,
     key: SelectionKey,
     copy: Option<selection::CopyRequest>,
+    /// What a middle click is to paste, which displaces no copy.
+    primary: Option<selection::CopyRequest>,
 }
 
 impl SelectionDocument {

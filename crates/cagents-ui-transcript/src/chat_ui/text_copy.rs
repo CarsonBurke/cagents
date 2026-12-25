@@ -86,9 +86,18 @@ pub fn compatible(captured: &chat::TextCopySource, current: &chat::TextCopySourc
 /// [`Intent`] owns its context, so its task and clipboard action never depend
 /// on thread-local state.
 #[derive(Clone, Debug, Default)]
-struct Context(Arc<AtomicU64>);
+struct Context {
+    clipboard: Order,
+    /// The primary selection's own order: selecting text supersedes what was
+    /// selected before it and never a copy.
+    primary: Order,
+}
 
-impl Context {
+/// Which of the writes to one place is the newest.
+#[derive(Clone, Debug, Default)]
+struct Order(Arc<AtomicU64>);
+
+impl Order {
     fn advance(&self) -> u64 {
         self.0.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
     }
@@ -110,7 +119,7 @@ fn current_context() -> Context {
 /// Supersedes every copy in flight. Call it before any clipboard write that
 /// does not go through an [`Intent`], so an older read cannot overwrite it.
 pub fn invalidate() {
-    current_context().advance();
+    current_context().clipboard.advance();
 }
 
 /// A copy whose clipboard contents are produced later, off the UI thread.
@@ -118,20 +127,39 @@ pub fn invalidate() {
 /// widget's own selection copy) supersedes it.
 #[derive(Clone, Debug)]
 pub struct Intent {
-    context: Context,
+    order: Order,
     intent: u64,
 }
 
 impl Intent {
     pub fn begin() -> Self {
-        let context = current_context();
-        let intent = context.advance();
-        Self { context, intent }
+        Self::next_in(current_context().clipboard)
     }
 
-    /// Whether no copy has started since this one.
+    /// Text for the primary selection, which a middle click pastes: only
+    /// selecting more text supersedes it, and it supersedes no copy.
+    pub fn begin_primary() -> Self {
+        Self::next_in(current_context().primary)
+    }
+
+    fn next_in(order: Order) -> Self {
+        let intent = order.advance();
+        Self { order, intent }
+    }
+
+    /// Whether nothing has started since this one in its order.
     pub fn is_current(&self) -> bool {
-        self.context.is_current(self.intent)
+        self.order.is_current(self.intent)
+    }
+
+    /// Makes `text` what a middle click pastes, if this is still the newest
+    /// selection.
+    pub fn write_primary<Message: Send + 'static>(self, text: String) -> Task<Message> {
+        if self.is_current() {
+            iced::runtime::clipboard::write_primary(text).map(cosmic::Action::App)
+        } else {
+            Task::none()
+        }
     }
 
     /// Writes already resolved text if this is still the newest copy when
@@ -337,6 +365,19 @@ mod tests {
             };
             assert!(!is_current());
         }
+    }
+
+    #[test]
+    fn a_selection_supersedes_the_one_before_it_and_no_copy() {
+        let _scope = isolated_context();
+        let copy = Intent::begin();
+        let first = Intent::begin_primary();
+        let second = Intent::begin_primary();
+        assert!(copy.is_current() && !first.is_current());
+        invalidate();
+        assert!(!copy.is_current() && second.is_current());
+        let task: Task<()> = first.write_primary("older".into());
+        assert!(iced::runtime::task::into_stream(task).is_none());
     }
 
     #[test]
