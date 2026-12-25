@@ -320,11 +320,17 @@ impl History {
             .iter()
             .take_while(|link| link.offset().is_none())
             .count();
+        // All of the transcript can leave out a record that its end shows, as
+        // a queued message that turns out to have been taken before the end.
+        // The pages then go on from the next one there is.
         let at = shown.get(marks).and_then(Link::offset).and_then(|shown| {
-            whole
-                .chain
-                .iter()
-                .position(|link| link.offset() == Some(shown))
+            let place = |joins: &dyn Fn(u64) -> bool| {
+                whole
+                    .chain
+                    .iter()
+                    .position(|link| link.offset().is_some_and(joins))
+            };
+            place(&|offset| offset == shown).or_else(|| place(&|offset| offset >= shown))
         });
         let Some(at) = at else {
             return Err("Earlier messages can't be joined to the ones shown".into());

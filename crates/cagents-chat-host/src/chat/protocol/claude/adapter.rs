@@ -209,6 +209,10 @@ impl Adapter for Claude {
         if self.activity.is_busy() {
             return None;
         }
+        // The title can wait for the page someone asked for.
+        if let Some(rest) = self.history_rest.wake() {
+            return Some(rest);
+        }
         let title = self
             .titles
             .as_ref()
@@ -223,12 +227,7 @@ impl Adapter for Claude {
             })
             .and_then(|history| history.tail.as_ref()?.retry_at)
             .map(super::super::MetadataWake::retry);
-        let rest = self.history_rest.wake();
-        title
-            .into_iter()
-            .chain(tail)
-            .chain(rest)
-            .reduce(|a, b| a.with(b))
+        title.into_iter().chain(tail).reduce(|a, b| a.with(b))
     }
     fn set_visible(&mut self, visible: bool) {
         if let Some(titles) = &mut self.titles {
@@ -256,8 +255,8 @@ impl Adapter for Claude {
         if self.activity.is_busy() {
             return None;
         }
-        if let Some(step) = self.earlier_page_read() {
-            return Some(step);
+        if self.history_rest.wake().is_some() {
+            return self.earlier_page_read();
         }
         let title = self.session_id.as_ref().and_then(|id| {
             self.titles
