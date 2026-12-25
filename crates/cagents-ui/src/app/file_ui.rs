@@ -57,8 +57,10 @@ pub(super) struct DeviceFileOpen {
     device: String,
     /// How far its notice last said the copy had come, in tenths.
     tenths: u64,
-    /// Set when the device dialog's Files started the copy.
-    pub(super) dialog: Option<DialogOpen>,
+    /// Whether the device dialog's Files started the copy: its notices go to
+    /// the dialog while the dialog is open, since the window's notices can't
+    /// be opened over it.
+    pub(super) in_dialog: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,18 +98,6 @@ impl DeviceFileSource {
     }
 }
 
-/// A copy the device dialog's Files started: its notices go to the dialog
-/// while the dialog is open, since the window's notices can't be opened
-/// over it.
-pub(super) struct DialogOpen {
-    /// The digest of the text the dialog last read or saved, so a press after
-    /// a save copies the saved file again rather than joining an older copy;
-    /// none for a file the dialog hasn't loaded, such as one it can't show.
-    pub(super) saved: Option<blake3::Hash>,
-    /// Whether the dialog held unsaved edits, which the copy leaves out.
-    pub(super) unsaved: bool,
-}
-
 /// A device file copied here, with the save-back result for ordinary files.
 #[derive(Clone, Debug)]
 pub struct Fetched {
@@ -129,39 +119,6 @@ fn read_only_reason(reason: &ReadOnly, device: &str) -> String {
         ),
         ReadOnly::Unreadable(error) => format!("{device} can't save it ({error})"),
         ReadOnly::Local(error) => format!("this computer couldn't make it writable ({error})"),
-    }
-}
-
-/// What the device dialog says once a copy it asked for has opened.
-fn dialog_opened(
-    name: &str,
-    device: &str,
-    dialog: &DialogOpen,
-    writable: Result<(), &ReadOnly>,
-) -> String {
-    match (dialog.unsaved, writable) {
-        (false, Ok(())) => {
-            format!("Opened {name} in this computer's app. Saves there go back to {device}.")
-        }
-        (true, Ok(())) => format!(
-            "Opened {name} as saved on {device}, without your unsaved edits here; save first \
-             to include them. Saves in this computer's app go back to {device}."
-        ),
-        // Files can save a file it shows; one it can't show has no other
-        // way back.
-        (false, Err(reason)) if dialog.saved.is_some() => format!(
-            "Opened a read-only copy of {name}: {}. To save on {device}, edit here in Files.",
-            read_only_reason(reason, device)
-        ),
-        (false, Err(reason)) => format!(
-            "Opened a read-only copy of {name}: {}.",
-            read_only_reason(reason, device)
-        ),
-        (true, Err(reason)) => format!(
-            "Opened {name} as saved on {device}, without your unsaved edits here; save first \
-             to include them. The copy is read-only: {}.",
-            read_only_reason(reason, device)
-        ),
     }
 }
 
@@ -478,7 +435,7 @@ impl Cagents {
         if self.workspace_inputs_blocked() || self.refuse_in_deleting_worktree(&path) {
             return Task::none();
         }
-        self.copy_device_file_to_system(path, None)
+        self.copy_device_file_to_system(path, false)
     }
 
     /// [`Self::open_device_file_in_system`] for a control in the dialog that
@@ -487,29 +444,26 @@ impl Cagents {
     pub(super) fn copy_device_file_to_system(
         &mut self,
         path: PathBuf,
-        dialog: Option<DialogOpen>,
+        in_dialog: bool,
     ) -> Task<Message> {
-        self.copy_device_item_to_system(DeviceFileSource::File(path), dialog)
+        self.copy_device_item_to_system(DeviceFileSource::File(path), in_dialog)
     }
 
     fn copy_device_item_to_system(
         &mut self,
         source: DeviceFileSource,
-        dialog: Option<DialogOpen>,
+        in_dialog: bool,
     ) -> Task<Message> {
-        let saved = dialog.as_ref().map(|dialog| dialog.saved);
         if let Some((id, open)) = self
             .external_opens
             .device_file_opens
             .iter()
-            .find(|(_, open)| {
-                open.source == source && open.dialog.as_ref().map(|dialog| dialog.saved) == saved
-            })
+            .find(|(_, open)| open.source == source && open.in_dialog == in_dialog)
         {
             // Already on its way: say again how far it has come, in case
             // its notice was dismissed.
             let notice = open.notice(*id, (open.tenths > 0).then_some(open.tenths * 10));
-            self.report_file_open(dialog.is_some(), notice);
+            self.report_file_open(in_dialog, notice);
             return Task::none();
         }
         let id = uuid::Uuid::new_v4();
@@ -519,10 +473,10 @@ impl Cagents {
                 .map_or_else(|| "the device".to_owned(), |device| device.name.clone()),
             source: source.clone(),
             tenths: 0,
-            dialog,
+            in_dialog,
         };
         let device = open.device.clone();
-        self.report_file_open(open.dialog.is_some(), open.notice(id, None));
+        self.report_file_open(in_dialog, open.notice(id, None));
         self.external_opens.device_file_opens.insert(id, open);
         use cosmic::iced::futures::SinkExt;
         cosmic::task::stream(cosmic::iced::stream::channel(
@@ -573,7 +527,7 @@ impl Cagents {
         {
             open.tenths = tenths;
             let notice = open.notice(id, Some(tenths * 10));
-            let in_dialog = open.dialog.is_some();
+            let in_dialog = open.in_dialog;
             self.report_file_open(in_dialog, notice);
         }
     }
@@ -586,7 +540,7 @@ impl Cagents {
         let Some(open) = self.external_opens.device_file_opens.remove(&id) else {
             return Task::none();
         };
-        let in_dialog = open.dialog.is_some();
+        let in_dialog = open.in_dialog;
         match fetched {
             Ok(fetched) => {
                 let Fetched { copy, save_back } = *fetched;
@@ -595,26 +549,23 @@ impl Cagents {
                 let Some(writable) = save_back else {
                     return self.hand_to_system(&copy, in_dialog);
                 };
-                if let Some(dialog) = &open.dialog
-                    && self.device_ui.open
-                {
-                    self.device_ui.notice = Some(dialog_opened(
-                        &open.name,
-                        &open.device,
-                        dialog,
-                        writable.as_ref().map(|_| ()),
-                    ));
-                } else if let Err(reason) = &writable {
-                    // A file someone may expect to edit: say why its
-                    // copy is read-only.
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        format!(
-                            "Opened a read-only copy of {}: {}.",
-                            open.name,
-                            read_only_reason(reason, &open.device)
-                        ),
-                    ));
+                // Why its copy is read-only, for someone who may expect to
+                // edit it. The dialog, which stays open, says either way.
+                let said = match &writable {
+                    Ok(_) => format!(
+                        "Opened {} in this computer's app. Saves there go back to {}.",
+                        open.name, open.device
+                    ),
+                    Err(reason) => format!(
+                        "Opened a read-only copy of {}: {}.",
+                        open.name,
+                        read_only_reason(reason, &open.device)
+                    ),
+                };
+                if in_dialog && self.device_ui.open {
+                    self.device_ui.notice = Some(said);
+                } else if writable.is_err() {
+                    self.status = Some(TransientNotice::warning(Raised::Asked, said));
                 }
                 if let Ok(writable) = writable {
                     self.watch_device_copy(copy.clone(), writable, in_dialog);

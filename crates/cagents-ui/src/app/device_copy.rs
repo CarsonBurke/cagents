@@ -1210,9 +1210,7 @@ impl Cagents {
                 copy.record.submitted.clear();
                 copy.resends = 0;
                 copy.state = State::Idle;
-                let root = copy.record.root.clone();
-                let path = copy.record.path.clone();
-                let destination = root.join(&path);
+                let destination = copy.record.root.join(&copy.record.path);
                 let saved = format!("Saved {} to {device}", destination.display());
                 let notice = match durability {
                     None => TransientNotice::success(Raised::Asked, saved),
@@ -1222,10 +1220,8 @@ impl Cagents {
                     )
                     .with_details(error),
                 };
-                // Files shows the saved file, then says it was saved.
-                let reload = self.reload_device_file_saved_elsewhere(&root, &path);
                 self.report_device_copy(id, notice, false);
-                Task::batch([reload, self.settle_device_copy(id)])
+                self.settle_device_copy(id)
             }
             Sent::Resend(base) if copy.resends < MAX_RESENDS => {
                 copy.record.base = base;
@@ -1271,13 +1267,8 @@ impl Cagents {
             Sent::Conflict(base) => {
                 copy.record.submitted.clear();
                 copy.state = State::Conflict(base);
-                let root = copy.record.root.clone();
-                let path = copy.record.path.clone();
-                // Files shows the device's version the person chooses
-                // against.
-                let reload = self.reload_device_file_saved_elsewhere(&root, &path);
                 self.report_device_copy_state(id);
-                Task::batch([reload, self.settle_device_copy(id)])
+                self.settle_device_copy(id)
             }
         }
     }

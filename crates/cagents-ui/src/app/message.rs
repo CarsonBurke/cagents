@@ -333,7 +333,6 @@ pub enum Message {
     },
     TerminationRequested,
     CancelTransientWorkClose,
-    ReturnToDeviceBeforeClose,
     ReturnToAutomationBeforeClose,
     DiscardAutomationAndClose(u64),
     ReturnToCommandBeforeClose,

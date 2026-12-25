@@ -710,13 +710,6 @@ impl Cagents {
                 .on_press(Message::CancelTransientWorkClose)
                 .into(),
         ];
-        if self.device_ui.dirty() {
-            controls.push(
-                crate::ui_controls::button::primary("Return to file")
-                    .on_press(Message::ReturnToDeviceBeforeClose)
-                    .into(),
-            );
-        }
         if self.automation_ui.draft_close_blocker().is_some() {
             controls.push(
                 crate::ui_controls::button::primary("Keep editing automation")
@@ -1330,13 +1323,10 @@ mod tests {
             Some(name)
         );
 
-        // So it does for a file a link names, whose contents come later.
+        // So it does for a folder, whose files come later.
         let mut app = crate::app::tests::context_inspector_test_app(true);
         let pane = app.card_keyboard_focus(app.workspace.focused().unwrap());
-        let task = app.update_device(device_ui::Action::OpenFile {
-            path: "/notes/guide.md".into(),
-            fragment: None,
-        });
+        let task = app.update_device(device_ui::Action::OpenAt("/notes".into()));
         let folder = app.device_dialog_focus();
         // What follows asks the device's daemon for the folder.
         let first = iced::runtime::task::into_stream(task)
