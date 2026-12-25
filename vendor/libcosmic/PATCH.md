@@ -409,3 +409,10 @@ own. Moving and deleting by word are unchanged.
 
 `a_double_click_in_a_field_takes_only_the_word_under_it` in
 `crates/cagents-ui-kit/src/ui_controls/editable.rs` covers it.
+
+# An application sets its scale before its window opens
+
+`Core::set_scale_factor` is public. Upstream sets it from `app::Settings`, which
+an application that opens its own window doesn't pass. Set by `Action::ScaleFactor`
+instead, it can come after the window is created, whose first size is then told
+at a scale of 1.

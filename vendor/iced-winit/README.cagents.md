@@ -52,7 +52,7 @@ window_clipboard takes only text on X11 and macOS.
 
 Where the system lets a window choose its place, one that would open partly
 beyond the monitors opens wholly on one of them, and none opens larger than its
-monitor. The application remembers its window's size and place, and that monitor
+monitor, whatever its smallest size is otherwise. The application remembers its window's size and place, and that monitor
 may be gone or have fewer pixels by then. X11 monitors that scale differently
 share no logical coordinates, so the window manager places the window there. A
 rotated X11 monitor counts with the size it has unrotated, which is all winit
@@ -61,6 +61,10 @@ tells.
 The shell shows a window only once it is created, and X11 window managers
 disregard a request to maximize one that isn't shown yet, so the shell repeats
 it then.
+
+On X11 `GetMode` answers with the full screen state the window manager has given
+the window. Upstream answers with what the application asked for last, whatever
+the window manager has done since.
 
 The pinned shell kept an already-elapsed `WaitUntil` deadline whenever a later
 one was requested, because it always preferred the earlier deadline. A redraw

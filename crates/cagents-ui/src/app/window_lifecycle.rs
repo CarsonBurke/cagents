@@ -204,8 +204,9 @@ impl WindowFill {
     }
 }
 
-/// How long after its first report a window counts as still opening.
-const OPENS_WITHIN: Duration = Duration::from_secs(2);
+/// How long after its first report a window counts as still opening, unless
+/// the person maximizes it from its own header first.
+const OPENS_WITHIN: Duration = Duration::from_secs(1);
 
 /// How long a window stays where it is before it counts as moved there: each
 /// message redraws the window, and a drag moves it with every frame.
@@ -273,13 +274,24 @@ impl WindowGeometry {
             maximized: frame.maximized,
             fullscreen: frame.fullscreen,
         };
+        let estimate = Self::default();
+        let free_size = frame.size();
         Self {
+            width: free_size.map_or(estimate.width, |size| size.width),
+            height: free_size.map_or(estimate.height, |size| size.height),
             fill: asked,
             asked,
-            free_size: frame.size(),
+            free_size,
             position: frame.position(),
-            ..Self::default()
+            ..estimate
         }
+    }
+
+    /// The person fills the screen with it themselves: whatever it reports
+    /// from now on isn't how it opened.
+    pub(super) fn filled_by_hand(&mut self) {
+        self.opening = Some(Instant::now());
+        self.unasked = WindowFill::default();
     }
 
     /// What the window is to open with next time.
@@ -303,11 +315,13 @@ impl WindowGeometry {
 
     /// The window as it is now, for the process that takes its place.
     pub(super) fn now(&self, focused: bool) -> WindowNow {
+        // Until it reports, it is only known what it was asked to open with.
+        let fill = self.opening.map(|_| self.fill).unwrap_or_default();
         WindowNow {
             width: self.size_there.map(|size| size.width),
             height: self.size_there.map(|size| size.height),
-            maximized: self.fill.maximized,
-            fullscreen: self.fill.fullscreen,
+            maximized: fill.maximized,
+            fullscreen: fill.fullscreen,
             tiled: self.tiled,
             focused,
         }
@@ -334,8 +348,8 @@ impl WindowGeometry {
         right_edge_tiled: bool,
     ) {
         self.state_observed = true;
-        self.observe_fill(fill);
         self.tiled = tiled;
+        self.observe_fill(fill);
         self.right_edge_tiled = right_edge_tiled;
     }
 
@@ -368,7 +382,7 @@ impl WindowGeometry {
         if cfg!(target_os = "macos") {
             self.fill.fullscreen
         } else {
-            self.fill.any()
+            self.fill.any() || self.tiled
         }
     }
 
