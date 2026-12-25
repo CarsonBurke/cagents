@@ -37,5 +37,6 @@ pub mod secure_file;
 pub mod test_timing;
 #[doc(hidden)]
 pub mod user_runtime;
+pub mod window_words;
 #[doc(hidden)]
 pub mod worktree_protection;

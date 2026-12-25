@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) fn startup_state(host: &SharedHost) -> Result<RequestOutcome, ProtocolError> {
     Ok((
-        ServerResponse::StartupState(host.startup_state()),
+        ServerResponse::StartupState(host.lifecycle().startup_state_for_clients()),
         Vec::new(),
         false,
     ))
@@ -13,7 +13,7 @@ pub(super) fn startup_state(host: &SharedHost) -> Result<RequestOutcome, Protoco
 pub(super) fn daemon_status(host: &SharedHost) -> Result<RequestOutcome, ProtocolError> {
     let status = crate::terminal_ipc::DaemonStatus {
         version: crate::version().into(),
-        startup: host.startup_state(),
+        startup: host.lifecycle().startup_state_for_clients(),
         shutdown: Some(host.shutdown_state()),
     };
     Ok((ServerResponse::DaemonStatus(status), Vec::new(), false))

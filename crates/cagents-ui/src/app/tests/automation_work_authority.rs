@@ -370,7 +370,7 @@ fn start(app: &mut Cagents, operation: Operation) -> Task<Message> {
                 app.work_ui.watch_generation(),
                 crate::work_ui::Watch::Board {
                     version: crate::work_ui::BoardVersion {
-                        daemon: Arc::new(proof()),
+                        daemon: Arc::new(proof().into()),
                         revision: 1,
                     },
                     first: true,

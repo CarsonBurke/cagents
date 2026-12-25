@@ -109,8 +109,9 @@ cagents mobile notify status
 
 The daemon sends fresh, unacknowledged agent requests and failures. Use
 `cagents mobile notify set --finished true` to receive successful completion
-alerts too. A burst produces one alert. If the relay is unavailable, the daemon
-retries briefly and then drops the alert. The original notice stays in the
+alerts too. A burst produces one alert. Without a network, the daemon keeps
+trying for an hour and sends one alert for what is still unread. If the relay
+is busy or doesn't answer, it tries three times. The original notice stays in the
 daemon's attention list until it is acknowledged or resolved. Turning alerts
 off with `cagents mobile notify set --enabled false` discards pending relay
 work once the daemon observes the setting. A request already sent can still
@@ -179,6 +180,10 @@ Wakes the daemon has yet to send are saved beside the attention journal, in
 `phone-wakes.json`. After a restart, about 30 seconds later, it sends those
 whose notices are still unread and doesn't repeat the ones it had sent. Time
 the daemon was away counts towards a wake's expiry, so none arrives days late.
+The file also says which notices show on each phone, so that one read as the
+daemon ended still leaves the phone. `phone-relay.json` says how far the ntfy
+alerts got: after a restart one more goes for what came later, unless that is
+read or more than an hour old.
 
 The daemon signs wakes with a key stored in `mobile-push-vapid.key` beside the
 notification settings. The app's registrations are stored in
@@ -227,9 +232,14 @@ Attention and recent event identities are retained in a bounded private journal.
 Reconnects do not create one alert per window or replay historical completions.
 When the desktop is unavailable, attention remains visible on reopening. Events
 from the current daemon retry with bounded backoff, or when a window reconnects;
-restored historical records are never reannounced. A process
-crash between receipt, journal write and desktop acknowledgement can still lose
-or repeat an alert: desktop delivery and local persistence are not one transaction.
+restored historical records are not reannounced, except those that no desktop
+showed. A minute after a restart, once windows have reconnected, the daemon
+delivers the ones recorded within the last hour that are still unread. At the
+same time it takes off the desktop what an earlier daemon left there for a
+device whose window didn't come back. A process crash between receipt, journal
+write and desktop acknowledgement can still lose or repeat an alert: desktop
+delivery and local persistence are not one transaction. On Linux a repeated one
+replaces the first.
 
 OMP status comes from its terminal-title lifecycle, Codex from its local
 shared-daemon API, Claude from `agents --json` for the detected CLI and

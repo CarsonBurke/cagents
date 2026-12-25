@@ -35,6 +35,12 @@ fail() {
     show_failure "$*"
     exit 1
 }
+# Opens the installed copy in $1. Without any terminal the desktop opened this,
+# and the window takes the login shell's PATH as one from the menu does.
+open_ui() {
+    [[ -t 0 || -t 1 || -t 2 ]] || export CAGENTS_FROM_MENU=1
+    exec "$1/bin/cagents" ui "${@:2}" 9<&-
+}
 appdir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 IFS= read -r version < "$appdir/VERSION"
 stable='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
@@ -53,6 +59,28 @@ owned() {
     mode=${metadata#* }
     [[ ${metadata%% *} == "$uid" && $mode =~ ^[0-7]{3,4}$ ]] &&
         (( (8#$mode & 0022) == 0 ))
+}
+
+# The version in a folder of versions/, as install.sh reads it.
+tree_version() {
+    name=${1##*/} version=
+    if [ -f "$1/.cagents-files.json" ] && [ ! -L "$1/.cagents-files.json" ]; then
+        version=$(head -c 4096 "$1/.cagents-files.json" | LC_ALL=C tr ',{}' '\n\n\n' |
+            LC_ALL=C sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9A-Za-z.+~-]*\)"[[:space:]]*$/\1/p' |
+            sed 1q)
+    fi
+    case $version in
+        '' | *..*)
+            version=${name%-base}
+            case $version in
+                *-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+                    version=${version%-*}
+                    ;;
+                *) version=$name ;;
+            esac
+            ;;
+    esac
+    printf '%s\n' "$version"
 }
 
 # Only the installer inherits the local archive paths. The installed app
@@ -83,7 +111,7 @@ fi
 if [[ -e $current || -L $current ]]; then
     [[ -L $current ]] || fail 'invalid installed selection'
     expected=$(readlink -- "$current")
-    [[ $expected =~ ^versions/$stable([+][0-9A-Za-z.-]+)?$ ]] ||
+    [[ $expected =~ ^versions/[0-9][0-9A-Za-z.+-]*$ && $expected != *..* ]] ||
         fail 'unrecognized installed version'
     existing=$prefix/$expected
     marker=$prefix/.cagents-install-root
@@ -95,8 +123,13 @@ if [[ -e $current || -L $current ]]; then
         owned "$path" || fail 'the installation is not privately owned'
     done
     [[ $(cat -- "$marker") == 'cagents install root' ]] || fail 'unrecognized installation marker'
-    installed=${expected#versions/}
+    # The folder need not have the version's name.
+    installed=$(tree_version "$existing")
+    [[ $installed =~ ^$stable([+][0-9A-Za-z.-]+)?$ ]] || fail 'unrecognized installed version'
     installed=${installed%%+*}
+    # The background service leaves the window out on a computer without a screen.
+    [[ ! -f $existing/.cagents-files.json || -x $existing/bin/cagents-ui ]] ||
+        fail "cagents $installed is installed here without its window. To add it, run the installer: https://github.com/CarsonBurke/cagents/blob/main/docs/installation.md#install-with-the-verified-installer"
     newest=$(printf '%s\n' "$version" "$installed" | LC_ALL=C sort -V | tail -n 1)
     retry=$existing/.cagents-retained-candidate-v1.json
     first_install='^\{"version":1,"archive_sha256":"[0-9a-f]{64}","appimage_first_install":true\}$'
@@ -107,7 +140,7 @@ if [[ -e $current || -L $current ]]; then
         # before this image can run the selected CLI.
         :
     elif [[ $newest == "$installed" ]]; then
-        exec "$existing/bin/cagents" ui "$@" 9<&-
+        open_ui "$existing" "$@"
     else
         # Early local builds can support staging before the first tagged
         # release that includes it. Ask the installed CLI before staging.
@@ -116,7 +149,7 @@ if [[ -e $current || -L $current ]]; then
             fail 'the installed version cannot review a staged update. Follow the cold installation steps at https://github.com/CarsonBurke/cagents/blob/main/docs/installation.md#cold-installation-for-older-linux-installs'
         fi
         # Keep the existing UI open so it can offer the staged update.
-        "$existing/bin/cagents" ui "$@" 9<&-
+        (open_ui "$existing" "$@")
         open_after_stage=0
         # Another double-click is adding this update, or just did. The app is
         # open either way.
@@ -148,5 +181,5 @@ cat -- "$errors" >&2
 
 if [[ $open_after_stage == 1 ]]; then
     rm -f -- "$errors"
-    exec "$current/bin/cagents" ui "$@" 9<&-
+    open_ui "$current" "$@"
 fi

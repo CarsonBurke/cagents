@@ -2402,6 +2402,60 @@ fn a_terminal_opened_in_another_project_is_marked_with_where_it_works() {
     assert_eq!(works_in("/repo-fix"), None, "the same project's checkout");
 }
 
+/// A folder that isn't a Git project lists no checkouts, and a shell in its
+/// channel that works in a directory no project holds is marked all the same.
+/// One inside the folder is at home, also when it got there by a link.
+#[cfg(unix)]
+#[test]
+fn a_terminal_opened_outside_a_folder_project_is_marked_with_where_it_works() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let folder = root.join("notes");
+    let drafts = folder.join("drafts");
+    let outside = root.join("elsewhere");
+    let link = root.join("link");
+    std::fs::create_dir_all(&drafts).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    let works_in = |directory: &Path| {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let project = ProjectId::new();
+        *app.sidebar_model.projects = vec![
+            SidebarProject::new(
+                project,
+                RepositoryId::new(),
+                "notes".into(),
+                folder.clone(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .with_kind(ProjectKind::Folder),
+        ];
+        drop(app.update(Message::Sidebar(SidebarAction::OpenRepository {
+            project_id: project,
+            repository: folder.clone(),
+        })));
+        assert!(app.durable.active_channel.is_some(), "the folder's channel");
+        let CardKind::Terminal(session) = &terminal(directory.to_str().unwrap()).kind else {
+            unreachable!()
+        };
+        drop(app.add_terminal_recipe(session.launch.clone()));
+        let shell = app.workspace.focused().unwrap();
+        app.refresh_worktree_paths();
+        drop(app.sync_chrome());
+        app.card_chrome[&shell].works_in.clone()
+    };
+    assert_eq!(
+        works_in(&outside),
+        Some(format!(
+            "Works in {}",
+            crate::ui_controls::display_path(&outside)
+        ))
+    );
+    assert_eq!(works_in(&drafts), None, "inside the folder");
+    assert_eq!(works_in(&link.join("drafts")), None, "inside, by a link");
+}
+
 /// Workspace home keeps a new terminal no worktree claims beside the
 /// panes it holds, and opens the view of one a worktree claims, which
 /// home cannot hold.
@@ -3008,6 +3062,7 @@ async fn repository_loaded_for_unchanged_roots_performs_no_canonicalize_calls() 
             github: GitHubAvailability::NotAssociated,
             review_binding: None,
             head_repositories: HashMap::new(),
+            default_remote: None,
         }
     };
 
@@ -3252,4 +3307,225 @@ async fn passive_folder_load_during_inflight_owner_read_drains_after_stale_compl
     assert_eq!(UI_CANONICALIZE_CALLS.with(|calls| calls.get()), 0);
     assert_eq!(app.worktree_owners[&shell.id], alias_folder);
     assert!(app.channel_ui.pending_worktree_owners.is_none());
+}
+
+fn offscreen_channel_focus_fixture() -> (Cagents, ChannelId, ChannelId, CardId) {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    register_worktrees(&mut app, &["/repo"]);
+    let project_id = app.sidebar_model.projects[0].id;
+    let panes: [CardState; 6] = std::array::from_fn(|_| terminal("/repo"));
+    let other = terminal("/repo");
+    let focused = panes[0].id;
+    let (a, b) = (ChannelId::new(), ChannelId::new());
+    let mut cards = panes.to_vec();
+    cards.push(other.clone());
+    app.durable = Arc::new(WorkspaceState {
+        cards: cards.into(),
+        active_channel: Some(a),
+        channels: vec![
+            ProjectChannel {
+                title_source: Default::default(),
+                id: a,
+                project_id,
+                title: "Alpha".into(),
+                ordinal: 0,
+                shared: false,
+                focused: Some(focused),
+                cards: panes.iter().map(|card| card.id).collect(),
+                checkout: None,
+            },
+            ProjectChannel {
+                title_source: Default::default(),
+                id: b,
+                project_id,
+                title: "Beta".into(),
+                ordinal: 1,
+                shared: false,
+                focused: Some(other.id),
+                cards: vec![other.id],
+                checkout: None,
+            },
+        ],
+        ..WorkspaceState::default()
+    });
+    app.workspace.resize_viewport(1_000.0);
+    drop(app.restore_worktree_scope());
+    drop(app.project_workspace(false));
+    assert_eq!(app.durable.active_channel, Some(a));
+    assert_eq!(app.workspace.focused(), Some(focused));
+    (app, a, b, focused)
+}
+
+/// Switching back to a channel whose focused pane was scrolled offscreen
+/// (unmounted) must bring it into view and move keyboard focus off the sidebar
+/// row; when the focused pane is still mounted in overscan, the exact saved
+/// scroll position is preserved and focus still moves to the pane.
+#[test]
+fn returning_to_a_channel_with_an_offscreen_focused_pane_reveals_and_focuses_it() {
+    // Each `terminal` card has `width_fraction: 0.7`, so at `viewport_width = 1_000.0`
+    // `focused` (`panes[0]`) spans `[0.0, 700.0)` and `overscan = 360.0`:
+    // - `scroll = 2_000.0`: overscan `[1_640.0, 3_360.0)` -> `Offscreen` (unmounted)
+    // - `scroll = 800.0`: viewport `[800.0, 1_800.0)`, overscan `[440.0, 2_160.0)` -> `Overscan`
+    for (scroll, expected_visibility, reveals) in [
+        (2_000.0, VisibilityClass::Offscreen, true),
+        (800.0, VisibilityClass::Overscan, false),
+    ] {
+        let (mut app, a, b, focused) = offscreen_channel_focus_fixture();
+        let _ = app.workspace.native_scroll(scroll, 1_000.0);
+        assert_eq!(
+            app.workspace.visibility(focused),
+            Some(expected_visibility),
+            "scroll {scroll}"
+        );
+        assert!(!app.workspace.is_in_viewport(focused), "scroll {scroll}");
+
+        drop(app.handle_channel_ui(channel_ui::Action::Open(b)));
+        assert_eq!(app.durable.active_channel, Some(b));
+        assert_eq!(app.channel_offsets.get(&a).copied(), Some(scroll));
+
+        let row_a = sidebar::selection_row_focus_id(sidebar::SelectionRow::Channel(a));
+        let mut window = super::super::tests::Keyboard::new(&mut app);
+        window.focus(&row_a);
+        assert_eq!(window.focused(), Some(row_a));
+
+        let task = window
+            .app
+            .update(Message::Sidebar(SidebarAction::OpenChannel {
+                channel_id: a,
+            }));
+        window.run_operations(task);
+
+        assert_eq!(window.app.durable.active_channel, Some(a));
+        assert_eq!(window.app.workspace.focused(), Some(focused));
+        if reveals {
+            assert_eq!(window.app.workspace.camera().offset(), 0.0);
+            assert!(
+                window.app.workspace.is_in_viewport(focused),
+                "scroll {scroll}: unmounted focused pane must be revealed in viewport"
+            );
+            assert_eq!(
+                window.app.workspace.visibility(focused),
+                Some(VisibilityClass::Visible),
+                "scroll {scroll}"
+            );
+        } else {
+            assert_eq!(
+                window.app.workspace.camera().offset(),
+                scroll,
+                "mounted overscan pane keeps its exact saved offset"
+            );
+            assert_eq!(
+                window.app.workspace.visibility(focused),
+                Some(VisibilityClass::Overscan),
+                "scroll {scroll}"
+            );
+        }
+        assert_eq!(
+            window.focused(),
+            Some(window.app.card_keyboard_focus(focused)),
+            "scroll {scroll}: keyboard focus must move off the sidebar button"
+        );
+    }
+}
+
+/// Clicking the already-active channel in the sidebar while its focused pane
+/// is scrolled out of view must reveal the pane and return keyboard focus to
+/// it instead of stranding focus on the sidebar button.
+#[test]
+fn reopening_the_active_channel_with_an_offscreen_focused_pane_reveals_and_focuses_it() {
+    for (scroll, expected_visibility) in [
+        (2_000.0, VisibilityClass::Offscreen),
+        (800.0, VisibilityClass::Overscan),
+    ] {
+        let (mut app, a, _b, focused) = offscreen_channel_focus_fixture();
+        let _ = app.workspace.native_scroll(scroll, 1_000.0);
+        assert_eq!(
+            app.workspace.visibility(focused),
+            Some(expected_visibility),
+            "scroll {scroll}"
+        );
+        assert!(!app.workspace.is_in_viewport(focused), "scroll {scroll}");
+
+        let row_a = sidebar::selection_row_focus_id(sidebar::SelectionRow::Channel(a));
+        let mut window = super::super::tests::Keyboard::new(&mut app);
+        window.focus(&row_a);
+        assert_eq!(window.focused(), Some(row_a));
+
+        let task = window
+            .app
+            .update(Message::Sidebar(SidebarAction::OpenChannel {
+                channel_id: a,
+            }));
+        window.run_operations(task);
+
+        assert_eq!(window.app.workspace.focused(), Some(focused));
+        assert_eq!(
+            window.app.workspace.visibility(focused),
+            Some(VisibilityClass::Visible),
+            "scroll {scroll}"
+        );
+        assert!(
+            window.app.workspace.rests_in_view(focused),
+            "scroll {scroll}: focused pane must scroll back into view"
+        );
+        assert_eq!(
+            window.focused(),
+            Some(window.app.card_keyboard_focus(focused)),
+            "scroll {scroll}: keyboard focus must move off the sidebar button"
+        );
+    }
+}
+
+/// Intermediate `navigate_to_channel` on the already-active channel (such as
+/// before focusing another card in that channel) must not prematurely reveal
+/// or claim an old offscreen focused pane.
+#[test]
+fn intermediate_navigate_to_channel_on_active_channel_does_not_reveal_old_offscreen_pane() {
+    let (mut app, a, _b, focused) = offscreen_channel_focus_fixture();
+    let _ = app.workspace.native_scroll(2_000.0, 1_000.0);
+    assert_eq!(
+        app.workspace.visibility(focused),
+        Some(VisibilityClass::Offscreen)
+    );
+
+    drop(app.navigate_to_channel(a));
+
+    assert_eq!(app.workspace.focused(), Some(focused));
+    assert_eq!(app.workspace.camera().offset(), 2_000.0);
+    assert_eq!(app.workspace.camera().target(), 2_000.0);
+    assert_eq!(
+        app.workspace.visibility(focused),
+        Some(VisibilityClass::Offscreen)
+    );
+}
+
+/// Background (`unasked`) channel switches keep the saved scroll offset even
+/// when the focused pane is offscreen, leaving keyboard focus wherever the
+/// user placed it.
+#[test]
+fn unasked_channel_switch_preserves_offscreen_offset_and_sidebar_focus() {
+    let (mut app, a, b, focused) = offscreen_channel_focus_fixture();
+    let _ = app.workspace.native_scroll(2_000.0, 1_000.0);
+    assert_eq!(
+        app.workspace.visibility(focused),
+        Some(VisibilityClass::Offscreen)
+    );
+    drop(app.handle_channel_ui(channel_ui::Action::Open(b)));
+    assert_eq!(app.channel_offsets.get(&a).copied(), Some(2_000.0));
+
+    let row_a = sidebar::selection_row_focus_id(sidebar::SelectionRow::Channel(a));
+    let mut window = super::super::tests::Keyboard::new(&mut app);
+    window.focus(&row_a);
+
+    let shown = window.app.unasked(|app| app.select_channel(a));
+    window.run_operations(shown);
+
+    assert_eq!(window.app.durable.active_channel, Some(a));
+    assert_eq!(window.app.workspace.focused(), Some(focused));
+    assert_eq!(window.app.workspace.camera().offset(), 2_000.0);
+    assert_eq!(
+        window.app.workspace.visibility(focused),
+        Some(VisibilityClass::Offscreen)
+    );
+    assert_eq!(window.focused(), Some(row_a));
 }

@@ -1,6 +1,6 @@
 //! Requests about the steward queue; see [`crate::candidates::steward`].
 
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf};
 
 use crate::{
     agent_execution::Authority,
@@ -10,15 +10,16 @@ use crate::{
     },
     host::{agent_execution::registry, automations::steward, state::SharedHost},
     terminal_ipc::ProtocolError,
-    work::{Board, PullRequestState, Scope},
+    work::{Board, Scope},
 };
 
 use super::{
     invalid,
-    items::{admit_person, now_ms, subject},
+    items::{act, admit_reviewer, now_ms, subject},
 };
 
-const NOT_THE_PERSON: &str = "Only the person can change the steward queue.";
+const NOT_A_REVIEWER: &str = "Only the person and agents with Full approvals can change the steward queue. \
+     Read it with `cagents work steward`, or ask the person.";
 
 /// Answers with the whole queue, as it is after the change asked for.
 pub(in crate::host) fn process(
@@ -38,78 +39,34 @@ pub(in crate::host) fn process(
             }
             // The board is asked before the admission below, as it can wait
             // for a project's first scan.
-            drop(admit_person(host, authority, NOT_THE_PERSON)?);
+            drop(admit_reviewer(host, authority, NOT_A_REVIEWER)?);
             let items = on_board(host, items).map_err(invalid)?;
-            let _admitted = admit_person(host, authority, NOT_THE_PERSON)?;
+            let (_admitted, by) = admit_reviewer(host, authority, NOT_A_REVIEWER)?;
             registry()
-                .mark_for_steward(&items, mode, now_ms())
+                .mark_for_steward(&items, mode, by.map(|agent| agent.session), now_ms())
                 .map_err(invalid)?;
         }
         Request::Move { id, before } => {
-            let _admitted = admit_person(host, authority, NOT_THE_PERSON)?;
-            registry()
+            let (_admitted, by) = admit_reviewer(host, authority, NOT_A_REVIEWER)?;
+            let act = act(by, "move_in_steward_queue", [id]);
+            let result = registry()
                 .move_in_steward_queue(id, before)
-                .map_err(invalid)?;
+                .map_err(invalid);
+            act.end_with(&result);
+            result?;
         }
         Request::Remove { ids } => {
             if ids.len() > MAX_ITEMS {
                 return Err(invalid(format!("Take at most {MAX_ITEMS} off at once")));
             }
-            let _admitted = admit_person(host, authority, NOT_THE_PERSON)?;
-            registry()
-                .remove_from_steward_queue(&ids)
-                .map_err(invalid)?;
+            let (_admitted, by) = admit_reviewer(host, authority, NOT_A_REVIEWER)?;
+            let act = act(by, "remove_from_steward_queue", ids.iter().copied());
+            let result = registry().remove_from_steward_queue(&ids).map_err(invalid);
+            act.end_with(&result);
+            result?;
         }
     }
-    let mut queue = registry().steward_queue().map_err(invalid)?;
-    for (id, address) in opened(host, &queue, now_ms()) {
-        registry()
-            .steward_item_opened(id, &address)
-            .map_err(invalid)?;
-        if let Some(entry) = queue.entries.iter_mut().find(|entry| entry.id == id) {
-            entry.item.pull_request = Some(address);
-        }
-    }
-    Ok(queue)
-}
-
-/// The pull requests opened from branches that were marked without one and
-/// that a run has, or had within the last day. Known by it, the item is found
-/// from the pull request's own page too.
-fn opened(host: &SharedHost, queue: &Queue, now_ms: u64) -> Vec<(uuid::Uuid, String)> {
-    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
-    let Some(work) = host.services().work() else {
-        return Vec::new();
-    };
-    let mut boards: BTreeMap<&PathBuf, Option<Board>> = BTreeMap::new();
-    queue
-        .entries
-        .iter()
-        .filter(|entry| entry.firing.is_some() && entry.item.pull_request.is_none())
-        .filter(|entry| {
-            entry
-                .finished_at_unix_ms
-                .is_none_or(|finished| now_ms.saturating_sub(finished) < DAY_MS)
-        })
-        .filter_map(|entry| {
-            let project = &entry.item.project;
-            // As it stands: nothing is waited for or read again.
-            let board = boards
-                .entry(project)
-                .or_insert_with(|| {
-                    let read = work.last_read(host, project, Duration::MAX);
-                    read.ok().map(|(board, _)| board)
-                })
-                .as_ref()?;
-            // One that is over may be of earlier work on a branch of that name.
-            let card = steward::find(&board.items, &entry.item).filter(|card| {
-                card.pull_request
-                    .as_ref()
-                    .is_some_and(|shown| shown.state == PullRequestState::Open)
-            })?;
-            Some((entry.id, ItemRef::of(card).pull_request?))
-        })
-        .collect()
+    registry().steward_queue().map_err(invalid)
 }
 
 /// The items as the board names them, so that one marked on its pull

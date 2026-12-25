@@ -2,6 +2,7 @@ use super::super::*;
 use super::{DeviceFiles, DeviceSave, EarlierSaves, save};
 use crate::device_folders::DeviceSession;
 use crate::device_service::{Entry, FileSaveFailure, Unanswered};
+use crate::editor::unsaved::{self, Place};
 use crate::file_watch::{Observed, Reply, device::DeviceWatches};
 use crate::fs_safety::FileRevision;
 use crate::repository::editor_file::{
@@ -14,12 +15,15 @@ use std::sync::Mutex;
 /// A checkout that exists only on the fixture device: any read of it from
 /// this computer's disk finds nothing.
 const WORKTREE: &str = "/cagents-device-fixture/checkout";
+const DEVICE: &str = "fixture";
 
 #[derive(Debug, Default)]
 struct State {
     files: BTreeMap<PathBuf, Vec<u8>>,
     /// Bumped by every change, as a file's modification time is.
     version: i64,
+    /// Files whose permissions let nobody write them.
+    read_only: BTreeSet<PathBuf>,
     /// Each request's kind, in order.
     asked: Vec<String>,
     /// What the next save does besides answering: lose its answer, after
@@ -30,6 +34,8 @@ struct State {
     delayed_save: Option<FileWriteRequest>,
     /// The device can't be reached.
     unreachable: bool,
+    /// The link goes down as the next connection is made.
+    drop_at_connect: bool,
     /// Change `path` to these contents after the next part is read.
     change_after_part: Option<(PathBuf, Vec<u8>)>,
     /// The device's cagents predates file reads.
@@ -134,6 +140,9 @@ impl FixtureDevice {
 
     fn write(state: &mut State, request: &FileWriteRequest) -> FileWriteOutcome {
         assert_eq!(request.worktree, Path::new(WORKTREE));
+        if request.unless_read_only && state.read_only.contains(&request.path) {
+            return FileWriteOutcome::ReadOnly;
+        }
         let current = state.files.get(&request.path).cloned().unwrap_or_default();
         let disk_hash = *blake3::hash(&current).as_bytes();
         let SaveExpectation::Observed {
@@ -162,9 +171,12 @@ impl FixtureDevice {
 
 impl DeviceFiles for FixtureDevice {
     fn connect(&self) -> Result<Box<dyn DeviceSession>, String> {
-        if self.state().unreachable {
+        let mut state = self.state();
+        state.unreachable |= std::mem::take(&mut state.drop_at_connect);
+        if state.unreachable {
             return Err("Lost the connection to the fixture device.".into());
         }
+        drop(state);
         Ok(Box::new(self.clone()))
     }
 
@@ -197,6 +209,10 @@ impl DeviceFiles for FixtureDevice {
         let state = self.state();
         let Watches(watches) = state.watches.as_ref()?;
         Some(FileWatch::through(watches))
+    }
+
+    fn name(&self) -> Option<String> {
+        Some(DEVICE.into())
     }
 }
 
@@ -241,6 +257,7 @@ impl DeviceSession for FixtureDevice {
         };
         let fingerprint = Self::fingerprint(&state, &bytes);
         let revision = Self::file_revision(&state);
+        let read_only = state.read_only.contains(&read.path);
         if read
             .expected
             .is_some_and(|expected| expected != fingerprint)
@@ -257,6 +274,7 @@ impl DeviceSession for FixtureDevice {
             source: read.path,
             fingerprint,
             revision: (!state.legacy_reads).then_some(revision),
+            read_only,
             total: bytes.len() as u64,
             bytes: bytes[start..end].to_vec(),
         }))
@@ -383,6 +401,43 @@ async fn a_save_over_a_file_changed_on_the_device_is_a_conflict() {
     assert!(!runtime.is_dirty());
 }
 
+/// A file nobody may write is saved over only once the reader says so, as on
+/// this computer, and newer text in it is still a conflict then.
+#[tokio::test]
+async fn a_read_only_file_on_the_device_is_saved_only_when_told_to() {
+    let device = FixtureDevice::with(&[("notes.md", "first\n")]);
+    device.state().read_only.insert("notes.md".into());
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "notes.md").await;
+    let protection = |runtime: &RepositoryRuntime| {
+        let DocumentState::Editable(document) = &runtime.document else {
+            panic!("the buffer stays open");
+        };
+        document.write_protection
+    };
+
+    type_and_save(&mut runtime, card, false).await;
+    assert_eq!(device.file("notes.md"), "first\n");
+    assert_eq!(text(&runtime), "!first\n");
+    assert!(runtime.is_dirty());
+    assert_eq!(protection(&runtime), WriteProtection::Refused);
+
+    device.put("notes.md", "theirs\n");
+    let task = runtime.request_save(card, true);
+    settle(&mut runtime, task).await;
+    assert_eq!(device.file("notes.md"), "theirs\n");
+    assert_eq!(runtime.save_error(), Some(DEVICE_SAVE_CONFLICT));
+
+    let task = runtime.request_save(card, true);
+    settle(&mut runtime, task).await;
+    assert_eq!(device.file("notes.md"), "!first\n");
+
+    // The answer holds for as long as the file stays open.
+    type_and_save(&mut runtime, card, false).await;
+    assert_eq!(device.file("notes.md"), "!!first\n");
+    assert_eq!(protection(&runtime), WriteProtection::Allowed);
+}
+
 /// A save whose answer was lost is read back: one the device made is
 /// saved, and one it may or may not have made retains the buffer's
 /// revision until the reader sees a newer file.
@@ -416,6 +471,7 @@ async fn a_save_whose_answer_was_lost_is_read_back() {
             disk_revision: Some(device.revision()),
             unconfirmed: Vec::new(),
             overwrite: false,
+            ask_if_read_only: true,
         },
     );
     assert_eq!(
@@ -445,6 +501,7 @@ async fn a_save_whose_answer_was_lost_is_read_back() {
             disk_revision: Some(device.revision()),
             unconfirmed: Vec::new(),
             overwrite: false,
+            ask_if_read_only: true,
         },
     );
     assert_eq!(
@@ -472,6 +529,7 @@ async fn a_save_whose_answer_was_lost_is_read_back() {
             disk_revision: Some(old_revision),
             unconfirmed: vec![(old_revision, blake3::hash(b"again\n"))],
             overwrite: false,
+            ask_if_read_only: true,
         },
     );
     assert!(
@@ -501,6 +559,7 @@ async fn a_save_whose_answer_was_lost_is_read_back() {
             disk_revision: again.revision,
             unconfirmed: vec![(old_revision, blake3::hash(b"again\n"))],
             overwrite: false,
+            ask_if_read_only: true,
         },
     );
     assert!(matches!(refused.result, Ok(SaveOutcome::Conflict { .. })));
@@ -868,6 +927,7 @@ async fn device_images_above_8mib_use_the_dedicated_image_limit() {
                             changed: 1,
                         },
                         revision: None,
+                        read_only: false,
                         total: MAX_IMAGE_FILE_BYTES + 1,
                         bytes: b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec(),
                     }))
@@ -1023,4 +1083,397 @@ async fn a_read_that_a_save_overtook_is_not_shown() {
     settle(&mut runtime, next).await;
     assert_eq!(text(&runtime), "!first\n");
     assert_eq!(runtime.save_error(), None);
+}
+
+fn type_text(runtime: &mut RepositoryRuntime, card: CardId, text: &str) {
+    for character in text.chars() {
+        drop(runtime.update(RepositoryAction::EditorAction {
+            card,
+            action: text_editor::Action::Edit(text_editor::Edit::Insert(character)),
+        }));
+    }
+}
+
+/// Types `!` and saves it over a link that drops before the answer, after the
+/// device saved it or, unless it `lands`, before.
+async fn save_unanswered(
+    device: &FixtureDevice,
+    runtime: &mut RepositoryRuntime,
+    card: CardId,
+    lands: bool,
+) {
+    {
+        let mut state = device.state();
+        state.lose_next_answer = Some(lands);
+        state.unreachable = true;
+    }
+    type_and_save(runtime, card, false).await;
+    device.state().unreachable = false;
+    assert!(
+        runtime
+            .save_error()
+            .is_some_and(|error| error.contains("may or may not have saved notes.md")),
+        "{:?}",
+        runtime.save_error()
+    );
+}
+
+/// Reads the open file again in the background, as its watch has it read.
+async fn read_again(runtime: &mut RepositoryRuntime, card: CardId) {
+    let task = runtime.update(RepositoryAction::ReadAgain { card });
+    settle(runtime, task).await;
+}
+
+/// The version on disk the reader is asked about.
+fn asked_about(runtime: &RepositoryRuntime) -> Option<&str> {
+    let DocumentState::Editable(document) = &runtime.document else {
+        panic!("an editable document");
+    };
+    document
+        .disk_version
+        .as_ref()
+        .map(|version| version.text.as_str())
+}
+
+/// A save the device made, whose answer was lost, is the buffer's own when
+/// the file is read again, however often that is.
+#[tokio::test]
+async fn a_save_that_landed_unanswered_is_not_someone_elses_change() {
+    let device = FixtureDevice::with(&[("notes.md", "first\n")]);
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "notes.md").await;
+    save_unanswered(&device, &mut runtime, card, true).await;
+    assert_eq!(device.file("notes.md"), "!first\n");
+
+    for _ in 0..2 {
+        read_again(&mut runtime, card).await;
+        assert_eq!(asked_about(&runtime), None);
+        assert_eq!(runtime.save_error(), None);
+        assert!(!runtime.has_save_conflict());
+        assert!(!runtime.is_dirty());
+        assert!(!runtime.can_save());
+        assert_eq!(text(&runtime), "!first\n");
+    }
+
+    // The file is followed again as any other.
+    device.put("notes.md", "an agent's\n");
+    read_again(&mut runtime, card).await;
+    assert_eq!(text(&runtime), "an agent's\n");
+    assert_eq!(runtime.save_error(), None);
+}
+
+/// What was typed after a save whose answer was lost stays, unsaved, and
+/// autosave goes on from the version that save made.
+#[tokio::test]
+async fn typing_after_an_unanswered_save_is_kept_and_saved() {
+    let device = FixtureDevice::with(&[("notes.md", "first\n")]);
+    let (mut runtime, card) = device_pane(&device);
+    runtime.set_auto_save(true);
+    open(&mut runtime, card, "notes.md").await;
+    save_unanswered(&device, &mut runtime, card, true).await;
+    type_text(&mut runtime, card, "?");
+
+    read_again(&mut runtime, card).await;
+    assert_eq!(text(&runtime), "!?first\n");
+    assert_eq!(asked_about(&runtime), None);
+    assert_eq!(runtime.save_error(), None);
+    assert!(runtime.is_dirty());
+    assert_eq!(device.file("notes.md"), "!first\n");
+
+    let saving = runtime.auto_save_task(card);
+    settle(&mut runtime, saving).await;
+    assert_eq!(device.file("notes.md"), "!?first\n");
+    assert_eq!(text(&runtime), "!?first\n");
+    assert_eq!(runtime.save_error(), None);
+    assert!(!runtime.is_dirty());
+}
+
+/// Two saves went unanswered and the file holds the first: that one is the
+/// buffer's own too, and the text of the second is still to be saved.
+#[tokio::test]
+async fn the_older_of_two_unanswered_saves_leaves_the_newer_text_unsaved() {
+    let device = FixtureDevice::with(&[("notes.md", "first\n")]);
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "notes.md").await;
+    save_unanswered(&device, &mut runtime, card, true).await;
+    save_unanswered(&device, &mut runtime, card, false).await;
+    assert_eq!(device.file("notes.md"), "!first\n");
+
+    read_again(&mut runtime, card).await;
+    assert_eq!(text(&runtime), "!!first\n");
+    assert_eq!(asked_about(&runtime), None);
+    assert_eq!(runtime.save_error(), None);
+    assert!(runtime.is_dirty());
+
+    let task = runtime.request_save(card, false);
+    settle(&mut runtime, task).await;
+    assert_eq!(device.file("notes.md"), "!!first\n");
+    assert_eq!(runtime.save_error(), None);
+    assert!(!runtime.is_dirty());
+}
+
+/// An agent's edit is the reader's to decide about, also when it was made to
+/// a save whose answer was lost, and also when the agent puts that save's
+/// text back later.
+#[tokio::test]
+async fn an_agents_edit_over_an_unanswered_save_is_still_a_conflict() {
+    let device = FixtureDevice::with(&[("notes.md", "first\n")]);
+    let (mut runtime, card) = device_pane(&device);
+    runtime.set_auto_save(true);
+    open(&mut runtime, card, "notes.md").await;
+    let opened = device.revision();
+    save_unanswered(&device, &mut runtime, card, true).await;
+    let landed = device.revision();
+    type_text(&mut runtime, card, "?");
+
+    for version in ["!first\nan agent's line\n", "!first\n"] {
+        device.put("notes.md", version);
+        read_again(&mut runtime, card).await;
+        assert_eq!(asked_about(&runtime), Some(version));
+        assert!(runtime.has_save_conflict());
+        assert_eq!(text(&runtime), "!?first\n");
+        assert_eq!(runtime.auto_save_revision(), None);
+        assert_eq!(device.file("notes.md"), version);
+    }
+
+    // The same without the agent's edit read in between: a later save was
+    // held to the version the first one made, and the file has left both.
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        panic!("the buffer stays open");
+    };
+    document.resolve_disk_state();
+    document.device_unconfirmed = vec![
+        (opened, blake3::hash(b"!first\n")),
+        (landed, blake3::hash(b"!!first\n")),
+    ];
+    read_again(&mut runtime, card).await;
+    assert_eq!(asked_about(&runtime), Some("!first\n"));
+    assert_eq!(text(&runtime), "!?first\n");
+}
+
+/// A file whose first read lost the device says so, and opens by itself, on
+/// the line asked for, once the device answers again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_opened_as_the_link_drops_opens_once_it_is_back() {
+    let device = FixtureDevice::with(&[("notes.md", "first\nsecond\nthird\n")]).watching();
+    let (mut runtime, card) = device_pane(&device);
+    device.state().drop_at_connect = true;
+    let task = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "notes.md".into(),
+    });
+    runtime.go_to_line_on_open(3, None);
+    settle(&mut runtime, task).await;
+    assert!(
+        matches!(&runtime.document, DocumentState::Failed { message, .. }
+        if message.contains("Lost the connection"))
+    );
+
+    device.state().unreachable = false;
+    hear(&mut runtime, card).await;
+    assert_eq!(text(&runtime), "first\nsecond\nthird\n");
+    let DocumentState::Editable(document) = &runtime.document else {
+        panic!("the file is open");
+    };
+    assert_eq!(document.content.cursor().position.line, 2);
+    assert_eq!(runtime.save_error(), None);
+}
+
+/// `path` in the checkout on `device`, or on this computer.
+fn place(device: Option<&str>, path: &str) -> Place {
+    Place::new(device.map(str::to_owned), Path::new(WORKTREE).join(path))
+}
+
+/// Text typed into a device's file is there again after the window was
+/// killed while its save was stuck behind a dead link.
+#[tokio::test]
+async fn edits_of_a_devices_file_survive_a_kill() {
+    const NAME: &str =
+        "repository_widget::device_host::tests::edits_of_a_devices_file_survive_a_kill";
+    const TYPES_IN: &str = "CAGENTS_TEST_UNSAVED_DEVICE_EDITS";
+    if let Some(copies) = std::env::var_os(TYPES_IN) {
+        unsaved::keep_in(copies.into());
+        let device = FixtureDevice::with(&[("notes.md", "first\n")]);
+        let (mut runtime, card) = device_pane(&device);
+        open(&mut runtime, card, "notes.md").await;
+        type_text(&mut runtime, card, "typed ");
+        // Its answer never comes.
+        let _save = runtime.request_save(card, false);
+        type_text(&mut runtime, card, "on ");
+        assert!(runtime.is_saving());
+        let kept = runtime.auto_save_task(card);
+        tokio::time::pause();
+        settle(&mut runtime, kept).await;
+        // SAFETY: a signal to this process, which nothing runs after.
+        unsafe { libc::raise(libc::SIGKILL) };
+        unreachable!("the window was killed");
+    }
+    if test_support::isolated_test(NAME) {
+        return;
+    }
+    let copies = tempfile::tempdir().unwrap();
+    unsaved::keep_in(copies.path().to_owned());
+    // Whether that save reached the device or not, what is there is what the
+    // text was typed on.
+    for on_device in ["first\n", "typed first\n"] {
+        let typed = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env(TYPES_IN, copies.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&typed.status),
+            Some(libc::SIGKILL),
+            "{}",
+            String::from_utf8_lossy(&typed.stderr)
+        );
+
+        let device = FixtureDevice::with(&[("notes.md", on_device)]);
+        let (mut runtime, card) = device_pane(&device);
+        open(&mut runtime, card, "notes.md").await;
+        assert_eq!(text(&runtime), "typed on first\n");
+        assert!(runtime.is_dirty());
+        assert_eq!(asked_about(&runtime), None);
+        assert_eq!(device.file("notes.md"), on_device);
+        let task = runtime.request_save(card, false);
+        settle(&mut runtime, task).await;
+        assert_eq!(device.file("notes.md"), "typed on first\n");
+        assert!(!runtime.is_dirty());
+        // Saved, they are nobody's edits any more.
+        assert_eq!(unsaved::find(&place(Some(DEVICE), "notes.md")), None);
+    }
+}
+
+/// Edits left of a device's file go over that file only, and never over what
+/// it holds since without being chosen.
+#[tokio::test]
+async fn edits_left_of_a_devices_file_come_back_over_that_file() {
+    if test_support::isolated_test(
+        "repository_widget::device_host::tests::edits_left_of_a_devices_file_come_back_over_that_file",
+    ) {
+        return;
+    }
+    let copies = tempfile::tempdir().unwrap();
+    unsaved::keep_in(copies.path().to_owned());
+    let left = |path: &str| unsaved::find(&place(Some(DEVICE), path)).map(|found| found.text);
+    let device = FixtureDevice::with(&[
+        ("kept.txt", "first\n"),
+        ("given up.txt", "first\n"),
+        ("already there.txt", "mine\n"),
+        ("newer.txt", "theirs\n"),
+        ("elsewhere.txt", "first\n"),
+    ]);
+    for path in [
+        "kept.txt",
+        "given up.txt",
+        "already there.txt",
+        "newer.txt",
+        "gone.txt",
+    ] {
+        unsaved::leave_for_test(
+            copies.path(),
+            &place(Some(DEVICE), path),
+            "first\n",
+            "mine\n",
+        );
+    }
+    for other in [None, Some("another")] {
+        unsaved::leave_for_test(
+            copies.path(),
+            &place(other, "elsewhere.txt"),
+            "first\n",
+            "not here\n",
+        );
+    }
+
+    // Each opens in a window of its own.
+    let opened = async |path: &str| {
+        let (mut runtime, card) = device_pane(&device);
+        open(&mut runtime, card, path).await;
+        (runtime, card)
+    };
+    let (runtime, _) = opened("elsewhere.txt").await;
+    assert_eq!(text(&runtime), "first\n");
+    let (runtime, _) = opened("already there.txt").await;
+    assert!(!runtime.is_dirty());
+    assert_eq!(left("already there.txt"), None);
+
+    let (mut runtime, card) = opened("kept.txt").await;
+    assert_eq!(text(&runtime), "mine\n");
+    assert!(runtime.is_dirty());
+    let task = runtime.request_save(card, false);
+    settle(&mut runtime, task).await;
+    assert_eq!(device.file("kept.txt"), "mine\n");
+    assert_eq!(left("kept.txt"), None);
+
+    let (mut runtime, card) = opened("given up.txt").await;
+    assert_eq!(text(&runtime), "mine\n");
+    drop(runtime.update(RepositoryAction::DiscardEdits { card }));
+    let (runtime, _) = opened("given up.txt").await;
+    assert_eq!(text(&runtime), "first\n");
+    assert!(!runtime.is_dirty());
+
+    // The device's text was written since, so which to keep is a choice.
+    let (mut runtime, card) = opened("newer.txt").await;
+    assert_eq!(text(&runtime), "mine\n");
+    assert_eq!(asked_about(&runtime), Some("theirs\n"));
+    let task = runtime.request_save(card, false);
+    settle(&mut runtime, task).await;
+    assert_eq!(device.file("newer.txt"), "theirs\n");
+    assert_eq!(left("newer.txt").as_deref(), Some("mine\n"));
+    drop(runtime.update(RepositoryAction::KeepBufferVersion { card }));
+    let task = runtime.request_save(card, false);
+    settle(&mut runtime, task).await;
+    assert_eq!(device.file("newer.txt"), "mine\n");
+    assert_eq!(left("newer.txt"), None);
+
+    // With no file to go over, the text is still there to take.
+    let (mut runtime, card) = opened("gone.txt").await;
+    assert_eq!(text(&runtime), "mine\n");
+    assert!(runtime.is_dirty());
+    let task = runtime.request_save(card, false);
+    settle(&mut runtime, task).await;
+    assert!(
+        runtime
+            .save_error()
+            .is_some_and(|error| error.contains("isn't in this checkout")),
+        "{:?}",
+        runtime.save_error()
+    );
+    assert_eq!(left("gone.txt").as_deref(), Some("mine\n"));
+    device.put("gone.txt", "back\n");
+    read_again(&mut runtime, card).await;
+    assert_eq!(text(&runtime), "mine\n");
+    assert_eq!(asked_about(&runtime), Some("back\n"));
+    assert_eq!(device.file("gone.txt"), "back\n");
+}
+
+/// They are there also where the first read lost the device, as when a window
+/// comes back before the network does.
+#[tokio::test(flavor = "multi_thread")]
+async fn edits_left_of_a_devices_file_wait_for_the_link() {
+    if test_support::isolated_test(
+        "repository_widget::device_host::tests::edits_left_of_a_devices_file_wait_for_the_link",
+    ) {
+        return;
+    }
+    let copies = tempfile::tempdir().unwrap();
+    unsaved::keep_in(copies.path().to_owned());
+    unsaved::leave_for_test(
+        copies.path(),
+        &place(Some(DEVICE), "notes.md"),
+        "first\n",
+        "mine\n",
+    );
+    let device = FixtureDevice::with(&[("notes.md", "first\n")]).watching();
+    let (mut runtime, card) = device_pane(&device);
+    device.state().drop_at_connect = true;
+    open(&mut runtime, card, "notes.md").await;
+    assert!(matches!(&runtime.document, DocumentState::Failed { .. }));
+
+    device.state().unreachable = false;
+    hear(&mut runtime, card).await;
+    assert_eq!(text(&runtime), "mine\n");
+    assert!(runtime.is_dirty());
+    assert_eq!(asked_about(&runtime), None);
 }
