@@ -182,7 +182,7 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   are lost, and so is what a snapshot can't hold, such as an ignored `.env` or a
   nested repository; the dialog names the first few and counts the rest. A linked
   device with an older cagents takes no snapshot, and keeps a worktree that has
-  uncommitted changes. The branch stays unless
+  uncommitted changes or a checked-out commit on no branch. The branch stays unless
   **Delete the branch … too** is ticked. Deleting one worktree offers that when
   the branch's work is also somewhere else, and ticks it when its pull request
   has merged. You can press **Delete worktree** while the check runs: the
@@ -190,7 +190,8 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   the dialog shows what it found and waits for another press. The primary
   worktree cannot be deleted, nor one locked with `git worktree lock`; a lock
   that an interrupted creation left behind is cleared for you. Pending editor
-  saves must finish first.
+  saves must finish first. **Delete worktree** in a device's own worktree tools
+  asks in the same dialog, so its repository has to be open as a project.
 - Contextual external-editor icons open the current project, worktree, or file
   in your external editor.
 
@@ -776,6 +777,14 @@ Worktrees pane with `Ctrl+Shift+E` and choose **New worktree…**. Name it, choo
 Its uncommitted changes are saved first, and you can
 [restore them](#restore-what-a-removal-kept).
 [Removing a worktree](#removing-a-worktree) covers doing it from a terminal.
+
+A new worktree can take the place of one whose folder is gone. Commits that only
+the old one still knew are saved in a snapshot first. If Git still keeps changes
+you staged there, an unfinished merge or rebase, or a checked-out commit on no
+branch, nothing is made: give the new worktree another name, or run
+`git worktree repair` in the old folder if you only moved it. Nor is anything
+made while the folder that held the old worktree is missing too, unless it was
+inside the project, as its disk may not be connected.
 
 ### Names and locations for new worktrees
 
@@ -2988,6 +2997,16 @@ it is reopened.
 Unsupported controls are not offered, and are never imitated with terminal
 keystrokes.
 Usage and cost come from provider reports.
+
+In a Codex chat, `/goal` followed by what to finish gives Codex a goal, which it
+keeps working on turn after turn until it is done. `/goal` alone shows the goal,
+and `/goal pause`, `/goal resume` and `/goal clear` pause it, carry on and drop
+it; each also works while Codex is busy. A new goal replaces the old one.
+Stopping Codex pauses its goal too, as does an update that interrupts it or a
+message that does, until you send `/goal resume`. Closing the chat doesn't.
+A goal belongs to the account it was set on: after moving the chat to another
+account, send the whole goal again.
+Goals need a Codex version that has them, and the chat says so when it doesn't.
 
 ### Files and images in an agent's answers
 

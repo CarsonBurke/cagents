@@ -17,7 +17,7 @@ pub struct RemoteRecord {
 }
 
 /// `word` as a shell reads it back, quoted only if it has to be.
-fn shell_word(word: &str) -> String {
+pub fn shell_word(word: &str) -> String {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_./:=@+,%".contains(&byte);
     if !word.is_empty() && word.bytes().all(plain) {
         word.to_owned()

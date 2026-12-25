@@ -11729,6 +11729,88 @@ fn each_message_the_provider_answers_later_is_answered_by_itself() {
     ));
 }
 
+/// Codex answers a `/goal` later, and none need start a turn, though one sent
+/// as a message between turns first shows as waiting for one.
+#[test]
+fn a_goal_command_between_turns_leaves_the_chat_idle() {
+    struct Goals;
+    impl Adapter for Goals {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            let text = match command {
+                Command::Compact => {
+                    return Ok(Step {
+                        events: vec![Event::Ready(true)],
+                        ..Step::default()
+                    });
+                }
+                Command::Prompt { text, .. } => text,
+                Command::Slash { command } => command,
+                _ => return Err("unsupported fixture command".into()),
+            };
+            // `cat` sends it back, as the provider's answer.
+            Ok(Step {
+                writes: vec![serde_json::json!({"answers": text})],
+                prompt_acknowledgement: Some(PromptAcknowledgement::Pending(text)),
+                ..Step::default()
+            })
+        }
+        fn receive(&mut self, frame: Value) -> Result<Step, String> {
+            let request = frame["answers"].as_str().unwrap().to_owned();
+            let result = if request == "/goal pause" {
+                Ok(())
+            } else {
+                Err("No goal is set".to_owned())
+            };
+            Ok(Step {
+                events: vec![Event::Status {
+                    busy: false,
+                    detail: String::new(),
+                }],
+                prompt_acknowledgement: Some(PromptAcknowledgement::Settled { request, result }),
+                ..Step::default()
+            })
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, Box::new(Goals), initial, store, None, |_| {}).unwrap();
+    handle.command(Command::Compact).unwrap();
+    let steer = |text: &str| Command::Prompt {
+        text: text.into(),
+        attachments: Vec::new(),
+        mode: super::super::PromptMode::Steer,
+    };
+    let slash = |text: &str| Command::Slash {
+        command: text.into(),
+    };
+    let refused = || Err(Rejection::Refused("No goal is set".into()));
+    for (command, answer) in [
+        (steer("/goal pause"), Ok(())),
+        (steer("/goal resume"), refused()),
+        (slash("/goal pause"), Ok(())),
+        (slash("/goal resume"), refused()),
+    ] {
+        assert_eq!(handle.try_command(command), answer);
+        assert!(!handle.snapshot(None).unwrap().busy);
+    }
+    handle.close().unwrap();
+}
+
 #[test]
 fn a_message_given_to_a_running_turn_keeps_what_the_provider_said_it_is_doing() {
     struct Turns;

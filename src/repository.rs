@@ -88,7 +88,7 @@ use std::{
 mod complete_inventory;
 mod created_base;
 mod default_branch;
-pub use default_branch::is_ref_of_branch;
+pub use default_branch::{KEEPING_REFS, is_ref_of_branch};
 mod discard_checkout;
 pub use discard_checkout::DiscardCheckout;
 #[cfg(feature = "host")]
@@ -2792,6 +2792,10 @@ pub enum RepositoryError {
     /// reviewing. The private ref now names `actual`; nothing else moved.
     #[error("pull request head moved from {expected} to {actual}")]
     PullRequestHeadMoved { expected: Oid, actual: Oid },
+    /// A new worktree would replace the record of a missing one that holds
+    /// work, in words for the person who asked.
+    #[error("{0}")]
+    ReplacesWork(String),
     /// An editor pane's file could not be read or saved, in words for the
     /// person who asked.
     #[error("{0}")]

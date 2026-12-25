@@ -1,5 +1,7 @@
 use super::*;
-use crate::process::CancellationToken;
+use crate::process::{CancellationToken, DEFAULT_STDERR_LIMIT};
+use crate::repository::MAX_FILE_INVENTORY_OUTPUT_BYTES;
+use crate::worktree_content::{Operation, SNAPSHOT_REFS};
 use std::path::Path;
 use std::time::Duration;
 
@@ -1095,6 +1097,77 @@ fn what_git_no_longer_has_is_not_kept() {
     assert!(error.contains("can't be kept"), "{error}");
 }
 
+/// Git takes a commit it can't read for one it no longer has.
+#[test]
+fn a_commit_that_cannot_be_read_is_not_taken_for_gone() {
+    let fixture = Fixture::new();
+    let left = fixture.empty_commit("left behind");
+    git(&fixture.worktree, &["reset", "-q", "--hard", "main"]);
+    let objects = fixture.repository.join(".git/objects");
+    git(&fixture.repository, &["repack", "-adkq"]);
+    git(&fixture.repository, &["prune-packed"]);
+    assert_eq!(fixture.abandoned(false), Ok(vec![left.clone()]));
+
+    // Copies of what everything else needs stay readable.
+    let packs = || std::fs::read_dir(objects.join("pack")).unwrap().flatten();
+    let pack = packs()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|kind| kind == "pack"))
+        .unwrap();
+    let aside = fixture.repository.join("aside.pack");
+    std::fs::rename(&pack, &aside).unwrap();
+    let unpack = command(&fixture.repository)
+        .args(["unpack-objects", "-q"])
+        .stdin(std::fs::File::open(&aside).unwrap())
+        .status()
+        .unwrap();
+    assert!(unpack.success());
+    std::fs::remove_file(objects.join(&left[..2]).join(&left[2..])).unwrap();
+    let error = fixture.abandoned(false).unwrap_err();
+    assert!(error.contains(".pack: "), "{error}");
+
+    // Without its index either, there is nothing left of it to read.
+    for entry in packs() {
+        std::fs::remove_file(entry.path()).unwrap();
+    }
+    assert_eq!(fixture.abandoned(false), Ok(Vec::new()));
+
+    let gone = fixture.repository.join("gone");
+    std::fs::create_dir_all(objects.join("info")).unwrap();
+    std::fs::write(
+        objects.join("info/alternates"),
+        format!("{}\n", gone.display()),
+    )
+    .unwrap();
+    let error = fixture.abandoned(false).unwrap_err();
+    assert!(error.contains("can't be kept"), "{error}");
+}
+
+/// Git complains of a repository it borrows from that is gone, and still
+/// answers in full when nothing was borrowed.
+#[test]
+fn a_borrowed_repository_that_is_gone_matters_only_for_a_missing_commit() {
+    let fixture = Fixture::new();
+    let left = fixture.empty_commit("left behind");
+    git(&fixture.worktree, &["reset", "-q", "--hard", "main"]);
+    let objects = fixture.repository.join(".git/objects");
+    let object = objects.join(&left[..2]).join(&left[2..]);
+    let aside = fixture.repository.join("aside");
+    std::fs::create_dir_all(objects.join("info")).unwrap();
+    // Git words the two differently.
+    for gone in ["gone", "gone/too/deep"] {
+        let gone = fixture.repository.join(gone);
+        let line = format!("{}\n", gone.display());
+        std::fs::write(objects.join("info/alternates"), line).unwrap();
+        assert_eq!(fixture.abandoned(false), Ok(vec![left.clone()]));
+
+        std::fs::rename(&object, &aside).unwrap();
+        let error = fixture.abandoned(false).unwrap_err();
+        assert!(error.contains("can't be kept"), "{error}");
+        std::fs::rename(&aside, &object).unwrap();
+    }
+}
+
 #[test]
 fn a_cancelled_search_is_no_unreadable_log() {
     let fixture = Fixture::new();
@@ -1134,15 +1207,19 @@ fn a_missing_worktree_of_a_bare_repository_keeps_what_it_moved_away_from() {
     );
     let left = git(&linked, &["rev-parse", "HEAD"]);
     git(&linked, &["reset", "-q", "--hard", "main"]);
-    let head = git(&linked, &["rev-parse", "HEAD"]);
     let admin = PathBuf::from(git(&linked, &["rev-parse", "--absolute-git-dir"]));
     std::fs::remove_dir_all(&linked).unwrap();
 
     let cancellation = CancellationToken::new();
     let commits = abandoned(&bare, &bare, &admin, true, &cancellation).unwrap();
     assert_eq!(commits, [left.as_str()]);
-    let snapshot =
-        snapshot_missing(&bare, &bare, &linked, &head, None, &commits, &cancellation).unwrap();
+    let records = crate::repository::RepositoryService::system("git")
+        .list_worktrees(&bare, &cancellation)
+        .unwrap();
+    let record = records.iter().find(|record| record.path == linked).unwrap();
+    let snapshot = crate::worktree_snapshot::save_abandoned(&bare, record, &commits, &cancellation)
+        .unwrap()
+        .unwrap();
     let kept = format!("{}^2^2", snapshot.refname);
     assert_eq!(git(&bare, &["rev-parse", &kept]), left);
     assert!(forget(&bare, &admin, &snapshot, &cancellation));

@@ -1229,6 +1229,11 @@ collaboration calls and thread listing report its child without a nickname,
 and only the child's own thread read names it Quinn: a child discovered before
 Codex named it.
 
+With `home/.codex/fixture-goals` present, the `tool-rows` peer takes `/goal` as
+Codex does: an active goal starts the thread's next turn by itself, after an
+interrupt too, and is complete after two finished turns. Without it, the peer
+refuses the calls as an older Codex would.
+
 With `home/.codex/fixture-nested-child` present, its thread listing also
 reports a subagent the child spawned earlier, Ada, which never runs live. Like
 Codex, the peer lists a child it hasn't loaded since it started as
