@@ -212,8 +212,7 @@ impl Course {
     /// What was to be started can't be.
     pub fn not_started(&mut self) -> Vec<Do> {
         match self.asked.take() {
-            // It hasn't heard of the other one yet.
-            Some(_) if self.has.is_some() => Vec::new(),
+            Some(_) if self.has.is_some() => self.keep_the_old(),
             // Without a keeper it may do.
             Some((start, _)) => vec![Do::StepAside(start)],
             None => Vec::new(),
@@ -249,7 +248,7 @@ impl Course {
             {
                 match self.next.as_ref().map(|next| next.stage) {
                     None => {}
-                    Some(Stage::Coming | Stage::Waiting) => todo.extend(self.give_up_next()),
+                    Some(Stage::Coming | Stage::Waiting) => todo.extend(self.drop_next()),
                     // It's too late to change that.
                     Some(_) => return todo,
                 }
@@ -270,6 +269,9 @@ impl Course {
         };
         if word.contains_key("cant") {
             todo.extend(self.stop_next(now));
+            if self.next.is_none() {
+                todo.extend(self.keep_the_old());
+            }
         } else if is("ready") && next.stage == Stage::Coming {
             next.stage = Stage::Waiting;
             next.until = now + TO_QUIET;
@@ -288,7 +290,7 @@ impl Course {
         if self.has.as_ref().is_some_and(|side| side.id == id) {
             let side = self.has.take().expect("just seen");
             if side.closing || how.meant && !side.gone {
-                let mut todo = self.give_up_next();
+                let mut todo = self.drop_next();
                 todo.push(Do::End(how.status));
                 return todo;
             }
@@ -462,11 +464,11 @@ impl Course {
         vec![Do::Kill(id)]
     }
 
-    /// The next one won't do. A program that hasn't heard of it just goes on; otherwise that
-    /// waits for its end, see `ended`.
+    /// The next one won't do. If it can't have the window's data yet, that's all; otherwise
+    /// what follows waits for its end, see `ended`.
     fn stop_next(&mut self, now: Instant) -> Vec<Do> {
         if self.has.as_ref().is_some_and(|old| !old.asked) {
-            return self.give_up_next();
+            return self.drop_next();
         }
         let next = self.next.as_mut();
         let Some(next) = next.filter(|next| next.stage != Stage::Ending) else {
@@ -477,24 +479,25 @@ impl Course {
         vec![Do::Kill(next.side.id)]
     }
 
-    fn give_up_next(&mut self) -> Vec<Do> {
+    fn drop_next(&mut self) -> Vec<Do> {
         self.asked = None;
-        let Some(next) = self.next.take() else {
-            return Vec::new();
-        };
-        let mut todo = vec![Do::Kill(next.side.id)];
-        todo.extend(self.keep_the_old());
-        todo
+        let next = self.next.take();
+        next.iter().map(|next| Do::Kill(next.side.id)).collect()
     }
 
-    /// Until it's asked to let go, a program hears nothing of the one that would follow it.
+    /// The program that has the window hears that nothing came of the next one, and goes on
+    /// if it was to let go.
     fn keep_the_old(&mut self) -> Vec<Do> {
         self.left = None;
-        let Some(old) = self.has.as_mut().filter(|old| old.asked) else {
+        let Some(old) = &mut self.has else {
             return Vec::new();
         };
+        let mut todo = vec![Do::Say(old.id, json!({ "stay": true }))];
+        if old.asked {
+            todo.push(Do::LetThrough);
+        }
         (old.asked, old.gone) = (false, false);
-        vec![Do::Say(old.id, json!({ "stay": true })), Do::LetThrough]
+        todo
     }
 
     fn start_again(

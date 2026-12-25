@@ -229,10 +229,11 @@ fn a_program_that_cant_follow_a_crashed_one_is_followed_itself() {
 }
 
 #[test]
-fn before_the_old_program_lets_go_it_hears_of_no_failure() {
+fn before_the_old_program_lets_go_a_failure_changes_nothing() {
     let now = Instant::now();
+    let nothing = [Do::Say(1, json!({"stay": true}))];
     let (mut course, view) = asked(now);
-    assert_eq!(course.ended(2, CRASH, &view, now), []);
+    assert_eq!(course.ended(2, CRASH, &view, now), nothing);
     // And another one can be asked for.
     let replace = json!({"replace": {"program": "new"}});
     assert_eq!(
@@ -241,7 +242,7 @@ fn before_the_old_program_lets_go_it_hears_of_no_failure() {
     );
     course.started(3, now);
     let cant = say(&mut course, 3, json!({"cant": "no fonts"}), now);
-    assert_eq!(cant, [Do::Kill(3)]);
+    assert_eq!(cant, [Do::Kill(3), Do::Say(1, json!({"stay": true}))]);
     assert_eq!(course.ended(3, CRASH, &view, now), []);
 
     say(&mut course, 1, json!({"replace": {"program": "new"}}), now);
@@ -249,7 +250,16 @@ fn before_the_old_program_lets_go_it_hears_of_no_failure() {
     let late = course.next_turn().unwrap();
     assert_eq!(late, now + TO_READY);
     assert_eq!(course.turn(&view, late), [Do::Kill(4)]);
-    assert_eq!(course.ended(4, CRASH, &view, late), []);
+    assert_eq!(course.ended(4, CRASH, &view, late), nothing);
+
+    say(&mut course, 1, json!({"replace": {"program": "new"}}), now);
+    assert_eq!(course.not_started(), nothing);
+
+    // What it takes back itself is no news to it.
+    say(&mut course, 1, json!({"replace": {"program": "new"}}), now);
+    course.started(5, now);
+    let withdraw = json!({"withdraw": true});
+    assert_eq!(say(&mut course, 1, withdraw, now), [Do::Kill(5)]);
 }
 
 #[test]
