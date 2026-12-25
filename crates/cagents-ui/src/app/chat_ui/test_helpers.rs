@@ -114,6 +114,22 @@ pub(in crate::app) fn shown_for_test(app: &Cagents, card: CardId) -> bool {
         if runtime.visible.load(Ordering::Relaxed))
 }
 
+/// Whether the window has the latest answer that `handle`, the connection of
+/// the chat `card`, received.
+#[cfg(all(test, feature = "measurements"))]
+pub(in crate::app) fn has_latest_answer_for_test(
+    app: &Cagents,
+    card: CardId,
+    handle: &ClientHandle,
+) -> bool {
+    match app.cards.get(&card) {
+        Some(CardRuntime::Chat(runtime)) => {
+            runtime.snapshot.items.last() == handle.snapshot().items.last()
+        }
+        _ => panic!("the card is not a chat"),
+    }
+}
+
 /// How far the transcript of the chat `card` is scrolled from its top.
 #[cfg(all(test, feature = "measurements"))]
 pub(in crate::app) fn reading_offset_for_test(app: &Cagents, card: CardId) -> f32 {

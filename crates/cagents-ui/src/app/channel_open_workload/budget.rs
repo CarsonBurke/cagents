@@ -300,6 +300,16 @@ impl Answering {
     fn wake(&self, wake: chat::client::Wake) -> Message {
         Message::ChatUi(chat_ui::Action::Wake(self.target, wake))
     }
+
+    /// Fails where the window left out what was published, which would make a
+    /// scene cheap for doing nothing.
+    fn assert_arrived(&self, window: &Window) {
+        assert!(
+            chat_ui::has_latest_answer_for_test(&window.app, self.target.card, &self.handle),
+            "the published words reached the window: {}",
+            chat_ui::opening_for_test(&window.app, self.target.card)
+        );
+    }
 }
 
 #[test]
@@ -328,7 +338,7 @@ fn the_window_stays_within_its_budget() {
         })
         .collect::<Vec<_>>();
     eprintln!(
-        "{} of {} chats were connecting before the scenes opened them",
+        "{} of {} chats were still connecting; the scenes connect them all",
         open.iter()
             .filter(|(card, ..)| app.chat_start_pending(*card))
             .count(),
@@ -463,6 +473,7 @@ fn the_window_stays_within_its_budget() {
             chat.publish();
             window.update(chat.wake(chat::client::Wake::Changed));
             window.settle();
+            chat.assert_arrived(window);
         },
     ));
     results.push(window.scene(
@@ -504,6 +515,9 @@ fn the_window_stays_within_its_budget() {
                 window.update(chat.wake(wake));
             }
             key(window);
+            for chat in &chats[..SIDE_BY_SIDE] {
+                chat.assert_arrived(window);
+            }
         },
     ));
 
