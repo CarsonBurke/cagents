@@ -1226,6 +1226,61 @@ fn a_parked_chat_wakes_in_the_mode_chosen_before() {
     crate::host::finish_chat_shutdown(&host).unwrap();
 }
 
+#[test]
+fn a_parked_acp_chat_resumed_by_id_keeps_changed_settings() {
+    if isolated(
+        "host::agent_execution::tests::acp_mode::a_parked_acp_chat_resumed_by_id_keeps_changed_settings",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    let state = install_fixture_provider(root, "agy", "agy");
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Antigravity;
+    spec.permission_mode = Some("auto".into());
+    let person = Authority::default();
+    let accepted = submit(&host, &person, request).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let (agent, _) = status(&host, &person, accepted.agent.id).unwrap();
+    let Some(HostedSession::Chat(source)) = agent.session else {
+        panic!("Antigravity did not bind the conversation");
+    };
+    let parked = host.lock().unwrap().chats[&source.id].handle();
+    assert_eq!(parked.permission_mode().as_deref(), Some("auto"));
+    drop(continuation::choosing_mode(&host, source.id, "plan").unwrap());
+    retire_idle_provider(&parked);
+    assert!(parked.provider_parked());
+
+    let Reply::Resumed(resumed) =
+        process(&host, person, Operation::Resume(source.id.to_string())).unwrap()
+    else {
+        panic!("expected resume reply for resting ACP chat");
+    };
+    assert!(!resumed.already_running);
+    let woken = host.lock().unwrap().chats[&resumed.session].handle();
+    assert_eq!(woken.permission_mode().as_deref(), Some("plan"));
+    let frames = frames(&state);
+    let opened = frames
+        .iter()
+        .rposition(|frame| frame["method"] == "session/load")
+        .unwrap();
+    assert!(
+        frames[opened..]
+            .iter()
+            .filter(|frame| frame["params"]["configId"] == "mode")
+            .all(|frame| frame["params"]["value"] == "plan"),
+        "{:?}",
+        &frames[opened..]
+    );
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
 /// Ends `handle`'s provider as a crash does, and waits for the chat to know.
 fn crash(handle: &chat::runtime::Handle) {
     let process = handle.provider_process().unwrap();

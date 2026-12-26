@@ -47,6 +47,8 @@ mod device_files;
 mod dispatch;
 use dispatch::process_admitted_request;
 mod named;
+#[cfg(test)]
+pub(in crate::host) use named::hosted_chat_session;
 mod own_admission;
 mod project_sessions;
 pub(in crate::host) use project_sessions::{close_worktree_sessions, worktree_sessions};
