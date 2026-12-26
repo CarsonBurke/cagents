@@ -5,6 +5,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -43,6 +44,30 @@ class Versions(unittest.TestCase):
             Path(folder, "cagents-0.2.21-x86_64-unknown-linux-gnu.tar.gz").touch()
             with self.assertRaises(ValueError):
                 proof.version_in(folder)
+
+    def test_a_published_version_is_named_instead_of_a_feed(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            Path(folder, "cagents-0.2.20-x86_64-unknown-linux-gnu.tar.gz").touch()
+            options = argparse.Namespace(install=folder, feed=None, published="0.2.21")
+            network = proof.Network(options)
+            for computer in network.computers:
+                self.addCleanup(shutil.rmtree, computer.root)
+            self.assertEqual((network.old, network.new), ("0.2.20", "0.2.21"))
+            options.published = "0.2.20"
+            with self.assertRaises(ValueError):
+                proof.Network(options)
+
+    def test_a_computer_asks_its_feed_or_github(self):
+        for feed, named in ((None, "--github"), ("/var/tmp/feed", "/var/tmp/feed")):
+            computer = proof.Computer("desk")
+            self.addCleanup(shutil.rmtree, computer.root)
+            (computer.root / "bin").mkdir()
+            asked = []
+            computer.rehearse = lambda *arguments, **_: asked.append(arguments)
+            computer.install("/var/tmp/release", "0.2.20", feed)
+            # Before the installer starts a service, which reads it once.
+            self.assertEqual(asked[:2], [("init",), ("feed", named)])
+            self.assertEqual(asked[2][0], "install")
 
     def test_a_version_runs_once_it_serves_and_starts(self):
         there = {"running": "0.2.21", "selected": "0.2.21", "serving": True}
