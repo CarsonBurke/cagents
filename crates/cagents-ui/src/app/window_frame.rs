@@ -607,4 +607,32 @@ mod tests {
         assert!(!opens.maximized && !opens.fullscreen);
         assert!(matches!(opens.position, window::Position::Default));
     }
+
+    #[test]
+    fn initial_opened_position_is_kept_without_a_drag_and_uses_display_scale() {
+        let (_directory, database) = database();
+        let (mut app, main, _) = opened(&database);
+        app.settings.ui_scale = 1.25;
+        settled(&mut app);
+        let message = crate::app::routing::window_geometry_message(
+            &window::Event::Opened {
+                position: Some(Point::new(0.0, 25.0)),
+                size: Size::new(819.2, 544.8),
+            },
+            main,
+        )
+        .expect("Opened maps to WindowOpened");
+        drop(app.update(message));
+        drop(app.update(filled(
+            &app,
+            main,
+            WindowFill::default(),
+            app.window_geometry.size_there,
+        )));
+        killed(app);
+
+        let (_, _, opens) = opened(&database);
+        assert_eq!(opens.size, Size::new(1_024.0, 681.0));
+        assert_eq!(specific_position(&opens), Point::new(0.0, 25.0));
+    }
 }

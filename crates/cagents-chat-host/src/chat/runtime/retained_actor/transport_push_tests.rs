@@ -22,6 +22,15 @@ impl Proxy {
         notify: impl Fn(Update) + Send + Sync + 'static,
     ) -> Self {
         let (mut server, root) = tests::resident_server(body);
+        #[cfg(target_os = "macos")]
+        {
+            let mut build = registry::BuildIdentity::current(Kind::Native);
+            build.capabilities.push(SCOPED_CLOSE.into());
+            build
+                .capabilities
+                .push(registry::RETAINED_WATCH_HANDSHAKE_CAPABILITY.into());
+            server.identity.record.build = Some(build);
+        }
         server.proof = proof.clone();
         server.installed = false;
         let local = server.actor.clone();

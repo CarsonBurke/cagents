@@ -394,9 +394,41 @@ fn may_be_console(pid: u32, agent: crate::model::AgentId) -> bool {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn is_apple_system_binary(path: &std::path::Path) -> bool {
+    path.starts_with("/System/Library/") || path.starts_with("/usr/libexec/")
+}
+
 #[cfg(target_os = "macos")]
-fn may_be_console(_pid: u32, _agent: crate::model::AgentId) -> bool {
-    true
+fn may_be_console(pid: u32, agent: crate::model::AgentId) -> bool {
+    let agent = agent.to_string();
+    match crate::process::inspect::arguments(pid) {
+        Ok(arguments) if !arguments.rewritten && !arguments.arguments.is_empty() => arguments
+            .arguments
+            .iter()
+            .any(|argument| argument == agent.as_bytes()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        _ => {
+            // SIP blocks KERN_PROCARGS2 for Apple system daemons such as
+            // `mdworker` that launchd spawns dynamically after lineage birth.
+            // Sealed System Volume binaries can never be a cagents console.
+            let Ok(raw_pid) = libc::c_int::try_from(pid) else {
+                return true;
+            };
+            let mut buffer = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+            // SAFETY: the buffer is writable for exactly `buffer.len()` bytes.
+            let written = unsafe {
+                libc::proc_pidpath(raw_pid, buffer.as_mut_ptr().cast(), buffer.len() as u32)
+            };
+            if written <= 0 {
+                return std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+            }
+            buffer.truncate(written as usize);
+            use std::os::unix::ffi::OsStringExt;
+            let path = std::path::PathBuf::from(std::ffi::OsString::from_vec(buffer));
+            !is_apple_system_binary(&path)
+        }
+    }
 }
 
 /// Only the helper's exact execution-console pairing and a durable agent
@@ -775,4 +807,22 @@ pub(super) fn prepare(
         );
     }
     result
+}
+
+#[cfg(test)]
+mod macos_console_check_tests {
+    use super::is_apple_system_binary;
+    use std::path::Path;
+
+    #[test]
+    fn apple_system_binaries_are_distinguished_from_user_consoles() {
+        assert!(is_apple_system_binary(Path::new(
+            "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mdworker"
+        )));
+        assert!(is_apple_system_binary(Path::new("/usr/libexec/xpcproxy")));
+        assert!(!is_apple_system_binary(Path::new(
+            "/Applications/cagents.app/Contents/MacOS/cagents"
+        )));
+        assert!(!is_apple_system_binary(Path::new("/usr/local/bin/cagents")));
+    }
 }

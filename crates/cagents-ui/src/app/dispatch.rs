@@ -345,6 +345,7 @@ impl Cagents {
                 | Message::PaneWidgetFocused(_)
                 | Message::TerminalReviewMode { .. }
                 | Message::FocusAdjacent(_)
+                | Message::WindowOpened { .. }
                 | Message::WindowResized { .. }
         );
         let model_update = observes_workspace_model(&message);
@@ -2318,7 +2319,16 @@ impl Cagents {
                     geometry.observe_queried_fill(fill, asked_at, generation);
                 })
             }
-            Message::WindowResized { window, size } => {
+            msg @ (Message::WindowOpened { .. } | Message::WindowResized { .. }) => {
+                let (window, opened_position, size) = match msg {
+                    Message::WindowOpened {
+                        window,
+                        position,
+                        size,
+                    } => (window, position, size),
+                    Message::WindowResized { window, size } => (window, None, size),
+                    _ => unreachable!(),
+                };
                 // A popup is sized to its menu: taken for the window, it
                 // would lay out everything sized from the window, such as
                 // the workspace switcher, in the popup's few hundred pixels.
@@ -2332,6 +2342,11 @@ impl Cagents {
                 }
                 let kept = self.window_observed(|geometry, ui_scale| {
                     geometry.observe_resize(size, ui_scale);
+                    if let Some(position) = opened_position {
+                        // `window::Event::Opened` reports `outer_position`
+                        // scaled only by the display scale factor, not `ui_scale`.
+                        geometry.observe_position(position, 1.0);
+                    }
                 });
                 let filled = self.query_window_filled();
                 // Full screen hides the traffic lights, and AppKit may move

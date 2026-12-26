@@ -118,12 +118,15 @@ pub(super) fn window_geometry_message(
     window: window::Id,
 ) -> Option<Message> {
     match event {
-        window::Event::Opened { size, .. } | window::Event::Resized(size) => {
-            Some(Message::WindowResized {
-                window,
-                size: *size,
-            })
-        }
+        window::Event::Opened { position, size } => Some(Message::WindowOpened {
+            window,
+            position: *position,
+            size: *size,
+        }),
+        window::Event::Resized(size) => Some(Message::WindowResized {
+            window,
+            size: *size,
+        }),
         window::Event::StateChanged => Some(Message::WindowStateChanged(window)),
         _ => None,
     }

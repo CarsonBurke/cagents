@@ -2132,12 +2132,34 @@ fn native_watcher_observes_atomic_replacement_and_recreated_directory() {
     });
     // The path set is unchanged, but the directory inode changed. Rearm
     // it instead of trusting a stale native registration for that path.
+    // On macOS FSEvents, a coalesced Remove event for the replaced directory
+    // can arrive right after the first configure and retire the watch again;
+    // re-configure once more as the host does whenever coverage drops to false.
     monitor.0.configure(vec![Arc::new(project.clone())]);
     // Configure completion must be acknowledged even when paths compare
     // equal, so edits cannot race the re-registration barrier.
-    wait_for(&monitor, project.id, "rearm acknowledgement", |change| {
-        change.coverage == Some(true) && change.error.is_none()
-    });
+    {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut last_change = None;
+        loop {
+            if monitor.1.try_recv().is_ok()
+                && let Some(change) = monitor.0.drain().remove(&project.id)
+            {
+                if change.coverage == Some(true) && change.error.is_none() {
+                    break;
+                }
+                if change.coverage == Some(false) && change.recoverable {
+                    monitor.0.configure(vec![Arc::new(project.clone())]);
+                }
+                last_change = Some(change);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "watch event did not arrive during rearm acknowledgement; last change: {last_change:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
     std::fs::write(&file, "fourth").unwrap();
     wait_for(&monitor, project.id, "post-rearm tracked edit", |change| {
         change.worktrees.contains(&worktree.id)
