@@ -26,6 +26,7 @@ sys.dont_write_bytecode = True
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -45,13 +46,32 @@ import urllib.request
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
-sys.path.insert(0, str(SCRIPTS_DIR))
-import prove_update_providers
-import script_loader
-
-torture = script_loader.load_sibling(__file__, "torture_restart", "torture-restart")
 REHEARSE = SCRIPTS_DIR / "rehearse-update"
 PTY_HELPER = SCRIPTS_DIR / "rehearse_update_pty.py"
+_TORTURE = None
+_PROVE_UPDATE_PROVIDERS = None
+
+
+def _torture():
+    global _TORTURE
+    if _TORTURE is None:
+        if str(SCRIPTS_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS_DIR))
+        import script_loader
+
+        _TORTURE = script_loader.load_sibling(__file__, "torture_restart", "torture-restart")
+    return _TORTURE
+
+
+def _prove_update_providers():
+    global _PROVE_UPDATE_PROVIDERS
+    if _PROVE_UPDATE_PROVIDERS is None:
+        if str(SCRIPTS_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS_DIR))
+        import prove_update_providers
+
+        _PROVE_UPDATE_PROVIDERS = prove_update_providers
+    return _PROVE_UPDATE_PROVIDERS
 
 # Pre-0.2.20 macOS releases lacked the Darwin retained-actor SCM_RIGHTS watch
 # fix (#11296), so Claude chats on v0.2.18/v0.2.19 macOS lose readiness wakeups.
@@ -221,7 +241,7 @@ def fetch_from_version(repository: str, target_version: str, target_platform: st
             if status == 200:
                 return select_from_version(json.loads(body.decode("utf-8")), target_version, target_platform)
             last_error = f"HTTP {status}"
-        except (urllib.error.URLError, OSError, ValueError) as error:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as error:
             last_error = str(error)
         if attempt < 3:
             time.sleep(2.0 * attempt)
@@ -353,7 +373,7 @@ def version_matches_tree(exe_path: str | None, version: str) -> bool:
 
 def find_ui_processes(root: Path, version: str | None = None) -> list[dict]:
     found = []
-    for proc in torture.discover_root_processes(root):
+    for proc in _torture().discover_root_processes(root):
         argv = proc.get("argv") or []
         exe = proc.get("exe")
         if not argv or not exe:
@@ -703,7 +723,7 @@ class CanarySession:
             )
             os.chmod(hook, 0o755)
         (self.root / "ledger.jsonl").touch(mode=0o600)
-        prove_update_providers.install(self.root, REPO_ROOT / "tests", SCRIPTS_DIR, ["codex"])
+        _prove_update_providers().install(self.root, REPO_ROOT / "tests", SCRIPTS_DIR, ["codex"])
 
     def capture_chat_diagnostics(self, agent_id: str, label: str) -> None:
         """Best-effort snapshot of agent status and transcript when a chat check times out.
@@ -878,7 +898,7 @@ class CanarySession:
 
         # 2. Initialize isolated root and install from_version as a person would.
         t_install = time.monotonic()
-        self.root = Path(torture.make_private_root("c"))
+        self.root = Path(_torture().make_private_root("c"))
         self.rehearse("init")
         self.install_fixture_providers()
         self.rehearse("feed", "--github", self.repository)
@@ -1225,7 +1245,7 @@ class CanarySession:
             except (OSError, subprocess.SubprocessError):
                 pass
             try:
-                torture.end_root_processes(self.root)
+                _torture().end_root_processes(self.root)
             except Exception:
                 pass
             try:
@@ -1362,7 +1382,7 @@ def format_summary(merged: dict, parts: list[dict], warnings: list[str]) -> str:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    torture.check_caller_authority()
+    _torture().check_caller_authority()
     session = CanarySession(args)
     status = "not run"
     reason = "interrupted before completion"
@@ -1416,6 +1436,60 @@ def cmd_merge(args: argparse.Namespace) -> int:
     return 0
 
 
+def peer_job_passed(jobs: list[dict], peer_job: str) -> bool:
+    """True when PEER_JOB completed and both its canary run and part upload succeeded."""
+    for job in jobs:
+        if not isinstance(job, dict) or job.get("name") != peer_job:
+            continue
+        if job.get("status") != "completed" or job.get("conclusion") != "success":
+            continue
+        steps = job.get("steps")
+        if not isinstance(steps, list):
+            continue
+        by_name = {
+            step.get("name"): step.get("conclusion")
+            for step in steps
+            if isinstance(step, dict) and isinstance(step.get("name"), str)
+        }
+        if (
+            by_name.get("Run Apple Silicon release canary") == "success"
+            and by_name.get("Upload Apple Silicon canary part") == "success"
+        ):
+            return True
+    return False
+
+
+def cmd_peer_passed(args: argparse.Namespace) -> int:
+    """Exit 0 when the sibling Apple Silicon canary job already passed, 1 otherwise."""
+    if not REPO_RE.fullmatch(args.repository):
+        print(f"peer-passed: invalid repository {args.repository!r}; running canary", file=sys.stderr)
+        return 1
+    if args.run_id <= 0 or args.run_attempt <= 0 or not args.peer_job:
+        print("peer-passed: invalid run or peer job parameters; running canary", file=sys.stderr)
+        return 1
+    url = (
+        f"https://api.github.com/repos/{args.repository}/actions/runs/"
+        f"{args.run_id}/attempts/{args.run_attempt}/jobs?per_page=100"
+    )
+    try:
+        code, body = http_get_bytes(url, timeout=15.0, api=True)
+        if code != 200:
+            print(f"peer-passed: GitHub returned HTTP {code}; running canary", file=sys.stderr)
+            return 1
+        payload = json.loads(body.decode("utf-8"))
+        jobs = payload.get("jobs") if isinstance(payload, dict) else None
+        if not isinstance(jobs, list):
+            print("peer-passed: unexpected jobs payload; running canary", file=sys.stderr)
+            return 1
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as error:
+        print(f"peer-passed: cannot read sibling job state ({error}); running canary", file=sys.stderr)
+        return 1
+    if peer_job_passed(jobs, args.peer_job):
+        print(f"Sibling job {args.peer_job!r} already passed and uploaded its part; skipping this twin.")
+        return 0
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="release-canary", description=__doc__)
     sub = parser.add_subparsers(dest="subcommand", required=True)
@@ -1436,6 +1510,12 @@ def build_parser() -> argparse.ArgumentParser:
     merge_p.add_argument("--output", required=True, help="destination path for canaries.json")
     merge_p.add_argument("--summary-output", default="", help="optional Markdown summary append path")
     merge_p.add_argument("--part", action="append", default=[], help="part JSON file (repeatable)")
+
+    peer_p = sub.add_parser("peer-passed", help="exit 0 if the sibling Apple Silicon canary job already passed")
+    peer_p.add_argument("--repository", required=True, help="GitHub OWNER/REPO")
+    peer_p.add_argument("--run-id", type=int, required=True, help="workflow run ID")
+    peer_p.add_argument("--run-attempt", type=int, required=True, help="workflow run attempt")
+    peer_p.add_argument("--peer-job", required=True, help="exact name of the sibling job")
     return parser
 
 
@@ -1445,6 +1525,8 @@ def main(argv=None) -> int:
         return cmd_run(args)
     if args.subcommand == "merge":
         return cmd_merge(args)
+    if args.subcommand == "peer-passed":
+        return cmd_peer_passed(args)
     return 2
 
 

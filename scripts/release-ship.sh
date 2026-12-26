@@ -136,6 +136,33 @@ print_shipped_notes() {
     fi
 }
 
+# Best-effort cancels queued or running qualification runs on main whose commit
+# still declares VERSION, now that TAG owns VERSION. Never touches runs whose
+# commit declares another version or cannot be read locally.
+cancel_tagged_qualifications() {
+    local runs_json id title head_sha sha run_version
+    runs_json=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs" \
+        -f branch=main -f event=workflow_dispatch -F per_page=20 2>/dev/null) || return 0
+    while IFS=$'\t' read -r id title head_sha; do
+        [[ $id =~ ^[0-9]+$ ]] || continue
+        sha=''
+        if [[ $title =~ ^Qualify\ ([0-9a-f]{40})$ ]]; then
+            sha=${BASH_REMATCH[1]}
+        elif [[ $title == Release && $head_sha =~ ^[0-9a-f]{40}$ ]]; then
+            sha=$head_sha
+        fi
+        [[ -n $sha ]] || continue
+        run_version=$(version_at "$sha" 2>/dev/null) || run_version=''
+        if [[ -n $run_version && $run_version == "$VERSION" ]]; then
+            gh run cancel "$id" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || :
+        fi
+    done < <(jq -r '
+        (.workflow_runs // [])[]
+        | select(.status != "completed")
+        | [(.id | tostring), (.display_title // ""), (.head_sha // "")] | @tsv
+    ' <<< "$runs_json" 2>/dev/null || :)
+}
+
 # Tags the chosen commit and pushes the tag, which starts the workflow that
 # signs its files.
 start_shipped() {
@@ -150,6 +177,7 @@ start_shipped() {
     require_admission "$sha"
     record_fw16_tests "$sha"
     repository_git push --quiet origin "refs/tags/$TAG" || fail "cannot push $TAG to origin"
+    cancel_tagged_qualifications
     step "Tagged $TAG"
 }
 
@@ -221,6 +249,7 @@ ship_draft() {
 # unfinished, which says nothing about the release. So does a file about another
 # build of the version, or about none, as from before it was published.
 canary_outcome() {
+    [[ -f $1 ]] || { echo unfinished; return 0; }
     jq -rs --arg version "$VERSION" --arg digest "$2" '
         if length != 1 or (.[0] | (type != "object") or .version != $version or .metadata_sha256 != $digest) then "unfinished"
         else .[0] | (try [.canaries[] | {platform, to_this, from_this}] catch []) as $canaries
@@ -268,6 +297,134 @@ prepare_canaries() {
     printf 'The canaries of %s start once it is published.\n' "$TAG"
 }
 
+# Merges any canary-part-* artifacts already uploaded by RUN_ID into CANARIES
+# when they give a passed or failed verdict for DIGEST. Sets PART_OUTCOME to
+# passed, failed, or unfinished and PART_STATUS to verdict, unfinished, empty,
+# or error; returns 0 only on a verdict. Only reads parts on attempt 1 so a
+# rerun never reads an earlier attempt's part. Any read or merge failure leaves
+# PART_OUTCOME=unfinished so ship falls back to merge.
+try_canary_parts() {
+    local digest=$1 artifacts_json part_info expected_parts part_key parts_dir merged file outcome
+    local -a part_files=() part_args=()
+    PART_OUTCOME=unfinished
+    PART_STATUS=empty
+    [[ $RUN_ATTEMPT == 1 ]] || return 1
+    if ! artifacts_json=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" \
+        -F per_page=100 2>/dev/null); then
+        PART_STATUS=error
+        return 1
+    fi
+    if ! part_info=$(jq -er '
+        [(.artifacts // [])[]
+            | select(.expired != true and (.name | type == "string") and (.name | startswith("canary-part-")))
+            | {id: (.id | tostring), name}]
+        | sort_by(.name, .id)
+        | if length == 0 then "0\t"
+          elif ([.[].name] | unique | length) != length then error("duplicate part artifact names")
+          else "\(length)\t\(map("\(.id):\(.name)") | join(","))" end
+    ' <<< "$artifacts_json" 2>/dev/null); then
+        PART_STATUS=error
+        return 1
+    fi
+    IFS=$'\t' read -r expected_parts part_key <<< "$part_info"
+    if [[ -z $part_key || $expected_parts == 0 ]]; then
+        PART_STATUS=empty
+        return 1
+    fi
+    if [[ $part_key == "$LAST_PART_KEY" ]]; then
+        PART_STATUS=unfinished
+        return 1
+    fi
+    parts_dir=$SHIP_DIR/$RUN_ID-$RUN_ATTEMPT/parts
+    merged=$SHIP_DIR/$RUN_ID-$RUN_ATTEMPT/merged-parts.json
+    rm -rf -- "$parts_dir" "$merged"
+    mkdir -p -- "$parts_dir"
+    if ! gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -p 'canary-part-*' -D "$parts_dir" >/dev/null 2>&1; then
+        PART_STATUS=error
+        return 1
+    fi
+    mapfile -d '' -t part_files < <(find "$parts_dir" -type f -name '*.json' -print0 | LC_ALL=C sort -z)
+    # Do not cache LAST_PART_KEY if GitHub served fewer files than listed.
+    if ((${#part_files[@]} < expected_parts)); then
+        PART_STATUS=error
+        return 1
+    fi
+    for file in "${part_files[@]}"; do
+        part_args+=(--part "$file")
+    done
+    if ! python3 "$ROOT_DIR/scripts/release-canary" merge \
+        --version "$VERSION" --output "$merged" "${part_args[@]}" >/dev/null 2>&1; then
+        PART_STATUS=error
+        return 1
+    fi
+    LAST_PART_KEY=$part_key
+    outcome=$(canary_outcome "$merged" "$digest")
+    if [[ $outcome == passed || $outcome == failed ]]; then
+        mkdir -p -- "${CANARIES%/*}"
+        mv -f -- "$merged" "$CANARIES"
+        PART_OUTCOME=$outcome
+        PART_STATUS=verdict
+        return 0
+    fi
+    PART_STATUS=unfinished
+    return 1
+}
+
+# Waits for a canary verdict on DIGEST from a run newer than AFTER, setting
+# RUN_ID, RUN_ATTEMPT, RUN_URL, CANARIES and CANARY_OUTCOME. Accepts passed or
+# failed as soon as uploaded canary-part-* artifacts decide it, cancels what is
+# left of the run, and falls back to the merge job's canaries artifact if parts
+# cannot be read.
+await_canaries() {
+    local digest=$1 after=$2 row status shown='' seen_run='' missing=0 failures=0 part_failures=0
+    local LAST_PART_KEY='' PART_OUTCOME=unfinished PART_STATUS=empty
+    CANARY_OUTCOME=unfinished
+    while :; do
+        if row=$(newest_run "$CANARY_WORKFLOW" main workflow_dispatch "Canary $VERSION"); then
+            failures=0
+            read -r RUN_ID RUN_ATTEMPT status RUN_URL <<< "$row"
+            if [[ -n $row && "$RUN_ID $RUN_ATTEMPT" != "$after" ]]; then
+                missing=0
+                if [[ $seen_run != "$RUN_ID $RUN_ATTEMPT" ]]; then
+                    seen_run="$RUN_ID $RUN_ATTEMPT"
+                    shown=''
+                    LAST_PART_KEY=''
+                fi
+                CANARIES=$SHIP_DIR/$RUN_ID-$RUN_ATTEMPT/canaries.json
+                if [[ $status == completed ]]; then
+                    fetch_canaries
+                    CANARY_OUTCOME=$(canary_outcome "$CANARIES" "$digest")
+                    if [[ $CANARY_OUTCOME == unfinished && ! -f $CANARIES ]]; then
+                        part_failures=0
+                        while :; do
+                            if try_canary_parts "$digest"; then
+                                CANARY_OUTCOME=$PART_OUTCOME
+                                break
+                            fi
+                            [[ $PART_STATUS == error ]] || break
+                            (((part_failures += 1) < SHIP_POLL_LIMIT)) || break
+                            sleep "$SHIP_POLL_SECONDS"
+                        done
+                    fi
+                    return 0
+                fi
+                [[ -n $shown ]] || printf '  %s\n' "$RUN_URL"
+                shown=true
+                if try_canary_parts "$digest"; then
+                    CANARY_OUTCOME=$PART_OUTCOME
+                    gh run cancel "$RUN_ID" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || :
+                    return 0
+                fi
+            elif (((missing += 1) >= SHIP_POLL_LIMIT)); then
+                return 1
+            fi
+        elif (((failures += 1) >= SHIP_POLL_LIMIT)); then
+            fail "cannot read the runs of $CANARY_WORKFLOW on GitHub; run ship again to go on"
+        fi
+        sleep "$SHIP_POLL_SECONDS"
+    done
+}
+
 # Sets CANARIES to a file which says that a Linux computer and a Mac updated to
 # the prerelease. Gives the release up if one of them could not.
 ship_canaries() {
@@ -292,11 +449,8 @@ ship_canaries() {
             start_canaries || fail "cannot start the canaries of $TAG; run ship again to go on"
             started=true
         fi
-        await_run "${run[@]}" "$after" || fail "GitHub has not started the canaries of $TAG; run ship again to go on"
-        CANARIES=$SHIP_DIR/$RUN_ID-$RUN_ATTEMPT/canaries.json
-        fetch_canaries
-        outcome=$(canary_outcome "$CANARIES" "$digest")
-        case $outcome in
+        await_canaries "$digest" "$after" || fail "GitHub has not started the canaries of $TAG; run ship again to go on"
+        case $CANARY_OUTCOME in
             passed) step "A fresh Linux and a fresh Mac machine updated to $TAG"; return ;;
             failed) give_up_shipped "a canary could not update to it ($RUN_URL)" ;;
         esac

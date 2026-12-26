@@ -468,12 +468,68 @@ class RehearseFeedGithubAndWorkflowTests(unittest.TestCase):
         self.assertRegex(text, r"(?m)^run-name: Canary \$\{\{ inputs\.version \}\}$")
         self.assertIn("macos-15", text)
         self.assertIn("macos-26", text)
+        self.assertIn("peer-passed", text)
+        self.assertIn("steps.peer.outputs.skip != 'true'", text)
+        self.assertIn("- name: Run Apple Silicon release canary", text)
+        self.assertIn("- name: Upload Apple Silicon canary part", text)
         self.assertIn("name: canaries", text)
         self.assertIn("canaries.json", text)
         self.assertIn("if: always()", text)
         self.assertNotIn("secrets.", text)
         self.assertNotIn("contents: write", text)
         self.assertNotIn("actions: write", text)
+
+
+class PeerPassedTests(unittest.TestCase):
+    def _job(self, name, *, status="completed", conclusion="success", run_step="success", upload_step="success"):
+        return {
+            "name": name,
+            "status": status,
+            "conclusion": conclusion,
+            "steps": [
+                {"name": "Check out the canary scripts", "conclusion": "success"},
+                {"name": "Run Apple Silicon release canary", "conclusion": run_step},
+                {"name": "Upload Apple Silicon canary part", "conclusion": upload_step},
+            ],
+        }
+
+    def test_peer_job_passed_requires_completed_run_and_part_upload(self):
+        peer = "Canary on Apple Silicon (macos-26)"
+        self.assertTrue(canary.peer_job_passed([self._job(peer)], peer))
+        self.assertFalse(canary.peer_job_passed([self._job(peer, status="in_progress", conclusion=None)], peer))
+        self.assertFalse(canary.peer_job_passed([self._job(peer, conclusion="failure", run_step="failure")], peer))
+        self.assertFalse(canary.peer_job_passed([self._job(peer, run_step="skipped", upload_step="skipped")], peer))
+        self.assertFalse(canary.peer_job_passed([self._job(peer, upload_step="failure")], peer))
+        self.assertFalse(canary.peer_job_passed([self._job("Canary on Apple Silicon (macos-15)")], peer))
+
+    def test_cmd_peer_passed_returns_zero_only_when_peer_passed_and_fails_open(self):
+        peer = "Canary on Apple Silicon (macos-26)"
+        argv = [
+            "peer-passed",
+            "--repository", "CarsonBurke/cagents",
+            "--run-id", "12345",
+            "--run-attempt", "1",
+            "--peer-job", peer,
+        ]
+        passed_body = json.dumps({"jobs": [self._job(peer)]}).encode("utf-8")
+        with patch.object(canary, "http_get_bytes", return_value=(200, passed_body)) as mock_get:
+            self.assertEqual(canary.main(argv), 0)
+            self.assertIn("/actions/runs/12345/attempts/1/jobs?per_page=100", mock_get.call_args.args[0])
+
+        pending_body = json.dumps({"jobs": [self._job(peer, status="in_progress", conclusion=None)]}).encode("utf-8")
+        with patch.object(canary, "http_get_bytes", return_value=(200, pending_body)):
+            self.assertEqual(canary.main(argv), 1)
+
+        with patch.object(canary, "http_get_bytes", return_value=(502, b"bad gateway")):
+            self.assertEqual(canary.main(argv), 1)
+
+        with patch.object(canary, "http_get_bytes", side_effect=OSError("network down")):
+            self.assertEqual(canary.main(argv), 1)
+
+        bad_repo = [
+            "peer-passed", "--repository", "not a repo", "--run-id", "1", "--run-attempt", "1", "--peer-job", peer
+        ]
+        self.assertEqual(canary.main(bad_repo), 1)
 
 
 if __name__ == "__main__":

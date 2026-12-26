@@ -431,7 +431,7 @@ JOBS = (
                       ("bash", "scripts/smoke-release-artifacts"), ("bash", "packaging/smoke-release-artifact"))),
         Suite("release cut", "tests/release_cut.py",
               sources=("scripts/release", "scripts/release-ship.sh", "scripts/release-github-tags.sh", "scripts/release-metadata",
-                       "scripts/publish-release", "scripts/prebuild-release", "scripts/main-build-sentinel",
+                       "scripts/release-canary", "scripts/publish-release", "scripts/prebuild-release", "scripts/main-build-sentinel",
                        "scripts/release-actions", "scripts/package-android", ".github/workflows/release.yml",
                        "scripts/check-update-sources", "scripts/protocol_contract_source.py", "scripts/package-macos"),
               syntax=(("bash", "scripts/release-ship.sh"),)),
