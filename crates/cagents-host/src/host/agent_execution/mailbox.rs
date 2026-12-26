@@ -308,7 +308,12 @@ pub(in crate::host) fn post(
     authority: &Authority,
     outgoing: Outgoing,
 ) -> Result<Delivery, AcceptanceError> {
-    let (delivery, _, _) = leave(host, authority, outgoing, None)?;
+    let (delivery, _, exact_target) = leave(host, authority, outgoing, None)?;
+    if let (Some(target), Some(courier)) = (exact_target, courier_handle(host))
+        && delivery.sent.message.state == State::Pending
+    {
+        courier.prefer_target(delivery.sent.message.id, target);
+    }
     wake(host);
     Ok(delivery)
 }
@@ -503,6 +508,11 @@ fn hand_left(
                 tracing::warn!(%error, message = %delivery.sent.message.id, "cannot hand a message to its conversation");
             }
         }
+    }
+    if let (Some(target), Some(courier)) = (exact_target, courier_handle(host))
+        && delivery.sent.message.state == State::Pending
+    {
+        courier.prefer_target(delivery.sent.message.id, target);
     }
     wake(host);
     // The message is left either way; a failure to start its run is how the
@@ -2209,6 +2219,9 @@ struct WakeState {
         (Lineage, Option<TerminalId>),
         (Vec<(TerminalId, Availability, bool)>, BTreeSet<MessageId>),
     >,
+    /// Exact half requested by `cagents send <SESSION_ID>` for a pending
+    /// message, preserved across deferred courier passes until settled.
+    preferred_targets: BTreeMap<MessageId, TerminalId>,
 }
 
 struct ClaimRetries {
@@ -3735,12 +3748,9 @@ impl Handle {
             due = [due, expiry].into_iter().flatten().min();
         }
         if pending.is_empty() {
-            self.0
-                .state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .unreopenable
-                .clear();
+            let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.unreopenable.clear();
+            state.preferred_targets.clear();
             return Ok((due, false));
         }
         let pending_keys: BTreeSet<(Lineage, Option<TerminalId>)> = pending
@@ -3798,6 +3808,12 @@ impl Handle {
                 | Delivered::Answering { .. }
                 | Delivered::Unconfirmed { .. }
                 | Delivered::Taken => {
+                    self.0
+                        .state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .preferred_targets
+                        .remove(&message.id);
                     prompted.insert(recipient);
                 }
                 Delivered::Yields(until) => due = Some(due.map_or(until, |due| due.min(until))),
@@ -4000,8 +4016,9 @@ impl Handle {
         } else {
             false
         };
+        let preferred = self.preferred_target(message.id);
         let delivered = self.to_conversation(
-            message, recipient, exact, None, None, chats, lineages, limits, waits,
+            message, recipient, exact, preferred, None, chats, lineages, limits, waits,
         )?;
         if !matches!(delivered, Delivered::Elsewhere) {
             return Ok(delivered);
@@ -4032,7 +4049,7 @@ impl Handle {
             })
             .collect();
         if !resting.is_empty() {
-            resting.sort_by_key(|chat| chat.preference_key(None));
+            resting.sort_by_key(|chat| chat.preference_key(preferred));
             let snapshot: Vec<(TerminalId, Availability, bool)> = resting
                 .iter()
                 .map(|chat| (chat.id, chat.availability, chat.has_pane))
@@ -4142,6 +4159,25 @@ impl Handle {
         } else {
             delivered
         })
+    }
+
+    fn prefer_target(&self, message: MessageId, session: TerminalId) {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .preferred_targets
+            .insert(message, session);
+    }
+
+    fn preferred_target(&self, message: MessageId) -> Option<TerminalId> {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .preferred_targets
+            .get(&message)
+            .copied()
     }
 
     /// Records `(recipient, exact)` as unreopenable for `snapshot` and notifies
