@@ -3143,7 +3143,7 @@ pub(crate) fn card_style(selected: bool) -> cosmic::theme::Button {
                 border_radius: design::RADIUS_S.into(),
                 border_width: design::BORDER_WIDTH,
                 border_color: if selected {
-                    design::accent_color(theme)
+                    design::field_edge_focused(theme)
                 } else {
                     design::hairline(theme)
                 },

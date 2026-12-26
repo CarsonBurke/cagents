@@ -29,14 +29,15 @@ use super::*;
 mod owners;
 #[cfg(target_os = "linux")]
 use crate::browser::DocumentArrival;
+use crate::{
+    agent::Provider,
+    browser_agent::{BrowserAgent, BrowserControl, Request},
+    model::BrowserId,
+};
 #[cfg(any(test, target_os = "linux"))]
 use crate::{
     agent_execution::Lineage,
     workspace_model::{WorkspaceModel, views::Scope},
-};
-use crate::{
-    browser_agent::{BrowserAgent, BrowserControl, Request},
-    model::BrowserId,
 };
 
 /// A load the person asked for from a page warning of its agent's code: how
@@ -508,6 +509,8 @@ pub enum Action {
         pressed: bool,
         result: Result<(), super::request_failure::Failure>,
     },
+    /// Focuses the open chat or terminal pane that owns an agent's browser pane.
+    FocusOwner(CardId),
     /// A page in an agent's pane opened a popup, which the daemon was asked
     /// to open as another of the agent's panes.
     #[cfg(target_os = "linux")]
@@ -1339,6 +1342,7 @@ impl Cagents {
                 }
                 Task::none()
             }
+            Action::FocusOwner(owner) => self.focus_attention_card(owner),
             #[cfg(target_os = "linux")]
             Action::PopupOpened { opener, result } => {
                 let Err(failure) = result else {
@@ -1842,6 +1846,65 @@ impl Cagents {
         }
     }
 
+    /// The provider, open pane card, and kind (chat vs terminal) of the agent
+    /// that owns `agent`'s browser pane, resolved from its lineage.
+    fn browser_agent_owner(
+        &self,
+        agent: &BrowserAgent,
+    ) -> (Option<Provider>, Option<(CardId, bool)>) {
+        let lineage = agent.lineage.0;
+        let matches_terminal = |terminal: &crate::model::TerminalSession| {
+            terminal.id == lineage
+                || terminal.recovery_origin == Some(lineage)
+                || terminal.predecessor == Some(lineage)
+        };
+        let known_provider = || {
+            self.workspace_model
+                .agents
+                .iter()
+                .find(|known| {
+                    known.session.as_ref().is_some_and(|session| match session {
+                        crate::agent_execution::HostedSession::Chat(session) => {
+                            session.id == lineage
+                                || session.terminal.as_deref().is_some_and(matches_terminal)
+                        }
+                        crate::agent_execution::HostedSession::Terminal(session) => {
+                            matches_terminal(session)
+                        }
+                    }) || known.console.as_ref().is_some_and(matches_terminal)
+                })
+                .map(|known| known.spec.provider)
+        };
+        let open = self.durable.cards.iter().find(|card| {
+            card.existence.is_open()
+                && !self.closes_out_of_sight(card.id)
+                && match &card.kind {
+                    CardKind::Chat(session) => {
+                        session.id == lineage
+                            || session.terminal.as_deref().is_some_and(matches_terminal)
+                    }
+                    CardKind::Terminal(session) => matches_terminal(session),
+                    _ => false,
+                }
+        });
+        if let Some(card) = open {
+            let (provider, is_terminal) = match &card.kind {
+                CardKind::Chat(session) => (Some(session.launch.provider), false),
+                CardKind::Terminal(session) => (
+                    self.sidebar_state
+                        .card_activity(card.id)
+                        .map(|activity| activity.provider)
+                        .or_else(|| Provider::recognize_launch(&session.launch))
+                        .or_else(known_provider),
+                    true,
+                ),
+                _ => (None, false),
+            };
+            return (provider, Some((card.id, is_terminal)));
+        }
+        (known_provider(), None)
+    }
+
     /// The indicator for an agent's browser pane, beside its address bar.
     pub(super) fn browser_agent_indicator<'a>(
         &'a self,
@@ -1849,6 +1912,7 @@ impl Cagents {
         browser: BrowserId,
     ) -> Option<Element<'a, Message>> {
         let agent = self.browser_agent(browser)?;
+        let (owner_provider, owner_target) = self.browser_agent_owner(agent);
         let Indicator {
             chip,
             tip,
@@ -1866,8 +1930,14 @@ impl Cagents {
                 design::Tone::Themed(design::muted_color)
             }
         };
+        let icon: Element<'a, Message> = match owner_provider {
+            Some(provider) => widget::icon(crate::ui_controls::provider_icon(provider))
+                .size(12)
+                .into(),
+            None => widget::icon(Icon::Agent.handle()).size(12).into(),
+        };
         let mut parts = vec![
-            widget::icon(Icon::Agent.handle()).size(12).into(),
+            icon,
             design::caption(chip)
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::theme::Text::Default)
@@ -1878,34 +1948,114 @@ impl Cagents {
         if agent.control == BrowserControl::Agent && agent_pages() == AgentPages::Run {
             parts.push(live_dot(tone, live));
         }
-        let chip = widget::container(
-            widget::row::with_children(parts)
-                .align_y(Alignment::Center)
-                .spacing(space::XXS),
-        )
-        .padding([1.0, space::XS + space::XXS])
-        .class(cosmic::theme::Container::custom(move |theme| {
-            let color = tone.resolve(theme);
-            let mut wash = color;
-            wash.a *= 0.18;
-            widget::container::Style {
-                background: Some(cosmic::iced::Background::Color(wash)),
-                text_color: Some(color),
-                icon_color: Some(color),
-                border: cosmic::iced::Border {
-                    radius: design::RADIUS_XS.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
+        let chip_row = widget::row::with_children(parts)
+            .align_y(Alignment::Center)
+            .spacing(space::XXS);
+        let chip: Element<'a, Message> = match owner_target {
+            Some((owner_card, _)) => {
+                let owner_name = match crate::names::normalize_card_name(&agent.name) {
+                    Some(name) => format!("Open {name}"),
+                    None => "Open owning agent".to_owned(),
+                };
+                widget::button::custom(chip_row)
+                    .id(card_control_id(card, "browser.agent-owner"))
+                    .name(owner_name)
+                    .padding([1.0, space::XS + space::XXS])
+                    .class(cosmic::theme::Button::Custom {
+                        active: Box::new(move |focused, theme| {
+                            let color = tone.resolve(theme);
+                            let mut wash = color;
+                            wash.a *= 0.18;
+                            crate::ui_controls::focus_ring(
+                                widget::button::Style {
+                                    background: Some(cosmic::iced::Background::Color(wash)),
+                                    text_color: Some(color),
+                                    icon_color: Some(color),
+                                    border_radius: design::RADIUS_XS.into(),
+                                    ..design::button_style()
+                                },
+                                focused,
+                                theme,
+                            )
+                        }),
+                        hovered: Box::new(move |focused, theme| {
+                            let color = tone.resolve(theme);
+                            let mut wash = color;
+                            wash.a *= 0.28;
+                            crate::ui_controls::focus_ring(
+                                widget::button::Style {
+                                    background: Some(cosmic::iced::Background::Color(wash)),
+                                    text_color: Some(color),
+                                    icon_color: Some(color),
+                                    border_radius: design::RADIUS_XS.into(),
+                                    ..design::button_style()
+                                },
+                                focused,
+                                theme,
+                            )
+                        }),
+                        pressed: Box::new(move |focused, theme| {
+                            let color = tone.resolve(theme);
+                            let mut wash = color;
+                            wash.a *= 0.34;
+                            crate::ui_controls::focus_ring(
+                                widget::button::Style {
+                                    background: Some(cosmic::iced::Background::Color(wash)),
+                                    text_color: Some(color),
+                                    icon_color: Some(color),
+                                    border_radius: design::RADIUS_XS.into(),
+                                    ..design::button_style()
+                                },
+                                focused,
+                                theme,
+                            )
+                        }),
+                        disabled: Box::new(move |theme| {
+                            let color = tone.resolve(theme);
+                            let mut wash = color;
+                            wash.a *= 0.18;
+                            widget::button::Style {
+                                background: Some(cosmic::iced::Background::Color(wash)),
+                                text_color: Some(color),
+                                icon_color: Some(color),
+                                border_radius: design::RADIUS_XS.into(),
+                                ..design::button_style()
+                            }
+                        }),
+                    })
+                    .on_press(Message::BrowserAgent(Action::FocusOwner(owner_card)))
+                    .into()
             }
-        }));
+            None => widget::container(chip_row)
+                .padding([1.0, space::XS + space::XXS])
+                .class(cosmic::theme::Container::custom(move |theme| {
+                    let color = tone.resolve(theme);
+                    let mut wash = color;
+                    wash.a *= 0.18;
+                    widget::container::Style {
+                        background: Some(cosmic::iced::Background::Color(wash)),
+                        text_color: Some(color),
+                        icon_color: Some(color),
+                        border: cosmic::iced::Border {
+                            radius: design::RADIUS_XS.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                }))
+                .into(),
+        };
         let wait_reason = self
             .workspace_write_hold_reason()
             .filter(|_| action.is_some());
-        let tip = match wait_reason {
+        let mut tip = match wait_reason {
             Some(reason) => format!("{tip} {reason}."),
             None => tip,
         };
+        if let Some(note) = browser_agent_owner_tip(&agent.name, owner_target, owner_provider) {
+            tip.push('\n');
+            tip.push_str(&note);
+        }
         let mut row = vec![crate::interaction::tooltip_above(chip, tip)];
         if let Some(HandOver {
             label,
@@ -1986,6 +2136,37 @@ impl Cagents {
         )
         .center(Length::Fill)
         .into()
+    }
+}
+
+/// Extra tooltip line naming what clicking the browser agent chip opens and/or
+/// which provider owns the page, without repeating a provider already stated by
+/// `name`.
+fn browser_agent_owner_tip(
+    name: &str,
+    owner_target: Option<(CardId, bool)>,
+    owner_provider: Option<Provider>,
+) -> Option<String> {
+    let trimmed = name.trim();
+    let names_provider = |provider: Provider| {
+        trimmed.eq_ignore_ascii_case(provider.label())
+            || trimmed.eq_ignore_ascii_case(provider.chat_title())
+    };
+    match (owner_target, owner_provider) {
+        (Some((_, is_terminal)), Some(provider)) if !names_provider(provider) => {
+            let kind = if is_terminal { "terminal" } else { "chat" };
+            Some(format!("Opens its {} {kind}", provider.label()))
+        }
+        (Some((_, is_terminal)), _) => Some(
+            if is_terminal {
+                "Opens its terminal"
+            } else {
+                "Opens its chat"
+            }
+            .to_owned(),
+        ),
+        (None, Some(provider)) if !names_provider(provider) => Some(provider.label().to_owned()),
+        (None, _) => None,
     }
 }
 

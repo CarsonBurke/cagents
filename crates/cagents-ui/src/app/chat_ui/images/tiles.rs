@@ -70,30 +70,50 @@ pub(in crate::app::chat_ui) fn file_name(content: &ItemContent) -> Option<&str> 
     })
 }
 
-/// Button styling for a gallery image tile: an accent-stroked ring on hover,
-/// press, and keyboard focus so the highlight remains clearly visible against
-/// light-theme tiles as well as dark ones.
+/// Button styling for a gallery image tile: an opaque thumbnail fills the
+/// tile interior, so hover, press, and keyboard focus (never after a click)
+/// draw a subtle neutral border instead of an accent ring.
 fn tile_button_style() -> cosmic::theme::Button {
     let appearance = |focused: bool, theme: &cosmic::Theme| {
-        crate::ui_controls::focus_ring_within(design::button_style(), focused, theme)
+        let keyboard_focused = focused && !crate::interaction::pointer_pressed_last();
+        widget::button::Style {
+            border_width: if keyboard_focused {
+                design::BORDER_WIDTH
+            } else {
+                0.0
+            },
+            border_color: if keyboard_focused {
+                design::focus_edge(theme)
+            } else {
+                iced::Color::TRANSPARENT
+            },
+            ..design::button_style()
+        }
     };
     cosmic::theme::Button::Custom {
         active: Box::new(appearance),
         disabled: Box::new(move |theme| appearance(false, theme)),
-        hovered: Box::new(move |focused, theme| widget::button::Style {
-            background: Some(iced::Background::Color(crate::ui_controls::hover_fill(
-                theme,
-            ))),
-            border_width: design::BORDER_WIDTH,
-            border_color: design::accent_color(theme),
-            ..appearance(focused, theme)
+        hovered: Box::new(move |focused, theme| {
+            let keyboard_focused = focused && !crate::interaction::pointer_pressed_last();
+            widget::button::Style {
+                background: Some(iced::Background::Color(crate::ui_controls::hover_fill(
+                    theme,
+                ))),
+                border_width: design::BORDER_WIDTH,
+                border_color: if keyboard_focused {
+                    design::focus_edge(theme)
+                } else {
+                    design::field_edge_hovered(theme)
+                },
+                ..appearance(focused, theme)
+            }
         }),
         pressed: Box::new(move |focused, theme| widget::button::Style {
             background: Some(iced::Background::Color(crate::ui_controls::pressed_fill(
                 theme,
             ))),
             border_width: design::BORDER_WIDTH,
-            border_color: design::accent_color(theme),
+            border_color: design::focus_edge(theme),
             ..appearance(focused, theme)
         }),
     }
@@ -495,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn tile_button_style_draws_visible_accent_ring_in_light_and_dark_themes() {
+    fn tile_button_style_draws_neutral_focus_and_hover_in_light_and_dark_themes() {
         let cosmic::theme::Button::Custom {
             active,
             hovered,
@@ -512,15 +532,18 @@ mod tests {
 
             let focused = active(true, &theme);
             assert_eq!(focused.border_width, design::BORDER_WIDTH);
-            assert_eq!(focused.border_color, accent);
+            assert_eq!(focused.border_color, design::focus_edge(&theme));
+            assert_ne!(focused.border_color, accent);
 
             let hover = hovered(false, &theme);
             assert_eq!(hover.border_width, design::BORDER_WIDTH);
-            assert_eq!(hover.border_color, accent);
+            assert_eq!(hover.border_color, design::field_edge_hovered(&theme));
+            assert_ne!(hover.border_color, accent);
 
             let down = pressed(false, &theme);
             assert_eq!(down.border_width, design::BORDER_WIDTH);
-            assert_eq!(down.border_color, accent);
+            assert_eq!(down.border_color, design::focus_edge(&theme));
+            assert_ne!(down.border_color, accent);
         }
     }
 

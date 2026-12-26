@@ -1505,7 +1505,9 @@ fn row_style(current: bool, selected: bool) -> cosmic::theme::Button {
                 Some(accent)
             }
             (false, true) => Some(design::ink_tint(theme, 0.08)),
-            (false, false) => hovered.then(|| design::ink_tint(theme, 0.05)),
+            (false, false) => (hovered
+                && !(focused && !crate::interaction::pointer_pressed_last()))
+            .then(|| design::ink_tint(theme, 0.05)),
         };
         ui_controls::focus_ring(
             widget::button::Style {

@@ -22,7 +22,7 @@
 //! its provider, stopped it, and waits for as long as that takes.
 
 use super::{
-    AWAITS_CONTINUATION, ExecutionError, Registry, Settler, advance_agent_run_in,
+    AWAITS_CONTINUATION, EndedTurn, ExecutionError, Registry, Settler, advance_agent_run_in,
     continuation_forgone, decode, encode, holds, read_agent, read_list, readable,
     resumes_after_update, take_back_in, update_suspension,
 };
@@ -340,6 +340,8 @@ pub(super) struct Stopped {
     updated: bool,
     /// See [`Left::prompt_key`].
     prompt_key: Option<String>,
+    /// See [`Left::ended_turn`].
+    ended_turn: Option<EndedTurn>,
 }
 
 /// The cuts of one run that came close together. A limit or an update that
@@ -392,6 +394,10 @@ struct Left {
     /// [gets it again](Registry::ask_agent_run_again).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt_key: Option<String>,
+    /// The provider turn that stopped the run, kept so ending the held run
+    /// after a daemon restart still knows which turn ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended_turn: Option<EndedTurn>,
 }
 
 /// For a run that has yet to go on.
@@ -399,12 +405,14 @@ fn encode_left(
     result: ResultSummary,
     trouble: Option<Trouble>,
     prompt_key: Option<String>,
+    ended_turn: Option<EndedTurn>,
 ) -> Result<String, String> {
     encode(&Left {
         result,
         trouble,
         went_on_ms: None,
         prompt_key,
+        ended_turn,
     })
 }
 
@@ -427,6 +435,10 @@ impl Stopped {
     /// Whether the run waits for, or goes on from, a limit or a cut.
     pub(super) fn is_limited(&self) -> bool {
         !self.updated
+    }
+
+    pub(super) fn ended_turn(&self) -> Option<EndedTurn> {
+        self.ended_turn
     }
 
     /// What the run had said and used, without the limit that stopped it: the
@@ -606,6 +618,7 @@ pub(super) fn left(db: &Connection, run: RunId) -> Result<Option<Stopped>, Execu
             trouble,
             went_on_ms,
             prompt_key,
+            ended_turn,
         } = decode(&result)?;
         let is_cut = matches!(cut, CUT | CUT_COUNTED);
         Ok(Stopped {
@@ -632,6 +645,7 @@ pub(super) fn left(db: &Connection, run: RunId) -> Result<Option<Stopped>, Execu
             counted: cut != CUT,
             updated: cut == UPDATED,
             prompt_key,
+            ended_turn,
         })
     })
     .transpose()
@@ -706,7 +720,7 @@ pub(super) fn keep_over_update(
         params![
             run.id.to_string(),
             session.unwrap_or_default(),
-            encode_left(result, trouble, prompt_key)?,
+            encode_left(result, trouble, prompt_key, None)?,
             crate::chat::CONTINUE_AFTER_UPDATE,
             UPDATED,
         ],
@@ -727,6 +741,7 @@ pub(super) fn hold(
     run: &Run,
     result: &ResultSummary,
     now_ms: u64,
+    ended_turn: Option<EndedTurn>,
 ) -> Result<Option<Run>, ExecutionError> {
     let agent = read_agent(tx, run.agent)?;
     // One an earlier stop left had begun, whatever became of the prompt that
@@ -784,7 +799,7 @@ pub(super) fn hold(
             session.id.to_string(),
             now_ms,
             stops,
-            encode_left(result, trouble, prompt_key)?
+            encode_left(result, trouble, prompt_key, ended_turn)?
         ],
     )?;
     if !stopped {
@@ -794,7 +809,7 @@ pub(super) fn hold(
         state: State::Cancelled,
         result: ResultSummary::default(),
     };
-    super::apply_run_update(tx, run, cancelled, now_ms, Settler::Daemon).map(Some)
+    super::apply_run_update(tx, run, cancelled, now_ms, Settler::Daemon, ended_turn).map(Some)
 }
 
 /// Whether someone is known to have asked that `run` stop, rather than only an
@@ -867,6 +882,7 @@ pub(super) fn cut_off(
                 },
                 Some(trouble),
                 prompt_key,
+                None,
             )?,
             crate::chat::CONTINUE_AFTER_CUT,
             if counted { CUT_COUNTED } else { CUT },
@@ -940,6 +956,7 @@ pub(super) fn went_on(tx: &Transaction<'_>, run: RunId, now_ms: u64) -> Result<(
         trouble,
         went_on_ms: Some(now_ms),
         prompt_key: left.prompt_key,
+        ended_turn: None,
     })?;
     tx.execute(
         "UPDATE agent_run_limits SET result = ?2 WHERE run = ?1",
@@ -1074,7 +1091,7 @@ fn count_turn(db: &Connection, run: &Run, cut: Stopped, turn: ResultSummary) -> 
         "UPDATE agent_run_limits SET result = ?2, cut = ?3 WHERE run = ?1",
         params![
             run.id.to_string(),
-            encode_left(result, trouble, prompt_key)?,
+            encode_left(result, trouble, prompt_key, None)?,
             CUT_COUNTED
         ],
     )
@@ -1220,6 +1237,8 @@ pub(in crate::host) struct HeldRun {
     /// Whether a later version of cagents decides that instead, once it is
     /// back.
     pub waits_for_newer: bool,
+    /// The provider turn that stopped this run, when recorded.
+    pub ended_turn: Option<EndedTurn>,
 }
 
 impl HeldRun {
@@ -1259,17 +1278,17 @@ impl Registry {
         let mut held = Vec::new();
         for (run, agent, session, stopped_ms, stops, result, record, id, waits_for_newer) in rows {
             // One that can't be read stays held.
-            let (Some(agent), Some(_), Some(result)) = (
+            let (Some(agent), Some(_), Some(left)) = (
                 readable("agents", &id, decode::<Agent>(&agent)),
                 readable("agent_runs", &run, decode::<Run>(&record)),
-                readable("agent_run_limits", &run, decode(&result)),
+                readable("agent_run_limits", &run, decode::<Left>(&result)),
             ) else {
                 continue;
             };
             let Some(may_go_on) = readable("agents", &id, may_go_on(&self.db, &agent)) else {
                 continue;
             };
-            let cause = Cause::of(agent.spec.provider, &result).unwrap_or_default();
+            let cause = Cause::of(agent.spec.provider, &left.result).unwrap_or_default();
             held.push(HeldRun {
                 run: run.parse().map_err(|_| "Invalid stored run ID")?,
                 may_go_on,
@@ -1281,6 +1300,7 @@ impl Registry {
                     .asks_again_after(stops)
                     .map(|wait| stopped_ms.saturating_add(wait)),
                 waits_for_newer,
+                ended_turn: left.ended_turn,
             });
         }
         Ok(held)
@@ -1290,6 +1310,37 @@ impl Registry {
     /// usage limit that stopped it.
     pub(in crate::host) fn agent_run_is_held(&self, run: RunId) -> Result<bool, String> {
         is_held(&self.db, run).map_err(Into::into)
+    }
+
+    /// Records `finished_at` on a held run's stored `ended_turn` when it
+    /// matches `(instance, turn)` and does not yet carry `finished_at`.
+    pub(in crate::host) fn note_held_turn_finished_at(
+        &mut self,
+        run: RunId,
+        instance: uuid::Uuid,
+        turn: u64,
+        finished_at: u64,
+    ) -> Result<(), String> {
+        let Ok(turn) = i64::try_from(turn) else {
+            return Ok(());
+        };
+        let Ok(finished_at) = i64::try_from(finished_at) else {
+            return Ok(());
+        };
+        self.db
+            .execute(
+                "UPDATE agent_run_limits
+                 SET result = json_set(result, '$.ended_turn.finished_at', ?4)
+                 WHERE run = ?1
+                   AND json_valid(result)
+                   AND json_type(result, '$.ended_turn') = 'object'
+                   AND json_extract(result, '$.ended_turn.instance') = ?2
+                   AND json_extract(result, '$.ended_turn.turn') = ?3
+                   AND json_extract(result, '$.ended_turn.finished_at') IS NULL",
+                params![run.to_string(), instance.to_string(), turn, finished_at],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 
     /// Whether `run` is [held](Self::agent_run_is_held) and the daemon still
@@ -1397,9 +1448,10 @@ impl Registry {
         &mut self,
         run: RunId,
         why: Option<&str>,
+        ended_turn: Option<EndedTurn>,
         now_ms: u64,
     ) -> Result<bool, String> {
-        self.fail_held_run(run, now_ms, why, |limit, why| match limit {
+        self.fail_held_run(run, now_ms, why, ended_turn, |limit, why| match limit {
             Some(limit) => {
                 let limit = limit.trim().trim_end_matches('.');
                 format!("{limit}. {CUT_NOT_CARRIED_ON}: {why}")
@@ -1414,9 +1466,10 @@ impl Registry {
         &mut self,
         run: RunId,
         why: &str,
+        ended_turn: Option<EndedTurn>,
         now_ms: u64,
     ) -> Result<bool, String> {
-        self.fail_held_run(run, now_ms, Some(why), |_, why| why.into())
+        self.fail_held_run(run, now_ms, Some(why), ended_turn, |_, why| why.into())
     }
 
     /// Ends the held `run`. `says` makes what it says of the limit that stopped
@@ -1426,6 +1479,7 @@ impl Registry {
         run: RunId,
         now_ms: u64,
         why: Option<&str>,
+        ended_turn: Option<EndedTurn>,
         says: impl FnOnce(Option<&str>, &str) -> String,
     ) -> Result<bool, String> {
         let agent = read_agent(&self.db, super::read_agent_run(&self.db, run)?.agent)?;
@@ -1481,6 +1535,7 @@ impl Registry {
             },
             now_ms,
             settler,
+            ended_turn,
         )?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(true)
@@ -1649,7 +1704,7 @@ impl Registry {
             ResultSummary::default()
         };
         let ended = super::Update::Finished { state, result };
-        super::apply_run_update(&tx, run, ended, now_ms, super::Settler::Daemon)?;
+        super::apply_run_update(&tx, run, ended, now_ms, super::Settler::Daemon, None)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(true)
     }

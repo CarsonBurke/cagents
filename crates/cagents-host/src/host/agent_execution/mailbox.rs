@@ -2207,22 +2207,28 @@ impl Courier {
         Self::start_in(host, None)
     }
 
+    /// Installs a courier handle on `host` without spawning its background
+    /// loop, so tests can step continuations deterministically.
+    #[cfg(test)]
+    pub(in crate::host) fn paused_for_test(host: &SharedHost) -> Result<Handle, String> {
+        let handle = Self::build_handle(host, None)?;
+        host.services().set_mailbox(Some(handle.clone()));
+        Ok(handle)
+    }
+
     pub(in crate::host) fn start_with_update_fence(host: &SharedHost) -> Result<Self, String> {
         let runtime = crate::instance::runtime_directory().map_err(|error| error.to_string())?;
         Self::start_in(host, Some(runtime))
     }
 
-    pub(in crate::host) fn start_in(
-        host: &SharedHost,
-        update_runtime: Option<PathBuf>,
-    ) -> Result<Self, String> {
+    fn build_handle(host: &SharedHost, update_runtime: Option<PathBuf>) -> Result<Handle, String> {
         let registry = registry(host)?;
         let seal = host
             .services()
             .mailbox_seal()
             .ok_or("The mailbox key is unavailable")?;
         let frames = host.services().delivered_frames();
-        let handle = Handle(Arc::new(Inner {
+        Ok(Handle(Arc::new(Inner {
             claim_epoch: host.claim_epoch(),
             started_ms: super::now(),
             update_runtime,
@@ -2244,7 +2250,14 @@ impl Courier {
             scanned: Condvar::new(),
             #[cfg(test)]
             answering: Default::default(),
-        }));
+        })))
+    }
+
+    pub(in crate::host) fn start_in(
+        host: &SharedHost,
+        update_runtime: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let handle = Self::build_handle(host, update_runtime)?;
         let owner = handle.clone();
         // Publish the handle before the first pass reads HostState, so no
         // edge raised in between goes to a courier that is not there yet,

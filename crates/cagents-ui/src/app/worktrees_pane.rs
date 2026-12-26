@@ -220,13 +220,16 @@ impl Cagents {
             .map(|(rank, card)| (*card, rank))
             .collect::<HashMap<_, _>>();
         let mut agents = Agents::new();
-        for (position, card) in self
-            .durable
-            .cards
-            .iter()
-            .enumerate()
-            .filter(|(_, card)| card.existence.is_open())
-        {
+        // Deduplicate mirrored panes of the same conversation within each
+        // checkout row so project waiting/working totals and session chips
+        // match the sidebar and Next decision queue.
+        let mut seen_sessions: HashMap<((ProjectId, WorktreeId), TerminalId), usize> =
+            HashMap::new();
+        for (position, card) in self.durable.cards.iter().enumerate().filter(|(_, card)| {
+            card.existence.is_open()
+                && !self.card_elsewhere(card.id)
+                && !self.closes_out_of_sight(card.id)
+        }) {
             let (provider, state) = match &card.kind {
                 CardKind::Terminal(session)
                     if crate::upgrade::is_worktree_setup_recipe(&session.launch) =>
@@ -276,6 +279,11 @@ impl Cagents {
             if rows.is_empty() {
                 continue;
             }
+            let session_id = match &card.kind {
+                CardKind::Chat(session) => Some(session.id),
+                CardKind::Terminal(session) => Some(session.id),
+                _ => None,
+            };
             let agent = Agent {
                 card: card.id,
                 title: self.card_display_title(card).to_owned(),
@@ -289,7 +297,28 @@ impl Cagents {
                 position,
             };
             for row in rows {
-                agents.entry(*row).or_default().push(agent.clone());
+                let list = agents.entry(*row).or_default();
+                if let Some(session_id) = session_id
+                    && let Some(&existing_index) = seen_sessions.get(&(*row, session_id))
+                {
+                    let existing = &mut list[existing_index];
+                    let replace = agent.state.rank() < existing.state.rank()
+                        || (agent.state.rank() == existing.state.rank()
+                            && match (agent.last_used, existing.last_used) {
+                                (Some(new_rank), Some(old_rank)) => new_rank < old_rank,
+                                (Some(_), None) => true,
+                                _ => false,
+                            });
+                    if replace {
+                        *existing = agent.clone();
+                    }
+                    continue;
+                }
+                let index = list.len();
+                list.push(agent.clone());
+                if let Some(session_id) = session_id {
+                    seen_sessions.insert((*row, session_id), index);
+                }
             }
         }
         agents
@@ -686,5 +715,96 @@ mod tests {
         assert!(!super::super::user_workspace_message_blocked_while_modal(
             &Message::WorktreesUi(Action::Menu(None))
         ));
+    }
+
+    #[test]
+    fn mirrored_chat_panes_and_remote_cards_do_not_inflate_worktree_agents() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let project = ProjectId::new();
+        let main = WorktreeId::new();
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "repo".into(),
+            "/repo".into(),
+            vec![SidebarWorktree::from_durable(
+                main,
+                "/repo".into(),
+                Some("main".into()),
+            )],
+            vec![],
+        ));
+        let session = crate::chat::Session {
+            id: TerminalId::new(),
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: crate::model::LaunchRecipe {
+                    program: "/bin/sh".into(),
+                    arguments: Vec::new(),
+                    working_directory: "/repo".into(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                session_id: None,
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        };
+        let first = CardId::new();
+        let mirror = CardId::new();
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(CardState {
+            id: first,
+            generation: 1,
+            title: "Shared chat".into(),
+            width_fraction: 0.5,
+            existence: crate::model::Existence::Open,
+            kind: CardKind::Chat(session.clone()),
+        });
+        durable.cards.push(CardState {
+            id: mirror,
+            generation: 1,
+            title: "Shared chat".into(),
+            width_fraction: 0.5,
+            existence: crate::model::Existence::Open,
+            kind: CardKind::Chat(session),
+        });
+        app.sidebar_state.set_card_activity(
+            first,
+            crate::agent::Activity::new(
+                crate::agent::Provider::Claude,
+                crate::agent::ActivityState::Plan,
+            ),
+        );
+        app.sidebar_state.set_card_activity(
+            mirror,
+            crate::agent::Activity::new(
+                crate::agent::Provider::Claude,
+                crate::agent::ActivityState::Plan,
+            ),
+        );
+        drop(app.open_worktrees());
+        drop(app.project_workspace(false));
+
+        let listed = app
+            .worktrees_ui
+            .agents()
+            .get(&(project, main))
+            .expect("waiting conversation listed once");
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert!(listed[0].state.waits_on_user());
+
+        // A card hosted on another window/device is excluded from this window's
+        // Worktrees counts, matching Next decision and the sidebar.
+        super::device_keys::place_card_on(&mut app, first, super::device_keys::away());
+        super::device_keys::place_card_on(&mut app, mirror, super::device_keys::away());
+        drop(app.project_workspace(false));
+        assert!(
+            app.worktrees_ui.agents().get(&(project, main)).is_none(),
+            "cards on another device should not count on this host"
+        );
     }
 }

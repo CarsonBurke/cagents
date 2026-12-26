@@ -524,10 +524,18 @@ where
             super::button::secondary_fill(theme, hovered, state.is_open)
         };
 
-        // Keyboard focus is the ring every button draws, outside the
-        // control, rather than an edge that changes its size.
-        if state.focused && state.focus_visible && !disabled {
-            let ring = design::BORDER_WIDTH;
+        // Keyboard focus draws a subtle neutral edge outside the filled
+        // trigger (never an accent ring, and nothing after a pointer click).
+        if state.focused
+            && state.focus_visible
+            && !disabled
+            && !crate::interaction::pointer_pressed_last()
+        {
+            let ring = if theme.cosmic().is_high_contrast {
+                design::BORDER_WIDTH * 1.5
+            } else {
+                design::BORDER_WIDTH
+            };
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: Rectangle {
@@ -537,7 +545,7 @@ where
                         height: bounds.height + 2.0 * ring,
                     },
                     border: Border {
-                        color: design::accent_color(theme),
+                        color: design::focus_edge(theme),
                         width: ring,
                         radius: design::RADIUS_S.into(),
                     },
@@ -1091,7 +1099,7 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                 if let Some(fill) = fill {
                     let border = if is_highlighted && high_contrast {
                         Border {
-                            color: design::accent_color(theme),
+                            color: design::focus_edge(theme),
                             width: design::BORDER_WIDTH * 1.5,
                             radius: design::RADIUS_S.into(),
                         }
