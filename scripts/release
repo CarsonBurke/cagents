@@ -34,6 +34,26 @@ usage() {
     cat <<'EOF'
 Usage: scripts/release COMMAND [VERSION] [OPTIONS]
 
+  ship [--yes] [--commit SHA] [--dry-run] [--canaries FILE]
+                   Release main to everybody. Takes the newest commit whose
+                   tests passed and whose files for Linux and Apple Silicon
+                   are complete, or SHA, and shows how far it is behind main;
+                   tags it, for GitHub Actions to sign those files; publishes
+                   them as a prerelease; has a fresh Linux and a fresh Mac
+                   machine update to it from GitHub; then offers it to
+                   everybody and starts the next version on main. If a
+                   machine cannot update, it gives the version up instead.
+                   Run again after an interruption, it goes on from there.
+                   --dry-run only shows what it would release. --yes skips
+                   typing the version. FILE holds what the canaries of the
+                   prerelease showed, if they ran by hand
+                   (docs/releasing.md#canaries). The commands below do the
+                   same steps one by one, or sign with a key of your own.
+  abandon VERSION --reason TEXT [--yes]
+                   Give up VERSION, tagged but never offered to everybody:
+                   open and land the pull request that starts the next patch
+                   version on main, lists the tag as abandoned for the reason
+                   TEXT, which is public, and moves its summary on.
   cut [--wait] [--commit SHA] [--notes FILE] [--key KEY | --dry-run] [--build-host HOST] [--macos-host MAC] [--android-assets DIR]
                    Release a bundle HOST already built: the newest bundle of
                    main whose tests passed, or SHA's. Says how far it is
@@ -96,14 +116,15 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    Add the signed bundle to a file feed, for rehearsing the
                    update before publishing (docs/releasing.md#rehearsing).
   cut --actions [--wait] [--commit SHA]
-                   Choose the newest main commit with passing fw16 tests and
-                   qualified Actions bundles (falling back to fw16's newest
-                   prebuilt bundle), or select SHA on main with passing fw16
-                   tests. Tag it here so GitHub Actions can reuse or qualify
-                   the bundle and sign after the tag is pushed.
+                   Choose the newest main commit with passing GitHub Rust tests
+                   and qualified Actions bundles (falling back to fw16's newest
+                   prebuilt bundle), or select SHA on main with passing GitHub
+                   Rust tests. Tag it here so GitHub Actions can reuse or
+                   qualify the bundle and sign after the tag is pushed.
   publish VERSION --actions [--yes] [--build-host HOST]
-                   Record the tagged commit's passing test verdict from HOST,
-                   then push the tag to start the release workflow. It leaves
+                   Verify the tagged commit's passing GitHub Rust run and
+                   record its test status, then push the tag to start the
+                   release workflow. It leaves
                    the signed release as a draft. Run again after rehearse
                    VERSION --from-draft passes on HOST to publish the draft
                    as a prerelease, which only those who name the version
@@ -133,7 +154,7 @@ shift
 case $COMMAND in -h|--help) usage; exit 0 ;; esac
 VERSION=
 TAG=
-if [[ $COMMAND != cut && $COMMAND != prepare-macos ]]; then
+if [[ $COMMAND != ship && $COMMAND != cut && $COMMAND != prepare-macos ]]; then
     (($# >= 1)) || fail "$COMMAND needs a VERSION"
     VERSION=$1
     shift
@@ -152,17 +173,23 @@ HARNESS_COMMIT=
 ACTIONS=false
 YES=false
 CANARIES=
+REASON=
+# Set while main gives VERSION up instead of going on from its release.
+ABANDON_REASON=
+BUMP_HEAD=
+# The command that goes on after a version bump that did not land.
+AGAIN=
 MACOS_FLAG=false
 DRY_RUN=false
 while (($#)); do
     case $1 in
-        --notes|--build-host|--macos-host|--android-assets|--feed|--commit|--key|--harness|--harness-commit|--canaries)
+        --notes|--build-host|--macos-host|--android-assets|--feed|--commit|--key|--harness|--harness-commit|--canaries|--reason)
             (($# >= 2)) && [[ -n $2 ]] || fail "$1 requires a value"
             case $1 in
                 --notes) NOTES=$2 ;; --build-host) BUILD_HOST=$2 ;; --macos-host) MACOS_HOST=$2; MACOS_FLAG=true ;;
                 --android-assets) ANDROID_ASSETS=$2 ;; --feed) FEED=$2 ;;
                 --commit) COMMIT=$2 ;; --key) KEY=$2 ;; --harness|--harness-commit) HARNESS_COMMIT=$2 ;;
-                --canaries) CANARIES=$2 ;;
+                --canaries) CANARIES=$2 ;; --reason) REASON=$2 ;;
             esac
             shift 2
             ;;
@@ -175,16 +202,18 @@ while (($#)); do
         *) fail "unknown argument: $1 (see --help)" ;;
     esac
 done
-[[ $COMMAND == cut || $COMMAND == prepare-macos || -z $COMMIT ]] \
-    || fail '--commit is for cut and prepare-macos'
+[[ $COMMAND == ship || $COMMAND == cut || $COMMAND == prepare-macos || -z $COMMIT ]] \
+    || fail '--commit is for ship, cut and prepare-macos'
 [[ $COMMAND == cut || ( -z $KEY && $WAIT == false ) ]] \
     || fail '--key and --wait are for cut'
 [[ $ACTIONS == false || $COMMAND == cut || $COMMAND == publish ]] || fail '--actions is for cut and publish'
-[[ $YES == false || $COMMAND == publish || $COMMAND == offer ]] || fail '--yes is for publish and offer'
-[[ -z $CANARIES || $COMMAND == offer ]] || fail '--canaries is for offer'
+[[ $YES == false || $COMMAND == ship || $COMMAND == publish || $COMMAND == offer || $COMMAND == abandon ]] \
+    || fail '--yes is for ship, publish, offer and abandon'
+[[ -z $CANARIES || $COMMAND == ship || $COMMAND == offer ]] || fail '--canaries is for ship and offer'
+[[ -z $REASON || $COMMAND == abandon ]] || fail '--reason is for abandon'
 [[ $ACTIONS == false || -z $KEY ]] || fail '--actions signs in GitHub Actions; drop --key'
-[[ $DRY_RUN == false || ( $COMMAND == cut && $ACTIONS == false && -z $KEY ) ]] \
-    || fail '--dry-run is for local cuts without --key'
+[[ $DRY_RUN == false || $COMMAND == ship || ( $COMMAND == cut && $ACTIONS == false && -z $KEY ) ]] \
+    || fail '--dry-run is for ship and local cuts without --key'
 [[ $MACOS_FLAG == false || $ACTIONS == false ]] || fail 'GitHub Actions builds macOS on its runner; drop --macos-host'
 [[ $MACOS_FLAG == false || $COMMAND == cut || $COMMAND == build || $COMMAND == prepare-macos ]] \
     || fail '--macos-host is for cut, build and prepare-macos'
@@ -713,20 +742,36 @@ fetch_cut_objects() {
 # and a pushed tag cannot be moved or reused. It reads origin without updating
 # FETCH_HEAD, remote-tracking refs or tags.
 RELEASE_TOOLING=(scripts packaging/smoke-release-artifact)
-require_current_tooling() {
-    local main changed repository shown
-    local -x GIT_NO_REPLACE_OBJECTS=1
+main_on_origin() {
+    local main
     main=$(repository_git ls-remote --refs origin refs/heads/main | awk '$2 == "refs/heads/main" {print $1}') \
         || fail "cannot read main on origin to compare this checkout's release tooling with it"
     [[ -n $main ]] || fail 'main does not exist on origin'
     fetch_cut_objects <<< "$main" || fail 'cannot fetch main from origin'
-    changed=$(repository_git diff --name-only --no-ext-diff --no-textconv --no-renames "$main" -- "${RELEASE_TOOLING[@]}" \
-        && repository_git ls-files --others --exclude-standard -- "${RELEASE_TOOLING[@]}") \
+    printf '%s\n' "$main"
+}
+
+# The files of this checkout's release tooling that differ from those at MAIN.
+tooling_changes() {
+    local -x GIT_NO_REPLACE_OBJECTS=1
+    repository_git diff --name-only --no-ext-diff --no-textconv --no-renames "$1" -- "${RELEASE_TOOLING[@]}" \
+        && repository_git ls-files --others --exclude-standard -- "${RELEASE_TOOLING[@]}" \
         || fail "cannot compare this checkout's release tooling with main"
-    [[ -n $changed ]] || return 0
-    # The main worktree, which the first entry names.
+}
+
+# The main worktree, which the first entry names.
+main_worktree() {
+    local repository
     repository=$(repository_git worktree list --porcelain | sed -n '1s/^worktree //p') || repository=
-    [[ -n $repository ]] || repository=$ROOT_DIR
+    printf '%s\n' "${repository:-$ROOT_DIR}"
+}
+
+require_current_tooling() {
+    local main changed repository shown
+    main=$(main_on_origin) || exit 1
+    changed=$(tooling_changes "$main") || exit 1
+    [[ -n $changed ]] || return 0
+    repository=$(main_worktree)
     printf -v shown ' %q' "${ARGUMENTS[@]}"
     printf '%s: this checkout'\''s release tooling differs from main on origin (%s):\n' "$PROGRAM" "${main:0:12}" >&2
     sed -n '1,10s/^/  /p' <<< "$changed" >&2
@@ -749,6 +794,12 @@ cut_notes() {
         --to "$sha" --tags-from-stdin <<< "$tags"
 }
 
+# Whether the tests of each SHA passed on GitHub, as {"verdicts": {SHA: true, false or null}}.
+tested_commits() {
+    (($# > 0)) || { printf '{"verdicts":{}}\n'; return 0; }
+    CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
+        "$ROOT_DIR/scripts/release-actions" test-verdicts "$@"
+}
 # The newest bundle main contains whose tests passed and whose version is not
 # released yet, as "SHA BEHIND", where BEHIND counts the main commits after it.
 newest_bundle() {
@@ -766,7 +817,7 @@ newest_bundle() {
     [[ -n $best ]] && printf '%s %s\n' "$best" "$fewest"
 }
 
-# Pick the newest main commit that has both a passing fw16 verdict and a
+# Pick the newest main commit that has both a passing test verdict and a
 # qualified GitHub Actions bundle (preferring commits where both Linux and
 # Apple Silicon are ready) for an unreleased version.
 newest_qualified_actions() {
@@ -857,21 +908,57 @@ require_update_sources() {
     SOURCES_CHECKED=$1
 }
 
-# Named apart from the cut command, which it would otherwise shadow.
-cut_release() {
-    local status released selected sha behind tip answer bundle protocol key building remote_refs tags revision ref resolved_ref
-    local prebuild_status=0 tip_version qualified_rows='' qualified_has_macos='' qualified_selected=false
-    local -a qualified_shas=()
-    trap cut_cleanup EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+# Sets MAIN to main's tip on origin and RELEASE_TAGS to the release tags there.
+RELEASE_TAGS=
+read_origin() {
+    local remote_refs
     remote_refs=$(repository_git ls-remote --refs origin refs/heads/main 'refs/tags/v*') \
         || fail 'cannot read main and release tags on origin'
     MAIN=$(awk '$2 == "refs/heads/main" {print $1}' <<< "$remote_refs")
     [[ -n $MAIN ]] || fail 'main does not exist on origin'
     fetch_cut_objects <<< "$MAIN" || fail 'cannot fetch main from origin'
-    tags=$(awk '$2 ~ /^refs\/tags\/v/ {print}' <<< "$remote_refs")
+    RELEASE_TAGS=$(awk '$2 ~ /^refs\/tags\/v/ {print}' <<< "$remote_refs")
+}
+
+# The commit REVISION names, which must be on MAIN.
+commit_on_main() {
+    local revision=$1 ref resolved_ref sha
+    ref=${revision%%[~^]*}
+    # Resolve symbolic aliases such as origin/HEAD without writing refs.
+    resolved_ref=$(repository_git rev-parse --symbolic-full-name --verify --end-of-options "$ref" 2>/dev/null) \
+        || resolved_ref=$ref
+    case $resolved_ref in
+        origin/main|remotes/origin/main|refs/remotes/origin/main)
+            # Use the advertised tip for this selector without refreshing
+            # the caller's tracking ref, including during a dry run.
+            revision=$MAIN${revision#"$ref"}
+            ;;
+    esac
+    sha=$(repository_git rev-parse --verify --end-of-options "$revision^{commit}") || fail "unknown commit: $1"
+    repository_git merge-base --is-ancestor "$sha" "$MAIN" || fail "$sha is not on main"
+    printf '%s\n' "$sha"
+}
+
+# Tags SHA as TAG here, in place of a tag of an earlier attempt that was not pushed.
+tag_commit() {
+    if [[ $(repository_git rev-parse --quiet --verify "refs/tags/$TAG^{commit}") != "$1" ]]; then
+        repository_git tag -d "$TAG" >/dev/null 2>&1 || :
+    fi
+    repository_git tag -a "$TAG" -m "$TAG" "$1" 2>/dev/null \
+        || [[ $(repository_git rev-parse "refs/tags/$TAG^{commit}") == "$1" ]] || fail "cannot tag $1 as $TAG"
+}
+
+# Named apart from the cut command, which it would otherwise shadow.
+cut_release() {
+    local status='' released selected sha behind tip answer bundle protocol key building='' tags
+    local prebuild_status=0 tip_version qualified_rows='' qualified_has_macos='' qualified_selected=false actions_verdicts=''
+    local -a qualified_shas=()
+    trap cut_cleanup EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    read_origin
+    tags=$RELEASE_TAGS
     tip=$MAIN
     if [[ $ACTIONS == true && -z $COMMIT && $WAIT == false ]]; then
         qualified_rows=$(CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
@@ -879,52 +966,50 @@ cut_release() {
             printf 'release: cannot tell what GitHub Actions has qualified; going on with the bundles on %s.\n' "$BUILD_HOST" >&2
             qualified_rows=
         }
-        while IFS=$'\t' read -r sha _; do
-            [[ $sha =~ ^[0-9a-f]{40}$ ]] || continue
+        local qualified_state
+        while IFS=$'\t' read -r sha qualified_state _; do
+            [[ $sha =~ ^[0-9a-f]{40}$ && ( $qualified_state == true || $qualified_state == false ) ]] || continue
             qualified_shas+=("$sha")
         done <<< "$qualified_rows"
         sha=
-    fi
-    if [[ $ACTIONS == false || -z $COMMIT ]]; then
-        status=$(prebuilt "$tip" "${qualified_shas[@]}") || fail "cannot read the prebuilt bundles on $BUILD_HOST"
+        if ((${#qualified_shas[@]} > 0)); then
+            actions_verdicts=$(tested_commits "${qualified_shas[@]}") || {
+                printf 'release: cannot tell which commits passed their tests on GitHub; going on with the bundles on %s.\n' "$BUILD_HOST" >&2
+                actions_verdicts=
+            }
+        fi
     fi
     released=$(sed -n 's#.*refs/tags/v##p' <<< "$tags" | jq -R . | jq -sc .)
     if [[ -n $COMMIT ]]; then
-        revision=$COMMIT
-        ref=${revision%%[~^]*}
-        # Resolve symbolic aliases such as origin/HEAD without writing refs.
-        resolved_ref=$(repository_git rev-parse --symbolic-full-name --verify --end-of-options "$ref" 2>/dev/null) \
-            || resolved_ref=$ref
-        case $resolved_ref in
-            origin/main|remotes/origin/main|refs/remotes/origin/main)
-                # Use the advertised tip for this selector without refreshing
-                # the caller's tracking ref, including during a dry run.
-                revision=$MAIN${revision#"$ref"}
-                ;;
-        esac
-        sha=$(repository_git rev-parse --verify --end-of-options "$revision^{commit}") || fail "unknown commit: $COMMIT"
-        repository_git merge-base --is-ancestor "$sha" "$MAIN" || fail "$sha is not on main"
+        sha=$(commit_on_main "$COMMIT") || exit 1
         if [[ $ACTIONS == false ]]; then
+            status=$(prebuilt "$tip") || fail "cannot read the prebuilt bundles on $BUILD_HOST"
             jq -e --arg sha "$sha" '.bundles[] | select(.sha == $sha and .passed == true)' <<< "$status" >/dev/null \
                 || fail "$sha has no prebuilt bundle with passing tests on $BUILD_HOST"
             pin_bundle "$sha"
         fi
-    elif [[ $ACTIONS == true && $WAIT == false ]] && selected=$(newest_qualified_actions "$qualified_rows" "$status" "$released"); then
+    elif [[ $ACTIONS == true && $WAIT == false && -n $actions_verdicts ]] \
+        && selected=$(newest_qualified_actions "$qualified_rows" "$actions_verdicts" "$released"); then
         read -r sha behind qualified_has_macos <<< "$selected"
         qualified_selected=true
-    elif selected=$(newest_bundle "$status" "$released"); then
-        read -r sha behind <<< "$selected"
-        pin_bundle "$sha"
     else
-        sha=
+        status=$(prebuilt "$tip") || fail "cannot read the prebuilt bundles on $BUILD_HOST"
+        if selected=$(newest_bundle "$status" "$released"); then
+            read -r sha behind <<< "$selected"
+            pin_bundle "$sha"
+        else
+            sha=
+        fi
     fi
     print_unqualified "$qualified_rows" "$sha"
     if [[ $WAIT == false && -z $COMMIT && -n $sha && $behind -gt 0 ]]; then
         printf 'The newest bundle with passing tests, %s, is %s commit(s) behind main (%s):\n' \
             "${sha:0:12}" "$behind" "${tip:0:12}"
         repository_git log --oneline --first-parent "$sha..$MAIN" | sed 's/^/  /'
-        building=$(jq -r '.building | select(. != null) | "\(.sha) for \((now - .started_at) / 60 | floor) min"' \
-            <<< "$status")
+        if [[ -n $status ]]; then
+            building=$(jq -r '.building | select(. != null) | "\(.sha) for \((now - .started_at) / 60 | floor) min"' \
+                <<< "$status")
+        fi
         [[ -z $building ]] || printf 'Prebuilding %s now.\n' "$building"
         if [[ -t 0 ]]; then
             read -r -p 'Release it, or wait for a prebuild of the tip? [r/w] ' answer
@@ -995,13 +1080,9 @@ cut_release() {
     require_update_sources "$sha"
     if [[ $ACTIONS == true ]]; then
         # Actions qualifies its own bundle for the exact tested commit.
-        [[ -z $COMMIT ]] || require_fw16_verdict "$sha" >/dev/null
+        [[ $qualified_selected == true ]] || require_fw16_verdict "$sha" >/dev/null
         unpin_bundle
-        if [[ $(repository_git rev-parse --quiet --verify "refs/tags/$TAG^{commit}") != "$sha" ]]; then
-            repository_git tag -d "$TAG" >/dev/null 2>&1 || :
-        fi
-        repository_git tag -a "$TAG" -m "$TAG" "$sha" 2>/dev/null \
-            || [[ $(repository_git rev-parse "refs/tags/$TAG^{commit}") == "$sha" ]] || fail "cannot tag $sha as $TAG"
+        tag_commit "$sha"
         printf '\nTagged %s at %s for GitHub Actions to qualify and sign. Its notes will be:\n\n' "$TAG" "$sha"
         cut_notes "$sha" "$tags" | sed 's/^/  /'
         if [[ $qualified_selected == false ]] \
@@ -1066,12 +1147,8 @@ cut_release() {
         printf 'Replacing the unpublished cut of %s.\n' "$TAG"
         rm -rf -- "$bundle"
     fi
-    if [[ $(repository_git rev-parse --quiet --verify "refs/tags/$TAG^{commit}") != "$sha" ]]; then
-        repository_git tag -d "$TAG" >/dev/null 2>&1 || :
-    fi
     mv -- "$bundle.partial" "$bundle"
-    repository_git tag -a "$TAG" -m "$TAG" "$sha" 2>/dev/null \
-        || [[ $(repository_git rev-parse "refs/tags/$TAG^{commit}") == "$sha" ]] || fail "cannot tag $sha as $TAG"
+    tag_commit "$sha"
     printf '\nCut %s from %s into %s. Its notes:\n\n' "$TAG" "$sha" "$bundle"
     jq -r .notes "$bundle/release-metadata.json" | sed 's/^/  /'
     key=${KEY:-${CAGENTS_RELEASE_SIGNING_KEY:-}}
@@ -1091,8 +1168,8 @@ cut_release() {
 # offer` opens and lands it after each release. Running it again resumes:
 # it lands the pull request already open, or opens it afresh.
 # Rebuilds BRANCH in WORKTREE as main plus the bump to NEXT, and pushes it,
-# which also updates its open pull request. The bump is mechanical, so
-# regenerating it is always right.
+# which also updates its open pull request, and sets BUMP_HEAD to the commit
+# pushed. The bump is mechanical, so regenerating it is always right.
 bump_branch() {
     local next=$1 branch=$2 worktree=$3
     if [[ -d $worktree ]]; then
@@ -1111,49 +1188,86 @@ bump_branch() {
         mise trust --quiet "$worktree" || fail "cannot trust $worktree for mise"
     fi
     "$worktree/scripts/release" bump "$next" >/dev/null || fail "the version bump to $next failed in $worktree"
-    repository_git -C "$worktree" commit --quiet -am "chore(release): start $next after $TAG" \
+    if [[ -n $ABANDON_REASON ]]; then
+        "$worktree/scripts/release-metadata" abandon --repository "$worktree" --version "$VERSION" --next "$next" \
+            --reason "$ABANDON_REASON" || fail "cannot list $TAG as abandoned in $worktree"
+    fi
+    repository_git -C "$worktree" commit --quiet -am "$BUMP_TITLE" \
         || fail "cannot commit the version bump in $worktree"
     repository_git -C "$worktree" push --quiet --force -u origin "$branch" || fail "cannot push $branch"
+    BUMP_HEAD=$(repository_git -C "$worktree" rev-parse HEAD) || exit 1
+}
+
+# Lands pull request NUMBER, at BUMP_HEAD if this run pushed it: status 4 of
+# land-pr then says that GitHub still shows the head from before that push, or
+# that somebody pushed another, which stays so and is not landed.
+land_bump() {
+    local status tries
+    for ((tries = 1; ; tries++)); do
+        status=0
+        "$ROOT_DIR/scripts/land-pr" "$1" -R "$GITHUB_REPOSITORY" ${BUMP_HEAD:+--expect-head "$BUMP_HEAD"} || status=$?
+        [[ $status == 4 && -n $BUMP_HEAD ]] && ((tries < 4)) || return "$status"
+        sleep "$SHIP_POLL_SECONDS"
+    done
 }
 
 start_next_version() {
-    local next branch worktree number body status=0
+    local next branch worktree declared number title body standing status=0 again=${AGAIN:-scripts/release offer $VERSION}
     next=${VERSION%.*}.$((${VERSION##*.} + 1))
+    if [[ -z $ABANDON_REASON ]]; then
+        BUMP_TITLE="chore(release): start $next after $TAG"
+        standing="$TAG is offered to everybody"
+    else
+        BUMP_TITLE="chore(release): start $next, abandoning $TAG"
+        standing="$TAG is given up, listed as abandoned with its summary moved on ($ABANDON_REASON)"
+    fi
     repository_git fetch --quiet origin main
-    if [[ $(repository_git show origin/main:Cargo.toml | sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}') \
-            != "$VERSION" ]]; then
+    declared=$(repository_git show origin/main:Cargo.toml | sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}')
+    if [[ $declared != "$VERSION" ]]; then
+        [[ -z $ABANDON_REASON || $(repository_git show origin/main:scripts/release-metadata) == *"\"$TAG\","* ]] \
+            || fail "main declares $declared already and does not list $TAG as abandoned: add it to ABANDONED_TAGS in scripts/release-metadata, and move its summary in website/releases.json on, in a pull request"
         printf 'main no longer declares %s; it needs no version bump.\n' "$VERSION"
         return 0
     fi
     branch=release/bump-$next
-    worktree=$ROOT_DIR/.worktrees/release-bump-$next
-    number=$(gh pr list -R "$GITHUB_REPOSITORY" --head "$branch" --state open --json number --jq '.[0].number // empty') \
-        || fail "cannot look for an open pull request from $branch"
-    if [[ -n $number ]]; then
+    # One place for every checkout, or what an attempt from another one left
+    # there would keep the branch.
+    worktree=$(main_worktree)/.worktrees/release-bump-$next
+    title=$(gh pr list -R "$GITHUB_REPOSITORY" --head "$branch" --state open --json number,title \
+        --jq '.[0] // empty | "\(.number) \(.title)"') || fail "cannot look for an open pull request from $branch"
+    number=${title%% *} title=${title#* }
+    if [[ -n $number && $title == "$BUMP_TITLE" ]]; then
         printf 'Landing #%s, which starts %s.\n' "$number" "$next"
     else
-        # Anything left of an earlier attempt that opened nothing is rebuilt.
+        # Anything left of an earlier attempt that opened nothing, or that gave
+        # up a release which is offered after all, is rebuilt.
         bump_branch "$next" "$branch" "$worktree"
         body=$(printf '%s\n' \
-            "$TAG is offered to everybody, so main now declares the next patch version, $next. Release bundles are prebuilt from main commits with the version those commits declare, so until this lands every main commit declares the already-tagged $VERSION and gets no usable bundle." \
+            "$standing, so main now declares the next patch version, $next. Release bundles are prebuilt from main commits with the version those commits declare, so until this lands every main commit declares the already-tagged $VERSION and gets no usable bundle." \
             "" \
-            "This is the change \`scripts/release bump $next\` makes: the five product manifests and the workspace's own \`Cargo.lock\` entries. \`release offer\` opens and lands this pull request after each release.")
-        number=$(gh pr create -R "$GITHUB_REPOSITORY" --base main --head "$branch" \
-            --title "chore(release): start $next after $TAG" --body "$body" | sed -n 's#.*/pull/\([0-9]*\)$#\1#p') \
-            || fail "cannot open the pull request from $branch"
-        [[ -n $number ]] || fail "cannot open the pull request from $branch"
-        printf 'Opened #%s to start %s; landing it.\n' "$number" "$next"
+            "This is the change \`scripts/release bump $next\` makes: the five product manifests and the workspace's own \`Cargo.lock\` entries. \`scripts/release\` opens and lands this pull request itself.")
+        if [[ -n $number ]]; then
+            gh pr edit "$number" -R "$GITHUB_REPOSITORY" --title "$BUMP_TITLE" --body "$body" >/dev/null \
+                || fail "cannot change #$number, which started $next for another reason"
+            printf 'Made #%s again to start %s; landing it.\n' "$number" "$next"
+        else
+            number=$(gh pr create -R "$GITHUB_REPOSITORY" --base main --head "$branch" \
+                --title "$BUMP_TITLE" --body "$body" | sed -n 's#.*/pull/\([0-9]*\)$#\1#p') \
+                || fail "cannot open the pull request from $branch"
+            [[ -n $number ]] || fail "cannot open the pull request from $branch"
+            printf 'Opened #%s to start %s; landing it.\n' "$number" "$next"
+        fi
     fi
-    "$ROOT_DIR/scripts/land-pr" "$number" -R "$GITHUB_REPOSITORY" || status=$?
+    land_bump "$number" || status=$?
     if ((status == 3)); then
         # land-pr's status for a conflict with main.
         printf '#%s conflicts with main; making the bump again on main.\n' "$number"
         bump_branch "$next" "$branch" "$worktree"
         status=0
-        "$ROOT_DIR/scripts/land-pr" "$number" -R "$GITHUB_REPOSITORY" || status=$?
+        land_bump "$number" || status=$?
     fi
     ((status == 0)) \
-        || fail "#$number, which starts $next, did not land; run scripts/release offer $VERSION again once it can"
+        || fail "#$number, which starts $next, did not land; run $again again once it can"
     [[ ! -d $worktree ]] || repository_git worktree remove --force "$worktree"
 }
 
@@ -1477,65 +1591,30 @@ HOST
 }
 
 require_fw16_verdict() {
-    local sha=$1 verdict
-    verdict=$(on_host "$sha" <<'HOST'
-set -euo pipefail
-cd ~/"$1"
-scripts/main-build-sentinel --repository "$PWD" --require-tests "$2" </dev/null >/dev/null
-cat "$HOME/.local/state/cagents-main-sentinel/verdicts/$2.json"
-HOST
-    ) || fail "no passing fw16 sentinel verdict for $sha; see the sentinel logs on $BUILD_HOST"
-    jq -es --arg sha "$sha" 'length == 1 and (.[0] | .sha == $sha and .passed == true and (.outside_code | not))' \
-        <<< "$verdict" >/dev/null || fail "no passing fw16 sentinel verdict for $sha; see the sentinel logs on $BUILD_HOST"
-    printf '%s\n' "$verdict"
-}
-
-# The hosted signing workflow checks the status reported from fw16's verdict.
-record_fw16_tests() {
-    local sha=$1 verdict
-    verdict=$(require_fw16_verdict "$sha") || exit 1
+    local sha=$1 status=0
     CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
-        "$ROOT_DIR/scripts/release-actions" record-tests "$sha" <<< "$verdict" \
-        || fail "the fw16 test status for $TAG could not be recorded"
+        "$ROOT_DIR/scripts/release-actions" require-tests "$sha" || status=$?
+    case $status in
+        0) printf '{"sha":"%s","passed":true}\n' "$sha" ;;
+        3) fail "no passing GitHub Rust verdict for $sha; wait for https://github.com/$GITHUB_REPOSITORY/actions/workflows/rust.yml" ;;
+        *) fail "cannot verify the GitHub Rust test verdict for $sha" ;;
+    esac
 }
 
-# Records the admitted tag's test verdict before pushing it to start the
-# workflow. A later invocation publishes the rehearsed draft.
-publish_in_actions() {
-    local tag_object sha answer state admitted variables pushed reason status=0
-    local -x GIT_NO_REPLACE_OBJECTS=1
-    tag_object=$(repository_git rev-parse --verify --quiet "refs/tags/$TAG") \
-        || fail "tag $TAG does not exist here; make it with scripts/release cut --actions"
-    sha=$(repository_git rev-parse --verify "$tag_object^{commit}") || fail "$TAG does not tag a commit"
-    state=$(release_state) || exit 1
-    if [[ $state == published || $state == prerelease ]]; then
-        printf '%s is published already.\n' "$TAG"
-        return
-    fi
-    "$ROOT_DIR/scripts/release-actions" require-desktop-source "$sha" "$VERSION" || return 1
-    if [[ $state == draft ]]; then
-        publish_draft "$sha"
-        return
-    fi
-    pushed=$(repository_git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}" \
-        | sort -k2 | tail -n1 | cut -f1) || fail "cannot determine whether $TAG is on origin"
-    if [[ -n $pushed ]]; then
-        [[ $pushed == "$sha" ]] || fail "$TAG on origin points at $pushed, while the local tag points at $sha"
-        CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
-            "$ROOT_DIR/scripts/release-actions" require-tests "$sha" || status=$?
-        if ((status == 0)); then
-            reason=$(draft_not_ready)
-            fail "$TAG is pushed and has no draft yet: ${reason:-its workflow run succeeded but left none}"
-        fi
-        ((status == 3)) || fail "cannot verify the fw16 test status for $TAG on origin"
-    else
-        CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
-            "$ROOT_DIR/scripts/release-actions" require-checked-files "$sha" \
-            || fail "$TAG would use up its version if its files then failed; nothing is pushed"
-    fi
-    # A pushed tag cannot be moved or deleted, so ask first what the
-    # workflow's admission will: a refused tag would leave its version used.
-    # Unset variables read as empty; a failure to read them stops here.
+# The hosted signing workflow checks the GitHub Rust run; recording the status
+# keeps compatibility with tags cut before admission read Rust runs directly.
+record_fw16_tests() {
+    local sha=$1
+    CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
+        "$ROOT_DIR/scripts/release-actions" record-tests "$sha" \
+        || fail "the GitHub test status for $TAG could not be recorded"
+}
+
+# A pushed tag cannot be moved or deleted, so ask first what the workflow's
+# admission will: a refused tag would leave its version used. Unset variables
+# read as empty; a failure to read them stops here.
+require_admission() {
+    local sha=$1 variables admitted
     variables=$(gh variable list -R "$GITHUB_REPOSITORY" --json name,value) \
         || fail "cannot read the repository variables of $GITHUB_REPOSITORY"
     admitted=$(mktemp "${TMPDIR:-/tmp}/cagents-admit.XXXXXX")
@@ -1551,17 +1630,55 @@ publish_in_actions() {
         fail "GitHub Actions would not sign $TAG, so nothing is pushed; cut and sign it here: scripts/release cut --commit $sha --key KEY"
     fi
     rm -f -- "$admitted"
-    if [[ -z $pushed && $YES == false ]]; then
+}
+
+# The commit TAG names on origin; nothing if it is not there.
+pushed_commit() {
+    repository_git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | sort -k2 | tail -n1 | cut -f1 \
+        || fail "cannot determine whether $TAG is on origin"
+}
+
+# Records the admitted tag's test verdict before pushing it to start the
+# workflow. A later invocation publishes the rehearsed draft.
+publish_in_actions() {
+    local tag_object sha answer state pushed reason status=0
+    local -x GIT_NO_REPLACE_OBJECTS=1
+    tag_object=$(repository_git rev-parse --verify --quiet "refs/tags/$TAG") \
+        || fail "tag $TAG does not exist here; make it with scripts/release cut --actions"
+    sha=$(repository_git rev-parse --verify "$tag_object^{commit}") || fail "$TAG does not tag a commit"
+    state=$(release_state) || exit 1
+    if [[ $state == published || $state == prerelease ]]; then
+        printf '%s is published already.\n' "$TAG"
+        return
+    fi
+    "$ROOT_DIR/scripts/release-actions" require-desktop-source "$sha" "$VERSION" || return 1
+    if [[ $state == draft ]]; then
+        publish_draft "$sha"
+        return
+    fi
+    pushed=$(pushed_commit) || exit 1
+    if [[ -n $pushed ]]; then
+        [[ $pushed == "$sha" ]] || fail "$TAG on origin points at $pushed, while the local tag points at $sha"
+        CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
+            "$ROOT_DIR/scripts/release-actions" require-tests "$sha" || status=$?
+        if ((status == 0)); then
+            reason=$(draft_not_ready)
+            fail "$TAG is pushed and has no draft yet: ${reason:-its workflow run succeeded but left none}"
+        fi
+        ((status == 3)) || fail "cannot verify the GitHub test status for $TAG on origin"
+        fail "$TAG is pushed and $sha has no passing GitHub Rust run yet; wait for https://github.com/$GITHUB_REPOSITORY/actions/workflows/rust.yml and rerun the failed Release workflow"
+    else
+        CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
+            "$ROOT_DIR/scripts/release-actions" require-checked-files "$sha" \
+            || fail "$TAG would use up its version if its files then failed; nothing is pushed"
+    fi
+    require_admission "$sha"
+    if [[ $YES == false ]]; then
         printf 'Pushing %s starts the workflow for its signed release draft. The tag cannot be moved.\n' "$TAG"
         read -r -p "Type $VERSION to push it: " answer
         [[ $answer == "$VERSION" ]] || fail 'not pushed'
     fi
     record_fw16_tests "$sha"
-    if [[ -n $pushed ]]; then
-        printf 'Recorded the passing fw16 verdict for %s. Rerun the failed Release workflow:\n' "$TAG"
-        printf '  https://github.com/%s/actions/workflows/release.yml\n' "$GITHUB_REPOSITORY"
-        return 1
-    fi
     repository_git push --quiet origin "$tag_object:refs/tags/$TAG" || fail "cannot push $TAG to origin"
     printf 'Pushed %s. The release workflow qualifies the Linux and Apple Silicon packages for the tag and leaves a signed draft:\n' "$TAG"
     printf '  https://github.com/%s/actions/workflows/release.yml\n' "$GITHUB_REPOSITORY"
@@ -1623,12 +1740,12 @@ publish_draft() {
 # left to do, with the file that says so to fill in.
 print_canary_steps() {
     local digest
-    digest=$(offered_metadata) || exit 1
+    digest=$(published_metadata) || exit 1
     cat <<EOF
 $TAG is a prerelease on GitHub. Only those who name its version get it.
-Update fw16 and a Mac to it by naming it, then on from it to a made-up next
-version (docs/releasing.md#canaries). Write down what happened, with "passed"
-for each that worked, in a file:
+Update fw16 and a Mac to it by naming it (docs/releasing.md#canaries), and on
+from it to a made-up next version unless that was shown before. Write down what
+happened, with "passed" or "failed" for each you did, in a file:
 
 {
   "version": "$VERSION",
@@ -1644,17 +1761,16 @@ Then offer it to everybody:
 EOF
 }
 
-# The digest of the metadata VERSION was published with: the rehearsed draft's,
-# or for a release cut here its signed bundle's.
-offered_metadata() {
-    local record digest bundle=$BUNDLES/$VERSION
-    record=$(rehearsal_record) || fail "cannot read the rehearsal of $VERSION on $BUILD_HOST"
-    digest=$(rehearsed_metadata "$record")
-    if [[ -z $digest && -f $bundle/release-metadata.json.sig ]]; then
-        digest=$(sha256sum < "$bundle/release-metadata.json") && digest=${digest%% *}
-    fi
-    [[ -n $digest ]] || fail "neither a rehearsal of $TAG's draft on $BUILD_HOST nor a signed bundle in $bundle says which build was published. If the record was lost, and FILE has the metadata_sha256 that publish printed: scripts/publish-release --version $VERSION --offer METADATA_SHA256 --canaries FILE, then scripts/release offer $VERSION"
-    printf '%s' "$digest"
+# The digest of the metadata TAG's release on GitHub carries for its own builds.
+# For older trust generations it holds other releases' under the older names.
+published_metadata() {
+    local digest
+    digest=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '
+        [.assets[] | (.name | capture("^release-metadata(-(?<generation>[0-9]+))?\\.json$")) as $name
+            | {digest, generation: ($name.generation // "1" | tonumber)}]
+        | max_by(.generation).digest // "" | ltrimstr("sha256:")') || fail "cannot read the files of $TAG on GitHub"
+    [[ $digest =~ ^[0-9a-f]{64}$ ]] || fail "GitHub names no digest of $TAG's metadata; an older gh leaves digests out, so update it"
+    printf '%s\n' "$digest"
 }
 
 # Ends the trial of a prerelease whose canaries passed: every installed cagents
@@ -1666,14 +1782,17 @@ offer_release() {
         none|draft) fail "$TAG is not published yet; publish it first, and update the canaries to it" ;;
         prerelease)
             [[ -n $CANARIES ]] || fail "offer needs what the canaries of $VERSION showed: --canaries FILE; scripts/release publish $VERSION prints the file to fill in"
-            digest=$(offered_metadata) || exit 1
+            digest=$(published_metadata) || exit 1
+            if ! jq -e 'all(.canaries[]; .from_this == "passed")' "$CANARIES" >/dev/null 2>&1; then
+                printf 'Not shown: that %s updates on to a next version on both platforms.\n' "$TAG"
+            fi
             if [[ $YES == false ]]; then
                 printf 'Offering %s makes it the update every installed cagents offers.\n' "$TAG"
                 read -r -p "Type $VERSION to offer it to everybody: " answer
                 [[ $answer == "$VERSION" ]] || fail 'not offered'
             fi
             "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --offer "$digest" --canaries "$CANARIES" \
-                || fail "$TAG is not offered to everybody; once the cause is fixed, run scripts/release offer $VERSION again"
+                || fail "$TAG is not offered to everybody; once the cause is fixed, run ${AGAIN:-scripts/release offer $VERSION --canaries FILE} again"
             ;;
         published) printf '%s is no prerelease any more.\n' "$TAG" ;;
     esac
@@ -1727,7 +1846,8 @@ draft_not_ready() {
     elif [[ $status != completed ]]; then
         printf 'the release workflow run of %s is still %s: its draft is not finished yet (%s)' "$TAG" "$status" "$url"
     elif [[ $conclusion != success ]]; then
-        jobs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" -F per_page=100 2>/dev/null) || jobs=
+        jobs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" -F per_page=100 2>/dev/null) \
+            || { printf 'cannot read the jobs of the release workflow run of %s (%s)' "$TAG" "$url"; return; }
         if jq -e '
                 ([.jobs[] | select(.name == "Leave the release as a draft" and .status == "completed" and .conclusion == "success")] | length == 1)
                 and ([.jobs[] | select(.conclusion == "failure")] | length == 0)
@@ -1750,6 +1870,11 @@ draft_not_ready() {
 # body takes its summary from the same place. Main without the file has no
 # summaries, whatever this checkout holds. The file goes when release exits.
 SUMMARIES_FILE=
+SHIP_DIR=
+remove_scratch() {
+    [[ -z $SUMMARIES_FILE ]] || rm -f -- "$SUMMARIES_FILE"
+    [[ -z $SHIP_DIR ]] || rm -rf -- "$SHIP_DIR"
+}
 summaries_arguments() {
     local listing
     repository_git fetch --quiet --no-tags origin refs/heads/main:refs/remotes/origin/main \
@@ -1757,7 +1882,7 @@ summaries_arguments() {
     listing=$(repository_git ls-tree --full-tree refs/remotes/origin/main -- website/releases.json) \
         || fail "cannot list main's website/releases.json"
     SUMMARIES_FILE=$(mktemp "${TMPDIR:-/tmp}/cagents-summaries.XXXXXX") || fail 'cannot make a temporary file'
-    trap 'rm -f -- "$SUMMARIES_FILE"' EXIT
+    trap remove_scratch EXIT
     trap 'exit 1' HUP INT TERM
     if [[ -z $listing ]]; then
         printf '[]\n' > "$SUMMARIES_FILE"
@@ -1767,6 +1892,25 @@ summaries_arguments() {
     fi
 }
 
+# Gives VERSION up, so that main can go on with the next one: its tag cannot be
+# moved, and a prerelease of it stays for the computers that took it.
+abandon() {
+    local state answer
+    [[ -n $REASON ]] || fail 'abandon needs --reason TEXT, which main then states in public'
+    [[ -n $(pushed_commit) ]] || fail "$TAG is not on origin, so its number is still free: fix main and ship it"
+    state=$(release_state) || exit 1
+    [[ $state != published ]] || fail "$TAG is offered to everybody; see docs/releasing.md#taking-a-release-back"
+    if [[ $YES == false ]]; then
+        printf 'Giving %s up uses its number: nobody is ever offered it, and main takes the next version.
+' "$TAG"
+        read -r -p "Type $VERSION to give it up: " answer || :
+        [[ $answer == "$VERSION" ]] || fail 'not given up'
+    fi
+    ABANDON_REASON=$REASON
+    AGAIN='the same command'
+    start_next_version
+}
+
 signed_bundle() {
     local bundle=$BUNDLES/$VERSION
     [[ -f $bundle/release-metadata.json.sig ]] \
@@ -1774,11 +1918,19 @@ signed_bundle() {
     printf '%s' "$bundle"
 }
 
+# shellcheck source=scripts/release-ship.sh
+source "$ROOT_DIR/scripts/release-ship.sh"
+
 # bump only edits this checkout's manifests and feed only reads a signed
 # bundle; every other command acts on the release with this checkout's tooling.
-case $COMMAND in cut|build|prepare-macos|rehearse|publish|offer) require_current_tooling ;; esac
+case $COMMAND in
+    cut|build|prepare-macos|rehearse|publish|offer|abandon) require_current_tooling ;;
+    ship) prepare_ship ;;
+esac
 
 case $COMMAND in
+    ship) ship ;;
+    abandon) abandon ;;
     bump) bump ;;
     build) build ;;
     cut) cut_release ;;

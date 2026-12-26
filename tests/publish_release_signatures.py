@@ -563,6 +563,23 @@ class PublisherSignatures(unittest.TestCase):
                            "not a signature by a key the tagged source trusts")
         self.assertFalse((self.directory / "github/releases/v0.2.5").exists())
 
+    def test_a_draft_of_files_the_workflow_installed_and_ran_is_not_installed_again(self):
+        self.publish_draft_predecessors()
+        candidate = self.desktop_bundle()
+        digest = hashlib.sha256((candidate / "release-metadata.json").read_bytes()).hexdigest()
+        self.assertRefused(self.publish("0.2.5", candidate, "--draft", "--smoke-tested"), "--expect-metadata")
+        self.smoke_calls.unlink(missing_ok=True)
+        tested = ("--draft", "--smoke-tested", "--expect-metadata", digest)
+        changed = candidate / "cagents-x86_64.AppImage"
+        content = changed.read_bytes()
+        changed.write_bytes(content + b"changed")
+        self.assertRefused(self.publish("0.2.5", candidate, *tested), "checksum verification failed: SHA256SUMS")
+        self.assertFalse((self.directory / "github/releases/v0.2.5").exists())
+        changed.write_bytes(content)
+        created = self.publish("0.2.5", candidate, *tested)
+        self.assertEqual(created.returncode, 0, created.stderr)
+        self.assertFalse(self.smoke_calls.exists())
+
     def test_historical_linux_only_draft_can_still_be_promoted(self):
         release = self.historical_draft()
         digest = hashlib.sha256((release / "release-metadata.json").read_bytes()).hexdigest()
@@ -825,6 +842,11 @@ class PublisherSignatures(unittest.TestCase):
         self.assertRefused(self.on_github("0.2.20", "--promote", digest, "--offer", digest), "two steps")
         self.assertRefused(self.offer("0.2.5", digest), "has no file lists")
         self.assertEqual((self.state("0.2.20"), self.latest()), ("prerelease", "v0.2.4"))
+        # The way on from it is shown for its commit in the background: a missing proof stops nothing.
+        unproven = passed | {"canaries": [canary | {"from_this": "not run"} for canary in (linux, mac)]}
+        offered = self.offer("0.2.20", digest, unproven)
+        self.assertEqual(offered.returncode, 0, offered.stderr)
+        self.assertEqual(self.latest(), "v0.2.20")
 
     def test_a_prerelease_whose_description_was_edited_on_github_is_offered(self):
         _, digest = self.in_trial()

@@ -1,6 +1,9 @@
 //! Durable semantic receipts for an authenticated helper-owned protocol actor.
 //! The helper keeps its outbox until all required stores confirm their writes.
-use super::{Registry, execution};
+use super::{
+    Registry,
+    execution::{self, EndedTurn},
+};
 use crate::{
     agent_execution::{HostedSession, Run, Update},
     chat,
@@ -196,6 +199,7 @@ impl Registry {
                 },
                 now_ms,
                 false,
+                None,
             )?;
             changed = true;
         }
@@ -222,7 +226,7 @@ impl Registry {
         now_ms: u64,
     ) -> Result<bool, String> {
         self.commit_native_actor_event_with_provider_end(
-            actor, owner, source, sequence, event, now_ms, false,
+            actor, owner, source, sequence, event, now_ms, false, None,
         )
         .map(|(changed, _)| changed)
     }
@@ -241,6 +245,7 @@ impl Registry {
         event: &NativeActorEvent,
         now_ms: u64,
         provider_ended: bool,
+        ended_turn: Option<EndedTurn>,
     ) -> Result<(bool, bool), String> {
         if actor.is_nil()
             || sequence == 0
@@ -345,6 +350,7 @@ impl Registry {
                     update.clone(),
                     now_ms,
                     stopping,
+                    ended_turn,
                 )?;
                 changed = true;
             }
@@ -1145,6 +1151,7 @@ mod tests {
                         &interrupted,
                         10,
                         false,
+                        None,
                     )
                     .unwrap()
             };
@@ -1168,6 +1175,7 @@ mod tests {
                             &interrupted,
                             11,
                             true,
+                            None,
                         )
                         .unwrap(),
                     (false, true)
@@ -1226,6 +1234,7 @@ mod tests {
                         &interrupted,
                         10,
                         true,
+                        None,
                     )
                     .unwrap()
             };
@@ -1241,5 +1250,77 @@ mod tests {
                     .created
             );
         }
+    }
+
+    #[test]
+    fn committed_retained_limit_failure_records_ended_turn_before_replay() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+        let (run, source, owner) = started_in_a_retained_actor(&mut registry, directory.path());
+        registry.claim_agent_interaction(run.agent, None).unwrap();
+        let actor = Uuid::new_v4();
+        let failed = NativeActorEvent::Execution {
+            run: run.id,
+            update: Update::Finished {
+                state: State::Failed,
+                result: ResultSummary {
+                    diagnostic: Some(
+                        "You've hit your weekly limit · resets Nov 8, 8am (America/Vancouver)"
+                            .into(),
+                    ),
+                    ..Default::default()
+                },
+            },
+        };
+        let ended = EndedTurn {
+            instance: actor,
+            turn: 1,
+            finished_at: Some(500),
+        };
+        assert_eq!(
+            registry
+                .commit_native_actor_event_with_provider_end(
+                    actor,
+                    &owner,
+                    &source,
+                    1,
+                    &failed,
+                    500,
+                    false,
+                    Some(ended),
+                )
+                .unwrap(),
+            (true, false)
+        );
+        assert_eq!(registry.agent_run(run.id).unwrap().state, State::Failed);
+        // After a crash before the helper ACKed or reported() ran, replaying
+        // sequence 1 sees the already-advanced cursor and returns changed=false.
+        assert_eq!(
+            registry
+                .commit_native_actor_event_with_provider_end(
+                    actor,
+                    &owner,
+                    &source,
+                    1,
+                    &failed,
+                    501,
+                    false,
+                    Some(ended),
+                )
+                .unwrap(),
+            (false, false)
+        );
+        // The ended turn committed atomically in the same transaction, so the
+        // new daemon still knows turn 1 ended while turn 2 belongs to the person.
+        assert!(
+            registry
+                .agent_turn_ended(run.agent, actor, 1, 500, false)
+                .unwrap()
+        );
+        assert!(
+            !registry
+                .agent_turn_ended(run.agent, actor, 2, 500, false)
+                .unwrap()
+        );
     }
 }

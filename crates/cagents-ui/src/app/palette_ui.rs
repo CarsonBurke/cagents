@@ -290,6 +290,8 @@ enum EntryIdentity {
     ForkChat(CardId),
     MovePane(CardId, crate::model::ChannelId),
     SlotPane(slots::Pick, CardId),
+    PickSlotPane(slots::Pick),
+    OpenSlotHome(CardId),
     Diagnostic(CardId, bool),
     SavedCommand(uuid::Uuid),
     NewCommand,
@@ -331,6 +333,8 @@ impl EntryIdentity {
             }
             Message::MovePaneToChannel { card, channel } => Self::MovePane(*card, *channel),
             Message::Slots(slots::Action::Choose { pick, card }) => Self::SlotPane(*pick, *card),
+            Message::Slots(slots::Action::Pick(pick)) => Self::PickSlotPane(*pick),
+            Message::Slots(slots::Action::OpenInChannel(card)) => Self::OpenSlotHome(*card),
             Message::Repository(RepositoryAction::Language {
                 card,
                 action: repository_widget::EditorLspAction::Diagnostic(forward),
@@ -391,6 +395,13 @@ impl EntryIdentity {
                 Self::SlotPane(expected_pick, expected_card),
                 Message::Slots(slots::Action::Choose { pick, card }),
             ) => expected_pick == pick && expected_card == card,
+            (Self::PickSlotPane(expected_pick), Message::Slots(slots::Action::Pick(pick))) => {
+                expected_pick == pick
+            }
+            (
+                Self::OpenSlotHome(expected_card),
+                Message::Slots(slots::Action::OpenInChannel(card)),
+            ) => expected_card == card,
             (
                 Self::Diagnostic(expected_card, expected_forward),
                 Message::Repository(RepositoryAction::Language {
@@ -760,17 +771,47 @@ fn score_prepared(
     query.score(lowered_label)
 }
 
-/// A result's label: what choosing it does, such as "Focus pane: ", and
-/// where its pane or channel is, after the last " · ", are muted, so the
-/// name reads first; the query's matches are marked wherever they fall.
+/// Verbose navigation prefixes hidden when drawing a row in the normal
+/// palette, because the leading icon and muted place suffix already tell
+/// sighted users what kind of result it is. `"Settings: "` stays visible
+/// because it names the destination page, and `"Move pane to channel: "` stays
+/// visible outside the move picker so moving a pane never looks identical to
+/// opening a channel.
+const VISUAL_STRIPPED_PREFIXES: [&str; 4] = [
+    "Focus pane: ",
+    "Open project: ",
+    "Open worktree: ",
+    "Open channel: ",
+];
+
+/// Strips the redundant visual prefix (if any) from `label` for rendering,
+/// returning `(stripped_bytes, visible_label)` while leaving `entry.label`
+/// intact for search matching and screen-reader names.
+fn strip_visual_prefix(label: &str, moving: bool) -> (usize, &str) {
+    if moving {
+        return label
+            .strip_prefix("Move pane to channel: ")
+            .map_or((0, label), |rest| (label.len() - rest.len(), rest));
+    }
+    VISUAL_STRIPPED_PREFIXES
+        .into_iter()
+        .find_map(|prefix| label.strip_prefix(prefix).map(|rest| (prefix.len(), rest)))
+        .unwrap_or((0, label))
+}
+
+/// A result's label as drawn: redundant action verbs such as `"Focus pane: "`
+/// are omitted visually (while staying searchable and spoken to screen
+/// readers), and where its pane or channel lives — from the first `" · "`
+/// onward — is muted so the title reads first; query matches are highlighted
+/// wherever they fall.
 fn highlighted_label(
     label: &str,
     query: &str,
     moving: bool,
     placed: bool,
 ) -> Element<'static, Message> {
-    let marks = label_marks(label, query, moving, placed);
-    let mut text = crate::ui_controls::fade_text(label.to_owned()).width(Length::Fill);
+    let (visible, marks) = display_label_and_marks(label, query, moving, placed);
+    let mut text = crate::ui_controls::fade_text(visible.to_owned()).width(Length::Fill);
     let muted = cosmic::theme::Text::Custom(design::muted_text);
     let accent = cosmic::theme::Text::Custom(design::accent_text);
     for (range, matched) in marks {
@@ -785,6 +826,28 @@ fn highlighted_label(
         .clip(true)
         .class(design::transparent())
         .into()
+}
+
+/// The visible label and shifted highlight/mute ranges for [`highlighted_label`].
+fn display_label_and_marks<'a>(
+    label: &'a str,
+    query: &str,
+    moving: bool,
+    placed: bool,
+) -> (&'a str, Vec<(std::ops::Range<usize>, bool)>) {
+    let (stripped, visible) = strip_visual_prefix(label, moving);
+    let marks = label_marks(label, query, moving, placed)
+        .into_iter()
+        .filter_map(|(range, matched)| {
+            (range.end > stripped).then(|| {
+                (
+                    range.start.saturating_sub(stripped)..range.end - stripped,
+                    matched,
+                )
+            })
+        })
+        .collect();
+    (visible, marks)
 }
 
 /// The stretches of `label` [`highlighted_label`] sets apart, in order:
@@ -808,9 +871,8 @@ fn label_marks(
         marks.push((0..offset, false));
     }
     let place = placed
-        .then(|| label.rfind(" · "))
+        .then(|| label[offset..].find(" · ").map(|start| offset + start))
         .flatten()
-        .filter(|start| *start >= offset)
         .unwrap_or(label.len());
     let mut muted_from = place;
     for range in matches {
@@ -1057,7 +1119,16 @@ impl Cagents {
                 })
             }
             Action::PickSlotPane(pick) => {
-                if self.workspace_inputs_blocked() || !self.slots_shown() {
+                // Allowed even while the command palette is already open so
+                // picking a slot action from the palette transitions directly
+                // into slot-picker mode instead of being blocked by itself.
+                let blocked =
+                    self.modal_is_open() || self.chrome_ui.is_open() || self.quick_chat.is_shown();
+                let valid = match pick {
+                    slots::Pick::Add => !self.slots_full(),
+                    slots::Pick::Replace(card) => self.is_workspace_slot(card),
+                };
+                if blocked || !self.slots_shown() || !valid {
                     return Task::none();
                 }
                 self.show_palette_page_with_mode(String::new(), |palette| {
@@ -1287,7 +1358,20 @@ impl Cagents {
         }
     }
 
+    /// The slot card currently being replaced by the open slot picker, if any.
+    pub(super) fn slot_picker_target(&self) -> Option<CardId> {
+        match self.palette.slot_pick {
+            Some(slots::Pick::Replace(card)) => Some(card),
+            _ => None,
+        }
+    }
+
     fn run_palette_command(&mut self, message: Message) -> Task<Message> {
+        // Switching from the command palette into the slot picker keeps the
+        // palette open and focused in place.
+        if let Message::Slots(slots::Action::Pick(pick)) = message {
+            return self.update_palette(Action::PickSlotPane(pick));
+        }
         // A saved command runs inside the palette, which shows how it went,
         // and so does reading the commands again.
         if let Message::Palette(Action::SavedCommand(
@@ -2329,26 +2413,28 @@ impl Cagents {
                     });
             }
         }
-        let channel_places: Vec<_> = self
+        let channel_places: Vec<(&str, Option<&str>)> = self
             .durable
             .channels
             .iter()
             .map(|channel| {
-                projects.get(&channel.project_id).map_or_else(
-                    || channel.title.clone(),
-                    |project| format!("{} · {}", channel.title, project.name),
+                (
+                    channel.title.as_str(),
+                    projects
+                        .get(&channel.project_id)
+                        .map(|project| project.name.as_str()),
                 )
             })
             .collect();
         let mut pane_channels = HashMap::new();
-        for (channel, place) in self.durable.channels.iter().zip(&channel_places) {
+        for (channel, &place) in self.durable.channels.iter().zip(&channel_places) {
             let primary = channel.cards.iter().copied().find(|id| {
                 cards.get(id).is_some_and(|card| {
                     card.existence.is_open() && matches!(card.kind, CardKind::Chat(_))
                 })
             });
             for id in &channel.cards {
-                let entry = pane_channels.entry(*id).or_insert((place.as_str(), None));
+                let entry = pane_channels.entry(*id).or_insert((place, None));
                 // Empty channels count for ownership but never supply a title.
                 if !channel.title.is_empty() && entry.1.is_none() {
                     entry.1 = Some((channel, primary));
@@ -2368,9 +2454,30 @@ impl Cagents {
                 let checkout = (!pane_channels.contains_key(&card.id))
                     .then(|| self.unchanneled_card_worktree_indexed(card, &roots))
                     .flatten();
+                // A checkout names where a shell is, so its title need not.
+                let title = self
+                    .titled_beside_place(
+                        card,
+                        self.chrome_ui.chat_names.shown(card.id, title),
+                        checkout,
+                    )
+                    .to_owned();
                 let place = pane_channels
                     .get(&card.id)
-                    .map(|(place, _)| Cow::Owned((*place).to_owned()))
+                    .map(|((channel_title, project_name), _)| {
+                        let show_channel = !channel_title.is_empty() && *channel_title != title;
+                        match (show_channel, *project_name) {
+                            (true, Some(project)) => {
+                                Cow::Owned(format!("{channel_title} · {project}"))
+                            }
+                            (true, None) => Cow::Owned((*channel_title).to_owned()),
+                            (false, Some(project)) => Cow::Owned(project.to_owned()),
+                            (false, None) if !channel_title.is_empty() => {
+                                Cow::Owned((*channel_title).to_owned())
+                            }
+                            (false, None) => Cow::Borrowed("Global"),
+                        }
+                    })
                     .or_else(|| {
                         checkout.map(|path| {
                             path_labels.get(path).copied().flatten().map_or_else(
@@ -2386,14 +2493,6 @@ impl Cagents {
                             )
                         })
                     });
-                // A checkout names where a shell is, so its title need not.
-                let title = self
-                    .titled_beside_place(
-                        card,
-                        self.chrome_ui.chat_names.shown(card.id, title),
-                        checkout,
-                    )
-                    .to_owned();
                 let place = place.unwrap_or(Cow::Borrowed("Global"));
                 let detail = if live_status {
                     Detail::PaneStatus(card.id)
@@ -2416,6 +2515,78 @@ impl Cagents {
                 )
             })
             .collect()
+    }
+
+    /// Semantic status indicator for a pane row in the palette, matching the
+    /// sidebar and tab strip instead of drawing monochrome Unicode glyphs.
+    fn palette_pane_status_view(&self, card: CardId) -> Option<Element<'_, Message>> {
+        use crate::agent::standing::Standing;
+        let unread = self.sidebar_state.has_card_update(card);
+        let standing = self
+            .card_state(card)
+            .and_then(|card| self.card_agent(card))
+            .map(|(_, standing)| standing)
+            .filter(|standing| {
+                !matches!(
+                    standing,
+                    Standing::Idle | Standing::Running | Standing::NotRunning
+                )
+            });
+        let mut parts: Vec<Element<'_, Message>> = Vec::with_capacity(3);
+        match standing {
+            Some(standing) => {
+                if let Some(state) = sidebar::AttentionState::of_standing(standing) {
+                    parts.push(sidebar::attention_mark(state, design::COMPACT_ICON_SIZE));
+                }
+                let text =
+                    design::caption(standing.words()).wrapping(iced::widget::text::Wrapping::None);
+                let text = match standing {
+                    Standing::Approval
+                    | Standing::Plan
+                    | Standing::Question
+                    | Standing::Waiting
+                    | Standing::Limited => {
+                        text.class(cosmic::theme::Text::Custom(design::warning_text))
+                    }
+                    Standing::Failed(_) => {
+                        text.class(cosmic::theme::Text::Custom(design::destructive_text))
+                    }
+                    _ => text,
+                };
+                parts.push(text.into());
+                if unread {
+                    parts.push(
+                        design::caption("· Unread")
+                            .class(cosmic::theme::Text::Custom(design::accent_text))
+                            .wrapping(iced::widget::text::Wrapping::None)
+                            .into(),
+                    );
+                }
+            }
+            None if unread => {
+                parts.push(sidebar::attention_mark(
+                    sidebar::AttentionState::Unread,
+                    design::COMPACT_ICON_SIZE,
+                ));
+                parts.push(
+                    design::caption("Unread")
+                        .class(cosmic::theme::Text::Custom(design::accent_text))
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .into(),
+                );
+            }
+            None => return None,
+        }
+        Some(
+            widget::container(
+                widget::row::with_children(parts)
+                    .spacing(space::XXS)
+                    .align_y(Alignment::Center),
+            )
+            .max_width(220.0)
+            .clip(true)
+            .into(),
+        )
     }
 
     /// What `card`'s agent does, in the words every other view says it, and
@@ -2501,6 +2672,14 @@ impl Cagents {
                     Command::OpenCandidates if !self.candidates_enabled() => return None,
                     Command::ToggleWorkspace if self.slots_shown() => "Leave workspace",
                     Command::ToggleWorkspace => "Enter workspace",
+                    Command::CloseFocusedCard
+                        if self
+                            .workspace
+                            .focused()
+                            .is_some_and(|card| self.is_workspace_slot(card)) =>
+                    {
+                        "Remove from workspace"
+                    }
                     Command::ToggleTabFocus if self.tab_moves_focus => "Turn off Tab moves focus",
                     Command::ToggleTabFocus => "Turn on Tab moves focus",
                     command if command.assigned_slot().is_some() && !self.slots_shown() => {
@@ -2579,6 +2758,13 @@ impl Cagents {
         ));
         if let Some(card) = self.workspace.focused() {
             entries.extend(self.pane_menu_palette_entries(card));
+        }
+        if self.slots_shown() && !self.slots_full() {
+            entries.push((
+                "Add workspace slot\u{2026}".into(),
+                "Choose an open pane for a new slot".into(),
+                Message::Slots(slots::Action::Pick(slots::Pick::Add)),
+            ));
         }
         entries.push((
             "Open Accounts".into(),
@@ -2726,6 +2912,20 @@ impl Cagents {
                 .into(),
                 Message::ChromeUi(chrome_ui::Action::CloseOthers(card)),
             ));
+        }
+        if self.is_workspace_slot(card) {
+            entries.push((
+                "Choose another pane for this slot\u{2026}".into(),
+                "Replace this slot in the workspace".into(),
+                Message::Slots(slots::Action::Pick(slots::Pick::Replace(card))),
+            ));
+            if let Some(label) = self.slot_home_label(card) {
+                entries.push((
+                    label.into(),
+                    "Leave workspace for this pane".into(),
+                    Message::Slots(slots::Action::OpenInChannel(card)),
+                ));
+            }
         }
         if let Some(target) = self.chat_fork_target(card) {
             entries.push((
@@ -2919,7 +3119,8 @@ impl Cagents {
                             .center_x(Length::Fixed(design::list::ICON))
                             .into(),
                     );
-                    cells.push(design::heading(format!("Swap slot {}", slot + 1)).into());
+                    cells
+                        .push(design::heading(format!("Choose pane for slot {}", slot + 1)).into());
                     let current = self.slot_card_title(card);
                     if !current.is_empty() {
                         cells.push(
@@ -3068,7 +3269,10 @@ impl Cagents {
                 "Move pane to another project's channel…".into()
             }
             None if self.palette.move_pane.is_some() => "Move pane to channel…".into(),
-            None => "Search everything: / commands, > actions, @ panes, # channels, : line".into(),
+            None if self.line_count_in_front().is_some() => {
+                "Search everything: / commands, > actions, @ panes, # places, : line".into()
+            }
+            None => "Search everything: / commands, > actions, @ panes, # places".into(),
         };
         let input = crate::ui_controls::field::search(placeholder, query)
             .id(widget::Id::new("palette.query"))
@@ -3129,9 +3333,29 @@ impl Cagents {
                 (&["Escape"][..], "close"),
             ])
         } else {
+            let enter_verb = match selected_entry.and_then(|entry| entry.identity.as_ref()) {
+                Some(EntryIdentity::Pane(_)) => "switch",
+                Some(
+                    EntryIdentity::Workspace(_)
+                    | EntryIdentity::SettingsPage(_)
+                    | EntryIdentity::SettingsFile
+                    | EntryIdentity::Accounts
+                    | EntryIdentity::Workboard
+                    | EntryIdentity::ResumeConversation
+                    | EntryIdentity::Command(
+                        Command::OpenSettings
+                        | Command::OpenWorktrees
+                        | Command::OpenProject
+                        | Command::OpenCandidates,
+                    ),
+                ) => "open",
+                Some(EntryIdentity::MovePane(..)) => "move here",
+                Some(EntryIdentity::GoToLine) => "go to line",
+                _ => "run",
+            };
             crate::interaction::key_hints([
                 (&["Up", "Down"][..], "choose"),
-                (&["Enter"][..], "run"),
+                (&["Enter"][..], enter_verb),
                 (&["Escape"][..], "close"),
             ])
         };
@@ -3213,11 +3437,13 @@ impl Cagents {
                     |chord| crate::interaction::KeyChord::new(chord.as_str()),
                 )))
             }
+            (None, Detail::PaneStatus(card)) => self.palette_pane_status_view(*card),
             (None, detail) => Some(self.palette_detail(detail))
                 .filter(|text| !text.is_empty())
                 .map(|text| {
-                    design::caption(text)
-                        .wrapping(iced::widget::text::Wrapping::None)
+                    widget::container(crate::ui_controls::FadeText::caption(text.into_owned()))
+                        .max_width(220.0)
+                        .clip(true)
                         .into()
                 }),
         };
@@ -3321,6 +3547,10 @@ impl Cagents {
                 _ => Icon::Folder,
             },
             Message::MovePaneToChannel { .. } => Icon::Channel,
+            Message::Slots(slots::Action::Pick(slots::Pick::Replace(_))) => Icon::Repeat,
+            Message::Slots(slots::Action::Pick(slots::Pick::Add)) => Icon::Plus,
+            Message::Slots(slots::Action::OpenInChannel(_)) => Icon::Open,
+            Message::Slots(slots::Action::Remove(_)) => Icon::Minus,
             Message::Palette(Action::SavedCommand(command_run::Action::New)) => Icon::Plus,
             Message::Palette(Action::SavedCommand(command_run::Action::Manage)) => Icon::Edit,
             Message::Palette(Action::SavedCommand(command_run::Action::LoadAgain)) => Icon::Refresh,
@@ -3412,6 +3642,18 @@ impl Cagents {
             }
         } else if palette_query(query).0 == Some('/') {
             "No matching commands"
+        } else if palette_query(query).0 == Some('@') {
+            if palette_query(query).1.is_empty() {
+                "No open panes"
+            } else {
+                "No matching panes"
+            }
+        } else if palette_query(query).0 == Some('#') {
+            if palette_query(query).1.is_empty() {
+                "No open projects or channels"
+            } else {
+                "No matching places"
+            }
         } else if palette_query(query).0 == Some(':') {
             if self.line_count_in_front().is_some() {
                 "Type a line, or a line and column such as 42:7"
@@ -3423,7 +3665,7 @@ impl Cagents {
         }
     }
 
-    /// In `/` mode, a command list not read yet, or that could not be.
+    /// In `/` mode, a command list not read yet, empty, or that could not be.
     fn command_catalog_caption(&self, query: &str) -> Option<String> {
         if self.palette_is_picker() || palette_query(query).0 != Some('/') {
             return None;
@@ -3431,6 +3673,11 @@ impl Cagents {
         match &self.commands.catalog {
             crate::command_ui::Catalog::Reading if self.commands.rows.is_empty() => {
                 Some("Loading commands…".into())
+            }
+            crate::command_ui::Catalog::Read
+                if self.commands.rows.is_empty() && palette_query(query).1.is_empty() =>
+            {
+                Some("No saved commands yet.".into())
             }
             crate::command_ui::Catalog::Failed(error) => Some(format!(
                 "Commands couldn't be loaded. {}",

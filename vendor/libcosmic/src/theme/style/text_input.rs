@@ -194,13 +194,23 @@ impl StyleSheet for crate::Theme {
         let corner = palette.corner_radii;
         let label_color = palette.palette.neutral_9;
 
+        let on: Color = container.on.into();
+        let hover_edge = if palette.is_high_contrast {
+            on
+        } else {
+            Color {
+                a: on.a * 0.28,
+                ..on
+            }
+        };
+
         match style {
             TextInput::Default => Appearance {
                 background: background.into(),
                 border_radius: corner.radius_s.into(),
                 border_width: 2.0,
                 border_offset: None,
-                border_color: palette.accent.base.into(),
+                border_color: hover_edge,
                 icon_color: None,
                 text_color: None,
                 placeholder_color: {
@@ -216,7 +226,7 @@ impl StyleSheet for crate::Theme {
                 border_radius: corner.radius_xl.into(),
                 border_offset: None,
                 border_width: 2.0,
-                border_color: palette.accent.base.into(),
+                border_color: hover_edge,
                 icon_color: None,
                 text_color: None,
                 placeholder_color: {
@@ -289,13 +299,23 @@ impl StyleSheet for crate::Theme {
         let corner = palette.corner_radii;
         let label_color = palette.palette.neutral_9;
 
+        let on: Color = container.on.into();
+        let focus_edge = if palette.is_high_contrast {
+            on
+        } else {
+            Color {
+                a: on.a * 0.36,
+                ..on
+            }
+        };
+
         match style {
             TextInput::Default => Appearance {
                 background: background.into(),
                 border_radius: corner.radius_s.into(),
                 border_width: 2.0,
-                border_offset: Some(2.0),
-                border_color: palette.accent.base.into(),
+                border_offset: None,
+                border_color: focus_edge,
                 icon_color: None,
                 text_color: None,
                 placeholder_color: {
@@ -310,8 +330,8 @@ impl StyleSheet for crate::Theme {
                 background: background.into(),
                 border_radius: corner.radius_xl.into(),
                 border_width: 2.0,
-                border_offset: Some(2.0),
-                border_color: palette.accent.base.into(),
+                border_offset: None,
+                border_color: focus_edge,
                 icon_color: None,
                 text_color: None,
                 placeholder_color: {

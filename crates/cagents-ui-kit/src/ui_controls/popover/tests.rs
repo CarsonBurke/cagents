@@ -195,7 +195,14 @@ fn an_unavailable_menu_item_takes_the_keyboard_and_says_why() {
     else {
         panic!("a custom style");
     };
-    assert!(active(true, &cosmic::Theme::dark()).outline_width > 0.0);
+    let focused = active(true, &cosmic::Theme::dark());
+    assert_eq!(
+        focused.background,
+        Some(iced::Background::Color(design::focus_fill(
+            &cosmic::Theme::dark()
+        )))
+    );
+    assert_eq!(focused.outline_width, 0.0);
 }
 
 /// The menus COSMIC draws, a context menu's rows, a popover menu's and

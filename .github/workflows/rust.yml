@@ -8,8 +8,7 @@ run-name: >-
   || inputs.places && format('Rust in {0}', inputs.places) || 'Rust' }}
 
 # Builds, lints and tests the Rust lanes scripts/rust-ci covers, on main and for
-# a branch when asked. The other lanes, and every measurement, run on the build
-# host.
+# a branch when asked. Measurements and macOS cross-checks run on the build host.
 on:
   # Main is tested at each commit rust-compile.yml has checked, in the lanes that
   # compile there: one that doesn't fails at once, saying so, and the others need
@@ -90,13 +89,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [cli, editor, ui, host]
+        lane: [cli, editor, ui, host, dictate, cef]
         # A dispatch has a job for each lane it names and for no other.
         exclude:
           - lane: ${{ inputs.lanes && !contains(inputs.lanes, 'cli') && 'cli' || 'none' }}
           - lane: ${{ inputs.lanes && !contains(inputs.lanes, 'editor') && 'editor' || 'none' }}
           - lane: ${{ inputs.lanes && !contains(inputs.lanes, 'ui') && 'ui' || 'none' }}
           - lane: ${{ inputs.lanes && !contains(inputs.lanes, 'host') && 'host' || 'none' }}
+          - lane: ${{ inputs.lanes && !contains(inputs.lanes, 'dictate') && 'dictate' || 'none' }}
+          - lane: ${{ inputs.lanes && !contains(inputs.lanes, 'cef') && 'cef' || 'none' }}
     steps:
       - name: Check out the tested revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -200,6 +201,20 @@ jobs:
           Noto Color Emoji:Noto Color Emoji
           EOF
 
+      # The CEF host loads libcef.so and its sandbox test needs a Wayland compositor.
+      - name: Install the CEF runtime libraries and headless compositor
+        if: steps.plan.outputs.needed == 'true' && matrix.lane == 'cef'
+        run: |
+          sudo apt-get -qq install --yes --no-install-recommends \
+            libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libnspr4 \
+            libnss3 libpango-1.0-0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 weston
+          socket=wayland-cef
+          systemd-run --user --unit=weston-cef -- weston -B headless --renderer=pixman --socket="$socket" \
+            --width=640 --height=480 --idle-time=0 --no-config
+          for _ in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/$socket" ] && break; sleep 0.1; done
+          test -S "$XDG_RUNTIME_DIR/$socket"
+          printf 'WAYLAND_DISPLAY=%s\n' "$socket" >> "$GITHUB_ENV"
+
       - name: Download crates
         if: steps.plan.outputs.needed == 'true'
         run: cargo fetch --locked
@@ -250,6 +265,21 @@ jobs:
           fi
           tar -xJf "$archive" -C "$RUNNER_TEMP"
           printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+
+      # Kept with the build output; scripts/sherpa-onnx-libs checks the pinned SHA-256.
+      - name: Prepare the pinned sherpa-onnx libraries
+        if: steps.plan.outputs.needed == 'true' && matrix.lane == 'dictate'
+        run: |
+          libs=$(scripts/sherpa-onnx-libs "$PWD/target/sherpa-onnx")
+          printf 'SHERPA_ONNX_LIB_DIR=%s\n' "$libs" >> "$GITHUB_ENV"
+
+      # Kept with the build output; scripts/cef-dist checks the pinned archive marker.
+      - name: Prepare the pinned CEF distribution
+        if: steps.plan.outputs.needed == 'true' && matrix.lane == 'cef'
+        run: |
+          cef=$PWD/target/cef
+          CEF_PATH="$cef" python3 -I -B scripts/cef-dist ensure > /dev/null
+          printf 'CEF_PATH=%s\n' "$cef" >> "$GITHUB_ENV"
 
       # A job that reaches its own limit ends cancelled, which reads as a run
       # nobody needed. A step that does fails the job, and main's issue says so.

@@ -1,0 +1,90 @@
+name: Retry unacquired macOS qualification
+
+# Automatically reruns failed/cancelled jobs of a main Release qualification
+# run when its Linux bundle succeeded and its Apple Silicon job(s) ended
+# cancelled solely because GitHub had no Mac runner to give (0 steps run),
+# bounded to at most two retries (run_attempt < 3) and skipped if a newer
+# qualification run is already active or succeeded. Runs no checked-out code
+# and holds no secrets.
+on:
+  workflow_run:
+    workflows:
+      - Release
+    types:
+      - completed
+    branches:
+      - main
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry:
+    name: Retry unacquired Apple Silicon jobs
+    if: >-
+      github.event.workflow_run.event == 'workflow_dispatch'
+      && github.event.workflow_run.head_branch == 'main'
+      && github.event.workflow_run.head_repository.id == github.repository_id
+      && github.event.workflow_run.conclusion == 'failure'
+      && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check whether only Apple Silicon runner acquisition failed and rerun
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          DISPLAY_TITLE: ${{ github.event.workflow_run.display_title }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ $DISPLAY_TITLE != Release && ! $DISPLAY_TITLE =~ ^Qualify\ [0-9a-f]{40}$ ]]; then
+            echo "Ignoring Release run with unexpected title: $DISPLAY_TITLE"
+            exit 0
+          fi
+
+          jobs_json=$(gh api "repos/$REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100")
+          decision=$(jq -r '
+            def is_mac:
+              (.name == "Qualify the Apple Silicon bundle")
+              or (.name == "Qualify the Apple Silicon bundle (fallback)")
+              or (.name | startswith("Build Apple Silicon shard ("));
+
+            (.jobs // []) as $jobs
+            | ([$jobs[] | select(.name == "Qualify the Linux bundle")][0]) as $linux
+            | [$jobs[] | select(is_mac)] as $mac
+            | if ($linux == null or $linux.conclusion != "success") then
+                "skip:linux-not-success"
+              elif ($mac | length) == 0 then
+                "skip:no-macos-jobs"
+              elif any($mac[]; (.name == "Qualify the Apple Silicon bundle" or .name == "Qualify the Apple Silicon bundle (fallback)") and .conclusion == "success") then
+                "skip:macos-already-succeeded"
+              elif any($jobs[]; .conclusion == "failure" or .conclusion == "timed_out") then
+                "skip:real-failure"
+              elif any($mac[]; .conclusion == "cancelled" and ((.steps // []) | length) == 0) then
+                "retry"
+              else
+                "skip:not-unacquired"
+              end
+          ' <<< "$jobs_json")
+
+          if [[ $decision != retry ]]; then
+            echo "Not retrying run $RUN_ID attempt $RUN_ATTEMPT ($decision)."
+            exit 0
+          fi
+
+          superseded=$(gh api "repos/$REPOSITORY/actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&per_page=20" \
+            | jq -r --argjson id "$RUN_ID" '
+                [.workflow_runs[]
+                  | select(.id > $id and (.status != "completed" or .conclusion == "success"))]
+                | .[0].id // empty
+              ')
+          if [[ -n $superseded ]]; then
+            echo "Newer Release qualification run $superseded is already active or succeeded; skipping retry of $RUN_ID."
+            exit 0
+          fi
+
+          echo "Rerunning unacquired Apple Silicon jobs for Release run $RUN_ID (after attempt $RUN_ATTEMPT)."
+          gh api --method POST "repos/$REPOSITORY/actions/runs/$RUN_ID/rerun-failed-jobs"

@@ -1556,6 +1556,58 @@ fn a_filled_in_pull_request_stays_with_its_project() {
     assert_ne!(flow(&app).subject, "42");
 }
 
+/// Opening `/` commands with a loaded but empty catalog says "No saved
+/// commands yet." above "New command…" and "Manage commands", rather than
+/// looking as if commands failed to load.
+#[test]
+fn empty_loaded_command_catalog_says_so_above_new_command() {
+    use super::super::Action as Palette;
+    let mut app = app_with(Vec::new());
+    let _ = app.update_palette(Palette::OpenCommands);
+
+    let mut surface = app.palette_surface().expect("open commands palette");
+    let texts =
+        crate::app::chat_ui::test_support::texts(&mut surface, iced::Size::new(600.0, 480.0));
+    assert!(
+        texts.iter().any(|text| text == "No saved commands yet."),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text == "New command…"), "{texts:?}");
+    assert!(
+        texts.iter().any(|text| text == "Manage commands"),
+        "{texts:?}"
+    );
+
+    drop(surface);
+    let _ = app.update_palette(Palette::Query("/review".into()));
+    let mut filtered = app.palette_surface().expect("filtered commands palette");
+    let filtered_texts =
+        crate::app::chat_ui::test_support::texts(&mut filtered, iced::Size::new(600.0, 480.0));
+    assert!(
+        !filtered_texts
+            .iter()
+            .any(|text| text == "No saved commands yet."),
+        "{filtered_texts:?}"
+    );
+
+    drop(filtered);
+    app.commands.catalog = crate::command_ui::Catalog::Reading;
+    let _ = app.update_palette(Palette::Query("/".into()));
+    let mut loading = app.palette_surface().expect("loading commands palette");
+    let loading_texts =
+        crate::app::chat_ui::test_support::texts(&mut loading, iced::Size::new(600.0, 480.0));
+    assert!(
+        loading_texts.iter().any(|text| text == "Loading commands…"),
+        "{loading_texts:?}"
+    );
+    assert!(
+        !loading_texts
+            .iter()
+            .any(|text| text == "No saved commands yet."),
+        "{loading_texts:?}"
+    );
+}
+
 #[test]
 fn palette_run_reports_waiting_for_slot_busy_agent_or_immediate_start() {
     use crate::agent_execution::concurrency::SlotOccupancy;
