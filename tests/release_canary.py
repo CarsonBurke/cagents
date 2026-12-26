@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -316,6 +317,58 @@ class ClassificationAndVersionTreeTests(unittest.TestCase):
             session.cli = lambda *_a, **_kw: (0, ["not-a-dict"], "[]", "")
             session.capture_chat_diagnostics("agent-1", "non-dict")
             self.assertTrue((session.output_dir / "diagnostics/chat-non-dict.json").is_file())
+
+    def test_the_command_may_follow_the_service_later_but_has_to_follow(self):
+        with tempfile.TemporaryDirectory(prefix="canary-command-") as tmp, patch.object(canary.time, "sleep"):
+            args = canary.build_parser().parse_args(
+                ["run", "--version", "0.2.21", "--output-dir", str(Path(tmp) / "out")]
+            )
+            session = canary.CanarySession(args)
+            session.from_version = "0.2.20"
+
+            def says(*answers, rc=0):
+                left = list(answers)
+                session.cli = lambda *_a, **_kw: (rc, None, left.pop(0) if len(left) > 1 else left[0], "")
+
+            says("cagents 0.2.20\n", "cagents 0.2.20\n", "cagents 0.2.21\n")
+            session.verify_command_version(within=60.0)
+            says("cagents 0.2.21\n")
+            session.verify_command_version()
+            # Not at once where it has to be, never, neither of the two, and no answer.
+            says("cagents 0.2.20\n")
+            for within in (0.0, 0.05):
+                with self.assertRaisesRegex(canary.CanaryError, "is 'cagents 0.2.20', expected cagents 0.2.21"):
+                    session.verify_command_version(within=within)
+            says("cagents 0.2.19\n")
+            with self.assertRaisesRegex(canary.CanaryError, "is 'cagents 0.2.19'"):
+                session.verify_command_version(within=60.0)
+            says("cagents 0.2.20\n", rc=1)
+            with self.assertRaisesRegex(canary.CanaryError, "exited 1"):
+                session.verify_command_version(within=60.0)
+
+    def test_the_new_command_has_to_reach_the_new_service(self):
+        with tempfile.TemporaryDirectory(prefix="canary-reach-") as tmp:
+            args = canary.build_parser().parse_args(
+                ["run", "--version", "0.2.21", "--output-dir", str(Path(tmp) / "out")]
+            )
+            session = canary.CanarySession(args)
+            good = {"running": True, "daemon_version": "0.2.21", "cli_version": "0.2.21"}
+
+            def answers(data, rc=0, ok=True):
+                session.cli = lambda *_a, **_kw: (rc, {"ok": ok, "data": data}, "", "no socket")
+
+            answers(good)
+            session.verify_command_reaches_service()
+            for wrong in ({**good, "running": False}, {**good, "daemon_version": "0.2.20"},
+                          {**good, "cli_version": "0.2.20"}, {"running": True}, None):
+                answers(wrong)
+                with self.subTest(wrong=wrong), self.assertRaises(canary.CanaryError) as raised:
+                    session.verify_command_reaches_service()
+                self.assertEqual(raised.exception.status, "failed")
+            for refused in ({"rc": 1}, {"ok": False}):
+                answers(good, **refused)
+                with self.subTest(refused=refused), self.assertRaisesRegex(canary.CanaryError, "no socket"):
+                    session.verify_command_reaches_service()
 
     def test_install_fixture_providers_sets_up_counting_codex_in_marked_root(self):
         with tempfile.TemporaryDirectory(prefix="cag", dir="/tmp") as tmp:

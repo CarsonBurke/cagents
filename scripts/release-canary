@@ -59,6 +59,10 @@ PTY_HELPER = SCRIPTS_DIR / "rehearse_update_pty.py"
 # and verify a fresh Claude chat on the upgraded >= 0.2.20 daemon instead.
 MACOS_CLAUDE_RETAINED_FIX_VERSION = (0, 2, 20)
 
+# How long after the other checks the `cagents` command may still be the old
+# version: the minute the new one is on trial, and another try 30 s later.
+KEPT_WITHIN = 120.0
+
 VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
@@ -786,6 +790,41 @@ class CanarySession:
                 self.log(f"captured before-window.png (window {window_id})")
         self.log(f"opened initial {self.from_version} UI window (pid={self.ui_proc.pid})")
 
+    def verify_command_version(self, within: float = 0.0) -> None:
+        """The `cagents` command is the new version, or becomes it WITHIN that
+        many seconds. Until then it has to answer as the old one."""
+        deadline = time.monotonic() + within
+        while True:
+            try:
+                rc, _, out, err = self.cli("--version", json_mode=False)
+            except (subprocess.SubprocessError, OSError) as error:
+                raise CanaryError("failed", f"CLI --version failed after upgrade: {error}") from error
+            if rc != 0:
+                raise CanaryError("failed", f"CLI --version exited {rc} after upgrade: {err.strip()[-300:]}")
+            said = out.partition("\n")[0].split()
+            if said == ["cagents", self.version]:
+                return
+            if said != ["cagents", self.from_version] or time.monotonic() >= deadline:
+                raise CanaryError(
+                    "failed",
+                    f"CLI version after upgrade is {out.strip()!r}, expected cagents {self.version}",
+                )
+            time.sleep(1.0)
+
+    def verify_command_reaches_service(self) -> None:
+        """The new command talks to the new service, which still runs: the
+        checks before it were the old command's."""
+        try:
+            rc, status, _, err = self.cli("--no-start", "daemon", "status", timeout=30.0)
+        except (subprocess.SubprocessError, OSError) as error:
+            raise CanaryError("failed", f"daemon status with the new command failed: {error}") from error
+        data = status.get("data") if isinstance(status, dict) and status.get("ok") else None
+        if rc != 0 or not isinstance(data, dict) or data.get("running") is not True:
+            raise CanaryError("failed", f"the new command does not reach the service (exit {rc}): {err.strip()[-300:]}")
+        for side in ("daemon_version", "cli_version"):
+            if data.get(side) != self.version:
+                raise CanaryError("failed", f"{side} is {data.get(side)!r} after the first minute, expected {self.version}")
+
     def wait_for_transcript_token(self, agent_id: str, token: str, timeout: float = 45.0) -> int:
         deadline = time.monotonic() + timeout
         last_count = 0
@@ -993,15 +1032,12 @@ class CanarySession:
 
         # 7. Verify upgraded daemon, version, terminal, chat, queued prompt, and window.
         t_verify = time.monotonic()
-        try:
-            rc, _, out_ver_after, err_ver_after = self.cli("--version", json_mode=False)
-        except (subprocess.SubprocessError, OSError) as error:
-            raise CanaryError("failed", f"CLI --version failed after upgrade: {error}") from error
-        if rc != 0 or f"cagents {self.version}" not in out_ver_after:
-            raise CanaryError(
-                "failed",
-                f"CLI version after upgrade is {out_ver_after.strip()!r}, expected cagents {self.version}",
-            )
+        # An update that keeps everything running leaves the old version as the
+        # one that starts until the new one has been healthy for a minute. Until
+        # then the old command has to work with the new service, as the checks
+        # below ask of it; only after them must the command be the new one.
+        if not uses_direct_update:
+            self.verify_command_version()
 
         status_data = None
         deadline = time.monotonic() + 45.0
@@ -1156,6 +1192,11 @@ class CanarySession:
             if lingering:
                 raise CanaryError("failed", f"old {self.from_version} cagents-ui still running after upgrade: {lingering}")
             self.log(f"window returned on {self.version} (pid={new_ui[0]['pid']})")
+
+        if uses_direct_update:
+            self.verify_command_version(within=KEPT_WITHIN)
+            self.verify_command_reaches_service()
+            self.log(f"the cagents command is {self.version} and reaches the service")
 
         self.timings_ms["verify"] = round((time.monotonic() - t_verify) * 1000.0, 1)
         self.timings_ms["total"] = round((time.monotonic() - t0) * 1000.0, 1)
