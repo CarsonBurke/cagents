@@ -755,7 +755,7 @@ impl Registry {
             },
         };
         let revision = read_agent_run(&tx, run)?.revision;
-        advance_agent_run_in(&tx, run, revision, dropped, now_ms, Settler::PutAway)?;
+        advance_agent_run_in(&tx, run, revision, dropped, now_ms, Settler::PutAway, None)?;
         let (local_posted, cross_device_reply) = mailbox::record_removed_run_reply_in(
             &tx,
             &waiting.key,
@@ -1060,6 +1060,7 @@ fn fail_queued_after_interruption(
             },
             now_ms,
             Settler::Daemon,
+            None,
         )?;
     }
     Ok(())

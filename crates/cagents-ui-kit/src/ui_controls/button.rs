@@ -518,8 +518,39 @@ pub fn soft_class() -> cosmic::theme::Button {
 fn style(weight: Weight) -> cosmic::theme::Button {
     let appearance = move |status: Status, focused: bool, theme: &cosmic::Theme| {
         let Paint { fill, edge, ink } = paint(weight, status, theme);
+        let show_focus = focused && !crate::interaction::pointer_pressed_last();
+        let hc = theme.cosmic().is_high_contrast;
+        let quiet_focus = show_focus
+            && matches!(weight, Weight::Quiet)
+            && matches!(status, Status::Active | Status::Hovered);
+        let background = if quiet_focus {
+            Some(iced::Background::Color(design::focus_fill(theme)))
+        } else {
+            fill.map(iced::Background::Color)
+        };
+        let (outline_width, outline_color) = if !show_focus {
+            (0.0, iced::Color::TRANSPARENT)
+        } else if quiet_focus {
+            if hc {
+                (design::BORDER_WIDTH, design::focus_edge(theme))
+            } else {
+                (0.0, iced::Color::TRANSPARENT)
+            }
+        } else {
+            let width = match weight {
+                Weight::Primary | Weight::Destructive => 2.0 * design::BORDER_WIDTH,
+                Weight::Secondary | Weight::Quiet | Weight::Soft => {
+                    if hc {
+                        2.0 * design::BORDER_WIDTH
+                    } else {
+                        design::BORDER_WIDTH
+                    }
+                }
+            };
+            (width, design::focus_edge(theme))
+        };
         widget::button::Style {
-            background: fill.map(iced::Background::Color),
+            background,
             border_radius: design::RADIUS_S.into(),
             border_width: if edge.is_some() {
                 design::BORDER_WIDTH
@@ -527,21 +558,8 @@ fn style(weight: Weight) -> cosmic::theme::Button {
                 0.0
             },
             border_color: edge.unwrap_or(iced::Color::TRANSPARENT),
-            // Keyboard focus is a ring outside the control, so it reads the
-            // same on a filled button as on a quiet one. Beside a bright
-            // fill a hairline disappears, so a filled button's ring is
-            // twice as wide: in a question that answers Enter, which choice
-            // has focus is the thing to see.
-            outline_width: match (focused, weight) {
-                (false, _) => 0.0,
-                (true, Weight::Primary | Weight::Destructive) => 2.0 * design::BORDER_WIDTH,
-                (true, Weight::Secondary | Weight::Quiet | Weight::Soft) => design::BORDER_WIDTH,
-            },
-            outline_color: if focused {
-                design::accent_color(theme)
-            } else {
-                iced::Color::TRANSPARENT
-            },
+            outline_width,
+            outline_color,
             icon_color: Some(ink),
             text_color: Some(ink),
             ..design::button_style()

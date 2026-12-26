@@ -71,7 +71,7 @@ pub use handle::CompactionOwner;
 pub use handle::ReadFailure;
 #[cfg(any(test, feature = "test-support"))]
 pub use handle::RetainedInputOutcome;
-pub use handle::{Handle, InteractiveTurn, ProviderState, RetainedLiveState};
+pub use handle::{Handle, InteractiveTurn, LocalInputStatus, ProviderState, RetainedLiveState};
 /// Process evidence only, without the reader lease: no retirement authority.
 pub use retained_actor::execution_exit::abandoned as retained_actor_abandoned;
 pub use retained_actor::execution_exit::codex_abandoned as codex_execution_abandoned;

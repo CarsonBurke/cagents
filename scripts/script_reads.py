@@ -23,7 +23,10 @@ import subprocess
 LANE_SCRIPTS = {"scripts/cargo-lane", "scripts/cargo_tests.py", "scripts/cargo_warnings.py",
                 "scripts/lane_manifest.py"}
 # Scripts used on behalf of Rust that does not name them, by that source.
-OTHERS = {"scripts/cargo-host-test-helper.py": {"crates/cagents-host/tests/support/cli.rs"}}
+OTHERS = {
+    "scripts/cargo-host-test-helper.py": {"crates/cagents-host/tests/support/cli.rs"},
+    "scripts/sherpa-onnx-libs": {"crates/cagents-dictate/build.rs"},
+}
 LITERAL = re.compile(r'"(?:[\w./-]*/)?(scripts/[\w./-]*[\w-])"')
 FIXTURE_IMPORT = re.compile(r"\s*(?:from\s+([\w.]+)|import\s+(.+))")
 SHELL_PATH = re.compile(r"(?:^|[\s\"'}/])(scripts/[\w./-]*[\w-])")

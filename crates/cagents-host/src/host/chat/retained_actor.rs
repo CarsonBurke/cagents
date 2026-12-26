@@ -7,7 +7,7 @@ use crate::chat::runtime::{
 };
 use crate::daemon::owned_children::DetachedWork;
 use crate::host::agent_execution::continuation::{self, Turn};
-use crate::host::model::{ActorCensus, ActorMutationError, NativeActorEvent};
+use crate::host::model::{ActorCensus, ActorMutationError, EndedTurn, NativeActorEvent};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Condvar, Mutex},
@@ -902,6 +902,15 @@ fn commit_semantic_entry(
             target.required_projection(required.as_ref())
         })?;
         require_published_identity(&registry, target.identity.instance, required.as_deref())?;
+        let turn_num = turn.unwrap_or_else(|| target.handle.turn_generation());
+        let ended_turn = EndedTurn {
+            instance: target.identity.instance,
+            turn: turn_num,
+            finished_at: target
+                .handle
+                .finished_at()
+                .filter(|_| target.handle.turn_generation() == turn_num),
+        };
         let (changed, freed) = registry.commit_native_actor_event_with_provider_end(
             target.identity.instance,
             &target.identity.record,
@@ -910,6 +919,7 @@ fn commit_semantic_entry(
             &semantic,
             chat::now_ms().unwrap_or(0),
             target.handle.provider_confirmed_stopped(),
+            Some(ended_turn),
         )?;
         if changed && let NativeActorEvent::Execution { run, update } = &semantic {
             continuation::reported(
@@ -918,11 +928,7 @@ fn commit_semantic_entry(
                 *run,
                 update,
                 target.source.id,
-                Turn::new(
-                    target.identity.instance,
-                    // The provider can have begun another since.
-                    turn.unwrap_or_else(|| target.handle.turn_generation()),
-                ),
+                Turn::new(target.identity.instance, turn_num),
             );
         }
         let automation = registry
@@ -4748,6 +4754,14 @@ fn finish_close_inner(
                     target.required_projection(required.as_ref())
                 })?;
                 require_published_identity(&registry, identity.instance, required.as_deref())?;
+                let turn_num = entry.turn.unwrap_or_else(|| handle.turn_generation());
+                let ended_turn = EndedTurn {
+                    instance: identity.instance,
+                    turn: turn_num,
+                    finished_at: handle
+                        .finished_at()
+                        .filter(|_| handle.turn_generation() == turn_num),
+                };
                 let (changed, freed) = registry.commit_native_actor_event_with_provider_end(
                     identity.instance,
                     &identity.record,
@@ -4756,6 +4770,7 @@ fn finish_close_inner(
                     &event,
                     chat::now_ms().unwrap_or(0),
                     handle.provider_confirmed_stopped(),
+                    Some(ended_turn),
                 )?;
                 let automation = registry.agent_for_session(source.id)?.is_some_and(|agent| {
                     matches!(

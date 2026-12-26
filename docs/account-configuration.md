@@ -385,7 +385,7 @@ come.
   still out, the chat waits again. What you have lined up goes after the turn
   this finishes, as it does after **Continue on**.
 - **Don't continue** keeps it stopped, also after a restart, until you press
-  **Continue by itself again** or, once usage is back, **Start now**. Stop does
+  **Resume when back** or, once usage is back, **Start now**. Stop does
   the same. A message from you or another agent can still start it.
 - Sending a message or closing the chat ends the wait. So does closing every
   pane that shows it or deleting its channel, and a chat that has no process

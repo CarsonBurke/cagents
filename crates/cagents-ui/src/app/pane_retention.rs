@@ -112,11 +112,13 @@ pub(super) struct TerminalContentProps {
     pub(super) selection_reset: u64,
     pub(super) select_all_request: u64,
     pub(super) find: Option<terminal_ui::TerminalFindProps>,
+    /// Trailing clearance for the active terminal Find bar so its right-edge
+    /// controls stay clear of the hover-revealed corner pill (`0.0` at rest).
+    pub(super) find_bar_clearance_bits: u32,
     pub(super) context_menu: Option<terminal_ui::TerminalContextMenuProps>,
     pub(super) save_notice: Option<terminal_save::TerminalSaveNoticeProps>,
     pub(super) automation_requests: Vec<automation_approval::AutomationRequestProps>,
     pub(super) switch_pending: bool,
-    pub(super) reserve_toggle_clearance: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -161,8 +163,9 @@ pub(super) struct TerminalPaneProps {
     content: TerminalContentProps,
     footer: Option<TerminalFooterProps>,
     closed_inspector: Option<pane_inspector::ClosedInspectorProps>,
+    trailing_gap_bits: u32,
     chrome: CardChromeProps,
-    slot_frame: Option<slots::SlotFrameProps>,
+    slot_corner: Option<slots::SlotCornerProps>,
 }
 
 /// Pure terminal body builder shared by both retained panes and live
@@ -182,7 +185,16 @@ pub(super) fn build_terminal_content(
         ));
     }
     if let Some(find) = &props.find {
-        heads.push(terminal_ui::terminal_find_strip_view(id, find));
+        let strip = terminal_ui::terminal_find_strip_view(id, find);
+        let clearance = f32::from_bits(props.find_bar_clearance_bits);
+        heads.push(if clearance > 0.0 {
+            widget::container(strip)
+                .padding(Padding::ZERO.right(clearance))
+                .width(Length::Fill)
+                .into()
+        } else {
+            strip
+        });
     }
     // What the agent in this terminal asked the person for
     // outside the terminal, such as scheduled work, heads it.
@@ -191,12 +203,7 @@ pub(super) fn build_terminal_content(
     {
         heads.push(requests);
     }
-    let has_heads = !heads.is_empty();
-    let top_inset = if props.reserve_toggle_clearance && !has_heads {
-        pane_inspector::TOGGLE_CLEARANCE
-    } else {
-        0.0
-    };
+    let top_inset = 0.0;
     let terminal = crate::file_drop::target(
         TerminalWidget::new(handle.clone())
             .review_boundary(
@@ -332,18 +339,10 @@ pub(super) fn build_terminal_content(
     );
     // The heads share one place, so their coming and going does
     // not move the terminal to another place in the tree, which
-    // would reset its widget state. When a head sits at the top of the pane
-    // while the inspector toggle floats in the corner, keep its controls
-    // clear of the toggle.
-    let head_padding = if props.reserve_toggle_clearance && has_heads {
-        Padding::ZERO.right(pane_inspector::TOGGLE_CLEARANCE)
-    } else {
-        Padding::ZERO
-    };
+    // would reset its widget state.
     let mut content = vec![
         widget::container(widget::column::with_children(heads))
             .width(Length::Fill)
-            .padding(head_padding)
             .into(),
     ];
     // Laid over the terminal rather than above it, so waiting
@@ -477,14 +476,34 @@ fn build_terminal_pane(props: &TerminalPaneProps) -> Element<'static, Message> {
             id,
             surface,
             inspector,
+            props.slot_corner.as_ref(),
             env.toggle_inspector_shortcut.as_deref(),
             env.modal_open,
         ),
-        None => surface,
+        None => match &props.slot_corner {
+            Some(slot) => {
+                let fade = crate::ui_controls::Fade::new();
+                pane_inspector::pane_corner_actions(
+                    id,
+                    surface,
+                    Some(slot),
+                    None,
+                    fade,
+                    env.modal_open,
+                    Padding::ZERO.top(pane_inspector::TOGGLE_INSET).right(
+                        f32::from_bits(props.trailing_gap_bits) + pane_inspector::CARD_PADDING,
+                    ),
+                    pane_inspector::CORNER_TRIGGER_BAND,
+                    false,
+                    false,
+                )
+            }
+            None => surface,
+        },
     };
     let pane = wrap_card_chrome_view(id, &props.chrome, surface);
-    match &props.slot_frame {
-        Some(slot_frame) => slots::slot_frame_view(id, slot_frame, env.modal_open, pane),
+    match &props.slot_corner {
+        Some(slot) => slots::slot_target_fill_view(slot.picker_target, pane),
         None => pane,
     }
 }
@@ -618,6 +637,12 @@ impl Cagents {
             let keyboard_focus = self.card_keyboard_focus(id);
             (keyboard_focus != focus_id).then_some(keyboard_focus)
         };
+        let find = self.terminal_find_props(id);
+        let find_bar_clearance_bits = if find.is_some() {
+            self.pane_corner_clearance(id).to_bits()
+        } else {
+            0.0_f32.to_bits()
+        };
         TerminalContentProps {
             id,
             surface: TerminalSurfaceProp(handle.clone()),
@@ -634,12 +659,12 @@ impl Cagents {
             accepts_file_drop: takes_input && !self.pane_content_inputs_blocked(id),
             selection_reset: find_entry.map_or(0, |find| find.selection_reset),
             select_all_request: find_entry.map_or(0, |find| find.select_all_request),
-            find: self.terminal_find_props(id),
+            find,
+            find_bar_clearance_bits,
             context_menu: self.terminal_context_menu_props(id),
             save_notice: self.terminal_save_notice_props(id),
             automation_requests: self.automation_request_props(id),
             switch_pending: self.terminal_switch_pending(id),
-            reserve_toggle_clearance: self.pane_shows_inspector_toggle(id),
         }
     }
 
@@ -705,15 +730,17 @@ impl Cagents {
             env.has_multiple_panes,
             default_splitter_width,
         );
-        let slot_frame = env.slots_shown.then(|| self.slot_frame_props(id));
+        let slot_corner = env.slots_shown.then(|| self.slot_corner_props(id));
+        let trailing_gap_bits = self.card_trailing_gap(id).to_bits();
 
         TerminalPaneProps {
             env: Rc::clone(env),
             content,
             footer,
             closed_inspector,
+            trailing_gap_bits,
             chrome: chrome_props,
-            slot_frame,
+            slot_corner,
         }
     }
 

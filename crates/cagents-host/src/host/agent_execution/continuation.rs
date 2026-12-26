@@ -58,8 +58,8 @@ use crate::{
     host::{
         chat::{Availability, StartMode, recorded_agent_for_resume, trust::names_settings},
         model::{
-            Cause, HeldRun, KeptSettings as Kept, LimitWait, Moved, Registry, Unsaid, WaitPhase,
-            WaitsFor,
+            Cause, EndedTurn, HeldRun, KeptSettings as Kept, LimitWait, Moved, Registry, Unsaid,
+            WaitPhase, WaitsFor,
         },
         parting,
         state::LinedUp,
@@ -134,6 +134,9 @@ const PATIENCE: Duration = Duration::from_secs(35);
 /// settings the conversation had.
 const READY: Duration = Duration::from_secs(20);
 const CONFIRM: Duration = Duration::from_secs(5);
+/// How long a stop waits in all until those who hold the permission mode of a
+/// chat let go of it. A restart leaves 5 s for the whole stop.
+const LET_GO: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(50);
 /// How often the modes of the agents at work are read. One in a helper is asked
 /// for its whole snapshot, so not on each pass.
@@ -328,6 +331,18 @@ impl Turn {
         Self { instance, number }
     }
 
+    pub(in crate::host) fn number(self) -> u64 {
+        self.number
+    }
+
+    pub(in crate::host) fn ended_turn(self, finished_at: Option<u64>) -> EndedTurn {
+        EndedTurn {
+            instance: self.instance,
+            turn: self.number,
+            finished_at,
+        }
+    }
+
     /// The turn `chat` is in, or was in last.
     fn of(host: &SharedHost, chat: TerminalId) -> Option<Self> {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -365,6 +380,18 @@ impl Ended {
             turn,
             finished: finished.filter(|_| Turn::of(host, chat) == Some(turn)),
         }
+    }
+
+    fn from_ended_turn(host: &SharedHost, chat: TerminalId, ended: EndedTurn) -> Self {
+        let turn = Turn::new(ended.instance, ended.turn);
+        let finished = ended
+            .finished_at
+            .or_else(|| Self::of(host, chat, turn).finished);
+        Self { turn, finished }
+    }
+
+    fn into_ended_turn(self) -> EndedTurn {
+        self.turn.ended_turn(self.finished)
     }
 }
 
@@ -632,12 +659,15 @@ impl Continuations {
     /// decides what comes next, so nothing up to there is carried on, however
     /// the stop is seen from now on.
     fn leave(&self, host: &SharedHost, chat: TerminalId, turn: Turn) {
-        let left = Ended::of(host, chat, turn);
+        self.leave_ended(chat, Ended::of(host, chat, turn));
+    }
+
+    fn leave_ended(&self, chat: TerminalId, left: Ended) {
         let mut state = self.state();
         if state
             .ended
             .get(&chat)
-            .is_none_or(|ended| ended.turn == turn || !ended.turn.ends(&turn))
+            .is_none_or(|ended| ended.turn == left.turn || !ended.turn.ends(&left.turn))
         {
             state.ended.insert(chat, left);
         }
@@ -654,11 +684,28 @@ impl Continuations {
             .collect();
         for (chat, turn) in running {
             let now = Ended::of(host, chat, turn);
+            let mut noted = None;
             if let Some(ended) = self.state().ended.get_mut(&chat)
                 && ended.turn == turn
                 && ended.finished.is_none()
             {
                 ended.finished = now.finished;
+                noted = now.finished;
+            }
+            if let Some(finished) = noted
+                && let Err(error) = with_registry(host, |registry| {
+                    let Some(agent) = registry.agent_for_session(chat)? else {
+                        return Ok(());
+                    };
+                    registry.note_ended_turn_finished_at(
+                        agent.id,
+                        turn.instance,
+                        turn.number,
+                        finished,
+                    )
+                })
+            {
+                tracing::warn!(%chat, %error, "cannot record when an ended turn finished");
             }
         }
     }
@@ -875,10 +922,14 @@ impl Continuations {
             });
             self.settle(chat, stop.turn, next.unwrap_or(Next::Settled));
             if next.is_none()
-                && let Some(run) = run
+                && let Some(held_run) = held.get(&chat)
             {
-                self.leave(host, chat, stop.turn);
-                if !give_up(host, run, None) {
+                let ended = held_run
+                    .ended_turn
+                    .map(|ended| Ended::from_ended_turn(host, chat, ended))
+                    .unwrap_or_else(|| Ended::of(host, chat, stop.turn));
+                self.leave_ended(chat, ended);
+                if !give_up(host, held_run.run, None, Some(ended.into_ended_turn())) {
                     due = sooner(due, after(now, RETRY));
                 }
             }
@@ -908,6 +959,25 @@ impl Continuations {
     ) -> Option<u64> {
         let mut due: Option<u64> = None;
         held.retain(|chat, held| {
+            if held.may_go_on
+                && let Some(mut ended) = held.ended_turn
+                && ended.finished_at.is_none()
+                && let Some(finished) =
+                    Ended::of(host, *chat, Turn::new(ended.instance, ended.turn)).finished
+            {
+                ended.finished_at = Some(finished);
+                held.ended_turn = Some(ended);
+                if let Err(error) = with_registry(host, |registry| {
+                    registry.note_held_turn_finished_at(
+                        held.run,
+                        ended.instance,
+                        ended.turn,
+                        finished,
+                    )
+                }) {
+                    tracing::warn!(%chat, run = %held.run, %error, "cannot record when a held turn finished");
+                }
+            }
             if held.waits_for_newer {
                 return true;
             }
@@ -977,10 +1047,17 @@ impl Continuations {
                 _ => None,
             };
             let Some(next) = next else {
-                if let Some(turn) = self.last_turn_of_run(host, *chat, held.stopped_ms) {
-                    self.leave(host, *chat, turn);
+                let ended = held
+                    .ended_turn
+                    .map(|ended| Ended::from_ended_turn(host, *chat, ended))
+                    .or_else(|| {
+                        self.last_turn_of_run(host, *chat, held.stopped_ms)
+                            .map(|turn| Ended::of(host, *chat, turn))
+                    });
+                if let Some(ended) = ended {
+                    self.leave_ended(*chat, ended);
                 }
-                if !give_up(host, held.run, None) {
+                if !give_up(host, held.run, None, ended.map(Ended::into_ended_turn)) {
                     due = sooner(due, after(now, RETRY));
                 }
                 return false;
@@ -1141,6 +1218,7 @@ impl Continuations {
         if session.launch.session_id.is_none() {
             return Ok(Verdict::Leave);
         }
+        let refused = refused_before_it_began(handle.failure().as_deref());
         {
             let registry = registry(host)?;
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -1166,7 +1244,16 @@ impl Continuations {
                 // Its owner follows its runs, which a prompt outside them
                 // would leave behind. Where a person took it over, only a
                 // turn of their own goes on, not a run that has just ended.
-                if !registry.agent_is_interactive(agent.id)? || self.has_ended(chat, &stop.turn) {
+                if !registry.agent_is_interactive(agent.id)?
+                    || self.has_ended(chat, &stop.turn)
+                    || registry.agent_turn_ended(
+                        agent.id,
+                        stop.turn.instance,
+                        stop.turn.number,
+                        stop.at,
+                        refused,
+                    )?
+                {
                     return Ok(Verdict::Leave);
                 }
             }
@@ -1174,10 +1261,7 @@ impl Continuations {
         // Only now is it sure that no run is about to be held for this stop. A
         // run the provider refused is sent its own prompt, and one refused as
         // it was asked to go on still has what it was to go on with.
-        if run.is_none()
-            && refused_before_it_began(handle.failure().as_deref())
-            && !self.asked_lately(lineage_of(host, chat)?, now)
-        {
+        if run.is_none() && refused && !self.asked_lately(lineage_of(host, chat)?, now) {
             return Ok(Verdict::Leave);
         }
         if loses_schedule(&handle, now) {
@@ -1893,8 +1977,11 @@ impl<'a> Attempt<'a> {
                     || why.to_owned(),
                     |trouble| format!("{why} The last attempt failed: {trouble}"),
                 );
+                let ended = self
+                    .turn
+                    .map(|turn| Ended::of(self.host, chat, turn).into_ended_turn());
                 change(self.host, run, |registry| {
-                    registry.end_held_run(run, &why, now())
+                    registry.end_held_run(run, &why, ended, now())
                 });
                 return Outcome::after(After::Over);
             }
@@ -3200,10 +3287,12 @@ impl<'a> Attempt<'a> {
                 announce(self.host, &registry(self.host)?);
                 return Ok(if sent { After::Asked } else { After::Over });
             }
-            // A daemon that ends from here on doesn't know whether it was
-            // asked, and one that doesn't get here knows it was not.
-            self.wait.phase = WaitPhase::Asking;
-            let unsaid = self.wait.unsaid.take();
+            // A daemon that ends from here on can still ask a surviving
+            // `takes_once` helper whether it took the prompt; otherwise it
+            // leaves the wait for the person to decide.
+            let asking_actor = handle.surviving_once_actor();
+            self.wait.begin_asking(asking_actor);
+            let unsaid = self.wait.unsaid.take_if(|_| asking_actor.is_none());
             if !self.save()? {
                 return Ok(After::Look);
             }
@@ -3230,7 +3319,10 @@ impl<'a> Attempt<'a> {
             });
             if let Some(after) = ask_outcome(started.id, sent, || {
                 self.wait.phase = WaitPhase::Waiting;
-                self.wait.unsaid = unsaid;
+                self.wait.clear_asking();
+                if let Some(unsaid) = unsaid {
+                    self.wait.unsaid = Some(unsaid);
+                }
                 self.save().map(drop)
             })? {
                 return Ok(after);
@@ -3984,7 +4076,10 @@ pub(super) fn give_up_undecided(host: &SharedHost) {
             for (chat, held) in &held {
                 // A later version goes on with the others.
                 if !held.waits_for_newer && !wait_is_unreadable(host, *chat) {
-                    give_up(host, held.run, None);
+                    let ended = held
+                        .ended_turn
+                        .map(|ended| Ended::from_ended_turn(host, *chat, ended).into_ended_turn());
+                    give_up(host, held.run, None, ended);
                 }
             }
         }
@@ -4011,9 +4106,9 @@ fn sooner(due: Option<u64>, at: u64) -> Option<u64> {
 
 /// Fails the held `run` with the limit that stopped it, and `why` nothing
 /// carried it on where that is known. False where that could not be recorded.
-fn give_up(host: &SharedHost, run: RunId, why: Option<&str>) -> bool {
+fn give_up(host: &SharedHost, run: RunId, why: Option<&str>, ended: Option<EndedTurn>) -> bool {
     change(host, run, |registry| {
-        registry.give_up_held_run(run, why, now())
+        registry.give_up_held_run(run, why, ended, now())
     })
 }
 
@@ -5562,16 +5657,23 @@ pub(in crate::host) fn narrowed_in_terminal(
     if provider != Provider::Claude {
         return None;
     }
-    let named = match claude_terminal_mode(&process.recovery, (process.pid, process.start)) {
+    let identity = (process.pid, process.start);
+    let known = launch.session_id.as_deref();
+    let named = match claude_terminal_mode(&process.recovery, identity, known) {
         LiveModeOutcome::NoFreshMode => return None,
         LiveModeOutcome::Mode(named) => Some(named),
         LiveModeOutcome::UnreadableNewer => None,
     };
     // Only this reading knows of a plan approved since, which ends planning.
-    // It confirms what the other one named, and never names a mode by itself.
-    let mode = named
-        .and_then(|named| {
-            super::transcript::last_mode(launch).filter(|mode| same_mode(provider, mode, &named))
+    // By itself it counts only where it names a mode that allows less than
+    // asking.
+    let asks = PermissionPreview::Known(Some("manual".to_owned()));
+    let mode = super::transcript::last_mode(launch)
+        .filter(|mode| {
+            named
+                .as_ref()
+                .is_some_and(|named| same_mode(provider, mode, named))
+                || allows_less(provider, mode, &asks)
         })
         .unwrap_or_else(|| "manual".to_owned());
     allows_less(provider, &mode, &starts_in(&launch.recipe, provider)).then_some(mode)
@@ -5735,12 +5837,50 @@ fn agent_mode_to_keep(
     }))
 }
 
+/// Waits, for at most `patience` in all, until nobody holds the mode of any of
+/// `chats`. A move isn't waited for: it goes by what is kept until it ends. The
+/// caller holds neither the host nor the registry.
+fn wait_for_modes(host: &SharedHost, chats: &[TerminalId], patience: Duration) {
+    let until = Instant::now() + patience;
+    for &chat in chats {
+        let moves = host.services().mailbox().is_some_and(|courier| {
+            let state = courier.continuations().state();
+            state.moving.as_ref().is_some_and(|m| m.carries(chat))
+        });
+        if !moves && let Some(place) = place(host, chat) {
+            let left = until.saturating_duration_since(Instant::now());
+            host.services().owed_modes().wait_for(&place.name, left);
+        }
+    }
+}
+
+/// Whether somebody may have held the mode of `chat` since there were that many
+/// [`releases`](owed_modes::OwedModes::releases). Who saves one that has arrived
+/// does, and a look notes nothing meanwhile.
+fn may_have_been_held(host: &SharedHost, chat: TerminalId, releases: u64) -> bool {
+    let modes = host.services().owed_modes();
+    place(host, chat).is_some_and(|place| modes.may_have_been_held(&place.name, releases))
+}
+
+/// As a [`last_look`] at each of `chats` before the daemon ends. Nothing looks
+/// after that, so it looks again where somebody held the mode.
+pub(in crate::host) fn last_looks_at_exit(host: &SharedHost, chats: &[TerminalId]) {
+    let looked = chats.iter().copied();
+    let held: Vec<_> = looked.filter(|&chat| last_look(host, chat)).collect();
+    wait_for_modes(host, &held, LET_GO);
+    for chat in held {
+        last_look(host, chat);
+    }
+}
+
 /// The process of `chat` is about to go, or has gone. What it changed its
-/// permission mode to since the last look counts for the next one. The caller
-/// holds neither the host nor the registry.
-pub(in crate::host) fn last_look(host: &SharedHost, chat: TerminalId) {
+/// permission mode to since the last look counts for the next one. Returns
+/// whether somebody may have held that mode, so that nothing was noted. The
+/// caller holds neither the host nor the registry.
+pub(in crate::host) fn last_look(host: &SharedHost, chat: TerminalId) -> bool {
+    let releases = host.services().owed_modes().releases();
     let Some(handle) = note_last_mode(host, chat) else {
-        return;
+        return false;
     };
     keep_agent_mode(host, chat, &handle);
     if host.services().execution_registry().is_some()
@@ -5751,13 +5891,32 @@ pub(in crate::host) fn last_look(host: &SharedHost, chat: TerminalId) {
     if mode_had(&handle, &mut None).is_some() {
         settle_earlier_mode(host, chat);
     }
+    may_have_been_held(host, chat, releases)
 }
 
-/// As a [`last_look`] at each of `chats`, which waits for the disk once for all
-/// of them.
-pub(in crate::host) fn last_looks(host: &SharedHost, chats: &[TerminalId]) -> Result<(), String> {
+/// As [`last_looks_at_exit`], which waits for the disk once for all of `chats`,
+/// and once more for those whose mode somebody held. They have `patience` to let
+/// go of it.
+pub(in crate::host) fn last_looks(
+    host: &SharedHost,
+    chats: &[TerminalId],
+    patience: Duration,
+) -> Result<(), String> {
+    let held = save_last_modes(host, chats)?;
+    if held.is_empty() {
+        return Ok(());
+    }
+    wait_for_modes(host, &held, patience);
+    save_last_modes(host, &held).map(drop)
+}
+
+/// Notes and saves what the processes of `chats` have or had last. Returns those
+/// whose mode somebody may have held meanwhile, so that nothing was noted.
+fn save_last_modes(host: &SharedHost, chats: &[TerminalId]) -> Result<Vec<TerminalId>, String> {
+    let mut held = Vec::new();
     let mut looked = Vec::new();
     for &chat in chats {
+        let releases = host.services().owed_modes().releases();
         let Some(handle) = note_last_mode(host, chat) else {
             continue;
         };
@@ -5766,6 +5925,9 @@ pub(in crate::host) fn last_looks(host: &SharedHost, chats: &[TerminalId]) -> Re
             None
         });
         looked.push((chat, agent, mode_had(&handle, &mut None).is_some()));
+        if may_have_been_held(host, chat, releases) {
+            held.push(chat);
+        }
     }
     let registry = registry(host)?;
     let mut registry = Registry::lock_syncing_late(&registry);
@@ -5780,7 +5942,7 @@ pub(in crate::host) fn last_looks(host: &SharedHost, chats: &[TerminalId]) -> Re
         }
     }
     let settled = registry.settle();
-    saved.and(settled)
+    saved.and(settled).map(|()| held)
 }
 
 /// Notes what the process of `chat` has or had last, which the caller saves.
