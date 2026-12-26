@@ -629,18 +629,18 @@ pub fn sunken(theme: &Theme) -> Color {
 /// The unfilled part of a gauge.
 ///
 /// A gauge has to read as a whole even where it is empty, so its track is
-/// tinted toward the ink rather than away from it. A track one step below the
-/// surface vanished into the pane, which left a small fill looking like a
-/// stray dot with nothing to measure it against.
+/// drawn from the surface's ink at a low opacity rather than as an opaque
+/// shade off [`base`]. An opaque grey blended from [`base`] matched a
+/// keyboard-focused control's fill and faded into hovered, open, raised and
+/// popover surfaces, leaving a small fill looking like a stray mark with no
+/// ring or bar to measure it against. Translucent ink matches the plain
+/// bar's shade while stepping off whichever fill sits beneath it.
 pub fn track(theme: &Theme) -> Color {
-    mix(
-        base(theme),
-        theme.current_container().on.into(),
-        TRACK_STRENGTH,
-    )
+    ink_tint(theme, TRACK_STRENGTH)
 }
 
-/// How far a gauge's unfilled ring leans from its surface toward the ink.
+/// How far a gauge's unfilled track leans from the surface beneath it toward
+/// the ink.
 const TRACK_STRENGTH: f32 = 0.18;
 
 /// The accent at reading strength: enough to claim a surface as the user's
@@ -1367,6 +1367,88 @@ mod tests {
             ] {
                 let ratio = contrast(ring, ground);
                 assert!(ratio >= CONTROL_CONTRAST, "{name} on {place}: {ratio}");
+            }
+        }
+    }
+
+    /// A gauge's unfilled track has to stay visibly distinct from every fill
+    /// a control holding it can take (rest, hover, focus, open, pressed, and
+    /// menu or card surfaces), in dark, light, high-contrast and bundled
+    /// themes, while matching today's shade on the plain bar.
+    #[test]
+    fn a_gauge_track_stands_off_every_control_fill_in_every_theme() {
+        let over = |surface: Color, fill: Color| mix(surface, Color { a: 1.0, ..fill }, fill.a);
+        for (name, theme) in every_theme() {
+            let empty = track(&theme);
+            assert!(
+                empty.a > 0.0 && empty.a < 1.0,
+                "{name}: track must be translucent so it steps off any fill: {empty:?}"
+            );
+            let ink: Color = theme.current_container().on.into();
+            let plain = base(&theme);
+            let on_plain = over(plain, empty);
+            let legacy = mix(plain, ink, TRACK_STRENGTH);
+            for (actual, expected) in [
+                (on_plain.r, legacy.r),
+                (on_plain.g, legacy.g),
+                (on_plain.b, legacy.b),
+            ] {
+                assert!(
+                    (actual - expected).abs() < 1e-5,
+                    "{name}: track on plain bar drifted ({on_plain:?} vs {legacy:?})"
+                );
+            }
+            let card = raised(&theme);
+            let popup = crate::design::floating_fill(&theme);
+            let fills = [
+                ("rest on bar", plain),
+                ("hover on bar", over(plain, ink_tint(&theme, HOVERED_TINT))),
+                ("open on bar", over(plain, ink_tint(&theme, SELECTED_TINT))),
+                ("focus on bar", over(plain, focus_fill(&theme))),
+                (
+                    "pressed on bar",
+                    over(plain, ink_tint(&theme, PRESSED_TINT)),
+                ),
+                ("rest on card", card),
+                ("hover on card", over(card, ink_tint(&theme, HOVERED_TINT))),
+                ("open on card", over(card, ink_tint(&theme, SELECTED_TINT))),
+                ("focus on card", over(card, focus_fill(&theme))),
+                (
+                    "pressed on card",
+                    over(card, ink_tint(&theme, PRESSED_TINT)),
+                ),
+                ("rest in popup", popup),
+                (
+                    "hover in popup",
+                    over(popup, ink_tint(&theme, HOVERED_TINT)),
+                ),
+                (
+                    "open in popup",
+                    over(popup, ink_tint(&theme, SELECTED_TINT)),
+                ),
+                (
+                    "current row in popup",
+                    over(popup, current_row_fill(&theme, 0.0)),
+                ),
+                (
+                    "pressed row in popup",
+                    over(
+                        popup,
+                        current_row_fill(&theme, crate::sidebar::PRESSED_ROW_ALPHA),
+                    ),
+                ),
+            ];
+            let floor = if theme.cosmic().is_high_contrast {
+                1.4
+            } else {
+                1.2
+            };
+            for (state, ground) in fills {
+                let ratio = contrast(over(ground, empty), ground);
+                assert!(
+                    ratio >= floor,
+                    "{name} ({state}): track contrast {ratio:.3} < {floor}"
+                );
             }
         }
     }

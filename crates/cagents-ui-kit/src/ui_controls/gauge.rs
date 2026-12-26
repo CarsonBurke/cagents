@@ -1275,6 +1275,135 @@ mod tests {
         }
     }
 
+    /// Both the radial ring and the straight budget bar draw their unfilled
+    /// track from translucent ink, so the painted empty portion differs
+    /// visibly from every control fill (rest, hover, open, focus, pressed,
+    /// card and popup rows) in dark, light and high-contrast themes.
+    #[test]
+    fn the_unfilled_ring_and_bar_stand_off_every_control_fill() {
+        use cosmic::iced::advanced::renderer::Headless as _;
+        use cosmic::iced::advanced::{
+            Layout, Renderer as _, layout, mouse, renderer, widget::Tree,
+        };
+        use cosmic::iced::{Color, Rectangle, Size};
+
+        let over = |surface: Color, fill: Color| {
+            crate::design::mix(surface, Color { a: 1.0, ..fill }, fill.a)
+        };
+        let pixel_at = |pixels: &[u8], width: usize, x: usize, y: usize| {
+            let index = (y * width + x) * 4;
+            Color::from_rgb8(pixels[index], pixels[index + 1], pixels[index + 2])
+        };
+        let themes = [
+            ("dark", cosmic::Theme::dark()),
+            (
+                "app dark",
+                crate::theme::resolve_theme(
+                    crate::settings::AppTheme::Dark,
+                    &cosmic::Theme::dark(),
+                ),
+            ),
+            (
+                "light",
+                crate::theme::resolve_theme(
+                    crate::settings::AppTheme::Light,
+                    &cosmic::Theme::light(),
+                ),
+            ),
+            ("cosmic light", cosmic::Theme::light()),
+            ("dark high contrast", cosmic::Theme::dark_hc()),
+            ("light high contrast", cosmic::Theme::light_hc()),
+        ];
+
+        let mut renderer = headless_renderer();
+        let ring_size = crate::design::RADIAL_GAUGE_SIZE;
+        let ring_extent = Rectangle::with_size(Size::new(ring_size, ring_size));
+        let ring_node = layout::Node::new(Size::new(ring_size, ring_size));
+        let ring_dims = Size::new(ring_size as u32, ring_size as u32);
+
+        let bar_width = 64.0;
+        let bar_height = crate::design::BUDGET_BAR_HEIGHT;
+        let bar_extent = Rectangle::with_size(Size::new(bar_width, bar_height));
+        let bar_node = layout::Node::new(Size::new(bar_width, bar_height));
+        let bar_dims = Size::new(bar_width as u32, bar_height as u32);
+
+        let ring: Element<'_, ()> = budget_radial(0.12);
+        let ring_tree = Tree::new(ring.as_widget());
+        let bar: Element<'_, ()> = budget_bar(
+            0.12,
+            crate::design::Tone::Themed(crate::design::accent_color),
+        );
+        let bar_tree = Tree::new(bar.as_widget());
+
+        for (theme_name, theme) in themes {
+            let base = crate::design::base(&theme);
+            let popup = crate::design::floating_fill(&theme);
+            let fills = [
+                ("rest", base),
+                ("hover", over(base, crate::ui_controls::hover_fill(&theme))),
+                (
+                    "open",
+                    over(base, crate::ui_controls::selected_fill(&theme)),
+                ),
+                ("focus", over(base, crate::design::focus_fill(&theme))),
+                (
+                    "pressed",
+                    over(base, crate::ui_controls::pressed_fill(&theme)),
+                ),
+                ("accounts card", crate::design::raised(&theme)),
+                ("popup", popup),
+                (
+                    "popup row",
+                    over(popup, crate::design::current_row_fill(&theme, 0.0)),
+                ),
+            ];
+
+            for (state, ground) in fills {
+                renderer.reset(ring_extent);
+                ring.as_widget().draw(
+                    &ring_tree,
+                    &mut renderer,
+                    &theme,
+                    &renderer::Style::default(),
+                    Layout::new(&ring_node),
+                    mouse::Cursor::Unavailable,
+                    &ring_extent,
+                );
+                let ring_pixels = renderer.screenshot(ring_dims, 1.0, ground);
+                // Center of the 16x16 ring is unfilled background; 9 o'clock
+                // sits squarely inside the 3px stroke (radii [5, 8]) opposite
+                // the 12% sweep at 12..1:30.
+                let ring_ground = pixel_at(&ring_pixels, ring_dims.width as usize, 8, 8);
+                let ring_track = pixel_at(&ring_pixels, ring_dims.width as usize, 1, 8);
+                let ring_ratio = crate::design::contrast(ring_track, ring_ground);
+                assert!(
+                    ring_ratio >= 1.3,
+                    "{theme_name} ({state}): ring empty track vanished into fill \
+                     ({ring_track:?} on {ring_ground:?}, contrast {ring_ratio:.3})"
+                );
+
+                renderer.reset(bar_extent);
+                bar.as_widget().draw(
+                    &bar_tree,
+                    &mut renderer,
+                    &theme,
+                    &renderer::Style::default(),
+                    Layout::new(&bar_node),
+                    mouse::Cursor::Unavailable,
+                    &bar_extent,
+                );
+                let bar_pixels = renderer.screenshot(bar_dims, 1.0, ground);
+                let bar_track = pixel_at(&bar_pixels, bar_dims.width as usize, 48, 2);
+                let bar_ratio = crate::design::contrast(bar_track, ground);
+                assert!(
+                    bar_ratio >= 1.3,
+                    "{theme_name} ({state}): bar empty track vanished into fill \
+                     ({bar_track:?} on {ground:?}, contrast {bar_ratio:.3})"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_radial_sweep_is_the_fraction_of_the_budget_in_use() {
         let quarter = radial_sweep(0.25).expect("a quarter of a budget is a sweep");
