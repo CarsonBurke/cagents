@@ -40,12 +40,76 @@ fn chat_on(app: &mut Cagents, id: &AccountId) -> CardId {
     card
 }
 
-fn named(app: &Cagents) -> (Option<AccountId>, Vec<AccountId>) {
-    let BarAccounts { current, low } = app.bar_accounts();
+fn named(app: &Cagents) -> (Vec<AccountId>, Vec<AccountId>) {
+    let BarAccounts { previews, low } = app.bar_accounts();
     (
-        current.map(|account| account.id.clone()),
+        previews
+            .into_iter()
+            .map(|account| account.id.clone())
+            .collect(),
         low.into_iter().map(|account| account.id.clone()).collect(),
     )
+}
+
+/// Gives `provider` an account with a main weekly window and a 5-hour window.
+fn weekly_account(
+    app: &mut Cagents,
+    provider: Provider,
+    key: u128,
+    week_used: f32,
+    five_hour_used: f32,
+) -> AccountId {
+    let id = app.account_ui.add_managed_fixture(provider, key);
+    let now = unix_seconds(NOW);
+    let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", NOW);
+    snapshot.detail = None;
+    snapshot.windows = match provider {
+        Provider::Antigravity => vec![
+            UsageWindow {
+                key: "agy:Gemini Models:gemini-5h".into(),
+                kind: account::WindowKind::Scoped,
+                label: "Gemini Models · 5-hour".into(),
+                used: five_hour_used,
+                resets_at: Some(now + 55 * 60),
+                span_secs: Some(5 * 3_600),
+                binding: false,
+            },
+            UsageWindow {
+                key: "agy:Gemini Models:gemini-weekly".into(),
+                kind: account::WindowKind::Scoped,
+                label: "Gemini Models · Weekly".into(),
+                used: week_used,
+                resets_at: Some(now + 2 * 86_400),
+                span_secs: Some(7 * 86_400),
+                binding: false,
+            },
+        ],
+        _ => vec![
+            UsageWindow {
+                key: "session".into(),
+                kind: account::WindowKind::Session,
+                label: "Session".into(),
+                used: five_hour_used,
+                resets_at: Some(now + 2 * 3_600),
+                span_secs: Some(5 * 3_600),
+                binding: false,
+            },
+            UsageWindow {
+                key: "weekly".into(),
+                kind: account::WindowKind::Weekly,
+                label: "Weekly".into(),
+                used: week_used,
+                resets_at: Some(now + 5 * 86_400),
+                span_secs: Some(7 * 86_400),
+                binding: false,
+            },
+        ],
+    };
+    snapshot.refresh_status(false, false);
+    let state = app.account_ui.account_mut(&id).unwrap();
+    state.usage_for_test().present = true;
+    state.usage_for_test().snapshot = Some(snapshot);
+    id
 }
 
 /// The bar's control as a screen reader hears it, at `width`.
@@ -53,6 +117,27 @@ fn spoken(app: &Cagents, width: f32) -> Option<String> {
     controls(app.status_bar_accounts(), width)
         .into_iter()
         .find(|label| label.starts_with("Accounts"))
+}
+
+/// The bar's control label and tooltip description as AccessKit reports them.
+fn spoken_with_tip(app: &Cagents, width: f32) -> Option<(String, Option<String>)> {
+    use iced::advanced::mouse;
+    use iced::runtime::{UserInterface, user_interface::Cache};
+    let mut renderer = crate::app::tests::headless_renderer();
+    let ui = UserInterface::build(
+        app.status_bar_accounts(),
+        iced::Size::new(width, 900.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+    tree.root().iter().chain(tree.children()).find_map(|node| {
+        let node = node.node();
+        let label = node.label()?;
+        label
+            .starts_with("Accounts")
+            .then(|| (label.to_owned(), node.description().map(str::to_owned)))
+    })
 }
 
 fn controls(element: Element<'_, Message>, width: f32) -> Vec<String> {
@@ -90,35 +175,77 @@ fn the_bar_names_the_account_of_the_chat_in_front_and_when_it_resets() {
     let mut app = app();
     let id = account(&mut app, Provider::Claude, 1, 0.85);
     chat_on(&mut app, &id);
-    assert_eq!(named(&app), (Some(id.clone()), Vec::new()));
+    assert_eq!(named(&app), (vec![id.clone()], Vec::new()));
     let segment = app.segment(app.account_ui.account(&id).unwrap(), true, NOW);
-    assert_eq!(segment.agent, Some(Provider::Claude.label()));
+    assert_eq!(segment.provider, Provider::Claude);
+    assert_eq!(segment.name, None);
+    assert!(segment.in_front);
+    assert!(segment.low);
     assert_eq!(segment.figures.len(), 1);
     assert_eq!(segment.figures[0].words(), "15% left · resets in 1h 00m");
     let heard = spoken(&app, 900.0).unwrap();
-    assert!(heard.contains("15% left · resets in 1h 00m"), "{heard}");
+    assert_eq!(heard, "Accounts: Claude 15% left · resets in 1h 00m");
 }
 
-/// An account with plenty left is no news, unless the reader chose its
-/// figures for the bar.
+/// By default, an enabled agent with figures always has a quiet preview in the
+/// bar (with no name and no reset time while healthy). Chosen rows replace the
+/// default week; an explicitly empty list means "Only when low".
 #[test]
-fn an_account_with_plenty_left_is_in_the_bar_only_where_the_reader_put_it() {
+fn a_healthy_account_is_shown_by_default_and_hidden_when_only_when_low_is_chosen() {
     let mut app = app();
-    let id = account(&mut app, Provider::Claude, 1, 0.41);
+    let id = weekly_account(&mut app, Provider::Claude, 1, 0.41, 0.20);
     chat_on(&mut app, &id);
-    assert_eq!(named(&app), (None, Vec::new()));
-    assert_eq!(spoken(&app, 900.0).as_deref(), Some("Accounts"));
+    assert_eq!(named(&app), (vec![id.clone()], Vec::new()));
+    let heard = spoken(&app, 900.0).unwrap();
+    assert_eq!(heard, "Accounts: Claude 59% left");
+    assert!(!heard.contains("resets in"), "{heard}");
+
     let rows = |app: &mut Cagents, rows| {
         app.settings
             .usage_preview_rows
             .insert(Provider::Claude.executable().to_owned(), rows);
     };
     rows(&mut app, vec!["window:session".into()]);
-    assert_eq!(named(&app), (Some(id), Vec::new()));
+    assert_eq!(named(&app), (vec![id.clone()], Vec::new()));
     let heard = spoken(&app, 900.0).unwrap();
-    assert!(heard.contains("59% left"), "{heard}");
+    assert!(heard.contains("5-hour: 80% left"), "{heard}");
+
+    // An empty list chosen on purpose means "Only when low".
     rows(&mut app, Vec::new());
-    assert_eq!(named(&app), (None, Vec::new()));
+    assert_eq!(named(&app), (Vec::new(), Vec::new()));
+    assert_eq!(spoken(&app, 900.0).as_deref(), Some("Accounts"));
+
+    // A warning 5-hour limit still does not bring an "Only when low" account
+    // into the bar.
+    let now = unix_seconds(NOW);
+    app.account_ui
+        .account_mut(&id)
+        .unwrap()
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .windows[0]
+        .used = 0.96;
+    assert_eq!(named(&app), (Vec::new(), Vec::new()));
+    assert_eq!(spoken(&app, 900.0).as_deref(), Some("Accounts"));
+
+    // Once its main week actually runs low, it appears in the second part
+    // with its warning figure and reset time.
+    let snapshot = app
+        .account_ui
+        .account_mut(&id)
+        .unwrap()
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap();
+    snapshot.windows[1].used = 0.88;
+    snapshot.windows[1].resets_at = Some(now + 2 * 86_400);
+    snapshot.refresh_status(false, false);
+    assert_eq!(named(&app), (Vec::new(), vec![id]));
+    let heard = spoken(&app, 900.0).unwrap();
+    assert!(heard.contains("12% left · resets in 2d"), "{heard}");
 }
 
 /// A live chat in front on `id`'s account, in a window wide enough for its
@@ -149,9 +276,8 @@ fn runtime(app: &mut Cagents, card: CardId) -> &mut crate::app::chat_ui::Runtime
     }
 }
 
-/// The line above a chat's composer says that its account is out, so the bar
-/// doesn't. Every account the line doesn't speak for stays in the bar, and
-/// the popup lists them all.
+/// A preview never disappears when a chat in view says it is out; `not_said_out`
+/// applies only to the second part (extra low accounts after the previews).
 #[test]
 fn an_account_a_chat_in_view_says_is_out_is_not_in_the_bar_too() {
     let mut app = app();
@@ -162,35 +288,43 @@ fn an_account_a_chat_in_view_says_is_out_is_not_in_the_bar_too() {
     chat_on(&mut app, &other);
     chat_on(&mut app, &codex);
     live_chat_on(&mut app, card, &front);
-    let listed = |app: &Cagents| {
-        let mut low = named(app).1;
-        low.sort_by_key(|id| *id != other);
-        (named(app).0, low)
-    };
     assert_eq!(
-        listed(&app),
-        (Some(front.clone()), vec![other.clone(), codex.clone()]),
+        named(&app),
+        (vec![front.clone(), codex.clone()], vec![other.clone()]),
         "nothing else says it"
     );
+    // A preview never disappears, even when the chat above says its own or
+    // every account of its provider is out.
     runtime(&mut app, card).wait_for_usage_for_test(SaidOut::Own);
-    assert_eq!(listed(&app), (None, vec![other.clone(), codex.clone()]));
+    assert_eq!(
+        named(&app),
+        (vec![front.clone(), codex.clone()], vec![other.clone()])
+    );
     runtime(&mut app, card).wait_for_usage_for_test(SaidOut::Every);
-    assert_eq!(listed(&app), (None, vec![codex]));
+    assert_eq!(
+        named(&app),
+        (vec![front.clone(), codex.clone()], Vec::new()),
+        "other Claude account leaves the second part while the preview stays"
+    );
     assert!(
         app.low_accounts_in_use()
             .iter()
             .any(|account| account.id == front)
     );
-    // Put there by the reader, it stays.
-    app.settings.usage_preview_rows.insert(
-        Provider::Claude.executable().to_owned(),
-        vec!["window:session".into()],
-    );
-    assert_eq!(named(&app).0, Some(front));
+    // With Claude set to "Only when low", both accounts live in the second
+    // part and `not_said_out` hides what the chat in view already says.
+    app.settings
+        .usage_preview_rows
+        .insert(Provider::Claude.executable().to_owned(), Vec::new());
+    runtime(&mut app, card).wait_for_usage_for_test(SaidOut::Own);
+    assert_eq!(named(&app), (vec![codex.clone()], vec![other]));
+    runtime(&mut app, card).wait_for_usage_for_test(SaidOut::Every);
+    assert_eq!(named(&app), (vec![codex], Vec::new()));
 }
 
-/// The composer names the account of the chat in view, so the bar right
-/// below names its agent and what is left.
+/// A lone account of an agent never needs an address in the bar. When an agent
+/// has several accounts, the bar omits the front chat's address while the
+/// composer shows it, and includes it when the composer does not.
 #[test]
 fn the_bar_leaves_out_an_address_the_composer_shows() {
     let mut app = app();
@@ -199,16 +333,25 @@ fn the_bar_leaves_out_an_address_the_composer_shows() {
     live_chat_on(&mut app, card, &id);
     let name = app
         .account_ui
-        .display_name(app.account_ui.account(&id).unwrap());
-    let heard = spoken(&app, 1_500.0).unwrap();
+        .short_name(app.account_ui.account(&id).unwrap());
     let agent = Provider::Claude.label();
-    assert_eq!(
-        heard,
-        format!("Accounts: {agent} 10% left · resets in 1h 00m")
-    );
+    // Only one Claude account: no address even when the composer hides it.
     app.settings.composer_status_bar.account = false;
+    assert_eq!(
+        spoken(&app, 1_500.0).as_deref(),
+        Some(format!("Accounts: {agent} 10% left · resets in 1h 00m").as_str())
+    );
+
+    // With a second Claude account, the address appears only when the composer
+    // doesn't already name it.
+    account(&mut app, Provider::Claude, 2, 0.2);
     let heard = spoken(&app, 1_500.0).unwrap();
     assert!(heard.contains(&name), "{heard}");
+    app.settings.composer_status_bar.account = true;
+    assert_eq!(
+        spoken(&app, 1_500.0).as_deref(),
+        Some(format!("Accounts: {agent} 10% left · resets in 1h 00m").as_str())
+    );
 }
 
 /// Shows `cards` side by side, each wide enough for its composer to name its
@@ -245,33 +388,34 @@ fn the_bar_keeps_an_address_where_two_accounts_of_an_agent_are_in_view() {
         side_by_side(&mut app, [card, beside_card]);
         let told = if front_is_out {
             runtime(&mut app, card).wait_for_usage_for_test(SaidOut::Own);
-            assert_eq!(named(&app), (None, vec![beside.clone()]));
+            assert_eq!(named(&app), (vec![front.clone()], vec![beside.clone()]));
             beside
         } else {
-            assert_eq!(named(&app), (Some(front.clone()), Vec::new()));
+            assert_eq!(named(&app), (vec![front.clone()], Vec::new()));
             front
         };
         let name = app
             .account_ui
-            .display_name(app.account_ui.account(&told).unwrap());
+            .short_name(app.account_ui.account(&told).unwrap());
         let heard = spoken(&app, 1_500.0).unwrap();
         assert!(heard.contains(&name), "{heard}");
     }
 }
 
 /// A split pane's composer may have no room for the account's name, so the
-/// bar keeps the address there.
+/// bar keeps the address there when that agent has several accounts.
 #[test]
 fn the_bar_keeps_an_address_a_narrow_composer_may_leave_out() {
     let mut app = app();
     let card = crate::app::chat_ui::tests::live_chat_for_provider(&mut app, Provider::Claude, None);
     let id = account(&mut app, Provider::Claude, 1, 0.9);
+    account(&mut app, Provider::Claude, 2, 0.2);
     live_chat_on(&mut app, card, &id);
     let full = crate::workspace::CardWidth::fraction(1.0).unwrap();
     let _ = app.workspace.set_card_width(card, full).unwrap();
     let name = app
         .account_ui
-        .display_name(app.account_ui.account(&id).unwrap());
+        .short_name(app.account_ui.account(&id).unwrap());
     for (width, kept) in [(500.0, true), (900.0, false)] {
         let _ = app.workspace.resize_viewport(width);
         let heard = spoken(&app, 1_500.0).unwrap();
@@ -280,7 +424,8 @@ fn the_bar_keeps_an_address_a_narrow_composer_may_leave_out() {
 }
 
 /// The bar shows the limit that will stop the agent first, with that same
-/// limit's reset, never the percentage of one with the reset of the other.
+/// limit's reset in tooltips (and in the bar only when low), never the
+/// percentage of one with the reset of the other.
 #[test]
 fn the_figure_and_the_reset_are_of_the_same_limit() {
     let mut app = app();
@@ -302,6 +447,11 @@ fn the_figure_and_the_reset_are_of_the_same_limit() {
     assert_eq!(segment.figures[0].text, "40% left");
     let when = segment.figures[0].when.clone().unwrap();
     assert!(when.starts_with("resets in 2d"), "{when}");
+    // Healthy preview leaves out the reset time in the bar itself.
+    assert_eq!(
+        spoken(&app, 900.0).as_deref(),
+        Some("Accounts: Claude 40% left")
+    );
     // Both are in what the pointer shows.
     let tip = app.account_tip(account, NOW).plain();
     assert!(tip.contains("Weekly: 40% left"), "{tip}");
@@ -318,12 +468,12 @@ fn another_account_is_named_only_while_it_is_in_use_and_nearly_out() {
     // Nothing runs on the other two, and new chats start elsewhere.
     let default = app.account_ui.account(&front).unwrap().account.clone();
     app.choose_accounts_for_test(|registry| registry.set_default(&default));
-    assert_eq!(named(&app), (None, Vec::new()));
+    assert_eq!(named(&app), (vec![front.clone()], Vec::new()));
     chat_on(&mut app, &other);
-    assert_eq!(named(&app), (Some(other.clone()), Vec::new()));
+    assert_eq!(named(&app), (vec![other.clone()], Vec::new()));
     let _ = app.workspace.focus(front_card);
     app.note_agent_in_front();
-    assert_eq!(named(&app), (None, vec![other.clone()]));
+    assert_eq!(named(&app), (vec![front.clone()], vec![other.clone()]));
     // The one with the least left comes first, and one that is out before
     // any that is low.
     chat_on(&mut app, &idle);
@@ -358,7 +508,7 @@ fn one_login_in_two_homes_is_named_once() {
     }
     chat_on(&mut app, &one);
     chat_on(&mut app, &two);
-    assert_eq!(named(&app), (Some(two), Vec::new()));
+    assert_eq!(named(&app), (vec![two], Vec::new()));
 }
 
 #[test]
@@ -372,43 +522,69 @@ fn the_bar_keeps_the_last_agents_account_while_another_kind_of_pane_is_in_front(
     let pane = app.utility_card(&CardKind::Accounts).unwrap();
     let _ = app.workspace.focus(pane);
     app.note_agent_in_front();
-    assert_eq!(named(&app).0, Some(second));
+    assert_eq!(named(&app), (vec![first, second.clone()], Vec::new()));
+    assert!(
+        app.segment(app.account_ui.account(&second).unwrap(), true, NOW)
+            .in_front
+    );
     assert_eq!(app.input_focus.recent_agents.first(), Some(&last));
 }
 
-/// A value nobody reported takes no room: the account's name stands alone.
+/// Where no agent has any figure yet, the bar shows the word "Accounts" and
+/// never "Checking".
 #[test]
-fn an_account_with_no_figures_is_named_without_one() {
+fn an_account_with_no_figures_falls_back_to_accounts() {
     let mut app = app();
     let id = account(&mut app, Provider::Claude, 1, 0.41);
     app.account_ui.set_session_usage_fixture(&id, None);
     chat_on(&mut app, &id);
     let segment = app.segment(app.account_ui.account(&id).unwrap(), true, NOW);
     assert!(segment.figures.is_empty());
+    assert_eq!(named(&app), (Vec::new(), Vec::new()));
+    assert_eq!(spoken(&app, 900.0).as_deref(), Some("Accounts"));
     app.settings.usage_preview_rows.insert(
         Provider::Claude.executable().to_owned(),
         vec!["window:session".into()],
     );
     let heard = spoken(&app, 900.0).unwrap();
-    assert!(heard.starts_with("Accounts: "), "{heard}");
+    assert_eq!(heard, "Accounts");
     assert!(!heard.contains("Checking"), "{heard}");
 }
 
 #[test]
-fn with_no_agent_in_front_the_bar_names_only_an_account_that_is_low() {
+fn with_no_agent_in_front_each_enabled_agent_with_figures_gets_a_preview() {
     let mut app = app();
     assert_eq!(spoken(&app, 900.0), None, "no account, no control");
-    let id = account(&mut app, Provider::Codex, 1, 0.2);
+    let codex = account(&mut app, Provider::Codex, 1, 0.2);
+    assert_eq!(named(&app), (vec![codex.clone()], Vec::new()));
+    assert_eq!(
+        spoken(&app, 900.0).as_deref(),
+        Some("Accounts: Codex 80% left")
+    );
+    let claude = account(&mut app, Provider::Claude, 2, 0.97);
+    assert_eq!(
+        named(&app),
+        (vec![claude.clone(), codex.clone()], Vec::new()),
+        "previews follow Account::REPORTED order"
+    );
+    // Under "Only when low", an unused low account is no warning, while the
+    // default account for new chats warns though no chat is open.
+    for provider in [Provider::Claude, Provider::Codex] {
+        app.settings
+            .usage_preview_rows
+            .insert(provider.executable().to_owned(), Vec::new());
+    }
+    assert_eq!(named(&app), (Vec::new(), Vec::new()));
     assert_eq!(spoken(&app, 900.0).as_deref(), Some("Accounts"));
-    // One that nothing runs on is no warning.
-    account(&mut app, Provider::Claude, 2, 0.97);
-    assert_eq!(named(&app), (None, Vec::new()));
-    assert_eq!(spoken(&app, 900.0).as_deref(), Some("Accounts"));
-    // New chats start on it, so it matters though none is open.
-    let default = app.account_ui.account(&id).unwrap().account.clone();
+    let default = app.account_ui.account(&codex).unwrap().account.clone();
     app.choose_accounts_for_test(|registry| registry.set_default(&default));
-    app.account_ui.set_session_usage_fixture(&id, Some(0.9));
-    assert_eq!(named(&app), (None, vec![id]));
+    app.account_ui.set_session_usage_fixture(&codex, Some(0.9));
+    assert_eq!(named(&app), (Vec::new(), vec![codex]));
+    // Turning Codex off removes its preview and its warning.
+    app.settings.usage_preview_rows.clear();
+    app.settings.set_uses_provider(Provider::Codex, false);
+    app.account_ui.set_turned_off(&app.settings);
+    assert_eq!(named(&app), (vec![claude], Vec::new()));
 }
 
 /// An account that is nearly out shows even where the reader chose to see
@@ -562,17 +738,28 @@ fn running_low_and_the_bar_follow_main_week_only_never_shorter_or_special_allowa
     chat_on(&mut app, &tp_out);
     chat_on(&mut app, &low_5h);
 
-    // None of the three belongs in "Running low" or the status bar: every one
-    // has a healthy main week, even though 3p is spent, 5-hour is at 6%, and
-    // Claude's session is out.
-    assert_eq!(named(&app), (None, Vec::new()));
+    // None of the three belongs in "Running low": every one has a healthy main
+    // week, even though 3p is spent, 5-hour is at 6%, and Claude's session is
+    // out. Each enabled agent keeps its preview in Reported order, and the
+    // second part (`low`) stays empty.
+    assert_eq!(
+        named(&app),
+        (vec![session_out.clone(), low_5h.clone()], Vec::new())
+    );
     assert!(app.low_accounts_in_use().is_empty());
 
-    // Used-up 5-hour with 54% week left still does not put the account in
-    // "Running low" or the bar on its own.
+    // Under "Only when low", a spent 3p pool, 6% or 0% 5-hour, or out Claude
+    // session never brings an account into the bar.
+    for provider in [Provider::Claude, Provider::Antigravity] {
+        app.settings
+            .usage_preview_rows
+            .insert(provider.executable().to_owned(), Vec::new());
+    }
+    assert_eq!(named(&app), (Vec::new(), Vec::new()));
     set_agy(&mut app, &low_5h, 0.46, 1.0, 0.10);
-    assert_eq!(named(&app), (None, Vec::new()));
+    assert_eq!(named(&app), (Vec::new(), Vec::new()));
     assert!(app.low_accounts_in_use().is_empty());
+    app.settings.usage_preview_rows.clear();
 
     // Where the segment is drawn anyway, the ring stays at 54% in Current
     // color, and 5-hour colours its own words ("out until …" in destructive
@@ -599,7 +786,10 @@ fn running_low_and_the_bar_follow_main_week_only_never_shorter_or_special_allowa
         Provider::Antigravity.executable().to_owned(),
         vec!["window:agy:Gemini Models:gemini-weekly".into()],
     );
-    assert_eq!(named(&app), (Some(low_5h.clone()), Vec::new()));
+    assert_eq!(
+        named(&app),
+        (vec![session_out.clone(), low_5h.clone()], Vec::new())
+    );
     let chosen_seg = app.segment(app.account_ui.account(&low_5h).unwrap(), true, NOW);
     assert_eq!(chosen_seg.figures.len(), 2);
     assert_eq!(chosen_seg.figures[0].text, "Weekly: 54% left");
@@ -619,14 +809,21 @@ fn running_low_and_the_bar_follow_main_week_only_never_shorter_or_special_allowa
     assert_eq!(both_chosen.figures[1].text, "5-hour: 6% left");
 
     // An account whose main week actually runs low DOES enter "Running low"
-    // and the status bar.
+    // and its preview marks `low`.
     app.settings.usage_preview_rows.clear();
     let low_week = app
         .account_ui
         .add_managed_fixture(Provider::Antigravity, 14);
     set_agy(&mut app, &low_week, 0.88, 0.20, 0.10);
     chat_on(&mut app, &low_week);
-    assert_eq!(named(&app), (Some(low_week.clone()), Vec::new()));
+    assert_eq!(
+        named(&app),
+        (vec![session_out, low_week.clone()], Vec::new())
+    );
+    assert!(
+        app.segment(app.account_ui.account(&low_week).unwrap(), true, NOW)
+            .low
+    );
     assert_eq!(
         app.low_accounts_in_use()
             .into_iter()
@@ -662,12 +859,14 @@ fn the_devices_figures_stay_in_the_bar_from_1200_pixels_up() {
 
     let mut app = app();
     let front = account(&mut app, Provider::Claude, 1, 0.85);
+    let second_claude = account(&mut app, Provider::Claude, 3, 0.92);
     let low = account(&mut app, Provider::Codex, 2, 0.9);
-    for id in [&front, &low] {
+    for id in [&front, &second_claude, &low] {
         let account = app.account_ui.account(id).unwrap().account.clone();
         let name = "a-very-long-login-name-for-one-person@a-long-domain.example.test";
         app.choose_accounts_for_test(|registry| registry.set_label(&account, Some(name.into())));
     }
+    chat_on(&mut app, &second_claude);
     chat_on(&mut app, &low);
     chat_on(&mut app, &front);
     let reading = |disk| {
@@ -863,7 +1062,7 @@ fn popup_and_details_stay_clear_about_names_5h_labels_tags_and_bar_pinning() {
     assert!(app.account_details_origin(agy_acc).is_some_and(|origin| {
         origin.starts_with("Linked folder: ") && origin.contains("agy-account-1")
     }));
-    let checkboxes = |element: Element<'_, Message>| -> Vec<String> {
+    let checkboxes = |element: Element<'_, Message>| -> Vec<(String, bool)> {
         use iced::advanced::mouse;
         use iced::runtime::{UserInterface, user_interface::Cache};
         let mut renderer = crate::app::tests::headless_renderer();
@@ -878,18 +1077,39 @@ fn popup_and_details_stay_clear_about_names_5h_labels_tags_and_bar_pinning() {
             .iter()
             .chain(tree.children())
             .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::CheckBox)
-            .filter_map(|node| node.node().label().map(str::to_owned))
+            .filter_map(|node| {
+                Some((
+                    node.node().label()?.to_owned(),
+                    node.node().toggled() == Some(iced_accessibility::accesskit::Toggled::True),
+                ))
+            })
             .collect()
     };
-    let collapsed = controls(
+    let toggle_description = |element: Element<'_, Message>, name: &str| -> Option<String> {
+        use iced::advanced::mouse;
+        use iced::runtime::{UserInterface, user_interface::Cache};
+        let mut renderer = crate::app::tests::headless_renderer();
+        let ui = UserInterface::build(
+            element,
+            iced::Size::new(360.0, 900.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+        tree.root().iter().chain(tree.children()).find_map(|node| {
+            (node.node().label() == Some(name))
+                .then(|| node.node().description().map(str::to_owned))
+                .flatten()
+        })
+    };
+    let collapsed_summary = toggle_description(
         app.account_popover_body(app.account_popover_details(agy_acc)),
-        360.0,
+        "Choose which limits show in the status bar",
     );
-    assert!(
-        collapsed
-            .iter()
-            .any(|l| l == "Choose which limits show in the status bar"),
-        "{collapsed:?}"
+    assert_eq!(
+        collapsed_summary.as_deref(),
+        Some("Weekly"),
+        "with no saved choice, Status bar says Weekly"
     );
     let collapsed_boxes =
         checkboxes(app.account_popover_body(app.account_popover_details(agy_acc)));
@@ -913,13 +1133,337 @@ fn popup_and_details_stay_clear_about_names_5h_labels_tags_and_bar_pinning() {
     assert!(
         expanded_boxes
             .iter()
-            .any(|l| l.contains("Gemini Models · Weekly")),
-        "{expanded_boxes:?}"
+            .any(|(l, checked)| l.contains("Gemini Models · Weekly") && *checked),
+        "default weekly row is checked when no entry exists: {expanded_boxes:?}"
     );
     assert!(
         expanded_boxes
             .iter()
-            .any(|l| l.contains("Gemini Models · 5-hour")),
-        "{expanded_boxes:?}"
+            .any(|(l, checked)| l.contains("Gemini Models · 5-hour") && !*checked),
+        "5-hour stays unchecked by default: {expanded_boxes:?}"
+    );
+}
+
+/// Three enabled agents each get one preview in `Account::REPORTED` order
+/// regardless of which chat is in front; healthy previews omit names and reset
+/// times, low previews carry warning ink and reset times, the display setting
+/// switches between "left" and "used", and the single control's tooltip lists
+/// every preview's agent, account, week, reset, and 5-hour figure.
+#[test]
+fn three_agents_show_weekly_previews_in_reported_order_with_tooltip_details() {
+    let mut app = app();
+    let claude = weekly_account(&mut app, Provider::Claude, 31, 0.46, 0.20);
+    let codex = weekly_account(&mut app, Provider::Codex, 32, 0.28, 0.10);
+    let agy = weekly_account(&mut app, Provider::Antigravity, 33, 0.88, 0.94);
+    for (id, label) in [
+        (&claude, "claude-main"),
+        (&codex, "codex-main"),
+        (&agy, "agy-main"),
+    ] {
+        let acc = app.account_ui.account(id).unwrap().account.clone();
+        app.choose_accounts_for_test(|registry| registry.set_label(&acc, Some(label.into())));
+    }
+    chat_on(&mut app, &agy);
+
+    // Reported order is Claude, Codex, Antigravity even with Antigravity in front.
+    assert_eq!(
+        named(&app),
+        (vec![claude.clone(), codex.clone(), agy.clone()], Vec::new())
+    );
+
+    let (heard, tip) = spoken_with_tip(&app, 1_500.0).unwrap();
+    assert!(
+        heard.starts_with(
+            "Accounts: Claude 54% left, Codex 72% left, Antigravity 12% left · resets in 2d"
+        ),
+        "{heard}"
+    );
+    assert!(heard.contains("5-hour: 6% left · 55m"), "{heard}");
+    // No names on any preview (each has one account) and no reset times on healthy ones.
+    for label in ["claude-main", "codex-main", "agy-main"] {
+        assert!(!heard.contains(label), "unexpected name {label} in {heard}");
+    }
+    assert!(!heard.contains("resets in 5d"), "healthy reset in {heard}");
+
+    // Single tooltip lists every preview: agent, account, week, reset, and 5-hour.
+    let tip = tip.expect("bar tooltip");
+    for needle in [
+        "Claude · claude-main: 54% left",
+        "Codex · codex-main: 72% left",
+        "Antigravity · agy-main: 12% left",
+        "resets in 5d",
+        "resets in 2d",
+        "5-hour: 80% left",
+        "5-hour: 90% left",
+        "5-hour: 6% left · 55m",
+    ] {
+        assert!(
+            tip.contains(needle),
+            "missing {needle:?} in tooltip:\n{tip}"
+        );
+    }
+
+    // Respects the reader's "used" display setting.
+    app.settings.account_usage_display = AccountUsageDisplay::Used;
+    let used_heard = spoken(&app, 1_500.0).unwrap();
+    assert!(
+        used_heard.contains("Claude 46% used, Codex 28% used, Antigravity 88% used"),
+        "{used_heard}"
+    );
+}
+
+/// For the agent of the chat in front, the preview speaks for the account that
+/// chat runs on (even when it is a second account); for other agents it speaks
+/// for the account new chats use. A low default account not spoken for by a
+/// preview appears named after the previews.
+#[test]
+fn chat_in_front_on_second_account_previews_that_account_and_surfaces_low_default() {
+    let mut app = app();
+    let claude_default = weekly_account(&mut app, Provider::Claude, 41, 0.86, 0.10);
+    let claude_second = weekly_account(&mut app, Provider::Claude, 42, 0.40, 0.15);
+    let codex_default = weekly_account(&mut app, Provider::Codex, 43, 0.30, 0.10);
+    let codex_second = weekly_account(&mut app, Provider::Codex, 44, 0.55, 0.10);
+    for (id, label) in [
+        (&claude_default, "claude-one"),
+        (&claude_second, "claude-two"),
+        (&codex_default, "codex-one"),
+        (&codex_second, "codex-two"),
+    ] {
+        let acc = app.account_ui.account(id).unwrap().account.clone();
+        app.choose_accounts_for_test(|registry| registry.set_label(&acc, Some(label.into())));
+    }
+    let claude_def_acc = app
+        .account_ui
+        .account(&claude_default)
+        .unwrap()
+        .account
+        .clone();
+    let codex_def_acc = app
+        .account_ui
+        .account(&codex_default)
+        .unwrap()
+        .account
+        .clone();
+    app.choose_accounts_for_test(|registry| {
+        registry.set_default(&claude_def_acc);
+        registry.set_default(&codex_def_acc);
+    });
+
+    let card = crate::app::chat_ui::tests::live_chat_for_provider(&mut app, Provider::Claude, None);
+    live_chat_on(&mut app, card, &claude_second);
+
+    // Claude preview speaks for claude_second (the chat in front); Codex
+    // speaks for codex_default (new chats). claude_default is low and in use
+    // for new chats, so it is named after the previews.
+    assert_eq!(
+        named(&app),
+        (
+            vec![claude_second.clone(), codex_default.clone()],
+            vec![claude_default.clone()]
+        )
+    );
+
+    // Composer names claude_second, so its preview omits its name, while
+    // claude_default (in the second part) carries its name.
+    let heard = spoken(&app, 1_500.0).unwrap();
+    assert!(!heard.contains("claude-two"), "{heard}");
+    assert!(!heard.contains("codex-one"), "{heard}");
+    assert!(heard.contains("claude-one"), "{heard}");
+    assert!(heard.contains("60% left"), "{heard}");
+    assert!(heard.contains("70% left"), "{heard}");
+    assert!(heard.contains("14% left · resets in 5d"), "{heard}");
+
+    // When the composer hides the account name, the front preview carries it.
+    app.settings.composer_status_bar.account = false;
+    let heard = spoken(&app, 1_500.0).unwrap();
+    assert!(heard.contains("claude-two"), "{heard}");
+    assert!(!heard.contains("codex-one"), "{heard}");
+}
+
+/// Narrow windows drop bar detail in the exact order: reset times, names,
+/// "left"/"used" on agents not in front, figures on agents not in front (icon
+/// and ring stay), other agents altogether, then the front preview and
+/// anything low last — never cutting a word.
+#[test]
+fn narrow_windows_shed_bar_detail_in_order_without_cutting_words() {
+    use crate::app::device_load_ui::DeviceLoad;
+    use crate::device_stats::{Cpu, DeviceStats, Disk, Memory};
+
+    let mut app = app();
+    let claude_front = weekly_account(&mut app, Provider::Claude, 51, 0.46, 0.20);
+    let claude_low_a = weekly_account(&mut app, Provider::Claude, 52, 0.92, 0.10);
+    let claude_low_b = weekly_account(&mut app, Provider::Claude, 53, 0.87, 0.10);
+    let codex_other = weekly_account(&mut app, Provider::Codex, 54, 0.28, 0.10);
+    let agy_low = weekly_account(&mut app, Provider::Antigravity, 55, 0.88, 0.10);
+    for (id, label) in [
+        (&claude_front, "work@example.test"),
+        (&claude_low_a, "alt-a@example.test"),
+        (&claude_low_b, "alt-b@example.test"),
+    ] {
+        let acc = app.account_ui.account(id).unwrap().account.clone();
+        app.choose_accounts_for_test(|registry| registry.set_label(&acc, Some(label.into())));
+    }
+    chat_on(&mut app, &claude_low_a);
+    chat_on(&mut app, &claude_low_b);
+    chat_on(&mut app, &claude_front);
+    app.settings.composer_status_bar.account = false;
+
+    let BarAccounts { previews, low } = app.bar_accounts();
+    assert_eq!(
+        previews.iter().map(|a| a.id.clone()).collect::<Vec<_>>(),
+        vec![claude_front.clone(), codex_other.clone(), agy_low.clone()]
+    );
+    assert_eq!(
+        low.iter().map(|a| a.id.clone()).collect::<Vec<_>>(),
+        vec![claude_low_a.clone(), claude_low_b]
+    );
+    let seg_front = app.segment(previews[0], true, NOW);
+    let seg_codex = app.segment(previews[1], true, NOW);
+    let seg_agy = app.segment(previews[2], true, NOW);
+    let seg_extra = app.segment(low[0], false, NOW);
+
+    let texts = |seg: &Segment, detail: Detail| -> Option<Vec<Option<String>>> {
+        seg.visible_parts(detail).map(|parts| {
+            parts
+                .into_iter()
+                .map(|part| part.text.map(|(words, _)| words))
+                .collect()
+        })
+    };
+    let has_rings = |seg: &Segment, detail: Detail| -> bool {
+        seg.visible_parts(detail)
+            .is_some_and(|parts| parts.iter().any(|part| part.ring.is_some()))
+    };
+
+    // Step 0: full — resets on low accounts, names on front & extra low.
+    let d0 = DETAILS[0];
+    assert!(d0.resets && d0.names && d0.more);
+    assert_eq!(seg_front.name.as_deref(), Some("work@example.test"));
+    assert_eq!(seg_extra.name.as_deref(), Some("alt-a@example.test"));
+    assert_eq!(texts(&seg_front, d0), Some(vec![Some("54% left".into())]));
+    assert_eq!(texts(&seg_codex, d0), Some(vec![Some("72% left".into())]));
+    assert!(
+        texts(&seg_agy, d0).unwrap()[0]
+            .as_deref()
+            .unwrap()
+            .starts_with("12% left · resets in 2d")
+    );
+    assert!(
+        texts(&seg_extra, d0).unwrap()[0]
+            .as_deref()
+            .unwrap()
+            .starts_with("8% left · resets in 5d")
+    );
+
+    // Step 1: reset times dropped; names still kept.
+    let d1 = DETAILS[1];
+    assert!(!d1.resets && d1.names);
+    assert_eq!(texts(&seg_agy, d1), Some(vec![Some("12% left".into())]));
+    assert_eq!(texts(&seg_extra, d1), Some(vec![Some("8% left".into())]));
+
+    // Step 2: names dropped; full figures kept on all segments.
+    let d2 = DETAILS[2];
+    assert!(!d2.names);
+    assert_eq!(texts(&seg_codex, d2), Some(vec![Some("72% left".into())]));
+
+    // Step 3: "left" dropped on healthy agents not in front (Codex), kept on
+    // front and anything low.
+    let d3 = DETAILS[3];
+    assert_eq!(texts(&seg_codex, d3), Some(vec![Some("72%".into())]));
+    assert_eq!(texts(&seg_front, d3), Some(vec![Some("54% left".into())]));
+    assert_eq!(texts(&seg_agy, d3), Some(vec![Some("12% left".into())]));
+    assert_eq!(texts(&seg_extra, d3), Some(vec![Some("8% left".into())]));
+
+    // Step 4: figures dropped on healthy agents not in front; icon & ring stay.
+    let d4 = DETAILS[4];
+    assert_eq!(texts(&seg_codex, d4), Some(vec![None]));
+    assert!(has_rings(&seg_codex, d4));
+    assert_eq!(texts(&seg_front, d4), Some(vec![Some("54% left".into())]));
+    assert_eq!(texts(&seg_agy, d4), Some(vec![Some("12% left".into())]));
+
+    // Step 5: healthy non-front agents dropped altogether; front and low stay.
+    let d5 = DETAILS[5];
+    assert_eq!(texts(&seg_codex, d5), None);
+    assert_eq!(texts(&seg_front, d5), Some(vec![Some("54% left".into())]));
+    assert_eq!(texts(&seg_agy, d5), Some(vec![Some("12% left".into())]));
+    assert_eq!(texts(&seg_extra, d5), Some(vec![Some("8% left".into())]));
+
+    // Step 6: "left" dropped on front and low too.
+    let d6 = DETAILS[6];
+    assert_eq!(texts(&seg_front, d6), Some(vec![Some("54%".into())]));
+    assert_eq!(texts(&seg_agy, d6), Some(vec![Some("12%".into())]));
+    assert_eq!(texts(&seg_extra, d6), Some(vec![Some("8%".into())]));
+
+    // Step 7: front and low down to icon and ring only.
+    let d7 = DETAILS[7];
+    assert_eq!(texts(&seg_front, d7), Some(vec![None]));
+    assert_eq!(texts(&seg_agy, d7), Some(vec![None]));
+    assert_eq!(texts(&seg_extra, d7), Some(vec![None]));
+    assert!(has_rings(&seg_front, d7) && has_rings(&seg_agy, d7) && has_rings(&seg_extra, d7));
+    assert!(d7.more);
+
+    // Step 8: "+N more" also drops as final fallback.
+    let d8 = DETAILS[8];
+    assert!(!d8.more);
+    assert!(has_rings(&seg_front, d8) && has_rings(&seg_agy, d8));
+
+    // Also verify "used" is stripped identically at Step 3.
+    app.settings.account_usage_display = AccountUsageDisplay::Used;
+    let codex_used = app.segment(app.account_ui.account(&codex_other).unwrap(), true, NOW);
+    assert_eq!(texts(&codex_used, d2), Some(vec![Some("28% used".into())]));
+    assert_eq!(texts(&codex_used, d3), Some(vec![Some("28%".into())]));
+
+    // Across wide and narrow viewports, the bar stays inside its room and
+    // keeps the computer's figures and device control intact at the right.
+    app.device_ui.load.set(DeviceLoad::Live(DeviceStats {
+        cpu: Some(Cpu {
+            percent: 12,
+            cores: 16,
+            load_centi: 180,
+        }),
+        memory: Some(Memory {
+            used: 40,
+            total: 100,
+            swap_used: 0,
+            swap_total: 0,
+        }),
+        disk: Some(Disk {
+            used: 35,
+            total: 100,
+        }),
+    }));
+    let mut widths = Vec::new();
+    for width in [1_500.0_f32, 1_200.0, 1_000.0, 700.0, 500.0] {
+        app.window_geometry.width = width;
+        let nodes = places(app.status_bar().unwrap(), width);
+        let accounts = nodes
+            .iter()
+            .find(|(label, ..)| label.starts_with("Accounts: "))
+            .map(|(_, from, to)| (*from, *to))
+            .expect("accounts button");
+        let device = nodes
+            .iter()
+            .find(|(label, ..)| label.contains("Device: "))
+            .map(|(_, from, to)| (*from, *to))
+            .expect("device control");
+        let load = nodes
+            .iter()
+            .find(|(label, ..)| label.contains("CPU: 12%"))
+            .map(|(_, from, to)| (*from, *to));
+        assert!(accounts.0 >= 0.0, "{width}: {accounts:?}");
+        assert!(device.1 <= f64::from(width), "{width}: {device:?}");
+        assert_eq!(load.is_some(), width >= 1_200.0, "{width}");
+        if let Some(load) = load {
+            assert!(accounts.1 <= load.0, "{width}: {accounts:?} {load:?}");
+            assert!(load.1 <= device.0, "{width}: {load:?} {device:?}");
+        } else {
+            assert!(accounts.1 <= device.0, "{width}: {accounts:?} {device:?}");
+        }
+        widths.push(accounts.1 - accounts.0);
+    }
+    // Narrower windows actually shed content so the button shrinks.
+    assert!(
+        widths.last().unwrap() < widths.first().unwrap(),
+        "bar should shrink across narrow steps: {widths:?}"
     );
 }

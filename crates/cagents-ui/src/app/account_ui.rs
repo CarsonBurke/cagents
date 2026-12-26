@@ -123,10 +123,6 @@ const OMP_REREAD: Millis = 20_000;
 pub(super) const STATUS_BAR_HEIGHT: f32 = 24.0;
 const CHIP_HEIGHT: f32 = 20.0;
 const CHIP_ICON_SIZE: u16 = 12;
-/// How many characters of a name the status bar keeps where it is short of
-/// room, and where it is shorter still.
-const SHORT_NAME: usize = 18;
-const SHORTEST_NAME: usize = 10;
 const POPOVER_WIDTH: f32 = 380.0;
 
 /// The width of an account popover's scrolling body.
@@ -3129,6 +3125,19 @@ fn preview_window_key(provider: Provider, window: &UsageWindow) -> String {
 /// Whether the reader chose the row `key` for the status bar.
 fn preview_row_included(selected: Option<&Vec<String>>, key: &str) -> bool {
     selected.is_some_and(|rows| rows.iter().any(|row| row == key))
+}
+
+/// The status-bar row shown when the reader has not saved a selection for
+/// `provider`: the account's main leading limit (its week).
+fn default_preview_row(
+    provider: Provider,
+    snapshot: &UsageSnapshot,
+    now: Millis,
+) -> Option<String> {
+    snapshot
+        .lead_window(now)
+        .or_else(|| snapshot.ordered_windows().into_iter().next())
+        .map(|window| preview_window_key(provider, window))
 }
 
 /// What the reader knows a saved status-bar row as, for one the account no
