@@ -385,6 +385,21 @@ impl Install {
         Ok(true)
     }
 
+    /// Undoes one counted automatic switch attempt when the replacement was put
+    /// off (for example because an installer held the launch fence) before any
+    /// hand-off happened.
+    pub fn uncount_try(&self, lock: &Lock, tree: &Tree) -> Result<()> {
+        self.check(lock)?;
+        self.update_state(lock, |state| {
+            if let Some(wanted) = state.wanted.as_mut()
+                && !later(&wanted.version, tree.version())
+            {
+                wanted.tries = wanted.tries.saturating_sub(1);
+            }
+        })?;
+        Ok(())
+    }
+
     /// Changes what is remembered, in one step.
     ///
     /// # Errors
@@ -681,6 +696,17 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(install.state().wanted.as_ref().unwrap().tries, 1);
+        // Uncounting a put-off attempt restores tries back to 0 (and saturates at 0).
+        install.uncount_try(&lock, &trees[1]).unwrap();
+        assert_eq!(install.state().wanted.as_ref().unwrap().tries, 0);
+        install.uncount_try(&lock, &trees[1]).unwrap();
+        assert_eq!(install.state().wanted.as_ref().unwrap().tries, 0);
+        assert!(
+            install
+                .count_try(&lock, &trees[1], 3, Some(reason))
+                .unwrap()
+        );
+        assert_eq!(install.state().wanted.as_ref().unwrap().tries, 1);
         assert!(
             install
                 .count_try(&lock, &trees[1], 3, Some(reason))
@@ -720,6 +746,17 @@ mod tests {
             .unwrap();
         assert_eq!(install.state().wanted.as_ref().unwrap().tries, 0);
         assert!(install.state().failed.is_empty());
+        assert!(
+            install
+                .count_try(&lock, &trees[1], 3, Some(reason))
+                .unwrap()
+        );
+        assert_eq!(install.state().wanted.as_ref().unwrap().tries, 1);
+        // Uncounting a put-off attempt restores tries back to 0 (and saturates at 0).
+        install.uncount_try(&lock, &trees[1]).unwrap();
+        assert_eq!(install.state().wanted.as_ref().unwrap().tries, 0);
+        install.uncount_try(&lock, &trees[1]).unwrap();
+        assert_eq!(install.state().wanted.as_ref().unwrap().tries, 0);
         assert!(
             install
                 .count_try(&lock, &trees[1], 3, Some(reason))

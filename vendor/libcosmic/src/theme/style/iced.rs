@@ -1448,6 +1448,15 @@ impl text_input::Catalog for Theme {
             text_input::Status::Active => appearance,
             text_input::Status::Hovered => {
                 let bg = self.current_container().small_widget.with_alpha(0.25);
+                let on: Color = self.current_container().on.into();
+                let hover_edge = if palette.is_high_contrast {
+                    on
+                } else {
+                    Color {
+                        a: on.a * 0.28,
+                        ..on
+                    }
+                };
 
                 match class {
                     TextInput::Default => text_input::Style {
@@ -1455,7 +1464,7 @@ impl text_input::Catalog for Theme {
                         border: Border {
                             radius: palette.corner_radii.radius_s.into(),
                             width: 1.0,
-                            color: self.current_container().on.into(),
+                            color: hover_edge,
                         },
                         icon: self.current_container().on.into(),
                         placeholder,
@@ -1478,13 +1487,22 @@ impl text_input::Catalog for Theme {
             text_input::Status::Focused { is_hovered } => {
                 let bg = self.current_container().small_widget.with_alpha(0.25);
 
+                let on: Color = self.current_container().on.into();
+                let focus_edge = if palette.is_high_contrast {
+                    on
+                } else {
+                    Color {
+                        a: on.a * 0.36,
+                        ..on
+                    }
+                };
                 match class {
                     TextInput::Default => text_input::Style {
                         background: Color::from(bg).into(),
                         border: Border {
                             radius: palette.corner_radii.radius_s.into(),
                             width: 1.0,
-                            color: palette.accent.base.into(),
+                            color: focus_edge,
                         },
                         icon: self.current_container().on.into(),
                         placeholder,
@@ -1576,12 +1594,21 @@ impl iced_widget::text_editor::Catalog for Theme {
                 selection,
             },
             iced_widget::text_editor::Status::Focused { is_hovered } => {
+                let on: Color = self.current_container().on.into();
+                let focus_edge = if cosmic.is_high_contrast {
+                    on
+                } else {
+                    Color {
+                        a: on.a * 0.36,
+                        ..on
+                    }
+                };
                 iced_widget::text_editor::Style {
                     background: iced::Color::from(cosmic.bg_color()).into(),
                     border: Border {
                         radius: cosmic.corner_radii.radius_0.into(),
                         width: f32::from(cosmic.space_xxxs()),
-                        color: iced::Color::from(cosmic.accent.base),
+                        color: focus_edge,
                     },
                     placeholder,
                     value,

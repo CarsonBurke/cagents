@@ -246,9 +246,9 @@ impl RemainingWindow {
         super::standing(verdict, Self::with_resets(remaining))
     }
 
-    /// The window a summary of an account says what is left of, as the app
-    /// chooses it (see [`UsageSnapshot::lead_window`]). `verdict` is how it
-    /// was last read to stand, where it was.
+    /// The window that limits the account most (used when choosing an account
+    /// for new work): while limited, the spent window it waits for; otherwise
+    /// the fullest non-reset account-level window.
     ///
     /// None where no window says how the account stands: every one has reset
     /// since it was read, or the account was refused with some left.
@@ -259,11 +259,21 @@ impl RemainingWindow {
         let shown = if out {
             super::holding(windows)
         } else {
-            super::lead(windows)
+            super::tightest_lead(windows)
         }?;
         remaining
             .iter()
             .find(|window| std::ptr::eq(&window.window, shown))
+    }
+
+    /// The summary of `remaining` under `focus` (lead window, shorter limit,
+    /// refill, waiting window, attention); see [`super::UsageSummary`].
+    pub fn summary(
+        remaining: &[Self],
+        verdict: Option<Verdict>,
+        focus: super::AllowanceFocus,
+    ) -> super::UsageSummary<'_> {
+        super::summarize(verdict, Self::with_resets(remaining), focus)
     }
 
     fn with_resets(remaining: &[Self]) -> impl Iterator<Item = (&UsageWindow, bool)> + Clone {
@@ -275,7 +285,7 @@ impl RemainingWindow {
     /// Whether every window that could say what an account has left has reset
     /// since `remaining` was read.
     pub fn refilled(remaining: &[Self]) -> bool {
-        !remaining.is_empty() && super::lead(Self::with_resets(remaining)).is_none()
+        Self::summary(remaining, None, super::AllowanceFocus::Main).refilled
     }
 
     /// Whether `usage`, whose windows are `remaining` at `now`, is too stale
@@ -306,6 +316,11 @@ impl AccountInfo {
     /// See [`RemainingWindow::tightest`].
     pub fn tightest(&self) -> Option<&RemainingWindow> {
         RemainingWindow::tightest(&self.remaining, self.verdict())
+    }
+
+    /// See [`RemainingWindow::summary`].
+    pub fn summary(&self) -> super::UsageSummary<'_> {
+        RemainingWindow::summary(&self.remaining, self.verdict(), super::AllowanceFocus::Main)
     }
 
     /// See [`RemainingWindow::standing`]. None without a reading.
@@ -488,7 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tightest_window_is_the_one_the_app_leads_with() {
+    fn tightest_keeps_least_left_while_lead_prefers_the_main_week() {
         let tightest = |windows: &[RemainingWindow], status, allowed| {
             let verdict = Verdict {
                 status,
@@ -498,28 +513,79 @@ mod tests {
             RemainingWindow::tightest(windows, Some(verdict))
                 .map(|window| (window.window.kind, window.window.resets_at))
         };
+        let lead = |windows: &[RemainingWindow], status, allowed| {
+            let verdict = Verdict {
+                status,
+                ordinary_usage_allowed: allowed,
+                observed_at: Some(5_000),
+            };
+            let summary = RemainingWindow::summary(
+                windows,
+                Some(verdict),
+                crate::account::AllowanceFocus::Main,
+            );
+            (!summary.limited_beyond)
+                .then_some(summary.lead)
+                .flatten()
+                .map(|window| (window.kind, window.resets_at))
+        };
         let session = |used, reset| remaining(WindowKind::Session, used, 10, reset);
         let weekly = |used| remaining(WindowKind::Weekly, used, 20, false);
         let model = |used| remaining(WindowKind::Scoped, used, 30, false);
         // A model's own allowance leaves the account working, even where the
         // provider marks it.
-        let windows = [session(0.2, false), weekly(0.9), model(1.0)];
+        let windows = [session(0.95, false), weekly(0.2), model(1.0)];
+        // Routing's tightest still picks the fullest account-wide window.
         assert_eq!(
             tightest(&windows, UsageStatus::Warning, None),
+            Some((WindowKind::Session, Some(10)))
+        );
+        // Summaries lead with the week, and name the shorter window beside it.
+        assert_eq!(
+            lead(&windows, UsageStatus::Warning, None),
             Some((WindowKind::Weekly, Some(20)))
+        );
+        let summary =
+            RemainingWindow::summary(&windows, None, crate::account::AllowanceFocus::Main);
+        assert_eq!(summary.lead.unwrap().kind, WindowKind::Weekly);
+        assert_eq!(summary.shorter.unwrap().0.kind, WindowKind::Session);
+        assert_eq!(
+            summary.shorter.unwrap().1,
+            crate::account::ShorterState::Critical
         );
         assert_eq!(
             tightest(&windows[2..], UsageStatus::Warning, None),
             Some((WindowKind::Scoped, Some(30)))
         );
+        assert_eq!(
+            lead(&windows[2..], UsageStatus::Warning, None),
+            Some((WindowKind::Scoped, Some(30)))
+        );
         // Refused with some left, no window says how it stands.
         assert_eq!(tightest(&windows, UsageStatus::Limited, None), None);
         assert_eq!(tightest(&windows, UsageStatus::Limited, Some(false)), None);
+        assert_eq!(lead(&windows, UsageStatus::Limited, None), None);
+        assert_eq!(lead(&windows, UsageStatus::Limited, Some(false)), None);
         assert!(!RemainingWindow::refilled(&windows));
         // An account that is out waits for the last window it used up.
         let spent = [session(1.0, false), weekly(1.0)];
         assert_eq!(
             tightest(&spent, UsageStatus::Limited, None),
+            Some((WindowKind::Weekly, Some(20)))
+        );
+        assert_eq!(
+            lead(&spent, UsageStatus::Limited, None),
+            Some((WindowKind::Weekly, Some(20)))
+        );
+        // Session spent with plenty of week left: tightest waits for session,
+        // lead still shows the week.
+        let session_out = [session(1.0, false), weekly(0.4)];
+        assert_eq!(
+            tightest(&session_out, UsageStatus::Limited, None),
+            Some((WindowKind::Session, Some(10)))
+        );
+        assert_eq!(
+            lead(&session_out, UsageStatus::Limited, None),
             Some((WindowKind::Weekly, Some(20)))
         );
         // One window refilled leaves the other to speak.
@@ -528,8 +594,13 @@ mod tests {
             tightest(&refilled, UsageStatus::Limited, None),
             Some((WindowKind::Weekly, Some(20)))
         );
+        assert_eq!(
+            lead(&refilled, UsageStatus::Limited, None),
+            Some((WindowKind::Weekly, Some(20)))
+        );
         let refilled = [session(1.0, true), model(0.5)];
         assert_eq!(tightest(&refilled, UsageStatus::Limited, None), None);
+        assert_eq!(lead(&refilled, UsageStatus::Limited, None), None);
         assert!(RemainingWindow::refilled(&refilled));
         assert!(!RemainingWindow::refilled(&[]));
     }
@@ -576,17 +647,22 @@ mod tests {
             RemainingWindow::stale(usage, &RemainingWindow::of(usage, now), now)
         };
         assert!(stale(&usage));
-        let update = codex::parse_update(&json!({"rateLimits": {
+        // Updating only the shorter window leaves the leading week's figure old.
+        let session_update = codex::parse_update(&json!({"rateLimits": {
             "primary": {"usedPercent": 65, "windowDurationMins": 300},
         }}))
         .unwrap();
-        assert!(LiveReport::CodexLimits(update).apply(&mut usage, now, now));
+        assert!(LiveReport::CodexLimits(session_update).apply(&mut usage, now, now));
+        assert!(stale(&usage));
+        // Updating the weekly window that leads makes the summary current.
+        let weekly_update = codex::parse_update(&json!({"rateLimits": {
+            "secondary": {"usedPercent": 25, "windowDurationMins": 10_080},
+        }}))
+        .unwrap();
+        assert!(LiveReport::CodexLimits(weekly_update).apply(&mut usage, now, now));
         // Routing still goes by the full reading's date.
         assert_eq!(usage.observed_at, read);
         assert!(!stale(&usage));
-        // An update of a window that doesn't lead leaves the lead's figure old.
-        usage.windows[1].used = 0.9;
-        assert!(stale(&usage));
     }
 
     #[test]

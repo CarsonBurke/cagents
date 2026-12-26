@@ -194,6 +194,8 @@ pub(super) enum NoticeKey {
     UpdateVerification(String),
     /// cagents was updated to this version.
     Updated(String),
+    /// The person went back to this earlier version by choice.
+    WentBackByChoice(String),
     /// This version didn't work here, so another one is back.
     WentBack(String),
     /// Updating couldn't begin. Trying again withdraws it.

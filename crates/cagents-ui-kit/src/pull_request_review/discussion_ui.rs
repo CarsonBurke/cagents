@@ -2454,11 +2454,26 @@ impl State {
             );
             if !request.body.trim().is_empty() {
                 rows.push(
-                    widget::container(
-                        design::body(request.body.as_str())
-                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-                    )
-                    .padding([space::S, space::M])
+                    widget::container(crate::interaction::overflow_fade_y(
+                        widget::scrollable(
+                            widget::container(
+                                design::body(request.body.as_str())
+                                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                            )
+                            .padding(design::with_vertical_rail(Padding::from([
+                                space::S,
+                                space::M,
+                            ])))
+                            .width(Length::Fill),
+                        )
+                        .direction(iced::widget::scrollable::Direction::Vertical(
+                            design::scrollbar(),
+                        ))
+                        .class(cosmic::style::iced::Scrollable::Minimal)
+                        .width(Length::Fill)
+                        .height(Length::Shrink),
+                        design::sunken,
+                    ))
                     .width(Length::Fill)
                     .max_height(160)
                     .class(cosmic::theme::Container::custom(|theme| {

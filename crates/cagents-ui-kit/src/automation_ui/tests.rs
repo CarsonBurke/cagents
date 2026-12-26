@@ -1654,15 +1654,6 @@ fn automation_list_reads_views_then_search_then_rows_at_every_width() {
             views.y + views.height <= search.y,
             "at {width} px the view switcher belongs to the header, above the list"
         );
-        if width < 700.0 {
-            // The stacked list takes the height of its rows, not a fixed
-            // band that leaves empty space between search and header.
-            let (list, rows) = outline.scrollables[0];
-            assert!(
-                list.height <= rows.height + 0.5,
-                "the stacked list is no taller than its rows: {list:?} {rows:?}"
-            );
-        }
     }
     // With nothing to filter, the pane offers no field and says so.
     let empty = Outline::of(
@@ -1819,15 +1810,11 @@ fn a_short_stacked_pane_keeps_the_selected_automation_scrollable() {
             let outline = Outline::of(&state, width, height);
             assert_eq!(
                 outline.scrollables.len(),
-                2,
-                "list and selection scroll independently"
+                1,
+                "narrow pane drills into the selected automation cleanly"
             );
-            let list = outline.scrollables[0].0;
-            let details = outline.scrollables[1].0;
-            assert!(
-                list.height <= height * STACKED_LIST_SHARE + 0.5,
-                "at {width}x{height} the list must leave room below its header: {list:?}"
-            );
+            outline.text("All automations");
+            let details = outline.scrollables[0].0;
             assert!(
                 details.height > 0.0,
                 "at {width}x{height} the selected automation must have a usable viewport: {details:?}"
