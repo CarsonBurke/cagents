@@ -340,6 +340,17 @@ fn a_remote_press_does_not_undo_a_permanent_refusal() {
 }
 
 #[test]
+fn a_remote_press_for_the_same_wanted_version_keeps_its_try_count() {
+    let asked = Asked::new();
+    assert_eq!(outcome(&asked.answer(&go("0.2.21", "one"))), "accepted");
+    asked.change(|state| {
+        state.wanted.as_mut().unwrap().tries = 2;
+    });
+    assert_eq!(outcome(&asked.answer(&go("0.2.21", "two"))), "accepted");
+    assert_eq!(asked.install().state().wanted.unwrap().tries, 2);
+}
+
+#[test]
 fn what_is_asked_for_is_no_way_back_and_no_way_around() {
     let asked = Asked::new();
     // It has that already.

@@ -1003,19 +1003,20 @@ fn open(
             tracing::debug!(%error, "Could not read the fonts ahead");
         }
     };
-    let facts = match &mut words {
+    let (facts, verified_takeover) = match &mut words {
         Some(words) if takes_over => {
             // The window stands still for whatever is only done once it is
             // this program's.
             prepare_renderer();
             let own = take_over::own_tree().ok_or("this program belongs to no version")?;
-            words.take(&own)?
+            let taken = words.take(&own)?;
+            (taken.facts, taken.daemon_verified)
         }
-        _ => Facts::new(),
+        _ => (Facts::new(), false),
     };
     let startup = (|| -> Result<_, Box<dyn std::error::Error>> {
         let lease = if let (true, Some(slot)) = (follows_another, slot) {
-            take_over::lease(slot, take_over::FAILED)?
+            take_over::lease(slot, take_over::FAILED, verified_takeover)?
         } else {
             let mut notice_shown = false;
             cagents::instance::WindowLease::acquire_waiting(new_window, slot, &mut |waited| {
@@ -1126,6 +1127,11 @@ fn open(
     // Outlives the application, which writes to the window's stores as it ends.
     let hold = std::sync::Arc::new(hold);
     let host = words.as_ref().map(|words| words.speaker.clone());
+    let release_writes = std::cell::RefCell::new(if takes_over && host.is_some() {
+        restored.hold_session_writes()
+    } else {
+        None
+    });
     if cagents_ui::app::window_of(&facts).is_some_and(|window| !window.focused) {
         iced::window::open_in_background();
     }
@@ -1197,17 +1203,39 @@ fn open(
                 },
                 ..iced::window::Settings::default()
             });
-            let mode = if window_settings.fullscreen {
+            // On macOS, a window taking over starts hidden until its first
+            // frame presents; asking AppKit for full screen before it is
+            // visible fails, so succession enters native full screen once the
+            // window is shown and the previous process has exited.
+            let mode = if window_settings.fullscreen && !cfg!(target_os = "macos") {
                 iced::window::Mode::Fullscreen
             } else {
                 iced::window::Mode::Windowed
             };
             let (window, open) = iced::window::open(window_settings);
-            if let Some(host) = host.clone() {
+            let release_writes = release_writes.borrow_mut().take();
+            let presented = if let Some(host) = host.clone() {
+                let (presented_tx, presented_rx) = tokio::sync::oneshot::channel();
                 iced::runtime::frame::after_next(window, move || {
                     let _ = host.say(Word::Show);
+                    if let Some(release) = release_writes {
+                        release.release();
+                    }
+                    let _ = presented_tx.send(());
                 });
-            }
+                iced::Task::future(presented_rx).then(|presented| {
+                    if presented.is_ok() {
+                        iced::Task::done(cosmic::Action::App(cagents_ui::app::window_presented()))
+                    } else {
+                        iced::Task::none()
+                    }
+                })
+            } else {
+                if let Some(release) = release_writes {
+                    release.release();
+                }
+                iced::Task::none()
+            };
             let open = if takes_over {
                 open.then(move |window| {
                     iced::window::set_mode(window, mode).chain(iced::Task::done(window))
@@ -1234,7 +1262,7 @@ fn open(
                     cosmic::Action::App(cagents_ui::app::Message::StartupWindowOpened(window))
                 })
             };
-            (shell, iced::Task::batch([opened, initialize]))
+            (shell, iced::Task::batch([opened, presented, initialize]))
         },
         Shell::update,
         Shell::view,

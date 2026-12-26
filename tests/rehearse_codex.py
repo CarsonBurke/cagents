@@ -168,6 +168,25 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(resumed["initialTurnsPage"]["data"], [first.latest])
             self.assertEqual(successor.child, first.child)
 
+    def test_a_new_server_tells_the_goal_of_a_saved_thread_before_it_is_resumed(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
+            Path(directory, "fixture-goals").touch()
+            storage = Path(directory) / "state"
+            first = adapter.scenario_class(peer, storage, Path("/first/control.sock"))()
+            first.request({"id": 1, "method": "thread/start"}, directory)
+            first.request({"id": 2, "method": "turn/start", "params": {"threadId": first.thread}}, directory)
+            successor = adapter.scenario_class(peer, storage, Path("/second/control.sock"))()
+            [told] = successor.request({"id": 3, "method": "thread/goal/get", "params": {
+                "threadId": first.thread}}, directory)
+            self.assertEqual(told, {"id": 3, "result": {"goal": None}})
+            resumed = successor.request({"id": 4, "method": "thread/resume",
+                                         "params": {"threadId": first.thread}}, directory)[0]["result"]
+            self.assertEqual(resumed["initialTurnsPage"]["data"], [first.latest])
+            [unknown] = successor.request({"id": 5, "method": "thread/goal/get", "params": {
+                "threadId": str(uuid.uuid4())}}, directory)
+            self.assertIn("error", unknown)
+
     def test_model_effort_and_permissions_survive_listener_restart_and_thread_resume(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
             Path(directory, ".cagents-fixture-root").touch()

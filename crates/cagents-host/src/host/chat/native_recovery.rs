@@ -237,12 +237,13 @@ impl AdoptionFailures {
     }
 }
 
+#[cfg(test)]
 pub(super) fn restore(
     host: &SharedHost,
     client: ClientId,
     source: &Session,
 ) -> Result<ServerResponse, String> {
-    restore_with_admission(host, client, source, None)
+    restore_with_admission_for_start(host, client, source, None).map_err(|error| error.message)
 }
 
 pub(super) fn restore_for_start(
@@ -253,13 +254,29 @@ pub(super) fn restore_for_start(
     restore_with_admission_for_start(host, client, source, None)
 }
 
-pub(super) fn restore_with_admission(
+/// Internal adoption entrypoint for callers that discard the presentation
+/// snapshot (e.g. upgrade restore). Returns `Ok(())` without issuing a
+/// `"snapshot"` RPC.
+pub(super) fn restore_without_snapshot(host: &SharedHost, source: &Session) -> Result<(), String> {
+    restore_without_snapshot_for_start(host, source).map_err(|error| error.message)
+}
+
+/// Internal adoption entrypoint for callers that discard the presentation
+/// snapshot while keeping structured `ProtocolError` classification.
+pub(super) fn restore_without_snapshot_for_start(
     host: &SharedHost,
-    client: ClientId,
     source: &Session,
-    admission: Option<capacity::Reservation>,
-) -> Result<ServerResponse, String> {
-    restore_with_admission_for_start(host, client, source, admission).map_err(|error| error.message)
+) -> Result<(), ProtocolError> {
+    restore_with_policy_for_start(
+        host,
+        0,
+        source,
+        None,
+        false,
+        super::retained_actor::SnapshotDelivery::Discard,
+        Preloaded::default(),
+    )
+    .map(|_| ())
 }
 
 /// A Ready checkpoint proves the exact prior daemon issued this retained
@@ -277,7 +294,14 @@ pub(in crate::host) fn restore_ready_checkpoint(
     {
         return Err("The Ready checkpoint does not identify this exact retained source".into());
     }
-    restore_with_policy(host, 0, source, None, true)
+    restore_with_policy(
+        host,
+        0,
+        source,
+        None,
+        true,
+        super::retained_actor::SnapshotDelivery::Discard,
+    )
 }
 
 pub(super) fn restore_with_admission_for_start(
@@ -286,7 +310,15 @@ pub(super) fn restore_with_admission_for_start(
     source: &Session,
     admission: Option<capacity::Reservation>,
 ) -> Result<ServerResponse, ProtocolError> {
-    restore_with_policy_for_start(host, client, source, admission, false)
+    restore_with_policy_for_start(
+        host,
+        client,
+        source,
+        admission,
+        false,
+        super::retained_actor::SnapshotDelivery::Attached,
+        Preloaded::default(),
+    )
 }
 
 /// Tries the console of the held agent `id` once more, for whoever opens its
@@ -312,7 +344,15 @@ pub(in crate::host) fn reconnect_held_agent(
         };
         source
     };
-    let Err(failure) = restore_with_policy_for_start(host, 0, &source, None, true) else {
+    let Err(failure) = restore_with_policy_for_start(
+        host,
+        0,
+        &source,
+        None,
+        true,
+        super::retained_actor::SnapshotDelivery::Discard,
+        Preloaded::default(),
+    ) else {
         return Ok(());
     };
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -338,15 +378,31 @@ pub(in crate::host) fn reconnect_held_agent(
     }))
 }
 
+#[derive(Default)]
+struct Preloaded<'a> {
+    floor: Option<&'a crate::upgrade::floor::Ledger>,
+    record: Option<&'a registry::Record>,
+    inspection: Option<Box<chat::runtime::ActorInspection>>,
+}
+
 fn restore_with_policy(
     host: &SharedHost,
     client: ClientId,
     source: &Session,
     admission: Option<capacity::Reservation>,
     previously_adopted: bool,
+    delivery: super::retained_actor::SnapshotDelivery,
 ) -> Result<ServerResponse, String> {
-    restore_with_policy_for_start(host, client, source, admission, previously_adopted)
-        .map_err(|error| error.message)
+    restore_with_policy_for_start(
+        host,
+        client,
+        source,
+        admission,
+        previously_adopted,
+        delivery,
+        Preloaded::default(),
+    )
+    .map_err(|error| error.message)
 }
 
 fn restore_with_policy_for_start(
@@ -355,14 +411,20 @@ fn restore_with_policy_for_start(
     source: &Session,
     mut admission: Option<capacity::Reservation>,
     previously_adopted: bool,
+    delivery: super::retained_actor::SnapshotDelivery,
+    preloaded: Preloaded<'_>,
 ) -> Result<ServerResponse, ProtocolError> {
     // Reading the floor can fail transiently. A source the floor fences
-    // cannot clear that fence by repeating the same request.
-    if crate::upgrade::floor::load()
-        .map_err(retryable_unavailable)?
-        .blocks_id(source.id)
-        && !previously_adopted
-    {
+    // cannot clear that fence by repeating the same request. When no floor is
+    // preloaded, always load it before consulting `previously_adopted` so a
+    // corrupt or unreadable floor is reported in the same order.
+    let blocked = match preloaded.floor {
+        Some(ledger) => ledger.blocks_id(source.id),
+        None => crate::upgrade::floor::load()
+            .map_err(retryable_unavailable)?
+            .blocks_id(source.id),
+    };
+    if blocked && !previously_adopted {
         return Err(unavailable(
             "This conversation was stopped for the update; its earlier provider is not attached",
         ));
@@ -439,7 +501,16 @@ fn restore_with_policy_for_start(
         super::super::agent_execution::flush_observations(host, source.id, instance)
             .map_err(retryable_unavailable)?;
     }
-    let result = restore_reserved(host, client, source, &proof, predecessor).map_err(setup_error);
+    let result = restore_reserved(
+        host,
+        client,
+        source,
+        &proof,
+        predecessor,
+        delivery,
+        preloaded,
+    )
+    .map_err(setup_error);
     drop(admission);
     result
 }
@@ -450,37 +521,56 @@ fn restore_reserved(
     source: &Session,
     proof: &HostSessionProof,
     predecessor: Option<uuid::Uuid>,
+    delivery: super::retained_actor::SnapshotDelivery,
+    preloaded: Preloaded<'_>,
 ) -> Result<ServerResponse, SetupError> {
-    let directory = registry::directory(Kind::Native).map_err(SetupError::Unavailable)?;
-    let record = registry::recovery_candidate(
-        &registry::socket(&directory, source.id),
-        Kind::Native,
-    ).map_err(SetupError::Unavailable)?
-    .ok_or_else(|| {
-        if let Some(reason) = super::super::state::stopped_upgrade_reason(host, source) {
-            SetupError::Refused(ProtocolError::new(
-                ProtocolErrorCode::UpdateRestartStopped,
-                chat::update_restart_stopped(&reason),
-                true,
-            ))
-        } else if source.proof.as_ref() != Some(proof)
-            && lost_daemon_chat(host, source, proof).is_some()
-        {
-            // Older attach-only windows retry this refusal. Updated ones
-            // can offer an explicit reopen of this verified saved chat.
-            SetupError::Refused(ProtocolError::new(
-                ProtocolErrorCode::TerminalNotFound,
-                "This conversation stopped when the background service disconnected. Nothing was resent.",
-                true,
-            ))
-        } else {
-            SetupError::Unavailable(
-                "The durable native holder is unavailable; this conversation was not restarted or resent".into(),
+    let (record, preinspected) = match preloaded
+        .record
+        .filter(|record| record.terminal == source.id)
+    {
+        Some(record) => (record.clone(), preloaded.inspection),
+        None => {
+            let directory = registry::directory(Kind::Native).map_err(SetupError::Unavailable)?;
+            let record = registry::recovery_candidate(
+                &registry::socket(&directory, source.id),
+                Kind::Native,
             )
+            .map_err(SetupError::Unavailable)?
+            .ok_or_else(|| {
+                if let Some(reason) = super::super::state::stopped_upgrade_reason(host, source) {
+                    SetupError::Refused(ProtocolError::new(
+                        ProtocolErrorCode::UpdateRestartStopped,
+                        chat::update_restart_stopped(&reason),
+                        true,
+                    ))
+                } else if source.proof.as_ref() != Some(proof)
+                    && lost_daemon_chat(host, source, proof).is_some()
+                {
+                    // Older attach-only windows retry this refusal. Updated ones
+                    // can offer an explicit reopen of this verified saved chat.
+                    SetupError::Refused(ProtocolError::new(
+                        ProtocolErrorCode::TerminalNotFound,
+                        "This conversation stopped when the background service disconnected. Nothing was resent.",
+                        true,
+                    ))
+                } else {
+                    SetupError::Unavailable(
+                        "The durable native holder is unavailable; this conversation was not restarted or resent".into(),
+                    )
+                }
+            })?;
+            (record, None)
         }
-    })?;
+    };
     if Handle::is_remote_record(&record) {
-        return super::retained_actor::restore_for_start(host, client, source, proof, record);
+        return match preinspected {
+            Some(inspection) => super::retained_actor::restore_with_inspection_for_start(
+                host, client, source, proof, record, inspection, delivery,
+            ),
+            None => super::retained_actor::restore_for_start(
+                host, client, source, proof, record, delivery,
+            ),
+        };
     }
     if chat::runtime::supports_retained_json_lines(source.launch.provider) {
         return Err("The retained actor owner uses an unsupported private protocol; its owner and evidence were preserved".into());
@@ -544,6 +634,7 @@ fn restore_reserved(
         &recovery,
         execution_registry.as_ref(),
         predecessor,
+        delivery,
     );
     let failure_sources = result.as_ref().err().map(|_| {
         // A failure should remain visible to panes that hold any exact issued
@@ -627,6 +718,21 @@ pub(super) fn lost_daemon_chat(
     .then_some(held)
 }
 
+/// What still names the chat that a lost daemon ran, where [`lost_daemon_chat`]
+/// is `held` for `source`: its agent does, and its pane, which may have the
+/// conversation's name where the agent doesn't.
+pub(super) fn lost_daemon_sources(held: &Session, source: &Session) -> Vec<Session> {
+    let saved = Session {
+        proof: held.proof.clone(),
+        ..source.clone()
+    };
+    if saved == *held {
+        vec![saved]
+    } else {
+        vec![held.clone(), saved]
+    }
+}
+
 fn restore_authenticated(
     host: &SharedHost,
     client: ClientId,
@@ -636,6 +742,7 @@ fn restore_authenticated(
     recovery: &chat::native_holder::Recovery,
     execution_registry: Option<&super::super::agent_execution::SharedRegistry>,
     predecessor: Option<uuid::Uuid>,
+    delivery: super::retained_actor::SnapshotDelivery,
 ) -> Result<ServerResponse, SetupError> {
     let mut retained: Vec<_> = recovery
         .previous_sources
@@ -819,10 +926,6 @@ fn restore_authenticated(
             "Native adoption was interrupted before its paired ownership could be installed".into(),
         ));
     }
-    let observation = Observation {
-        after_generation: handle.observe_next_update(),
-        ..Observation::default()
-    };
     let previous_sources = retained_upgrade_sources(sources, &session);
     let subscribers = if client == 0 {
         BTreeMap::new()
@@ -832,6 +935,10 @@ fn restore_authenticated(
     let observations = if client == 0 {
         BTreeMap::new()
     } else {
+        let observation = Observation {
+            after_generation: handle.observe_next_update(),
+            ..Observation::default()
+        };
         BTreeMap::from([(client, observation)])
     };
     let stream = super::presentation::ChatStream::shared(
@@ -849,8 +956,11 @@ fn restore_authenticated(
         completion_observed: false,
     };
     drop(state);
-    let response =
-        session_snapshot(&record.session(), &record.handle()).map_err(SetupError::Unavailable)?;
+    let response = super::retained_actor::deliver_adoption_snapshot(
+        delivery,
+        &record.session(),
+        &record.handle(),
+    )?;
     #[cfg(test)]
     BEFORE_PUBLICATION.with(|slot| {
         if let Some(action) = slot.borrow_mut().take() {
@@ -1243,7 +1353,7 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
             taking_up.settled(host, Kind::Native, record.terminal, Left::Returning);
             return true;
         }
-        let otherwise = match reattach_orphan(host, record, &proof, preserved, |orphan| {
+        let otherwise = match reattach_orphan(host, record, &proof, &stopped, preserved, |orphan| {
             begun.first(orphan)
         }) {
             // One that is still being reattached can fail and give its room back.
@@ -1260,7 +1370,7 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
             taking_up.interrupt();
             Left::Returning
         } else {
-            match reattach_orphan(host, record, &proof, preserved, |_| true) {
+            match reattach_orphan(host, record, &proof, &stopped, preserved, |_| true) {
                 Err(error) => unattached(record, &error),
                 Ok(_) => Left::Refused,
             }
@@ -1278,6 +1388,8 @@ struct Orphan {
     confirmed: Option<String>,
     /// Whether a Codex holder's provider server has already exited.
     exited: bool,
+    /// Authenticated inspection of a retained helper from this discovery pass.
+    inspection: Option<Box<chat::runtime::ActorInspection>>,
 }
 
 impl Orphan {
@@ -1338,7 +1450,7 @@ pub(in crate::host) fn reattach_left<A>(
             return Ok(false);
         };
         // The start had already found that no update stopped it.
-        reattach(host, record, &orphan, true).map(|()| true)
+        reattach(host, record, orphan, true, None, false).map(|()| true)
     });
     match reattached {
         Ok(true) => None,
@@ -1354,6 +1466,7 @@ fn reattach_orphan(
     host: &SharedHost,
     record: &registry::Record,
     proof: &HostSessionProof,
+    floor: &crate::upgrade::floor::Ledger,
     preserved: &std::collections::BTreeSet<TerminalId>,
     begin: impl FnOnce(&Orphan) -> bool,
 ) -> Result<bool, ProtocolError> {
@@ -1361,8 +1474,8 @@ fn reattach_orphan(
     if !begin(&orphan) {
         return Ok(false);
     }
-    let id = orphan.source.id;
-    reattach(host, record, &orphan, preserved.contains(&id)).map(|()| true)
+    let previously_adopted = preserved.contains(&orphan.source.id);
+    reattach(host, record, orphan, previously_adopted, Some(floor), true).map(|()| true)
 }
 
 /// Which conversation the helper says it has.
@@ -1376,9 +1489,10 @@ fn inspect_orphan(
         taking_up.ask(ACTOR_INSPECTION, |answer_by| {
             Handle::inspect_remote_until(record, proof.clone(), answer_by).map(|inspection| {
                 Orphan {
-                    source: inspection.source,
-                    confirmed: inspection.state.session_id,
+                    source: inspection.source.clone(),
+                    confirmed: inspection.state.session_id.clone(),
                     exited: false,
+                    inspection: Some(Box::new(inspection)),
                 }
             })
         })
@@ -1389,6 +1503,7 @@ fn inspect_orphan(
                     source: recovery.source,
                     confirmed: recovery.confirmed_thread,
                     exited,
+                    inspection: None,
                 },
             )
         })
@@ -1399,11 +1514,19 @@ fn inspect_orphan(
 fn reattach(
     host: &SharedHost,
     record: &registry::Record,
-    orphan: &Orphan,
+    orphan: Orphan,
     previously_adopted: bool,
+    floor: Option<&crate::upgrade::floor::Ledger>,
+    reuse_inspection: bool,
 ) -> Result<(), ProtocolError> {
     if Handle::is_remote_record(record) {
-        if super::retained_actor::finish_interrupted_exit(host, record).map_err(|error| {
+        if match orphan.inspection.as_deref() {
+            Some(inspection) => super::retained_actor::finish_interrupted_exit_with_inspection(
+                host, record, inspection,
+            ),
+            None => super::retained_actor::finish_interrupted_exit(host, record),
+        }
+        .map_err(|error| {
             retryable_unavailable(format!(
                 "An interrupted exit could not be finished: {error}"
             ))
@@ -1413,7 +1536,25 @@ fn reattach(
     } else if orphan.exited && finish_exited_codex_orphan(host, record, &orphan.source)? {
         return Ok(());
     }
-    restore_with_policy_for_start(host, 0, &orphan.source, None, previously_adopted).map(|_| ())
+    let preloaded = Preloaded {
+        floor,
+        record: Some(record),
+        inspection: if reuse_inspection {
+            orphan.inspection
+        } else {
+            None
+        },
+    };
+    restore_with_policy_for_start(
+        host,
+        0,
+        &orphan.source,
+        None,
+        previously_adopted,
+        super::retained_actor::SnapshotDelivery::Discard,
+        preloaded,
+    )
+    .map(|_| ())
 }
 
 struct ExitedReleaseGuard<'a> {
@@ -1633,6 +1774,7 @@ mod tests {
                 source,
                 confirmed: confirmed.map(Into::into),
                 exited: false,
+                inspection: None,
             }
         };
         let begun = Begun::default();

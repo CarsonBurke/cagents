@@ -129,6 +129,7 @@ impl Runtime {
         if self.snapshot.busy && !snapshot.busy {
             self.stopped_turn = None;
         }
+        self.task_stops.follow(&self.snapshot, &snapshot);
         let now = chat::now_ms().unwrap_or_default();
         // Details of a run that is no longer scheduled are not shown again
         // should another of its name be.
@@ -236,10 +237,25 @@ impl Runtime {
     /// reported, falling back to local change tracking for older daemons.
     pub(in crate::app) fn observe_plan(&mut self, snapshot: &Snapshot) -> bool {
         let pinned = self.snapshot.pinned_plan(self.plan_turn).is_some();
+        let was_finished = !self.snapshot.plan.is_empty()
+            && self
+                .snapshot
+                .plan
+                .iter()
+                .all(|step| step.status == chat::PlanState::Done);
+        let replaced = snapshot.plan != self.snapshot.plan
+            && (was_finished
+                || !snapshot
+                    .plan
+                    .iter()
+                    .any(|step| self.snapshot.plan.iter().any(|prev| prev.text == step.text)));
         if let Some(turn) = snapshot.plan_turn {
             self.plan_turn = turn;
         } else if snapshot.plan != self.snapshot.plan {
             self.plan_turn = snapshot.turn_generation;
+        }
+        if !pinned || snapshot.pinned_plan(self.plan_turn).is_none() || replaced {
+            self.plan_collapsed = false;
         }
         pinned
     }

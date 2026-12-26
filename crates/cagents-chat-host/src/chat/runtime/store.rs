@@ -2046,7 +2046,10 @@ impl Store {
                             projected.push(nonfatal(warning));
                         }
                     }
-                    Event::TurnStarted | Event::Status { .. } => {
+                    Event::TurnStarted
+                    | Event::Status { .. }
+                    | Event::Composer { .. }
+                    | Event::ComposerCleared => {
                         projected.push(event);
                     }
                     _ => return Err("Unexpected event while projecting an ACP queued turn".into()),

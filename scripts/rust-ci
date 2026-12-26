@@ -79,8 +79,7 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
                  harness, and the tests that had run there for over a minute
   hidden_scripts what `hide-scripts` took away and a failed lane's log names
 
-Only the lanes in LANES run here, and on main nowhere else. The rest need the
-build host.
+Every test lane runs here, and on main nowhere else.
 """
 import argparse
 import json
@@ -107,7 +106,7 @@ import script_reads
 import warm_target
 
 # Every push to main runs them all; a request names some.
-LANES = ("cli", "editor", "ui", "host")
+LANES = lane_manifest.GITHUB_LANES
 REQUESTED_LANES = ("ui", "host")
 # The steps that judge a lane.
 RUST_STEPS = {"Build and lint", "Test"}
@@ -124,7 +123,7 @@ REPOSITORY = "CarsonBurke/cagents"
 WAITING = ("queued", "pending", "requested", "waiting")
 # Branches' jobs run in this many concurrency groups, one at a time in each. GitHub
 # runs 20 jobs of the account at once and gives a free machine to any that waits, so
-# without them the lanes of main, up to eleven at once, would wait among all of those.
+# without them the lanes of main would wait among all of those.
 PLACES = tuple(f"place-{number}" for number in range(1, 13))
 # The step that decides whether a lane has to run, and refuses a bad request.
 PLAN_STEP = "Decide whether the lane has to run"
@@ -401,8 +400,10 @@ def shipped_command(root, lane):
     dev-dependencies turn on features in the packages it is made of, with the
     product's own identity, and with this workspace's code as a release has it."""
     package, executable = lane_manifest.PRODUCTS[lane]
+    features = lane_manifest.PRODUCT_FEATURES.get(lane, ())
+    selected = ["--features", ",".join(features)] if features else []
     return [str(root / "scripts/cargo-lane"), "--gate", "cargo", "check", "--locked", *RELEASE_CODE,
-            "--package", package, "--bin", executable]
+            "--package", package, *selected, "--bin", executable]
 
 
 def members(root):

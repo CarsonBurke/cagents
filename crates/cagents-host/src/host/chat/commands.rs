@@ -74,7 +74,7 @@ pub(in crate::host) struct Unanswered {
     sending: Option<Sending>,
     tried: bool,
     /// Where the message writes to the chat, to lift a Stop once accepted.
-    wrote: Option<(SharedHost, TerminalId, unfinished::Stops)>,
+    wrote: Option<(SharedHost, ClientId, TerminalId, unfinished::Stops)>,
 }
 
 impl Unanswered {
@@ -84,7 +84,8 @@ impl Unanswered {
         // refused, or is that sending, so its refusal is of them all.
         match self.answer.settle() {
             Ok(()) => {
-                if let Some((host, chat_id, stops)) = self.wrote {
+                if let Some((host, client, chat_id, stops)) = self.wrote {
+                    host.held_followups().sent(chat_id, client);
                     unfinished::wrote(&host, chat_id, unfinished::Who::Person, stops);
                 }
                 torture_fault::hit_if(
@@ -360,7 +361,7 @@ pub(super) fn begin_chat_command(
             })
         }) {
             chat::runtime::Delivery::Unanswered(unanswered) if aside => {
-                let wrote = writes.then(|| (Arc::clone(host), chat_id, stops));
+                let wrote = writes.then(|| (Arc::clone(host), client, chat_id, stops));
                 // One already sent under its key was noted then.
                 if let Some(again) = sending.take_if(|_| !tried.get()) {
                     again.withdraw();
@@ -411,6 +412,7 @@ pub(super) fn begin_chat_command(
         )
     })?;
     if writes {
+        host.held_followups().sent(chat_id, client);
         unfinished::wrote(host, chat_id, unfinished::Who::Person, stops);
     }
     if let Some(mode) = set_mode {
@@ -1436,6 +1438,7 @@ pub(super) fn process_inner(
                 (closed, _) => closed,
             }?;
             if for_good {
+                host.held_followups().closed(chat_id);
                 super::super::schedules::closed(host, chat_id);
             }
             Ok(closed)

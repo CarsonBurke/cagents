@@ -22,7 +22,9 @@ fn a_focused_card_is_ringed_not_lifted() {
             let hovered_card = hovered(false, &theme);
             assert_eq!(resting.outline_width, 0.0);
             assert!(focused.outline_width > 0.0, "selected: {selected}");
-            assert_eq!(focused.outline_color, design::accent_color(&theme));
+            assert_eq!(focused.outline_color, design::focus_edge(&theme));
+            assert_ne!(focused.outline_color, design::accent_color(&theme));
+            assert_ne!(resting.border_color, design::accent_color(&theme));
             assert_eq!(focused.background, resting.background);
             assert_eq!(hovered_card.outline_width, 0.0);
             if !selected {
@@ -34,7 +36,7 @@ fn a_focused_card_is_ringed_not_lifted() {
             let pressed_focused = pressed(true, &theme);
             assert_eq!(pressed_focused.background, hovered_card.background);
             assert!(pressed_focused.outline_width > 0.0);
-            // An open menu's accent border stays under the ring.
+            // An open menu's neutral border stays under the focus edge.
             assert_eq!(focused.border_color, resting.border_color);
         }
     }
@@ -1931,6 +1933,62 @@ fn a_cards_agents_are_one_counted_mark_that_focuses_the_most_urgent() {
             .iter()
             .any(|name| name.starts_with("Focus Run the tests, Waiting for your permission; ")),
         "{names:?}"
+    );
+    // Titled sessions name their providers in the tooltip; untitled ones
+    // already lead with them.
+    let tip = state.sessions_tip(&card);
+    assert!(
+        tip.contains("Run the tests · Claude Code: Waiting for your permission"),
+        "{tip}"
+    );
+    assert!(tip.contains("\nCodex: Working"), "{tip}");
+    assert!(!tip.contains("Codex · Codex"), "{tip}");
+}
+
+#[test]
+fn failed_and_limited_agents_keep_a_visible_mark_beside_the_cards_agents() {
+    use crate::agent::Provider;
+    use crate::agent::standing::{Failure, Standing};
+    use cosmic::iced::advanced::{layout, widget::Tree};
+
+    let mut state = State::default();
+    let mut card = item("feat/limits", "atlas");
+    card.column = Column::Active;
+    let mut limited = session(1, Some(Provider::Claude), ActivityState::Idle);
+    limited.title = Some("Migrate store".into());
+    limited.standing = Some(Standing::Limited);
+    card.sessions = vec![limited];
+    connected(&mut state, 1, board(vec![card.clone()]));
+
+    let mut idle_card = card.clone();
+    idle_card.sessions[0].standing = Some(Standing::Idle);
+
+    let mark_width = |item: &Item| {
+        let mut element = state.agents(item).unwrap();
+        let mut tree = Tree::new(element.as_widget());
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(200.0, 40.0));
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits)
+            .size()
+            .width
+    };
+    let idle_width = mark_width(&idle_card);
+    let limited_width = mark_width(&card);
+    assert!(
+        limited_width > idle_width,
+        "a usage-limited agent should draw an attention mark beside its provider mark ({limited_width} <= {idle_width})"
+    );
+    card.sessions[0].standing = Some(Standing::Failed(Failure::Failed));
+    let failed_width = mark_width(&card);
+    assert!(
+        failed_width > idle_width,
+        "a failed agent should draw an attention mark beside its provider mark ({failed_width} <= {idle_width})"
+    );
+    assert_eq!(
+        state.sessions_tip(&card),
+        "Migrate store · Claude Code: Failed"
     );
 }
 

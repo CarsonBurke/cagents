@@ -571,7 +571,7 @@ impl Continuations {
         };
         if !runs && session.launch.session_id.is_none() {
             // Nothing says which conversation to open again.
-            give_up(host, held.run, None);
+            give_up(host, held.run, None, held.ended_turn);
             return Ok(None);
         }
         let accounts = AccountSelection::installation()?;

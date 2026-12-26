@@ -460,7 +460,10 @@ fn read(plans: &Path, path: &Path) -> Option<Vec<u8>> {
         .ok()?;
     // Where the file opened actually is, whatever the path's directories
     // turned into on the way.
+    #[cfg(target_os = "linux")]
     let opened = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+    #[cfg(target_os = "macos")]
+    let opened = crate::fs_safety::descriptor_path(file.as_raw_fd()).ok()?;
     if !opened.starts_with(&plans) || !markdown(&opened) || !file.metadata().ok()?.is_file() {
         return None;
     }

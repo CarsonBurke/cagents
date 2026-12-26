@@ -655,12 +655,24 @@ pub unsafe fn prepare_daemon_admission(
 ) -> Result<DaemonAdmission, HostError> {
     use crate::instance::DaemonAdmissionGuard;
     let mut passed = supervision.take_fence();
+    #[cfg(target_os = "macos")]
+    let supervised = if let Some(successor) = supervision.successor() {
+        let paths = RuntimePaths::discover()?;
+        successor.validate_lease(&paths)?;
+        true
+    } else {
+        false
+    };
     let acquire = || {
         #[cfg(target_os = "macos")]
         if let Some(standby) = standby {
             return DaemonAdmissionGuard::acquire_for_standby(standby);
         }
-        DaemonAdmissionGuard::acquire_after(passed.take())
+        #[cfg(target_os = "macos")]
+        if supervised {
+            return DaemonAdmissionGuard::acquire_supervised(&mut passed);
+        }
+        DaemonAdmissionGuard::acquire_after_retryable(&mut passed)
     };
     let admission = wait_for_daemon_admission(
         acquire,
@@ -757,6 +769,9 @@ fn wait_for_deferred_maintenance(wake: &wake::Wake, delay: Duration) -> bool {
     let Some(generation) = wake.generation() else {
         return false;
     };
+    if delay.is_zero() {
+        return true;
+    }
     wake.wait(generation, Some(delay)) && !daemon::termination_requested()
 }
 
@@ -790,14 +805,22 @@ fn start_deferred_maintenance() -> DeferredMaintenance {
     DeferredMaintenance { wake }
 }
 
-fn start_transcript_collection(host: std::sync::Weak<state::HostLock>) -> io::Result<()> {
+fn start_transcript_collection(
+    host: std::sync::Weak<state::HostLock>,
+    wake: Arc<wake::Wake>,
+    initial_delay: Duration,
+) -> io::Result<()> {
     use crate::chat::protocol::{TranscriptPrune, prune_saved_transcripts};
 
+    let mut next_wait = initial_delay;
     let mut failures = service::Backoff::new(TRANSCRIPT_COLLECTION_RETRY);
     service::spawn(
         "cagents-transcript-collect",
         TRANSCRIPT_COLLECTION_RETRY,
         move || {
+            if !wait_for_deferred_maintenance(&wake, next_wait) {
+                return service::Next::Stop;
+            }
             let Some(host) = host.upgrade() else {
                 return service::Next::Stop;
             };
@@ -806,7 +829,7 @@ fn start_transcript_collection(host: std::sync::Weak<state::HostLock>) -> io::Re
                     .map_err(|error| error.to_string())
             });
             drop(host);
-            let wait = match result {
+            next_wait = match result {
                 Ok(status) => {
                     failures.succeed();
                     match status {
@@ -819,7 +842,6 @@ fn start_transcript_collection(host: std::sync::Weak<state::HostLock>) -> io::Re
                     failures.fail()
                 }
             };
-            std::thread::sleep(wait);
             service::Next::Continue
         },
     )
@@ -875,13 +897,19 @@ fn start_runtime_collection(
     host: std::sync::Weak<state::HostLock>,
     root: std::path::PathBuf,
     recovered_archives: Option<Arc<Mutex<bool>>>,
+    wake: Arc<wake::Wake>,
 ) -> io::Result<()> {
     let mut next_daily_collection = std::time::Instant::now();
     let mut next_run_expiry = next_daily_collection;
     let mut closed_session_attention = notifications::orphaned::Scan::default();
     let mut ended_actors = chat::retained_actor::EndedActorCollection::default();
     let mut model = None;
-    runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, _| {
+    runtime_collector(
+        host,
+        wake,
+        DEFERRED_MAINTENANCE_DELAY,
+        RUNTIME_COLLECT_INTERVAL,
+        move |host, _| {
         if model.is_none() {
             let writer = host.services().workspace_registry();
             if let Some(writer) = writer {
@@ -953,19 +981,30 @@ fn start_runtime_collection(
     .map(drop)
 }
 
-/// Runs `pass` with the host every `interval` until the host is gone. Only the
-/// first pass is told it is first. A panicking pass is retried.
+/// Runs `pass` with the host after `initial_delay` and then every `interval`
+/// until `wake` stops or the host is gone. Only the first pass is told it is
+/// first. A panicking pass is retried.
 fn runtime_collector(
     host: std::sync::Weak<state::HostLock>,
+    wake: Arc<wake::Wake>,
+    initial_delay: Duration,
     interval: std::time::Duration,
     mut pass: impl FnMut(SharedHost, bool) + Send + 'static,
 ) -> io::Result<JoinHandle<()>> {
     let mut first = true;
-    service::periodic("cagents-runtime-collect", interval, move || {
+    let mut next_wait = initial_delay;
+    service::spawn("cagents-runtime-collect", interval, move || {
+        if !wait_for_deferred_maintenance(&wake, next_wait) {
+            return service::Next::Stop;
+        }
         let Some(host) = host.upgrade() else {
             return service::Next::Stop;
         };
+        // If `pass` panics, `service::spawn` already waits out its backoff
+        // before calling this step again.
+        next_wait = Duration::ZERO;
         pass(host, std::mem::replace(&mut first, false));
+        next_wait = interval;
         service::Next::Continue
     })
 }
@@ -1524,12 +1563,14 @@ fn open_workspace(
     unopened: UnopenedWorkspace,
 ) -> io::Result<(state::WorkspaceConnections, bool)> {
     // An update or its way back needs the registry as it was left.
-    let opened =
-        if require_durable_workspace || managed_candidate || unopened == UnopenedWorkspace::Left {
-            model::Registry::open()
-        } else {
-            model::Registry::open_or_repair()
-        };
+    let opened = if require_durable_workspace
+        || managed_candidate
+        || unopened != UnopenedWorkspace::Repaired
+    {
+        model::Registry::open()
+    } else {
+        model::Registry::open_or_repair()
+    };
     let mut registry = opened.map_err(|error| {
         io::Error::other(format!("Cannot reopen the shared workspace model: {error}"))
     })?;
@@ -1541,7 +1582,11 @@ fn open_workspace(
             "the agent concurrency limit cannot be configured; the default applies"
         ),
     }
-    prepare_workspace(registry, require_durable_workspace, managed_candidate)
+    prepare_workspace(
+        registry,
+        require_durable_workspace,
+        managed_candidate || unopened == UnopenedWorkspace::Refused,
+    )
 }
 
 /// Does a start's own work in `registry` and opens its writers.
@@ -1807,8 +1852,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let executable = crate::process::current_executable()?;
     let editor_requested =
         std::env::args_os().any(|arg| arg == crate::instance::CEDITOR_NOTIFICATION_ARGUMENT);
-    // Admission holds the launch fence through startup.
-    if editor_requested {
+    // Admission holds the launch fence through startup. A supervised trial or
+    // rollback was already handed over ahead of `current`.
+    if editor_requested && admission.supervision.successor().is_none() {
         crate::instance::validate_editor_daemon_version(&executable)?;
     }
     let notification_application =
@@ -1988,13 +2034,6 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         tracing::warn!(%error, "could not recover orphaned terminal freezes");
     }
     let host: SharedHost = Arc::new(crate::host::state::HostLock::new(state));
-    // Only the daemon that holds the saved state knows what the person allowed.
-    if saved_state_claim.is_some() {
-        host.phone_access().open(
-            receipt_root.join(phone_access::FILE),
-            crate::mobile::pairing::AuthorizedKeys::of_user(),
-        );
-    }
     #[cfg(target_os = "macos")]
     let mut local_publication = standby
         .as_mut()
@@ -2078,7 +2117,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     } else {
         UnopenedWorkspace::Repaired
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let unopened = if standby
         .as_ref()
         .is_some_and(|standby| standby.ended().is_some())
@@ -2182,6 +2221,16 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         } else {
             reserved_listener
         };
+    // Only the daemon that holds the saved state knows what the person allowed.
+    // Opened after Reception so the first answer doesn't wait on it, and before
+    // any request needing Everything or parked-terminal activation can run.
+    if saved_state_claim.is_some() {
+        host.phone_access().open(
+            receipt_root.join(phone_access::FILE),
+            crate::mobile::pairing::AuthorizedKeys::of_user(),
+        );
+    }
+    steps::done("phone access");
     let initialized = initialize_serving_host(
         &host,
         &paths,
@@ -2191,7 +2240,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         unopened,
         notification_application,
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let (Err(error), Some(standby)) = (&initialized, &standby) {
         standby.failed(error);
     }
@@ -2235,7 +2284,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     {
         tracing::warn!(%error, "could not keep which turns the update stopped");
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(ended) = standby.as_ref().and_then(daemon::standby::Activated::ended)
         && let Err(error) = update_recovery::continue_ended(&host, ended)
     {
@@ -2463,7 +2512,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let _tray = crate::tray::start(tally_updates, move || {
         Some(agent_execution::tally(&tally_host.upgrade()?))
     });
-    let mut deferred_maintenance = Some(start_deferred_maintenance());
+    let deferred_maintenance = start_deferred_maintenance();
+    let maintenance_wake = deferred_maintenance.wake();
+    let mut deferred_maintenance = Some(deferred_maintenance);
 
     let recovery_only = recovered_prepared
         || interrupted
@@ -2480,7 +2531,11 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         );
     }
     if !recovery_only
-        && let Err(error) = account_lifecycle::repair_released_home_markers(Arc::downgrade(&host))
+        && let Err(error) = account_lifecycle::repair_released_home_markers(
+            Arc::downgrade(&host),
+            Arc::clone(&maintenance_wake),
+            DEFERRED_MAINTENANCE_DELAY,
+        )
     {
         tracing::warn!(%error, "released account markers will not be repaired automatically");
     }
@@ -2493,7 +2548,11 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         if let Err(error) = crate::chat::runtime::start_final_snapshot_storage(&receipt_proof) {
             tracing::warn!(%error, "could not enable disk storage for final retained snapshots");
         }
-        if let Err(error) = start_transcript_collection(Arc::downgrade(&host)) {
+        if let Err(error) = start_transcript_collection(
+            Arc::downgrade(&host),
+            Arc::clone(&maintenance_wake),
+            DEFERRED_MAINTENANCE_DELAY,
+        ) {
             tracing::warn!(%error, "saved transcript cleanup service could not start");
         }
         if let Err(error) = transcript_prune::start(
@@ -2508,6 +2567,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             collect_host,
             runtime_root,
             recovered_archives.as_ref().map(|scope| scope.0.clone()),
+            maintenance_wake,
         ) {
             tracing::warn!(%error, "runtime directory caches will not be reclaimed automatically");
         }
@@ -2690,6 +2750,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .unwrap_or_else(|p| p.into_inner())
             .request_shutdown();
     }
+    let _supervised = supervised
+        .or_else(|| supervision.and_then(|supervision| supervise(supervision, &listener)));
     // One that ends before this couldn't start, though it answered clients.
     // Whoever sees that the start is finished can rely on this being said.
     host.services().supervisor().started();
@@ -2700,7 +2762,23 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         kept::recover_from_broken_current(&host, broken_current);
     }
     taking_up::again::start(&host);
+    // It goes by what the supervisor's line says from its first look on, and
+    // must be set with the initial board before clients waiting on startup are
+    // admitted. The background loop starts right after `open()` so its first
+    // step never races `!taking_up().is_open()`.
+    let network = match network::prepare(&host) {
+        Ok(network) => network,
+        Err(error) => {
+            tracing::warn!(%error, "this computer won't go on to new versions by itself");
+            None
+        }
+    };
     host.lifecycle().taking_up().open();
+    if let Some(network) = network
+        && let Err(error) = network.start(&host)
+    {
+        tracing::warn!(%error, "this computer won't go on to new versions by itself");
+    }
 
     let mut runtime_error = None;
     let mut ordinary_exit_drain: Option<crate::daemon::child_reaper::ExitDrain> = None;
@@ -2744,12 +2822,6 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
     #[cfg(target_os = "linux")]
     acknowledge_standby(standby.take());
-    let _supervised = supervised
-        .or_else(|| supervision.and_then(|supervision| supervise(supervision, &listener)));
-    // It goes by what the supervisor's line says from its first look on.
-    if let Err(error) = network::start(&host) {
-        tracing::warn!(%error, "this computer won't go on to new versions by itself");
-    }
     // The settlement thread authenticates the serving socket. Start it only
     // when synchronous startup work is done and the accept loop can answer.
     #[cfg(not(target_os = "macos"))]
@@ -2933,12 +3005,26 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             {
                 // The startup/reply guard, core seal and registration/reply
                 // acquisition fence share this one HostMutex transaction.
+                host.lifecycle().set_shutdown_waiting(None);
                 sealed_deliveries = Some(state.close_ordinary_exit_registration());
                 break;
             }
+            if ordinary_cleanup_finished {
+                let waiting = if state.ordinary_exit_cleanup_blocked() {
+                    "in-flight close replies or terminal retirements".into()
+                } else if !chat::retained_actor::startups_settled_for_exit(&state) {
+                    "pending native helpers to settle".into()
+                } else {
+                    format!("processes to exit ({})", drain.pending_description())
+                };
+                host.lifecycle().set_shutdown_waiting(Some(waiting));
+            }
         } else if exit_requested {
             match begin_ordinary_exit(&host, runtime_error.is_none()) {
-                OrdinaryExit::WaitingForControl => {}
+                OrdinaryExit::WaitingForControl => {
+                    host.lifecycle()
+                        .set_shutdown_waiting(Some("in-flight daemon requests".into()));
+                }
                 OrdinaryExit::CommittedUpgrade => {
                     daemon::supervision::SERVICE.leave();
                     break;
@@ -3171,6 +3257,8 @@ impl OwnerCleanupRetries {
 
     fn record_failure(&mut self, host: &SharedHost, error: &io::Error) {
         self.failed_attempts = (self.failed_attempts + 1).min(Self::MAX_FAILURES);
+        host.lifecycle()
+            .set_shutdown_waiting(Some(format!("cleanup retry after failure: {error}")));
         if let Some(delay) = Self::BACKOFF.get(usize::from(self.failed_attempts - 1)) {
             tracing::error!(name: "shutdown_cleanup_retry", %error, failed_attempts = self.failed_attempts, "Ordinary owner cleanup attempt failed; scheduling retry");
             self.retry_at = Some(Instant::now() + *delay);
@@ -3387,6 +3475,10 @@ fn finish_shutdown_owners(
     if close_deliveries {
         close_shutdown_deliveries(host, &deliveries);
     }
+    if !handles.is_empty() {
+        host.lifecycle()
+            .set_shutdown_waiting(Some(format!("{} terminal(s) to close", handles.len())));
+    }
     for result in finish_terminal_shutdown(&handles) {
         if let Err(error) = result {
             tracing::error!(%error, "daemon terminal shutdown left unconfirmed ownership; recovery evidence retained");
@@ -3394,6 +3486,9 @@ fn finish_shutdown_owners(
                 "terminal shutdown left unconfirmed ownership: {error}"
             )));
         }
+    }
+    if runtime_error.is_none() {
+        host.lifecycle().set_shutdown_waiting(None);
     }
     if !close_deliveries {
         let archive = host.exited_queue_archive();
@@ -3457,9 +3552,8 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
         )
     };
     // The next daemon opens each with the permission mode it has now.
-    for (session, _, _) in &chats {
-        agent_execution::continuation::last_look(host, session.id);
-    }
+    let ids: Vec<_> = chats.iter().map(|(session, _, _)| session.id).collect();
+    agent_execution::continuation::last_looks_at_exit(host, &ids);
     agent_execution::continuation::owe_ended_modes(host, &chats);
     if !upgrading && let Some(registry) = host.services().execution_registry() {
         registry
@@ -3469,6 +3563,13 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
     }
     let mut result = state::finish_upgrade(host);
     for (session, chat, instance) in chats {
+        if !upgrading {
+            host.lifecycle().set_shutdown_waiting(Some(format!(
+                "{} chat {} to close",
+                session.launch.provider.label(),
+                session.id
+            )));
+        }
         #[cfg(target_os = "linux")]
         let mut workspace_commit_deferred = false;
         #[cfg(not(target_os = "linux"))]
@@ -3583,6 +3684,8 @@ mod tests {
         let (passes, passed) = std::sync::mpsc::channel();
         let collector = runtime_collector(
             Arc::downgrade(&host),
+            Arc::new(wake::Wake::default()),
+            Duration::ZERO,
             std::time::Duration::from_millis(1),
             move |_host, first| {
                 passes.send(first).unwrap();
@@ -3600,6 +3703,90 @@ mod tests {
         collector
             .join()
             .expect("the collector stops once the host is gone");
+    }
+
+    #[test]
+    fn runtime_collector_defers_initial_delay_and_cancels_without_pinning_host() {
+        // Cancelling before the initial delay skips the first pass and never
+        // upgrades Weak<HostLock>.
+        let host = service::test_host();
+        let wake = Arc::new(wake::Wake::default());
+        let maintenance = DeferredMaintenance {
+            wake: Arc::clone(&wake),
+        };
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_in_worker = Arc::clone(&ran);
+        let collector = runtime_collector(
+            Arc::downgrade(&host),
+            wake,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            move |_host, _| {
+                ran_in_worker.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap();
+        assert_eq!(Arc::strong_count(&host), 1);
+        let stopping = Instant::now();
+        drop(maintenance);
+        collector.join().unwrap();
+        assert!(
+            stopping.elapsed() < Duration::from_secs(5),
+            "runtime collector did not cancel promptly before initial delay"
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+
+        // Once the initial delay elapses, the pass runs, drops its HostLock
+        // reference before parking in the periodic interval, and cancels
+        // promptly on stop.
+        let wake = Arc::new(wake::Wake::default());
+        let maintenance = DeferredMaintenance {
+            wake: Arc::clone(&wake),
+        };
+        let (passes, passed) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        let collector = runtime_collector(
+            Arc::downgrade(&host),
+            wake,
+            Duration::from_millis(150),
+            Duration::from_secs(60),
+            move |_host, first| {
+                passes.send((first, Instant::now())).unwrap();
+            },
+        )
+        .unwrap();
+        let (first, ran_at) = passed
+            .recv_timeout(Duration::from_secs(5))
+            .expect("runtime collector should run after initial delay");
+        assert!(first);
+        assert!(
+            ran_at.saturating_duration_since(started) >= Duration::from_millis(100),
+            "runtime collector ran before initial delay elapsed: {:?}",
+            ran_at.saturating_duration_since(started)
+        );
+        // Wait briefly for the worker to return from `pass` and drop its clone
+        // of `SharedHost` before asserting the strong count is back to 1.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&host) != 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            Arc::strong_count(&host),
+            1,
+            "runtime collector must not hold HostLock across periodic waits"
+        );
+        let stopping = Instant::now();
+        drop(maintenance);
+        collector.join().unwrap();
+        assert!(
+            stopping.elapsed() < Duration::from_secs(5),
+            "runtime collector did not cancel promptly during interval"
+        );
+        assert_eq!(
+            passed.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected),
+            "runtime collector ran an extra pass during cancellation"
+        );
     }
 
     #[test]

@@ -15,7 +15,6 @@ pub use crate::pinned_process::PinnedProcess;
 pub use crate::pinned_process::{PeerCredentials, peer_credentials};
 #[cfg(any(feature = "host", feature = "ui"))]
 pub mod codex_temp;
-#[cfg(target_os = "linux")]
 pub mod for_good;
 pub mod holder_registry;
 #[cfg(feature = "host")]
@@ -2185,5 +2184,7 @@ pub(crate) fn isolated_handoff_coordinator() -> bool {
     false
 }
 
+#[cfg(all(test, target_os = "macos", feature = "host"))]
+mod darwin_trial_admission;
 #[cfg(test)]
 mod tests;

@@ -11,11 +11,14 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import lane_manifest
 HANG_GUARD = 60
 VERSION = "0.2.5"
 TARGET = "x86_64-unknown-linux-gnu"
@@ -72,7 +75,6 @@ case "$1 $2" in
             *) exit 99 ;;
         esac
         printf '{"object":{"sha":"%s","type":"%s"}}\n' "$sha" "$kind" ;;
-    "api repos/"*/status\?per_page=100) cat "$FIXTURE/status-response" ;;
     "api --method")
         [[ $3 == GET ]] || exit 99
         case $4 in
@@ -81,10 +83,25 @@ case "$1 $2" in
                     repos/*/environments/update-status) cat "$FIXTURE/environment" ;;
                     repos/*/environments/update-status/deployment-branch-policies) cat "$FIXTURE/policies" ;;
                     repos/*/actions/workflows/release.yml/runs) cat "$FIXTURE/prepared-runs" ;;
+                    repos/*/actions/workflows/rust.yml/runs)
+                        page=1
+                        for arg in "$@"; do
+                            case $arg in page=*) page=${arg#page=} ;; esac
+                        done
+                        if [[ $page != 1 && -f $FIXTURE/rust-runs-page-$page ]]; then
+                            cat "$FIXTURE/rust-runs-page-$page"
+                        elif [[ $page == 1 ]]; then
+                            cat "$FIXTURE/rust-runs"
+                        else
+                            printf '{"workflow_runs":[]}\n'
+                        fi ;;
                     repos/*/actions/runs/*/attempts/*/jobs)
                         attempt=${4%/jobs}
                         run=${attempt%/attempts/*}
                         cat "$FIXTURE/prepared-jobs-${run##*/}-${attempt##*/}" ;;
+                    repos/*/actions/runs/*/jobs)
+                        run=${4%/jobs}
+                        cat "$FIXTURE/rust-jobs-${run##*/}" ;;
                     repos/*/actions/runs/*/artifacts)
                         run=${4%/artifacts}
                         cat "$FIXTURE/prepared-artifacts-${run##*/}" ;;
@@ -113,12 +130,13 @@ esac
 METADATA = r"""#!/bin/bash
 echo "release-metadata $*" >> "$FIXTURE/calls.log"
 [[ ! -e $FIXTURE/bundle-mismatch ]] || exit 1
-sha256sum < "$3/release-metadata.json" | cut -d' ' -f1
+dist=$3; [[ $1 != check-listed ]] || dist=${3%/*}
+sha256sum < "$dist/release-metadata.json" | cut -d' ' -f1
 """
 
 
 class ReleaseWorkflow(unittest.TestCase):
-    def test_the_hosted_workflow_requires_the_exact_commit_status_before_signing(self):
+    def test_the_hosted_workflow_requires_the_exact_commit_rust_tests_before_signing(self):
         release_jobs = jobs()
         admit, linux_shard, build, macos_shard, macos, macos_fallback, files, sign = (
             release_jobs[name]
@@ -130,7 +148,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("COMMIT: ${{ steps.admit.outputs.commit }}", gate)
         self.assertIn('run: scripts/release-actions require-tests "$COMMIT"', gate)
         self.assertNotIn("continue-on-error:", gate)
-        self.assertIn("statuses: read", admit)
+        self.assertNotIn("statuses: read", admit)
         self.assertIn("actions: read", admit)
         self.assertIn("prepared_linux: ${{ steps.prepared-linux.outputs.artifact_id }}", admit)
         self.assertIn("prepared_macos: ${{ steps.prepared-macos.outputs.artifact_id }}", admit)
@@ -513,10 +531,51 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertLess(sign.index("scripts/release-metadata assemble"), sign.index("RELEASE_SIGNING_KEY:"))
         self.assertIn("path: ${{ runner.temp }}/dist", sign.split("- name: Keep the signed bundle", 1)[1])
         self.assertIn("artifact-ids: ${{ needs.sign.outputs.artifact_id }}", publish)
-        self.assertEqual(publish.count("uses: actions/download-artifact@"), 1)
         self.assertIn("metadata_sha256: ${{ steps.sign.outputs.metadata_sha256 }}", sign)
-        self.assertIn("METADATA_SHA256: ${{ needs.sign.outputs.metadata_sha256 }}", publish)
-        self.assertIn('--expect-metadata "$METADATA_SHA256"', publish)
+        self.assertEqual(publish.count('--expect-metadata "$METADATA_SHA256"'), 2)
+        self.assertEqual(publish.count("METADATA_SHA256: ${{ needs.sign.outputs.metadata_sha256 }}"), 2)
+
+    def test_a_tag_publishes_the_complete_bundle_its_qualification_made(self):
+        release_jobs = jobs()
+        admit, files, sign, publish = (release_jobs[name] for name in ("admit", "files", "sign", "publish"))
+
+        def step(job, name):
+            return job.split(f"      - name: {name}\n", 1)[1].split("\n      - ", 1)[0]
+        # Only a finished qualification on main makes one, of the files it made and checked.
+        join = step(files, "Join both platforms' files into the complete bundle")
+        self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'", join)
+        self.assertLess(files.index("scripts/release-files check"), files.index("scripts/release-metadata assemble"))
+        for name, artifact in (("Keep the complete bundle for the commit's release", "qualified-release-"),
+                               ("Keep its metadata by itself", "qualified-release-metadata-")):
+            self.assertIn("if: steps.complete.outcome == 'success'", step(files, name))
+            self.assertIn(f"name: {artifact}${{{{ github.run_attempt }}}}\n", step(files, name))
+            # Failing to keep it leaves the commit qualified: its tag then takes the other way.
+            self.assertIn("continue-on-error: true", step(files, name))
+        # Whatever goes wrong while looking for it leaves the tag to the other way.
+        for name in ("Check for a complete bundle of both", "Take the metadata of the complete bundle",
+                     "Refresh the release notes in the metadata", "Keep the metadata for signing"):
+            self.assertIn("continue-on-error: true", step(admit, name))
+        self.assertIn("if: steps.admit.outputs.sign == 'true'", step(admit, "Check for a complete bundle of both"))
+        self.assertIn("if: steps.renote.outcome == 'success'", step(admit, "Keep the metadata for signing"))
+        self.assertIn("metadata: ${{ steps.metadata.outputs.artifact-id }}", admit)
+        self.assertNotIn("secrets.", admit)
+        for name in ("build-linux-shard", "build", "build-macos-shard", "build-macos", "build-macos-fallback", "files"):
+            condition = release_jobs[name].split("    if: >-\n", 1)[1].split("    runs-on:", 1)[0]
+            self.assertIn("needs.admit.outputs.sign == 'true' && needs.admit.outputs.metadata == ''", condition, name)
+        # Each step that fetches something belongs to one of the two ways.
+        whole, made = "if: needs.admit.outputs.metadata != ''\n", "if: needs.admit.outputs.metadata == ''\n"
+        for job, count in ((sign, (1, 3)), (publish, (2, 1))):
+            downloads = [part for part in job.split("\n      - ") if "uses: actions/download-artifact@" in part]
+            self.assertEqual((sum(whole in part for part in downloads), sum(made in part for part in downloads)), count)
+        signing = step(sign, "Sign the metadata") if "      - name: Sign the metadata\n" in sign else sign
+        self.assertIn("LISTED: ${{ needs.admit.outputs.metadata != '' && 'listed' || '' }}", signing)
+        taken = step(publish, "Take the complete bundle, which the qualification installed and ran")
+        self.assertIn("run-id: ${{ needs.admit.outputs.complete_run }}", taken)
+        self.assertIn("artifact-ids: ${{ needs.admit.outputs.complete }}", taken)
+        draft = step(publish, "Verify the complete bundle against what was signed, then upload it as a draft")
+        self.assertIn(whole, draft)
+        self.assertIn("--draft --smoke-tested", draft)
+        self.assertEqual(publish.count("--smoke-tested"), 1)
 
 
 class ReleaseActions(unittest.TestCase):
@@ -914,43 +973,240 @@ class ReleaseActions(unittest.TestCase):
     def log_gh(self):
         return (self.root / "gh.log").read_text()
 
-    def test_require_tests_only_accepts_passing_status_for_exact_commit(self):
+    RUST_LANES = lane_manifest.GITHUB_LANES
+
+    def test_rust_test_lanes_match_lane_manifest_github_lanes(self):
+        script = (ROOT / "scripts/release-actions").read_text()
+        match = re.search(r"^RUST_TEST_LANES=\(([^)]+)\)$", script, re.MULTILINE)
+        self.assertIsNotNone(match)
+        self.assertEqual(tuple(match.group(1).split()), lane_manifest.GITHUB_LANES)
+
+    def test_rust_ignored_paths_match_rust_compile_workflow(self):
+        compile_workflow = (ROOT / ".github/workflows/rust-compile.yml").read_text()
+        block = compile_workflow.split("paths-ignore:\n", 1)[1].split("\n\n", 1)[0]
+        ignored = [line.strip().lstrip("- ").strip('"') for line in block.splitlines() if line.strip().startswith("-")]
+        self.assertEqual(ignored, ["docs/**.md", "website/**", "mobile/**"])
+        script = (ROOT / "scripts/release-actions").read_text()
+        self.assertIn("docs/*.md|website/*|mobile/*) return 0 ;;", script)
+
+    def rust_run(self, sha, run_id, *, event="workflow_run", conclusion="success", status="completed",
+                 head_sha=None, head_branch="main", repo_id=94, head_repo_id=94, title=None,
+                 path=".github/workflows/rust.yml", html_url=None):
+        if title is None:
+            title = f"Rust at {sha}" if event == "workflow_run" else "Rust"
+        return {
+            "id": run_id, "path": path, "event": event, "status": status, "conclusion": conclusion,
+            "head_branch": head_branch, "head_sha": head_sha or sha, "display_title": title,
+            "html_url": f"https://github.com/CarsonBurke/cagents/actions/runs/{run_id}" if html_url is None else html_url,
+            "repository": {"id": repo_id}, "head_repository": {"id": head_repo_id},
+        }
+
+    def write_rust_jobs(self, run_id, lane_conclusions=None, *, extra_jobs=()):
+        if lane_conclusions is None:
+            lane_conclusions = dict.fromkeys(self.RUST_LANES, "success")
+        jobs = [{"name": f"Rust {lane}", "status": "completed", "conclusion": conclusion}
+                for lane, conclusion in lane_conclusions.items()]
+        jobs.extend(extra_jobs)
+        (self.root / f"rust-jobs-{run_id}").write_text(json.dumps({"jobs": jobs}))
+
+    def test_require_tests_accepts_passing_six_lane_github_rust_run_and_refuses_incomplete_or_foreign_runs(self):
         sha = self.tag("0.2.5", "security", "actions")
         other_sha = "a" * 40
-        other_check = {"context": "another-check", "state": "success"}
-        verdict = {"context": "cagents/fw16-tests", "state": "success"}
-        status_response = self.root / "status-response"
+        rust_runs = self.root / "rust-runs"
 
+        # API error reading runs exits 1, not 3.
         self.assertEqual(self.run_actions("require-tests", sha).returncode, 1, "API error")
-        for resolved, statuses, code in (
-            (sha, [other_check], 3),
-            (sha, [other_check, verdict | {"state": "failure"}], 3),
-            (sha, [other_check, verdict | {"state": "pending"}], 3),
-            (other_sha, [verdict], 1),
-            (sha, [other_check, verdict], 0),
-        ):
-            with self.subTest(resolved=resolved, statuses=statuses):
-                status_response.write_text(json.dumps({"sha": resolved, "statuses": statuses}))
+
+        # Malformed JSON or non-array workflow_runs/jobs exits 1, not 3.
+        rust_runs.write_text('{"message": "not runs"}')
+        self.assertEqual(self.run_actions("require-tests", sha).returncode, 1, "missing workflow_runs array")
+        rust_runs.write_text("{not json")
+        self.assertEqual(self.run_actions("require-tests", sha).returncode, 1, "malformed runs JSON")
+        rust_runs.write_text(json.dumps({"workflow_runs": [self.rust_run(sha, 98)]}))
+        (self.root / "rust-jobs-98").write_text('{"message": "not jobs"}')
+        self.assertEqual(self.run_actions("require-tests", sha).returncode, 1, "missing jobs array")
+
+        # Missing, failed, cancelled, dispatched, fork, wrong-repo, wrong-workflow, wrong-branch,
+        # mismatched display_title, incomplete 4-lane, duplicate/in-progress jobs, and all-skipped
+        # runs are all refused with exit 3.
+        refused_cases = (
+            ("empty", [], {}),
+            ("failed", [self.rust_run(sha, 10, conclusion="failure")], {}),
+            ("in_progress", [self.rust_run(sha, 11, status="in_progress", conclusion=None)], {}),
+            ("workflow_dispatch", [self.rust_run(sha, 12, event="workflow_dispatch", title=f"Rust at {sha}")],
+             {12: (dict.fromkeys(self.RUST_LANES, "success"), ())}),
+            ("fork", [self.rust_run(sha, 13, head_repo_id=99)],
+             {13: (dict.fromkeys(self.RUST_LANES, "success"), ())}),
+            ("wrong_repo_id", [self.rust_run(sha, 131, repo_id=99)],
+             {131: (dict.fromkeys(self.RUST_LANES, "success"), ())}),
+            ("wrong_workflow_path", [self.rust_run(sha, 132, path=".github/workflows/other.yml")],
+             {132: (dict.fromkeys(self.RUST_LANES, "success"), ())}),
+            ("other_branch", [self.rust_run(sha, 14, head_branch="feature")],
+             {14: (dict.fromkeys(self.RUST_LANES, "success"), ())}),
+            ("head_sha_only_on_workflow_run",
+             [self.rust_run(other_sha, 15, head_sha=sha, title=f"Rust at {other_sha}")],
+             {15: (dict.fromkeys(self.RUST_LANES, "success"), ())}),
+            ("only_four_lanes", [self.rust_run(sha, 16)],
+             {16: (dict.fromkeys(("cli", "editor", "ui", "host"), "success"), ())}),
+            ("all_six_skipped", [self.rust_run(sha, 17)],
+             {17: (dict.fromkeys(self.RUST_LANES, "skipped"), ())}),
+            ("one_lane_cancelled", [self.rust_run(sha, 18)],
+             {18: (dict.fromkeys(self.RUST_LANES, "success") | {"cef": "cancelled"}, ())}),
+            ("duplicate_lane_job", [self.rust_run(sha, 181)],
+             {181: (dict.fromkeys(self.RUST_LANES, "success"),
+                    ({"name": "Rust cef", "status": "in_progress", "conclusion": None},))}),
+            ("in_progress_lane_job", [self.rust_run(sha, 182)],
+             {182: (dict.fromkeys(("cli", "editor", "ui", "host", "dictate"), "success"),
+                    ({"name": "Rust cef", "status": "in_progress", "conclusion": None},))}),
+        )
+        for label, runs, run_jobs in refused_cases:
+            with self.subTest(case=label):
+                rust_runs.write_text(json.dumps({"workflow_runs": runs}))
+                for run_id, (conclusions, extra) in run_jobs.items():
+                    self.write_rust_jobs(run_id, conclusions, extra_jobs=extra)
                 result = self.run_actions("require-tests", sha)
-                self.assertEqual(result.returncode, code, result.stderr)
-        self.assertIn(f"/commits/{sha}/status?per_page=100", (self.root / "gh.log").read_text())
+                self.assertEqual(result.returncode, 3, f"{label}: {result.stderr}")
+                self.assertIn("has no passing GitHub Rust run covering all six lanes", result.stderr)
 
-    def test_record_tests_only_reports_a_passing_sentinel_verdict_for_exact_commit(self):
+        # Passing 6-lane workflow_run (including with a newer head_sha, ", where it compiles",
+        # skipped unchanged lanes, or an older passing run behind a newer all-skipped run)
+        # and passing 6-lane push run all exit 0.
+        accepted_cases = (
+            ("workflow_run_newer_head_sha",
+             [self.rust_run(sha, 20, head_sha=other_sha)],
+             {20: dict.fromkeys(self.RUST_LANES, "success")}),
+            ("where_it_compiles_all_green",
+             [self.rust_run(sha, 21, title=f"Rust at {sha}, where it compiles")],
+             {21: dict.fromkeys(self.RUST_LANES, "success")}),
+            ("unchanged_lanes_skipped",
+             [self.rust_run(sha, 22)],
+             {22: dict.fromkeys(self.RUST_LANES, "success") | {"cef": "skipped", "dictate": "skipped"}}),
+            ("older_passing_behind_newer_all_skipped",
+             [self.rust_run(sha, 221), self.rust_run(sha, 222)],
+             {221: dict.fromkeys(self.RUST_LANES, "success"),
+              222: dict.fromkeys(self.RUST_LANES, "skipped")}),
+            ("push_event",
+             [self.rust_run(sha, 23, event="push")],
+             {23: dict.fromkeys(self.RUST_LANES, "success")}),
+        )
+        for label, runs, run_jobs in accepted_cases:
+            with self.subTest(case=label):
+                rust_runs.write_text(json.dumps({"workflow_runs": runs}))
+                for run_id, conclusions in run_jobs.items():
+                    self.write_rust_jobs(run_id, conclusions)
+                result = self.run_actions("require-tests", sha)
+                self.assertEqual(result.returncode, 0, f"{label}: {result.stderr}")
+
+        # Missing jobs response for a matching run is an API error (exit 1), not exit 3.
+        rust_runs.write_text(json.dumps({"workflow_runs": [self.rust_run(sha, 99)]}))
+        self.assertEqual(self.run_actions("require-tests", sha).returncode, 1)
+
+    def test_require_tests_paginates_rust_runs_and_inherits_across_paths_ignore_commits(self):
+        tested_sha = self.tag("0.2.5", "security", "actions")
+        # A release-summary commit touching only website/releases.json and a docs/*.md commit
+        # never trigger rust-compile.yml and inherit their tested parent's passing verdict.
+        website = self.repo / "website/releases.json"
+        website.parent.mkdir(parents=True, exist_ok=True)
+        website.write_text('[{"tag": "v0.2.5"}]\n')
+        self.git("add", "website/releases.json")
+        self.git("commit", "-qm", "docs(release): add v0.2.5 summary")
+        summary_sha = self.git("rev-parse", "HEAD")
+
+        doc = self.repo / "docs/sub/guide.md"
+        doc.parent.mkdir(parents=True, exist_ok=True)
+        doc.write_text("# Guide\n")
+        self.git("add", "docs/sub/guide.md")
+        self.git("commit", "-qm", "docs: add guide")
+        doc_sha = self.git("rev-parse", "HEAD")
+
+        # Touching a non-ignored file alongside website/ does NOT inherit the parent's verdict.
+        (self.repo / "src/extra.rs").write_text("// code\n")
+        website.write_text('[{"tag": "v0.2.5", "extra": true}]\n')
+        self.git("add", "src/extra.rs", "website/releases.json")
+        self.git("commit", "-qm", "feat: code and summary")
+        code_sha = self.git("rev-parse", "HEAD")
+
+        # Put 100 unrelated runs on page 1 and the passing run for tested_sha on page 2.
+        unrelated = [self.rust_run("b" * 40, 1000 + i) for i in range(100)]
+        (self.root / "rust-runs").write_text(json.dumps({"workflow_runs": unrelated}))
+        (self.root / "rust-runs-page-2").write_text(json.dumps({"workflow_runs": [self.rust_run(tested_sha, 500)]}))
+        self.write_rust_jobs(500)
+
+        for sha in (tested_sha, summary_sha, doc_sha):
+            result = self.run_actions("require-tests", sha)
+            self.assertEqual(result.returncode, 0, f"{sha}: {result.stderr}")
+        refused = self.run_actions("require-tests", code_sha)
+        self.assertEqual(refused.returncode, 3, refused.stderr)
+
+        # test-verdicts resolves both summary_sha and doc_sha to tested_sha and paginates to page 2.
+        verdicts = self.run_actions("test-verdicts", summary_sha, doc_sha, code_sha)
+        self.assertEqual(verdicts.returncode, 0, verdicts.stderr)
+        self.assertEqual(json.loads(verdicts.stdout), {"verdicts": {
+            summary_sha: True, doc_sha: True, code_sha: None,
+        }})
+        # record-tests posts the status against summary_sha with tested_sha's passing run URL.
+        recorded = self.run_actions("record-tests", summary_sha)
+        self.assertEqual(recorded.returncode, 0, recorded.stderr)
+        self.assertIn(f"/statuses/{summary_sha} -f context=cagents/fw16-tests -f state=success "
+                      f"-f description=Every Rust test lane passed on GitHub "
+                      f"-f target_url=https://github.com/CarsonBurke/cagents/actions/runs/500",
+                      self.log_gh())
+
+    def test_record_tests_takes_verdict_from_github_rust_run_and_records_status(self):
         sha = "a" * 40
-        good = {"sha": sha, "passed": True}
-        for verdict in (good | {"passed": False}, good | {"sha": "b" * 40}, good | {"outside_code": ["ui"]}):
-            with self.subTest(verdict=verdict):
-                result = self.run_actions("record-tests", sha, stdin=json.dumps(verdict))
-                self.assertIn("has no passing fw16 sentinel verdict", result.stderr)
-        self.assertFalse((self.root / "gh.log").exists(), "an invalid verdict reached GitHub")
+        rust_runs = self.root / "rust-runs"
+        rust_runs.write_text(json.dumps({"workflow_runs": [self.rust_run(sha, 30, conclusion="failure")]}))
+        result = self.run_actions("record-tests", sha)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("has no passing GitHub Rust run covering all six lanes", result.stderr)
+        self.assertNotIn(f"/statuses/{sha}", self.log_gh())
 
-        result = self.run_actions("record-tests", sha, stdin=json.dumps(good))
+        rust_runs.write_text(json.dumps({"workflow_runs": [self.rust_run(sha, 31)]}))
+        self.write_rust_jobs(31)
+        result = self.run_actions("record-tests", sha)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"/statuses/{sha} -f context=cagents/fw16-tests -f state=success",
-                      (self.root / "gh.log").read_text())
+        self.assertIn(f"/statuses/{sha} -f context=cagents/fw16-tests -f state=success "
+                      f"-f description=Every Rust test lane passed on GitHub "
+                      f"-f target_url=https://github.com/CarsonBurke/cagents/actions/runs/31",
+                      self.log_gh())
+        # Empty html_url omits target_url cleanly.
+        rust_runs.write_text(json.dumps({"workflow_runs": [self.rust_run(sha, 32, html_url="")]}))
+        self.write_rust_jobs(32)
+        result = self.run_actions("record-tests", sha)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"/statuses/{sha} -f context=cagents/fw16-tests -f state=success "
+                      f"-f description=Every Rust test lane passed on GitHub\n",
+                      self.log_gh())
         (self.root / "status-write-fails").touch()
-        result = self.run_actions("record-tests", sha, stdin=json.dumps(good))
-        self.assertIn("cannot record the fw16 test status", result.stderr)
+        result = self.run_actions("record-tests", sha)
+        self.assertIn("cannot record the GitHub test status", result.stderr)
+
+    def test_test_verdicts_reports_pass_fail_and_pending_from_one_rust_runs_read(self):
+        passed_sha, failed_sha, timed_out_sha, startup_sha, pending_sha, four_lane_sha = (
+            "1" * 40, "2" * 40, "5" * 40, "6" * 40, "3" * 40, "4" * 40,
+        )
+        (self.root / "rust-runs").write_text(json.dumps({"workflow_runs": [
+            self.rust_run(passed_sha, 40, conclusion="failure"),
+            self.rust_run(passed_sha, 41, conclusion="success"),
+            self.rust_run(failed_sha, 42, conclusion="failure"),
+            self.rust_run(timed_out_sha, 45, conclusion="timed_out"),
+            self.rust_run(startup_sha, 46, conclusion="startup_failure"),
+            self.rust_run(pending_sha, 43, status="in_progress", conclusion=None),
+            self.rust_run(four_lane_sha, 44, conclusion="success"),
+        ]}))
+        self.write_rust_jobs(41)
+        self.write_rust_jobs(44, dict.fromkeys(("cli", "editor", "ui", "host"), "success"))
+        result = self.run_actions("test-verdicts", passed_sha, failed_sha, timed_out_sha,
+                                  startup_sha, pending_sha, four_lane_sha)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"verdicts": {
+            passed_sha: True, failed_sha: False, timed_out_sha: False,
+            startup_sha: False, pending_sha: None, four_lane_sha: None,
+        }})
+        self.assertEqual(self.log_gh().count("actions/workflows/rust.yml/runs"), 1)
+        self.assertNotEqual(self.run_actions("test-verdicts", "not-a-sha").returncode, 0)
+        (self.root / "rust-runs").unlink()
+        self.assertNotEqual(self.run_actions("test-verdicts", passed_sha).returncode, 0)
 
     def prepared_run(self, sha, run_id, attempt=1, conclusion="success"):
         return {
@@ -1032,7 +1288,24 @@ class ReleaseActions(unittest.TestCase):
         self.assertIn("/runs/27/artifacts -f name=qualified-macos-2", self.log_gh())
         bad = self.find_bundle(sha, "windows")
         self.assertNotEqual(bad.returncode, 0)
-        self.assertIn("must be linux or macos", bad.stderr)
+        self.assertIn("must be linux, macos or release", bad.stderr)
+
+    def test_the_complete_bundle_is_found_with_its_metadata_from_the_attempt_that_made_it(self):
+        sha = self.git("rev-parse", "HEAD")
+        self.write_prepared_runs(self.write_qualified_run(sha, 27, attempt=2, platforms=("linux", "macos", "files")))
+        whole = [self.prepared_artifact(sha, 27, 300 + attempt, attempt, "release") for attempt in (1, 2)]
+        metadata = [self.prepared_artifact(sha, 27, 400 + attempt, attempt, "release-metadata") for attempt in (1, 2)]
+        self.write_prepared_artifacts(27, *whole, *metadata)
+        result = self.find_bundle(sha, "release")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"run_id": "27", "artifact_id": "302", "metadata_artifact_id": "402"})
+        # One without the other, or of another attempt, is no complete bundle.
+        for artifacts in ((whole[1],), (metadata[1],), (whole[1], metadata[0]), (whole[1], metadata[1] | {"expired": True})):
+            with self.subTest(artifacts=[artifact["name"] for artifact in artifacts]):
+                self.write_prepared_artifacts(27, *artifacts)
+                result = self.find_bundle(sha, "release")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.outputs(), {})
 
     def test_a_linux_qualification_counts_whatever_became_of_the_macos_job(self):
         sha = self.git("rev-parse", "HEAD")
@@ -1852,6 +2125,19 @@ class ReleaseActions(unittest.TestCase):
         self.assertIn(f"--version 0.2.5 --source-commit {'a' * 40}", (self.root / "calls.log").read_text())
         self.assertIn("signed already", self.run_actions("sign", str(dist), "0.2.5", "a" * 40,
                                                          env={"RELEASE_SIGNING_KEY": key}).stderr)
+
+    def test_sign_signs_the_metadata_of_a_complete_bundle_that_is_elsewhere(self):
+        dist = self.root / "listed"
+        dist.mkdir()
+        (dist / "release-metadata.json").write_text("{}\n")
+        key = (self.root / "keys/actions").read_text()
+        result = self.run_actions("sign", str(dist), "0.2.5", "a" * 40, "listed", env={"RELEASE_SIGNING_KEY": key})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((dist / "release-metadata.json.sig").is_file())
+        self.assertIn(f"release-metadata check-listed --metadata {dist}/release-metadata.json --version 0.2.5"
+                      f" --source-commit {'a' * 40}\n", (self.root / "calls.log").read_text())
+        self.assertIn("not anything", self.run_actions("sign", str(dist), "0.2.5", "a" * 40, "anything",
+                                                       env={"RELEASE_SIGNING_KEY": key}).stderr)
 
     def test_sign_refuses_a_bundle_that_does_not_match_or_a_key_that_is_not_the_public_one(self):
         dist = self.root / "dist"

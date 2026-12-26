@@ -132,6 +132,42 @@ impl State {
         self.recovered_draft_selections
             .insert(card, RecoveredDraftSelection::saved(draft, offsets));
     }
+
+    /// Offers an older draft in the prompt history of the chat that opens in
+    /// `card`.
+    pub(in crate::app) fn restore_aside(
+        &mut self,
+        card: CardId,
+        prompt: cagents_ui_composer::history::Prompt,
+    ) {
+        if prompt.text.trim().is_empty() && prompt.attachments.is_empty() {
+            return;
+        }
+        let offered = self.aside_drafts.entry(card).or_default();
+        if !offered.iter().any(|known| {
+            known.text.trim_end_matches('\n') == prompt.text.trim_end_matches('\n')
+                && known.attachments == prompt.attachments
+        }) {
+            offered.push(prompt);
+        }
+    }
+
+    pub(in crate::app) fn take_parked_consumed_aside(
+        &mut self,
+    ) -> Vec<(
+        CardId,
+        crate::chat::Session,
+        Vec<cagents_ui_composer::history::Prompt>,
+    )> {
+        let mut consumed = Vec::new();
+        for (&card, runtime) in &mut self.parked {
+            let prompts = runtime.take_consumed_aside();
+            if !prompts.is_empty() {
+                consumed.push((card, runtime.session.clone(), prompts));
+            }
+        }
+        consumed
+    }
 }
 
 impl Cagents {
@@ -409,7 +445,12 @@ impl Runtime {
             (prompt.text.len(), prompt.attachments.len())
         };
         for waiting in self.history.set_aside() {
-            prompt(waiting).hash(mark);
+            prompt(&waiting.prompt).hash(mark);
+            waiting
+                .mark
+                .as_ref()
+                .map(composer_note::MaybeSent::mark)
+                .hash(mark);
         }
         self.history.last_recoverable().map(prompt).hash(mark);
         if self.is_draft() {

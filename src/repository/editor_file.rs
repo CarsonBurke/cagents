@@ -227,7 +227,7 @@ pub fn publish_replacement(
             .map_err(|error| error.to_string())?;
         fs_safety::copy_access_acl(&original, &file).map_err(|error| error.to_string())?;
         if !fs_safety::copy_extended_attributes(&original, &file).is_empty() {
-            return Err("remote save cannot preserve this file's extended attributes".into());
+            return Err("This file has extended attributes that a new copy can't keep, so it was left as it was.".into());
         }
         file.sync_all().map_err(|error| error.to_string())?;
         unchanged()?;
