@@ -1,6 +1,7 @@
 package dev.cagents.mobile.android.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -106,7 +107,7 @@ internal fun StewardButton(steward: WorkStewarding, enabled: Boolean, modifier: 
     }
 }
 
-/** The width, at the usual text size, that the longest words of the message bar need beside the button. */
+/** The width, at the usual text size, from which a button fits beside words without cutting them off or squeezing them. */
 private val BESIDE = 312.dp
 
 /** The [message] bar with the [steward] button beside it, or beneath it where the bar's words would be cut off. */
@@ -131,11 +132,8 @@ internal fun MessageAndSteward(message: (@Composable (Modifier) -> Unit)?, stewa
 @Composable
 internal fun StewardRow(said: Stewarding, enabled: Boolean, onRemove: () -> Unit) {
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
-    Row(
-        Modifier.fillMaxWidth().clearOfSides().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f).padding(vertical = 4.dp)) {
+    val words: @Composable (Modifier) -> Unit = { modifier ->
+        Column(modifier.padding(vertical = 4.dp)) {
             Text(
                 said.text,
                 style = MaterialTheme.typography.bodyMedium,
@@ -147,7 +145,21 @@ internal fun StewardRow(said: Stewarding, enabled: Boolean, onRemove: () -> Unit
             )
             said.notes.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = quiet) }
         }
-        // One that is finished is in nobody's way there.
-        if (said.canRemove && !said.canMark) TextButton(onRemove, enabled = enabled) { Text("Take off the queue") }
+    }
+    // One that is finished is in nobody's way there.
+    val removes = said.canRemove && !said.canMark
+    val remove: @Composable () -> Unit = { TextButton(onRemove, enabled = enabled) { Text("Take off the queue") } }
+    BoxWithConstraints(Modifier.fillMaxWidth().clearOfSides().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp)) {
+        if (removes && maxWidth >= BESIDE * LocalDensity.current.fontScale) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                words(Modifier.weight(1f))
+                remove()
+            }
+        } else {
+            Column {
+                words(Modifier.fillMaxWidth())
+                if (removes) Box(Modifier.align(Alignment.End)) { remove() }
+            }
+        }
     }
 }

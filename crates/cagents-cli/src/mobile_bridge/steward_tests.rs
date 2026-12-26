@@ -126,10 +126,7 @@ fn one_that_will_be_merged_says_so() {
         merges.text,
         "Steward and merge: Queued 1 · no automation on"
     );
-    assert_eq!(
-        merges.notes,
-        ["No automation that is on takes the queue", NOTHING_STARTS]
-    );
+    assert_eq!(merges.notes, [NOTHING_STARTS]);
 }
 
 #[test]

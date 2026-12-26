@@ -102,8 +102,8 @@ fn stewarding(queue: &Queue, item: &Item, projects: &[Project]) -> api::Stewardi
     let landing = steward::landing(entry, item, projects);
     let mut notes = steward::notes(entry, landing);
     if entry.state == State::Queued && entry.automation.is_none() {
-        // The phone has no automations to turn on.
-        notes.push(NOTHING_STARTS.into());
+        // Instead of only that none does: the phone has no automations to turn on.
+        notes[0] = NOTHING_STARTS.into();
     }
     api::Stewarding {
         state: Some(match entry.state {
