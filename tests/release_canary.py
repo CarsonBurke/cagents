@@ -346,6 +346,30 @@ class ClassificationAndVersionTreeTests(unittest.TestCase):
             with self.assertRaisesRegex(canary.CanaryError, "exited 1"):
                 session.verify_command_version(within=60.0)
 
+    def test_the_new_command_has_to_reach_the_new_service(self):
+        with tempfile.TemporaryDirectory(prefix="canary-reach-") as tmp:
+            args = canary.build_parser().parse_args(
+                ["run", "--version", "0.2.21", "--output-dir", str(Path(tmp) / "out")]
+            )
+            session = canary.CanarySession(args)
+            good = {"running": True, "daemon_version": "0.2.21", "cli_version": "0.2.21"}
+
+            def answers(data, rc=0, ok=True):
+                session.cli = lambda *_a, **_kw: (rc, {"ok": ok, "data": data}, "", "no socket")
+
+            answers(good)
+            session.verify_command_reaches_service()
+            for wrong in ({**good, "running": False}, {**good, "daemon_version": "0.2.20"},
+                          {**good, "cli_version": "0.2.20"}, {"running": True}, None):
+                answers(wrong)
+                with self.subTest(wrong=wrong), self.assertRaises(canary.CanaryError) as raised:
+                    session.verify_command_reaches_service()
+                self.assertEqual(raised.exception.status, "failed")
+            for refused in ({"rc": 1}, {"ok": False}):
+                answers(good, **refused)
+                with self.subTest(refused=refused), self.assertRaisesRegex(canary.CanaryError, "no socket"):
+                    session.verify_command_reaches_service()
+
     def test_install_fixture_providers_sets_up_counting_codex_in_marked_root(self):
         with tempfile.TemporaryDirectory(prefix="cag", dir="/tmp") as tmp:
             root = Path(tmp) / "r"

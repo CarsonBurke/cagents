@@ -811,6 +811,20 @@ class CanarySession:
                 )
             time.sleep(1.0)
 
+    def verify_command_reaches_service(self) -> None:
+        """The new command talks to the new service, which still runs: the
+        checks before it were the old command's."""
+        try:
+            rc, status, _, err = self.cli("--no-start", "daemon", "status", timeout=30.0)
+        except (subprocess.SubprocessError, OSError) as error:
+            raise CanaryError("failed", f"daemon status with the new command failed: {error}") from error
+        data = status.get("data") if isinstance(status, dict) and status.get("ok") else None
+        if rc != 0 or not isinstance(data, dict) or data.get("running") is not True:
+            raise CanaryError("failed", f"the new command does not reach the service (exit {rc}): {err.strip()[-300:]}")
+        for side in ("daemon_version", "cli_version"):
+            if data.get(side) != self.version:
+                raise CanaryError("failed", f"{side} is {data.get(side)!r} after the first minute, expected {self.version}")
+
     def wait_for_transcript_token(self, agent_id: str, token: str, timeout: float = 45.0) -> int:
         deadline = time.monotonic() + timeout
         last_count = 0
@@ -1181,7 +1195,8 @@ class CanarySession:
 
         if uses_direct_update:
             self.verify_command_version(within=KEPT_WITHIN)
-            self.log(f"the cagents command is {self.version}")
+            self.verify_command_reaches_service()
+            self.log(f"the cagents command is {self.version} and reaches the service")
 
         self.timings_ms["verify"] = round((time.monotonic() - t_verify) * 1000.0, 1)
         self.timings_ms["total"] = round((time.monotonic() - t0) * 1000.0, 1)
