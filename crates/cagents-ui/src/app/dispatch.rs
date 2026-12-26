@@ -2096,9 +2096,10 @@ impl Cagents {
                 let task = Task::batch([claim, task, read, keyboard]);
                 // Both native Scrolled feedback and Resized can measure the
                 // narrower strip first. Reveal its active tab independently
-                // of focus activation and attention acknowledgement.
+                // of focus activation and attention acknowledgement, and close
+                // the narrow overflow popover if the workspace has widened.
                 let tabs = if previous_width != self.workspace.viewport_width() {
-                    self.reveal_active_tab()
+                    Task::batch([self.reveal_active_tab(), self.reconcile_overflow_popup()])
                 } else {
                     Task::none()
                 };

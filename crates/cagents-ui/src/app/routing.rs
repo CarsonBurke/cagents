@@ -513,7 +513,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | pull_request_ui::Action::OpenCheck(_)
                     | pull_request_ui::Action::OpenInBrowser(_)
             )
-            | Message::ChromeUi(chrome_ui::Action::Launch(_))
+            | Message::ChromeUi(chrome_ui::Action::Launch(_) | chrome_ui::Action::RunOverflow(_))
             | Message::MovePaneToChannel { .. }
             | Message::MovePaneBack { .. }
             | Message::PaneDropToChannel { .. }

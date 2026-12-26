@@ -141,8 +141,8 @@ fn mounted_header(
 }
 
 #[test]
-fn narrow_header_mounts_four_complete_tabs() {
-    for width in [640.0, 900.0] {
+fn narrow_header_mounts_readable_complete_tabs() {
+    for (width, expected) in [(640.0, 3), (900.0, 4)] {
         let app = tab_fixture(30, width);
         let (bounds, viewport) = mounted_header(&app, width);
         let visible = app
@@ -150,12 +150,14 @@ fn narrow_header_mounts_four_complete_tabs() {
             .order()
             .filter(|id| {
                 let tab = bounds[&card_control_id(*id, "tab").to_string()];
-                tab.x >= viewport.x && tab.x + tab.width <= viewport.x + viewport.width + 0.1
+                tab.width >= crate::tab_strip::SHRUNK_TAB_WIDTH - 0.1
+                    && tab.x >= viewport.x
+                    && tab.x + tab.width <= viewport.x + viewport.width + 0.1
             })
             .count();
         assert!(
-            visible >= 4,
-            "only {visible} complete tabs fit in {viewport:?}"
+            visible >= expected,
+            "only {visible} readable tabs fit at {width}px in {viewport:?}"
         );
     }
 }
@@ -647,14 +649,14 @@ fn compact_focused_tab_reclaims_title_room_without_overlapping_close() {
     let text = text.expect("mounted compact title");
 
     // Hover/focus actions overlay via `row_end` instead of reserving resting
-    // space, so both focused and unfocused 112px tabs give the title full room.
+    // space, so both focused and unfocused 136px tabs give the title full room.
     assert_eq!(close.width, design::COMPACT_CONTROL_SIZE);
     assert_eq!(close.height, design::COMPACT_CONTROL_SIZE);
     assert!(close.x + close.width <= tab.x + tab.width + 0.1);
     assert_eq!(text.width, neighbor_text.expect("neighbor title").width);
     assert!(
-        text.width >= 80.0,
-        "compact 112px tab should leave full resting room for title, got {}",
+        text.width >= 100.0,
+        "compact 136px tab should leave full resting room for title, got {}",
         text.width
     );
 
@@ -685,10 +687,14 @@ fn tab_density_compacts_overflowing_rows_even_in_wide_workspaces() {
         drop(app.sync_chrome());
         let (available, width) = app.tab_strip_geometry();
         assert!(width < design::TAB_MIN_WIDTH, "{viewport}: compact tabs");
+        assert!(
+            width >= crate::tab_strip::SHRUNK_TAB_WIDTH,
+            "{viewport}: tabs stay wide enough for ~12 letters ({width})"
+        );
         let visible = ((available - 2.0 * crate::tab_strip::EDGE_INSET)
             / (width + crate::tab_strip::SPACING))
             .floor();
-        assert!(visible >= if viewport >= 1500.0 { 9.0 } else { 4.0 });
+        assert!(visible >= if viewport >= 1500.0 { 8.0 } else { 4.0 });
         app.open_pane_inspector_now(app.workspace.focused().unwrap());
         assert_eq!(app.tab_strip_geometry(), (available, width));
     }
@@ -3243,6 +3249,14 @@ fn channel_branch_caption_shows_once_when_inspector_is_closed_and_yields_at_narr
         !bounds_560.contains_key("chrome.channel-branch"),
         "560px header omits caption to keep room for complete tabs"
     );
+    assert!(
+        bounds_560.contains_key(TITLEBAR_OVERFLOW_CONTROL_ID),
+        "narrow header folds workflow buttons into the overflow control"
+    );
+    assert!(
+        !bounds_560.contains_key("worktrees.control"),
+        "folded buttons stay inside the overflow menu below 1000px"
+    );
     let visible_560 = narrow
         .workspace
         .order()
@@ -3252,7 +3266,10 @@ fn channel_branch_caption_shows_once_when_inspector_is_closed_and_yields_at_narr
                 && tab.x + tab.width <= viewport_560.x + viewport_560.width + 0.1
         })
         .count();
-    assert!(visible_560 >= 4, "only {visible_560} tabs fit at 560px");
+    assert!(
+        visible_560 >= 2,
+        "only {visible_560} readable tabs fit at 560px"
+    );
 
     narrow.workspace.resize_viewport(640.0);
     let (bounds_640, viewport_640) = mounted_header(&narrow, 640.0);
@@ -3265,7 +3282,10 @@ fn channel_branch_caption_shows_once_when_inspector_is_closed_and_yields_at_narr
                 && tab.x + tab.width <= viewport_640.x + viewport_640.width + 0.1
         })
         .count();
-    assert!(visible_640 >= 4, "only {visible_640} tabs fit at 640px");
+    assert!(
+        visible_640 >= 3,
+        "only {visible_640} readable tabs fit at 640px"
+    );
 
     narrow.workspace.resize_viewport(848.0);
     let (bounds_848, viewport_848) = mounted_header(&narrow, 848.0);
@@ -3273,16 +3293,28 @@ fn channel_branch_caption_shows_once_when_inspector_is_closed_and_yields_at_narr
         bounds_848.contains_key("chrome.channel-branch"),
         "900px window (848px workspace) keeps the channel branch caption visible"
     );
+    assert!(bounds_848.contains_key(TITLEBAR_OVERFLOW_CONTROL_ID));
     let visible_848 = narrow
         .workspace
         .order()
         .filter(|id| {
             let tab = bounds_848[&card_control_id(*id, "tab").to_string()];
-            tab.x >= viewport_848.x
+            tab.width >= crate::tab_strip::SHRUNK_TAB_WIDTH - 0.1
+                && tab.x >= viewport_848.x
                 && tab.x + tab.width <= viewport_848.x + viewport_848.width + 0.1
         })
         .count();
-    assert!(visible_848 >= 4, "only {visible_848} tabs fit at 848px");
+    assert!(
+        visible_848 >= 3,
+        "only {visible_848} readable tabs fit at 848px with the branch caption"
+    );
+
+    // Above 1000px the title bar expands its workflow tools normally.
+    narrow.workspace.resize_viewport(1_100.0);
+    let (bounds_wide, _) = mounted_header(&narrow, 1_100.0);
+    assert!(!bounds_wide.contains_key(TITLEBAR_OVERFLOW_CONTROL_ID));
+    assert!(bounds_wide.contains_key("worktrees.control"));
+    assert!(bounds_wide.contains_key("commands.control"));
 }
 
 /// The tab's chat switch keeps its name when it can't be used and gives
@@ -4369,4 +4401,37 @@ fn arrow_keys_step_focus_in_list_popups() {
         .expect("notices owns keys");
     assert_eq!(shifted_task.units(), 0);
     assert_eq!(app.chrome_ui.focus_index, index);
+}
+
+#[test]
+fn overflow_popup_reconciles_when_widening_and_rejects_toggle_when_wide() {
+    let mut app = tab_fixture(4, 900.0);
+    assert!(app.titlebar_overflow_folded());
+    let _ = app.update_chrome(Action::ToggleOverflow);
+    assert_eq!(app.chrome_ui.popup, Some(Popup::TitleBarOverflow));
+
+    // Widening past NARROW_TITLEBAR_WIDTH closes the overflow popover so focus
+    // is never stranded in an unanchored menu.
+    let generation = app.workspace_view_generation;
+    drop(app.update(Message::Viewport {
+        generation,
+        event: WorkspaceViewportEvent::Resized(1_100.0),
+    }));
+    assert!(!app.titlebar_overflow_folded());
+    assert_eq!(app.chrome_ui.popup, None);
+
+    // Toggling overflow when the header is wide is a no-op.
+    let _ = app.update_chrome(Action::ToggleOverflow);
+    assert_eq!(app.chrome_ui.popup, None);
+
+    // Narrowing again allows opening the overflow menu and running an action.
+    drop(app.update(Message::Viewport {
+        generation,
+        event: WorkspaceViewportEvent::Resized(900.0),
+    }));
+    assert!(app.titlebar_overflow_folded());
+    let _ = app.update_chrome(Action::ToggleOverflow);
+    assert_eq!(app.chrome_ui.popup, Some(Popup::TitleBarOverflow));
+    let _ = app.update_chrome(Action::RunOverflow(OverflowCommand::ToggleInspectors));
+    assert_eq!(app.chrome_ui.popup, None);
 }

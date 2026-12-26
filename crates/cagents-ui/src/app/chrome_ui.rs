@@ -283,6 +283,7 @@ impl State {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Popup {
     NewTab,
+    TitleBarOverflow,
     Notices,
     /// The waiting update's list of who it waits for.
     Update,
@@ -299,6 +300,7 @@ impl Popup {
     pub(super) fn opener(self) -> widget::Id {
         widget::Id::new(match self {
             Self::NewTab => TOOLBAR_FOCUS_ID,
+            Self::TitleBarOverflow => TITLEBAR_OVERFLOW_CONTROL_ID,
             Self::Notices => NOTICES_CONTROL_ID,
             Self::Update => super::update_ui::WAITING_CONTROL_ID,
             Self::Device => super::device_ui::MENU_CONTROL_ID,
@@ -316,6 +318,7 @@ impl Popup {
             // from wherever the keyboard is rather than from a count of
             // their own.
             Self::NewTab => Some(widget::Id::new("chrome.new-tab.menu")),
+            Self::TitleBarOverflow => Some(widget::Id::new("chrome.overflow.menu")),
             Self::Device => Some(widget::Id::new("device.menu.popover")),
             Self::Phone => Some(widget::Id::new("phone.popover")),
             Self::Accounts => Some(widget::Id::new("account.popover")),
@@ -339,7 +342,12 @@ impl Popup {
     fn steps_with_arrows(self) -> bool {
         matches!(
             self,
-            Self::NewTab | Self::Device | Self::Accounts | Self::Phone | Self::Notices
+            Self::NewTab
+                | Self::TitleBarOverflow
+                | Self::Device
+                | Self::Accounts
+                | Self::Phone
+                | Self::Notices
         )
     }
 
@@ -378,6 +386,16 @@ pub(super) fn new_tab_choices() -> impl Iterator<Item = (&'static str, NewTab, &
     NEW_TAB_CHOICES.into_iter()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverflowCommand {
+    AddSlot,
+    ToggleWorkspace,
+    ToggleInspectors,
+    Commands,
+    Worktrees,
+    Candidates,
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
     HoverTab(Option<CardId>),
@@ -402,6 +420,7 @@ pub enum Action {
     Reveal(CardId),
     ToggleProjects,
     ToggleNewTab,
+    ToggleOverflow,
     ToggleNotices,
     NoticeVisible(u64),
     /// Opens or closes the waiting update's popover.
@@ -419,6 +438,7 @@ pub enum Action {
     /// The pointer came over the tab strip, or left it.
     TabsHover(bool),
     Launch(NewTab),
+    RunOverflow(OverflowCommand),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -694,6 +714,12 @@ fn directory_label(path: &Path) -> Cow<'_, str> {
         .map_or_else(|| path.to_string_lossy(), std::ffi::OsStr::to_string_lossy)
 }
 
+/// Window width below which the title bar's right-hand workflow tools fold
+/// into a single `···` menu so narrow windows keep readable tabs.
+const NARROW_TITLEBAR_WIDTH: f32 = 1000.0;
+
+const TITLEBAR_OVERFLOW_CONTROL_ID: &str = "chrome.overflow.control";
+
 /// Narrowest tab width that still shows a close control on hover for an
 /// unfocused tab: enough for the leading mark, a readable title prefix, and
 /// the compact close target without crowding out clicks to select the tab.
@@ -880,7 +906,11 @@ impl Cagents {
             }
             Popup::Update => self.waiting_focus_ring(),
             // Their Tab walks what they draw: see `Popup::focus_scope`.
-            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Accounts => Vec::new(),
+            Popup::NewTab
+            | Popup::TitleBarOverflow
+            | Popup::Device
+            | Popup::Phone
+            | Popup::Accounts => Vec::new(),
         }
     }
 
@@ -904,6 +934,23 @@ impl Cagents {
                 .map(cosmic::Action::App);
         }
         Task::none()
+    }
+
+    /// Closes the narrow-window overflow popover once the workspace widens past
+    /// [`NARROW_TITLEBAR_WIDTH`] and its opener button unmounts, so keyboard
+    /// focus is never stranded inside an unanchored popup.
+    pub(super) fn reconcile_overflow_popup(&mut self) -> Task<Message> {
+        if self.chrome_ui.popup != Some(Popup::TitleBarOverflow) || self.titlebar_overflow_folded()
+        {
+            return Task::none();
+        }
+        if self.modal_is_open() {
+            self.chrome_ui.close();
+            return Task::none();
+        }
+        let opened_for = self.popup_opened_for();
+        self.chrome_ui.close();
+        self.leave_popup(opened_for, self.notice_focus_fallback())
     }
 
     /// Focuses the control popup `popup`'s keyboard is on again, as once
@@ -1357,11 +1404,17 @@ impl Cagents {
                 }
             }
             Action::ToggleNewTab
+            | Action::ToggleOverflow
             | Action::ToggleNotices
             | Action::ToggleUpdate
             | Action::ShowNoticesFor(_) => {
                 let popup = if matches!(action, Action::ToggleNewTab) {
                     Popup::NewTab
+                } else if matches!(action, Action::ToggleOverflow) {
+                    if !self.titlebar_overflow_folded() {
+                        return Task::none();
+                    }
+                    Popup::TitleBarOverflow
                 } else if matches!(action, Action::ToggleUpdate) {
                     if self.idle_wait().is_none() {
                         return Task::none();
@@ -1411,6 +1464,33 @@ impl Cagents {
                     NewTab::Resume => self.update_resume(resume_ui::Action::Open),
                     NewTab::Browser => cosmic::task::message(Message::NewBrowser),
                     NewTab::Editor => cosmic::task::message(Message::NewEditor),
+                }
+            }
+            Action::RunOverflow(command) => {
+                let opened_for = self.popup_opened_for();
+                self.chrome_ui.close();
+                match command {
+                    OverflowCommand::AddSlot => {
+                        cosmic::task::message(Message::Slots(slots::Action::Pick(slots::Pick::Add)))
+                    }
+                    OverflowCommand::ToggleWorkspace => {
+                        cosmic::task::message(Message::Slots(slots::Action::Toggle))
+                    }
+                    OverflowCommand::ToggleInspectors => Task::batch([
+                        self.leave_popup(opened_for, Popup::TitleBarOverflow.opener()),
+                        cosmic::task::message(Message::RunCommand(
+                            workspace_widget::GlobalShortcut::ToggleAllInspectors,
+                        )),
+                    ]),
+                    OverflowCommand::Commands => cosmic::task::message(Message::RunCommand(
+                        workspace_widget::GlobalShortcut::RunSavedCommand,
+                    )),
+                    OverflowCommand::Worktrees => cosmic::task::message(Message::RunCommand(
+                        workspace_widget::GlobalShortcut::OpenWorktrees,
+                    )),
+                    OverflowCommand::Candidates => cosmic::task::message(Message::RunCommand(
+                        workspace_widget::GlobalShortcut::OpenCandidates,
+                    )),
                 }
             }
             Action::TabsScrolled(offset) => {
@@ -1605,7 +1685,11 @@ impl Cagents {
         // first stop when "Dismiss all" precedes it.
         let ring = self.popup_focus_ring(popup);
         self.chrome_ui.focus_index = match popup {
-            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Accounts => 0,
+            Popup::NewTab
+            | Popup::TitleBarOverflow
+            | Popup::Device
+            | Popup::Phone
+            | Popup::Accounts => 0,
             Popup::Notices => ring
                 .iter()
                 .position(|id| id == NOTICES_CLOSE_ID)
@@ -1654,6 +1738,11 @@ impl Cagents {
                 .id(Popup::NewTab
                     .focus_scope()
                     .expect("the new-tab menu has a scope"))
+                .into(),
+            Popup::TitleBarOverflow => widget::container(self.titlebar_overflow_menu())
+                .id(Popup::TitleBarOverflow
+                    .focus_scope()
+                    .expect("the title bar overflow menu has a scope"))
                 .into(),
             Popup::Notices => self.notices_list(),
             Popup::Update => self.idle_wait().map_or_else(
@@ -2368,6 +2457,10 @@ impl Cagents {
         } else {
             0.0
         };
+        if self.titlebar_overflow_folded() {
+            let overflow = design::PRIMARY_CONTROL_SIZE + 2.0;
+            return controls + update + notice + overflow + 16.0;
+        }
         let worktrees = design::PRIMARY_CONTROL_SIZE + 2.0;
         let commands = design::PRIMARY_CONTROL_SIZE + 2.0;
         // Same controls `header_controls` mounts.
@@ -2486,12 +2579,15 @@ impl Cagents {
     }
 
     /// Maximum horizontal width allowed for the quiet channel-branch caption in
-    /// the top bar while keeping room for at least four tabs at narrow widths.
+    /// the top bar while keeping room for readable tabs at narrow widths.
     fn channel_branch_budget(&self) -> Option<f32> {
         const MIN_WIDTH: f32 = 92.0;
         const MAX_WIDTH: f32 = 160.0;
-        // Room for four narrowest tabs, the `+` button, and strip insets.
-        const MIN_TABS_RESERVE: f32 = 340.0;
+        // Room for three readable (~12-letter) tabs, the `+` button, and strip insets.
+        const MIN_TABS_RESERVE: f32 = 3.0
+            * (crate::tab_strip::SHRUNK_TAB_WIDTH + crate::tab_strip::SPACING)
+            + 2.0 * crate::tab_strip::EDGE_INSET
+            + design::PRIMARY_CONTROL_SIZE;
 
         self.active_channel_branch()?;
         let viewport = self.workspace.viewport_width();
@@ -2740,16 +2836,236 @@ impl Cagents {
             .into()
     }
 
+    /// Whether the workspace header is narrow enough (`< 1000 px`) to fold the
+    /// title bar's right-hand workflow tools into a single `···` overflow menu.
+    pub(super) fn titlebar_overflow_folded(&self) -> bool {
+        let width = self.workspace.viewport_width();
+        width > 0.0 && width < NARROW_TITLEBAR_WIDTH
+    }
+
+    /// Single `···` button that holds the folded title-bar tools on narrow
+    /// windows, preserving mouse, keyboard, and screen-reader access to every
+    /// action.
+    fn titlebar_overflow_control(&self) -> Element<'_, Message> {
+        let reviews = self.review_requests_waiting();
+        let name: Cow<'static, str> = match reviews {
+            0 => Cow::Borrowed("More window tools"),
+            1 => Cow::Borrowed("More window tools, 1 pull request needs your review"),
+            count => Cow::Owned(format!(
+                "More window tools, {count} pull requests need your review"
+            )),
+        };
+        let enabled = !self.modal_is_open();
+        let button = crate::ui_controls::counted(
+            crate::ui_controls::icon_button(Icon::More, name)
+                .id(widget::Id::new(TITLEBAR_OVERFLOW_CONTROL_ID))
+                .selected(self.chrome_ui.popup == Some(Popup::TitleBarOverflow))
+                .on_press_maybe(enabled.then_some(Message::ChromeUi(Action::ToggleOverflow))),
+            reviews,
+        );
+        self.chrome_popover(
+            Popup::TitleBarOverflow,
+            button,
+            self.chrome_ui.popup == Some(Popup::TitleBarOverflow) && enabled,
+        )
+    }
+
+    /// The narrow-window `···` popover menu carrying every folded title-bar
+    /// tool as a compact single-line row with its icon, clear label, and
+    /// shortcut or waiting count when relevant.
+    pub(super) fn titlebar_overflow_menu(&self) -> Element<'_, Message> {
+        let tip = |action, label: &str| {
+            crate::interaction::RichTip::new(label.to_owned())
+                .shortcut_maybe(self.shortcut_here(action))
+        };
+        let menu_row = |icon: Icon,
+                        label: &'static str,
+                        id: &'static str,
+                        trailing: Option<String>,
+                        disabled_reason: Option<String>,
+                        action: Option<Message>|
+         -> Element<'_, Message> {
+            let mut row = widget::row::with_children(vec![
+                widget::icon::icon(icon.handle())
+                    .size(design::ROW_ICON_SIZE)
+                    .into(),
+                design::body(label).width(Length::Fill).into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(space::S);
+            if let Some(trailing) = trailing {
+                row = row.push(design::caption(trailing));
+            }
+            let mut button = widget::button::custom(row)
+                .id(widget::Id::new(id))
+                .name(label)
+                .class(crate::sidebar::menu_row_style())
+                .padding([space::XS, space::S])
+                .width(Length::Fill);
+            if let Some(reason) = disabled_reason {
+                button = button.description(reason).focus_stop(true);
+            }
+            button.on_press_maybe(action).into()
+        };
+        let mut items: Vec<Element<'_, Message>> = Vec::with_capacity(6);
+        if self.slots_enabled() {
+            if self.slots_ui.installed {
+                let used = self.slots_ui.slots.cards().len();
+                let most = self.panes_side_by_side();
+                let count = Some(format!("{used}/{most}"));
+                if self.slots_full() {
+                    let reason = format!(
+                        "Slots full ({used} of {most}): raise Most panes side by side in Settings > Appearance"
+                    );
+                    items.push(crate::interaction::disabled_tooltip(
+                        menu_row(
+                            Icon::Plus,
+                            "Add workspace slot",
+                            "chrome.overflow.add-slot",
+                            count,
+                            Some(reason.clone()),
+                            None,
+                        ),
+                        crate::interaction::RichTip::new("Add workspace slot").note(reason),
+                    ));
+                } else {
+                    items.push(menu_row(
+                        Icon::Plus,
+                        "Add workspace slot",
+                        "chrome.overflow.add-slot",
+                        count,
+                        None,
+                        Some(Message::ChromeUi(Action::RunOverflow(
+                            OverflowCommand::AddSlot,
+                        ))),
+                    ));
+                }
+            }
+            let workspace_label = if self.slots_ui.installed {
+                "Leave workspace"
+            } else {
+                "Enter workspace"
+            };
+            items.push(crate::interaction::tooltip(
+                menu_row(
+                    Icon::Grid,
+                    workspace_label,
+                    "chrome.overflow.workspace",
+                    self.shortcut_here(workspace_widget::GlobalShortcut::ToggleWorkspace),
+                    None,
+                    Some(Message::ChromeUi(Action::RunOverflow(
+                        OverflowCommand::ToggleWorkspace,
+                    ))),
+                ),
+                tip(
+                    workspace_widget::GlobalShortcut::ToggleWorkspace,
+                    workspace_label,
+                ),
+            ));
+        }
+        if let Some(open) = self.strip_inspectors_state() {
+            let label = if open {
+                "Hide all inspectors"
+            } else {
+                "Show all inspectors"
+            };
+            items.push(crate::interaction::tooltip(
+                menu_row(
+                    Icon::SplitPanel,
+                    label,
+                    "chrome.overflow.inspectors",
+                    self.shortcut_here(workspace_widget::GlobalShortcut::ToggleAllInspectors),
+                    None,
+                    Some(Message::ChromeUi(Action::RunOverflow(
+                        OverflowCommand::ToggleInspectors,
+                    ))),
+                ),
+                tip(workspace_widget::GlobalShortcut::ToggleAllInspectors, label),
+            ));
+        }
+        items.push(crate::interaction::tooltip(
+            menu_row(
+                Icon::Command,
+                "Saved commands",
+                "chrome.overflow.commands",
+                self.shortcut_here(workspace_widget::GlobalShortcut::RunSavedCommand),
+                None,
+                Some(Message::ChromeUi(Action::RunOverflow(
+                    OverflowCommand::Commands,
+                ))),
+            ),
+            tip(
+                workspace_widget::GlobalShortcut::RunSavedCommand,
+                "Saved commands",
+            ),
+        ));
+        let reviews = self.review_requests_waiting();
+        let worktrees_trailing = if reviews > 0 {
+            Some(reviews.to_string())
+        } else {
+            self.shortcut_here(workspace_widget::GlobalShortcut::OpenWorktrees)
+        };
+        let worktrees_tip = match reviews {
+            0 => tip(workspace_widget::GlobalShortcut::OpenWorktrees, "Worktrees"),
+            1 => tip(workspace_widget::GlobalShortcut::OpenWorktrees, "Worktrees")
+                .note("1 pull request needs your review"),
+            count => tip(workspace_widget::GlobalShortcut::OpenWorktrees, "Worktrees")
+                .note(format!("{count} pull requests need your review")),
+        };
+        items.push(crate::interaction::tooltip(
+            menu_row(
+                Icon::Worktree,
+                "Worktrees",
+                "chrome.overflow.worktrees",
+                worktrees_trailing,
+                None,
+                Some(Message::ChromeUi(Action::RunOverflow(
+                    OverflowCommand::Worktrees,
+                ))),
+            ),
+            worktrees_tip,
+        ));
+        if self.candidates_enabled() {
+            items.push(crate::interaction::tooltip(
+                menu_row(
+                    Icon::DraftPullRequest,
+                    "Candidates",
+                    "chrome.overflow.candidates",
+                    self.shortcut_here(workspace_widget::GlobalShortcut::OpenCandidates),
+                    None,
+                    Some(Message::ChromeUi(Action::RunOverflow(
+                        OverflowCommand::Candidates,
+                    ))),
+                ),
+                tip(
+                    workspace_widget::GlobalShortcut::OpenCandidates,
+                    "Candidates",
+                ),
+            ));
+        }
+        widget::container(crate::ui_controls::pointer_moves_focus(
+            widget::column::with_children(items).spacing(space::XXS),
+        ))
+        .width(design::COMMAND_POPOVER_WIDTH)
+        .into()
+    }
+
     /// The header's controls beside the window controls: the workspace
     /// controls (separated from global tools by a crisp hairline), the pane
-    /// tools and notices, then the update control right of them. The tab strip
-    /// names every pane and marks the focused one, so there is no separate
-    /// pager, and each pane carries its own inspector toggle.
+    /// tools and notices, then the update control right of them. Below
+    /// [`NARROW_TITLEBAR_WIDTH`] the workflow tools fold into a single `···`
+    /// button so narrow windows keep readable tabs.
     pub(super) fn workflow_header(&self) -> Vec<Element<'_, Message>> {
         let mut items: Vec<Element<'_, Message>> = Vec::new();
         if let Some(branch) = self.channel_branch_caption() {
             items.push(branch);
             items.push(Self::workflow_header_divider().into());
+        }
+        if self.titlebar_overflow_folded() {
+            items.push(self.titlebar_overflow_control());
+            items.extend(self.notice_control());
+            items.extend(self.update_control());
+            return items;
         }
         let slots: Vec<Element<'_, Message>> = self
             .slots_add_control()
