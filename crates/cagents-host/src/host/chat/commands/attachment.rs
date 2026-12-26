@@ -112,6 +112,8 @@ pub(super) fn detach(
         }
         if !outcome.has_subscribers {
             host.claude_settings().unwatch(chat_id);
+            #[cfg(target_os = "macos")]
+            super::super::capacity::provider_retirement::wake();
         }
         // A message waiting behind what this window held may go now.
         if host.held_followups().set_held(chat_id, client, false) {

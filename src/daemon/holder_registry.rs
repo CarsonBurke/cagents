@@ -224,6 +224,29 @@ pub struct Record {
     pub root: Process,
 }
 
+/// Capability advertised by macOS retained chat helpers that hold the
+/// readiness socket open until the client finishes `recvmsg` (#11296).
+pub const RETAINED_WATCH_HANDSHAKE_CAPABILITY: &str = "retained-watch-handshake";
+
+fn version_at_least(version: &str, minimum: (u64, u64, u64)) -> bool {
+    let core = version.split_once('+').map_or(version, |(core, _)| core);
+    let base = core.split_once('-').map_or(core, |(base, _)| base);
+    let mut parts = base.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let (Ok(major), Ok(minor), Ok(patch)) = (
+        major.parse::<u64>(),
+        minor.parse::<u64>(),
+        patch.parse::<u64>(),
+    ) else {
+        return false;
+    };
+    (major, minor, patch) >= minimum
+}
+
 #[cfg(feature = "host")]
 pub const RETAINED_CLAUDE_CAPABILITY: &str = "claude-actor-v2";
 
@@ -482,6 +505,31 @@ impl Record {
                         .iter()
                         .any(|capability| capability == "event-driven-orphan-reaping"))
         })
+    }
+
+    /// Whether this record belongs to a macOS retained chat helper started by a
+    /// build without the Darwin readiness-socket handshake (#11296, 0.2.19 and
+    /// older). Always `false` on non-macOS hosts.
+    pub fn predates_macos_watch_fix(&self) -> bool {
+        self.predates_macos_watch_fix_on(cfg!(target_os = "macos"))
+    }
+
+    /// Platform-parameterized variant of [`Self::predates_macos_watch_fix`].
+    pub fn predates_macos_watch_fix_on(&self, is_macos: bool) -> bool {
+        if !is_macos || self.kind != Kind::Native {
+            return false;
+        }
+        let Some(build) = self.build.as_ref() else {
+            return true;
+        };
+        if build
+            .capabilities
+            .iter()
+            .any(|capability| capability == RETAINED_WATCH_HANDSHAKE_CAPABILITY)
+        {
+            return false;
+        }
+        !version_at_least(&build.version, (0, 2, 20))
     }
 
     /// A diagnostic snapshot, never process-control authority. Verify the
@@ -3230,5 +3278,70 @@ mod tests {
             assert!(hardlinked_receipt.exists());
             assert!(hardlinked_alias.exists());
         }
+    }
+
+    #[test]
+    fn predates_macos_watch_fix_distinguishes_version_capability_kind_and_platform() {
+        let mut record = record();
+        record.kind = Kind::Native;
+
+        let with_version = |record: &Record, version: Option<&str>, caps: &[&str]| Record {
+            build: version.map(|version| BuildIdentity {
+                version: version.into(),
+                commit: None,
+                capabilities: caps.iter().map(|cap| (*cap).into()).collect(),
+            }),
+            ..record.clone()
+        };
+
+        // Pre-0.2.20 versions and missing build metadata need replacement on macOS,
+        // never on Linux.
+        for version in [
+            None,
+            Some("0.2.9"),
+            Some("0.2.18"),
+            Some("0.2.19"),
+            Some("0.2.19+local.abc1234"),
+        ] {
+            let candidate = with_version(&record, version, &[]);
+            assert!(
+                candidate.predates_macos_watch_fix_on(true),
+                "expected {version:?} to predate #11296 on macOS"
+            );
+            assert!(
+                !candidate.predates_macos_watch_fix_on(false),
+                "Linux must never treat {version:?} as predating macOS #11296"
+            );
+        }
+
+        // 0.2.20 and newer already include #11296.
+        for version in [
+            "0.2.20",
+            "0.2.20+unstamped",
+            "0.2.20+local.abc1234",
+            "0.2.21",
+            "0.3.0",
+            "1.0.0",
+        ] {
+            let candidate = with_version(&record, Some(version), &[]);
+            assert!(
+                !candidate.predates_macos_watch_fix_on(true),
+                "expected {version} to include #11296 on macOS"
+            );
+            assert!(!candidate.predates_macos_watch_fix_on(false));
+        }
+
+        // Explicit capability advertises #11296 regardless of custom version labels.
+        let capable = with_version(
+            &record,
+            Some("fixture"),
+            &[RETAINED_WATCH_HANDSHAKE_CAPABILITY],
+        );
+        assert!(!capable.predates_macos_watch_fix_on(true));
+
+        // Terminal holders are never retained chat helpers.
+        let mut terminal = with_version(&record, Some("0.2.19"), &[]);
+        terminal.kind = Kind::Terminal;
+        assert!(!terminal.predates_macos_watch_fix_on(true));
     }
 }

@@ -278,6 +278,18 @@ pub(super) fn is_outdated_actor(record: &Record) -> bool {
             .is_some_and(|identity| is_outdated_identity(record.session().id, &identity))
 }
 
+/// Whether `record` is hosted by a macOS retained chat helper from a version
+/// without the Darwin readiness-socket handshake (#11296, 0.2.19 and older),
+/// which should be replaced once no turn is at work instead of waiting for
+/// prompt-cache expiry. Always `false` on non-macOS hosts.
+pub(super) fn needs_immediate_helper_replacement(record: &Record) -> bool {
+    record.handle().native_continuity().is_retained_actor()
+        && record
+            .handle()
+            .actor_identity()
+            .is_some_and(|identity| identity.record.predates_macos_watch_fix())
+}
+
 fn background_tasks_clear(outdated: bool, background_tasks: Option<usize>) -> bool {
     if outdated {
         // Older retained helpers (such as 0.2.9) predate reporting live

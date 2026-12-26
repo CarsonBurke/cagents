@@ -8,26 +8,77 @@ use std::{
 };
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(target_os = "macos")]
+const IMMEDIATE_REPLACEMENT_INTERVAL: Duration = Duration::from_secs(1);
 const RETRY_BACKOFF: Duration = Duration::from_secs(5 * 60);
 const UNKNOWN_CACHE_IDLE: Duration = Duration::from_secs(30 * 60);
+
+#[cfg(target_os = "macos")]
+static WAKE: std::sync::LazyLock<(Mutex<u64>, Condvar)> =
+    std::sync::LazyLock::new(|| (Mutex::new(0), Condvar::new()));
+
+#[cfg(target_os = "macos")]
+pub(in crate::host) fn wake() {
+    let (lock, changed) = &*WAKE;
+    let mut generation = lock.lock().unwrap_or_else(|p| p.into_inner());
+    *generation = generation.wrapping_add(1);
+    changed.notify_all();
+}
+
+#[cfg(target_os = "macos")]
+fn has_immediate_replacement_helper(host: &SharedHost) -> bool {
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    state.chats.values().any(needs_immediate_helper_replacement)
+}
 
 pub(in crate::host) fn start(host: &SharedHost) -> std::io::Result<()> {
     let host = Arc::downgrade(host);
     let mut sweep = Sweep::default();
-    service::periodic("cagents-provider-retirement", CHECK_INTERVAL, move || {
-        let Some(host) = host.upgrade() else {
-            return service::Next::Stop;
-        };
-        if host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .shutting_down()
-        {
-            return service::Next::Stop;
-        }
-        sweep.collect(&host, agent_execution::now());
-        service::Next::Continue
-    })?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        service::periodic("cagents-provider-retirement", CHECK_INTERVAL, move || {
+            let Some(host) = host.upgrade() else {
+                return service::Next::Stop;
+            };
+            if host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .shutting_down()
+            {
+                return service::Next::Stop;
+            }
+            sweep.collect(&host, agent_execution::now());
+            service::Next::Continue
+        })?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        service::spawn("cagents-provider-retirement", CHECK_INTERVAL, move || {
+            let (lock, changed) = &*WAKE;
+            let observed = *lock.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(host) = host.upgrade() else {
+                return service::Next::Stop;
+            };
+            if host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .shutting_down()
+            {
+                return service::Next::Stop;
+            }
+            sweep.collect(&host, agent_execution::now());
+            let wait = if has_immediate_replacement_helper(&host) {
+                IMMEDIATE_REPLACEMENT_INTERVAL
+            } else {
+                CHECK_INTERVAL
+            };
+            let generation = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if *generation == observed {
+                let _ = changed.wait_timeout(generation, wait);
+            }
+            service::Next::Continue
+        })?;
+    }
     Ok(())
 }
 
@@ -38,6 +89,31 @@ fn deadline(finished_at: u64, cache_expires_at: Option<u64>) -> u64 {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImmediateHelperReplacement {
+    /// Follow the ordinary prompt-cache idle schedule.
+    Normal,
+    /// Pre-#11296 macOS helper has a live turn in flight; wait for it to finish.
+    WaitForTurnEnd,
+    /// Pre-#11296 macOS helper has no turn in flight; replace it immediately.
+    ReplaceNow,
+}
+
+fn immediate_helper_replacement(
+    record: &crate::daemon::holder_registry::Record,
+    is_macos: bool,
+    turn_active: bool,
+) -> ImmediateHelperReplacement {
+    if !record.predates_macos_watch_fix_on(is_macos) {
+        return ImmediateHelperReplacement::Normal;
+    }
+    if turn_active {
+        ImmediateHelperReplacement::WaitForTurnEnd
+    } else {
+        ImmediateHelperReplacement::ReplaceNow
+    }
+}
+
 struct Candidate {
     id: TerminalId,
     instance: uuid::Uuid,
@@ -46,6 +122,7 @@ struct Candidate {
     generation: u64,
     finished_at: Option<u64>,
     outdated_actor: bool,
+    replace_immediately: bool,
 }
 
 struct ExitedOutdated {
@@ -58,6 +135,11 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
     let handle = &record.handle();
     let generation = handle.resident_generation();
     let outdated_actor = is_outdated_actor(record);
+    let replace_immediately = handle.native_continuity().is_retained_actor()
+        && handle.actor_identity().is_some_and(|identity| {
+            immediate_helper_replacement(&identity.record, cfg!(target_os = "macos"), false)
+                == ImmediateHelperReplacement::ReplaceNow
+        });
     if !match record.session().launch.provider {
         Provider::Claude | Provider::Antigravity => true,
         Provider::Codex => cfg!(target_os = "linux") && record.session().owns_codex_listener(),
@@ -77,6 +159,7 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
         generation,
         finished_at: handle.finished_at(),
         outdated_actor,
+        replace_immediately,
     })
 }
 
@@ -121,6 +204,9 @@ impl Candidate {
     /// is one, and stopping them all then would have every chat start its
     /// provider again for its next prompt.
     fn due(&self, state: &HostState, now: u64, observed_idle_at: u64) -> bool {
+        if self.replace_immediately {
+            return true;
+        }
         let cache_expires_at = if matches!(self.provider, Provider::Claude | Provider::Codex) {
             let (activity, context_tokens) = self.handle.prompt_cache();
             state
@@ -3577,5 +3663,93 @@ mod tests {
             );
         }
         crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
+    fn immediate_helper_replacement_decision_matrix() {
+        use crate::daemon::holder_registry::{
+            BuildIdentity, Kind, Process, RETAINED_WATCH_HANDSHAKE_CAPABILITY, Record,
+        };
+
+        let process = Process::read(std::process::id() as i32).unwrap();
+        let make = |version: Option<&str>, caps: &[&str]| Record {
+            version: 4,
+            build: version.map(|version| BuildIdentity {
+                version: version.into(),
+                commit: None,
+                capabilities: caps.iter().map(|cap| (*cap).into()).collect(),
+            }),
+            kind: Kind::Native,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: crate::daemon::read_boot_id().unwrap(),
+            terminal: TerminalId::new(),
+            holder: process.clone(),
+            root: process.clone(),
+        };
+
+        let pre_fix_19 = make(Some("0.2.19"), &[]);
+        let pre_fix_18 = make(Some("0.2.18"), &[]);
+        let pre_fix_none = make(None, &[]);
+        let fixed_20 = make(Some("0.2.20"), &[]);
+        let fixed_21 = make(Some("0.2.21"), &[]);
+        let fixed_cap = make(Some("0.2.19"), &[RETAINED_WATCH_HANDSHAKE_CAPABILITY]);
+
+        // On Linux, nothing changes regardless of helper version or turn state.
+        for record in [
+            &pre_fix_19,
+            &pre_fix_18,
+            &pre_fix_none,
+            &fixed_20,
+            &fixed_21,
+            &fixed_cap,
+        ] {
+            for turn_active in [false, true] {
+                assert_eq!(
+                    immediate_helper_replacement(record, false, turn_active),
+                    ImmediateHelperReplacement::Normal
+                );
+            }
+        }
+
+        // On macOS, pre-#11296 helpers replace immediately when idle and wait
+        // when a turn is active.
+        for record in [&pre_fix_19, &pre_fix_18, &pre_fix_none] {
+            assert_eq!(
+                immediate_helper_replacement(record, true, false),
+                ImmediateHelperReplacement::ReplaceNow
+            );
+            assert_eq!(
+                immediate_helper_replacement(record, true, true),
+                ImmediateHelperReplacement::WaitForTurnEnd
+            );
+        }
+
+        // On macOS, 0.2.20+ helpers and helpers advertising the handshake
+        // capability stay on the normal prompt-cache idle schedule.
+        for record in [&fixed_20, &fixed_21, &fixed_cap] {
+            for turn_active in [false, true] {
+                assert_eq!(
+                    immediate_helper_replacement(record, true, turn_active),
+                    ImmediateHelperReplacement::Normal
+                );
+            }
+        }
+
+        // Candidate::due bypasses prompt-cache idle wait only when replace_immediately is set.
+        let host = super::tests::host();
+        let state = host.lock().unwrap();
+        let now = agent_execution::now();
+        let make_candidate = |replace_immediately| Candidate {
+            id: TerminalId::new(),
+            instance: uuid::Uuid::new_v4(),
+            provider: Provider::Claude,
+            handle: Handle::fixture_ended_remote(),
+            generation: 1,
+            finished_at: Some(now),
+            outdated_actor: true,
+            replace_immediately,
+        };
+        assert!(!make_candidate(false).due(&state, now, now));
+        assert!(make_candidate(true).due(&state, now, now));
     }
 }

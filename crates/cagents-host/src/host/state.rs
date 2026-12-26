@@ -577,6 +577,10 @@ impl SharedLifecycle {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(in crate::host) fn set_publishing_startup(&self, value: bool) {
         self.set_flag(LifecycleSnapshot::PUBLISHING_STARTUP, value);
+        #[cfg(target_os = "macos")]
+        if !value {
+            super::chat::capacity::provider_retirement::wake();
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -590,6 +594,9 @@ impl SharedLifecycle {
             .parked_update_promotions
             .store(promotions.unwrap_or(u64::MAX), Ordering::Release);
         self.set_flag(LifecycleSnapshot::HAS_PARKED_UPDATE, promotions.is_some());
+        if promotions.is_none() {
+            super::chat::capacity::provider_retirement::wake();
+        }
     }
 
     fn set_startup_custody_count(&self, awaiting: u64, held: u64) {
