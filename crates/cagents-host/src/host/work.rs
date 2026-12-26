@@ -1599,6 +1599,7 @@ impl Handle {
                 tracing::warn!(%error, "the Work board store could not be read");
             }
         }
+        let cancellation = CancellationToken::new();
         Self(Arc::new(Inner {
             host,
             shared: Mutex::new(shared),
@@ -1613,10 +1614,10 @@ impl Handle {
             holders: holders::Holders::new(store.is_some()),
             send_back: send_back::Shared::default(),
             #[cfg(target_os = "linux")]
-            dead_locks: dead_locks::Held::default(),
+            dead_locks: dead_locks::Held::with_cancellation(cancellation.clone()),
             store: Mutex::new(store),
             conversations: conversations::Conversations::default(),
-            cancellation: CancellationToken::new(),
+            cancellation,
         }))
     }
 
