@@ -51,6 +51,33 @@ fn a_stopped_agent_is_named_by_what_stopped_it() {
     assert_eq!(palette_says(&app, card), "◌ Out of usage");
 }
 
+/// A provider reports itself idle before it is up. The row of a chat on screen
+/// says it is starting meanwhile, as `cagents ls` and the pane do.
+#[test]
+fn a_provider_that_is_slow_to_start_is_not_called_idle() {
+    let mut app = context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("slow"));
+    app.sidebar_state
+        .set_card_activity(card, Activity::new(Provider::Codex, ActivityState::Idle));
+    let mut snapshot = crate::chat::Snapshot {
+        session_id: Some("slow".into()),
+        ..Default::default()
+    };
+    chat_ui::show_chat_snapshot_for_test(&mut app, card, snapshot.clone());
+    let member = |app: &Cagents| app.channel_member(app.card_state(card).unwrap());
+    let shown = |standing| Some(sidebar::ChannelMember::Agent(Provider::Codex, standing));
+    assert_eq!(member(&app), shown(Standing::Starting));
+
+    let mut failed = snapshot.clone();
+    failed.error = Some("fixture: it could not sign in".into());
+    chat_ui::show_chat_snapshot_for_test(&mut app, card, failed);
+    assert_ne!(member(&app), shown(Standing::Starting), "it gave up");
+
+    snapshot.ready = true;
+    chat_ui::show_chat_snapshot_for_test(&mut app, card, snapshot);
+    assert_eq!(member(&app), shown(Standing::Idle));
+}
+
 /// Nothing reported is not idleness: a chat this window has no connection to
 /// says so, and one never started, or whose provider ended, isn't running.
 #[test]
