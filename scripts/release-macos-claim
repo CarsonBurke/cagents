@@ -2,24 +2,73 @@
 """Coordinate racing Apple Silicon twin jobs in .github/workflows/release.yml.
 
 Each Apple Silicon shard and packaging step races a macos-15 and macos-26 twin.
-The first twin to acquire a runner claims the work and the other yields cleanly
-before checking out the full repository or uploading a duplicate bundle.
+Because warm build outputs are keyed by macOS image (different Xcode/SDKs), a
+wave-1 shard prefers the image that holds main's newest warm artifact: the
+non-preferred twin waits up to a bounded grace window so the preferred twin can
+claim its warm base, and steps in if the preferred twin does not start in time.
+Retry shards and packaging jobs race immediately without a grace wait.
 """
 
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
+from typing import Callable
 
 
 DEFAULT_NEXT_STEP = "Check out the release source"
 DEFAULT_PRIMARY_JOB = "Qualify the Apple Silicon bundle (macos-15)"
 DEFAULT_UPLOAD_STEP = "Keep the verified Apple Silicon assets"
+DEFAULT_GRACE_SECONDS = 180.0
+DEFAULT_POLL_INTERVAL = 15.0
+DEFAULT_BUZZER_MARGIN = 30.0
+DEFAULT_CONFIRM_SECONDS = 90.0
+DEFAULT_SETTLE_SECONDS = 60.0
+DEFAULT_SETTLE_INTERVAL = 5.0
+
+RELEASE_WORKFLOW = ".github/workflows/release.yml"
+WARM_BRANCH = "main"
+WARM_EVENTS = ("workflow_dispatch",)
+CLEAN_HOURS = 24.0
+
+SHARD_JOB_RE = re.compile(
+    r"^Build Apple Silicon shard \((ui|core), (macos-15|macos-26)\)$"
+)
+
+
+def parse_shard_job(job_name: str) -> tuple[str, str] | None:
+    """Return `(shard, runner)` for wave-1 Apple Silicon shard jobs, else None."""
+    match = SHARD_JOB_RE.match(job_name)
+    if not match:
+        return None
+    return match.group(1), match.group(2)
+
+
+def _parse_timestamp(value: str | None) -> float | None:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _timestamp_gap(later: str | None, earlier: str | None) -> float | None:
+    later_ts = _parse_timestamp(later)
+    earlier_ts = _parse_timestamp(earlier)
+    if later_ts is None or earlier_ts is None:
+        return None
+    return later_ts - earlier_ts
 
 
 def _step_started_or_succeeded(job: dict, step_name: str) -> bool:
@@ -38,26 +87,11 @@ def _step_succeeded(job: dict, step_name: str) -> bool:
     return False
 
 
-def decide_claim(
-    jobs: list[dict],
-    self_job: str,
-    peer_job: str,
-    next_step: str = DEFAULT_NEXT_STEP,
-) -> str:
-    """Return `claim:<reason>` or `yield:<reason>` for two racing twin jobs."""
-    self_entry = next((job for job in jobs if job.get("name") == self_job), None)
-    peer_entry = next((job for job in jobs if job.get("name") == peer_job), None)
-    if peer_entry is None:
-        return "claim:no-peer"
-    if peer_entry.get("conclusion") in (None, "success") and _step_started_or_succeeded(
-        peer_entry, next_step
-    ):
-        return "yield:peer-started-work"
+def _peer_started_earlier(self_entry: dict | None, peer_entry: dict) -> bool:
     peer_started = peer_entry.get("started_at") or ""
     self_started = (self_entry or {}).get("started_at") or ""
-    if (
-        peer_entry.get("status") == "in_progress"
-        and self_entry is not None
+    return bool(
+        self_entry is not None
         and peer_started
         and self_started
         and (
@@ -67,7 +101,253 @@ def decide_claim(
                 and (peer_entry.get("id") or 0) < (self_entry.get("id") or 0)
             )
         )
+    )
+
+
+def _gh_api_json(path: str, *, timeout: float = 20.0) -> dict | None:
+    try:
+        result = subprocess.run(
+            ["gh", "api", path],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def choose_preferred_runner(
+    shard: str,
+    runners: tuple[str, str],
+    read_api: Callable[[str], dict | None],
+    *,
+    now: float | None = None,
+    branch: str = WARM_BRANCH,
+    workflow: str = RELEASE_WORKFLOW,
+    events: tuple[str, ...] = WARM_EVENTS,
+    max_age_hours: float | None = CLEAN_HOURS,
+) -> tuple[str | None, str]:
+    """Return `(preferred_runner, detail)` from main's newest warm artifact per image.
+
+    Fails open to `(None, reason)` if either runner's API lookup fails, neither
+    image has a usable warm artifact, or both timestamps tie exactly. Pass
+    `max_age_hours=None` for non-renewing runs (e.g. tag pushes) where
+    `warm_target.start` accepts any non-expired artifact regardless of age.
+    """
+    current_time = time.time() if now is None else now
+    run_cache: dict[int, dict | None] = {}
+    newest_by_runner: dict[str, tuple[float, str, int] | None] = {}
+
+    for runner in runners:
+        artifact_name = f"release-warm-{runner}-{shard}"
+        listed = read_api(f"actions/artifacts?per_page=20&name={artifact_name}")
+        if listed is None or not isinstance(listed.get("artifacts"), list):
+            return None, f"artifact lookup failed for {artifact_name}"
+        found: tuple[float, str, int] | None = None
+        candidates = sorted(
+            (
+                (created_ts, artifact)
+                for artifact in listed["artifacts"]
+                if isinstance(artifact, dict)
+                and (created_ts := _parse_timestamp(artifact.get("created_at"))) is not None
+            ),
+            key=lambda item: item[0],
+            reverse=True,
+        )
+        for created_ts, artifact in candidates:
+            if artifact.get("expired"):
+                continue
+            if max_age_hours is not None and (current_time - created_ts) > max_age_hours * 3600.0:
+                continue
+            workflow_run = artifact.get("workflow_run") or {}
+            repo_id = workflow_run.get("repository_id")
+            run_id = workflow_run.get("id")
+            if (
+                workflow_run.get("head_branch") != branch
+                or repo_id is None
+                or workflow_run.get("head_repository_id") != repo_id
+                or not isinstance(run_id, int)
+                or isinstance(run_id, bool)
+            ):
+                continue
+            if run_id not in run_cache:
+                run_cache[run_id] = read_api(f"actions/runs/{run_id}")
+            run = run_cache[run_id]
+            if run is None:
+                return None, f"run lookup failed for {run_id}"
+            if (
+                run.get("event") in events
+                and (run.get("path") or "").partition("@")[0] == workflow
+            ):
+                found = (created_ts, str(artifact.get("created_at")), run_id)
+                break
+        newest_by_runner[runner] = found
+
+    detail_parts = [
+        f"{runner}={info[1]} run {info[2]}" if info is not None else f"{runner}=none"
+        for runner, info in newest_by_runner.items()
+    ]
+    detail = ", ".join(detail_parts)
+    available = [
+        (info[0], runner)
+        for runner, info in newest_by_runner.items()
+        if info is not None
+    ]
+    if not available:
+        return None, detail
+    if len(available) == 1:
+        return available[0][1], detail
+    if available[0][0] == available[1][0]:
+        return None, f"tie ({detail})"
+    winner = max(available, key=lambda item: item[0])[1]
+    return winner, detail
+
+
+def resolve_preferred_for_jobs(
+    self_job: str,
+    peer_job: str,
+    *,
+    override: str | None = None,
+    artifacts_file: str | None = None,
+    offline: bool = False,
+    now: float | None = None,
+    max_age_hours: float | None = CLEAN_HOURS,
+) -> tuple[str | None, str]:
+    """Return `("self" | "peer" | None, detail)` for this job pair."""
+    self_parsed = parse_shard_job(self_job)
+    peer_parsed = parse_shard_job(peer_job)
+    if (
+        self_parsed is None
+        or peer_parsed is None
+        or self_parsed[0] != peer_parsed[0]
+        or self_parsed[1] == peer_parsed[1]
     ):
+        return None, "not a wave-1 shard twin pair"
+
+    shard, self_runner = self_parsed
+    _, peer_runner = peer_parsed
+
+    if override is not None:
+        if override == "none":
+            return None, "override=none"
+        if override == self_runner:
+            return "self", f"override={override}"
+        if override == peer_runner:
+            return "peer", f"override={override}"
+        return None, f"override={override} did not match {self_runner}/{peer_runner}"
+
+    if artifacts_file:
+        try:
+            fixture = json.loads(Path(artifacts_file).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, "artifacts fixture unreadable"
+
+        def read_fixture(path: str) -> dict | None:
+            return fixture.get(path) if isinstance(fixture, dict) else None
+
+        preferred_runner, detail = choose_preferred_runner(
+            shard,
+            (self_runner, peer_runner),
+            read_fixture,
+            now=now,
+            max_age_hours=max_age_hours,
+        )
+    elif offline:
+        return None, "offline jobs-file without artifacts-file"
+    else:
+        repo = os.environ.get("GITHUB_REPOSITORY", "")
+        if not repo:
+            return None, "GITHUB_REPOSITORY unset"
+        preferred_runner, detail = choose_preferred_runner(
+            shard,
+            (self_runner, peer_runner),
+            lambda path: _gh_api_json(f"repos/{repo}/{path}"),
+            now=now,
+            max_age_hours=max_age_hours,
+        )
+
+    if preferred_runner == self_runner:
+        return "self", f"{shard} -> {preferred_runner} ({detail})"
+    if preferred_runner == peer_runner:
+        return "peer", f"{shard} -> {preferred_runner} ({detail})"
+    return None, f"{shard} -> none ({detail})"
+
+
+def decide_claim(
+    jobs: list[dict],
+    self_job: str,
+    peer_job: str,
+    next_step: str = DEFAULT_NEXT_STEP,
+    *,
+    preferred: str | None = None,
+    grace_seconds: float = DEFAULT_GRACE_SECONDS,
+    grace_elapsed: bool = False,
+    buzzer_margin: float = DEFAULT_BUZZER_MARGIN,
+    confirm_elapsed: bool = False,
+) -> str:
+    """Return `claim:<reason>`, `yield:<reason>`, or `wait:<reason>` for racing twins."""
+    self_entry = next((job for job in jobs if job.get("name") == self_job), None)
+    peer_entry = next((job for job in jobs if job.get("name") == peer_job), None)
+    if peer_entry is None:
+        return "claim:no-peer"
+    if peer_entry.get("conclusion") in (None, "success") and _step_started_or_succeeded(
+        peer_entry, next_step
+    ):
+        return "yield:peer-started-work"
+
+    peer_status = peer_entry.get("status")
+    peer_started = peer_entry.get("started_at") or ""
+    self_started = (self_entry or {}).get("started_at") or ""
+    buzzer_threshold = max(0.0, grace_seconds - buzzer_margin)
+
+    if preferred == "peer":
+        if peer_status == "in_progress":
+            gap = _timestamp_gap(peer_started, self_started)
+            # If the preferred twin arrived well before the buzzer, wait briefly
+            # for it to enter checkout (or fail/yield) to prevent dual-yield if
+            # its own preference lookup failed; in the buzzer zone yield at once
+            # so the preferred twin's settle loop resolves without circular wait.
+            if gap is not None and gap < buzzer_threshold:
+                if not confirm_elapsed:
+                    return "wait:peer-confirming"
+                # If confirm timed out (e.g. opposite preferences on a concurrent
+                # upload, or preferred hung in setup), break ties deterministically
+                # instead of both twins yielding unconditionally.
+                if _peer_started_earlier(self_entry, peer_entry):
+                    return "yield:peer-earlier"
+                return "claim:confirm-elapsed"
+            return "yield:peer-preferred"
+        if peer_status == "completed":
+            return "claim:peer-completed"
+        if not grace_elapsed:
+            return "wait:peer-preferred"
+        return "claim:preferred-grace-elapsed"
+
+    if preferred == "self":
+        if peer_status == "in_progress":
+            gap = _timestamp_gap(self_started, peer_started)
+            # If the non-preferred twin may already be near or past its grace
+            # deadline, wait briefly to see whether it starts checkout or yields.
+            if gap is None or gap >= buzzer_threshold:
+                return "wait:peer-settling"
+        return "claim:preferred"
+
+    if peer_status == "in_progress" and _peer_started_earlier(self_entry, peer_entry):
+        # If the earlier peer has been running since the buzzer zone without
+        # starting checkout, it may be a non-preferred twin waiting for us and
+        # about to yield (e.g. asymmetric preference across the 24h boundary or
+        # a transient artifact lookup failure). Settle briefly instead of
+        # yielding immediately into a dual-yield.
+        gap = _timestamp_gap(self_started, peer_started)
+        if gap is not None and gap >= buzzer_threshold:
+            return "wait:peer-settling"
         return "yield:peer-earlier"
     return "claim:won"
 
@@ -95,26 +375,19 @@ def _fetch_jobs(jobs_file: str | None) -> list[dict] | None:
             payload = json.loads(Path(jobs_file).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        return payload.get("jobs") or []
+        if not isinstance(payload, dict):
+            return None
+        jobs = payload.get("jobs")
+        return jobs if isinstance(jobs, list) else None
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     run_id = os.environ.get("GITHUB_RUN_ID", "")
     attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
     if not (repo and run_id and attempt):
         return None
-    result = subprocess.run(
-        [
-            "gh",
-            "api",
-            f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
-        ],
-        capture_output=True,
-        text=True,
+    payload = _gh_api_json(
+        f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
     )
-    if result.returncode != 0:
-        return None
-    try:
-        payload = json.loads(result.stdout)
-    except ValueError:
+    if payload is None:
         return None
     jobs = payload.get("jobs")
     return jobs if isinstance(jobs, list) else None
@@ -127,14 +400,153 @@ def _write_output(key: str, value: str) -> None:
             handle.write(f"{key}={value}\n")
 
 
+def run_claim_loop(
+    fetch_jobs: Callable[[], list[dict] | None],
+    self_job: str,
+    peer_job: str,
+    *,
+    next_step: str = DEFAULT_NEXT_STEP,
+    preferred: str | None = None,
+    delay: float = 2.0,
+    grace_seconds: float = DEFAULT_GRACE_SECONDS,
+    poll_interval: float = DEFAULT_POLL_INTERVAL,
+    buzzer_margin: float = DEFAULT_BUZZER_MARGIN,
+    confirm_seconds: float = DEFAULT_CONFIRM_SECONDS,
+    settle_seconds: float = DEFAULT_SETTLE_SECONDS,
+    settle_interval: float = DEFAULT_SETTLE_INTERVAL,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    can_retry_api: bool = True,
+) -> str:
+    """Execute the twin claim decision with bounded waits when a warm base is preferred."""
+    start_mono = monotonic_fn()
+    if delay > 0:
+        sleep_fn(delay)
+
+    grace_deadline = start_mono + max(0.0, grace_seconds)
+    confirm_deadline: float | None = None
+    settle_deadline: float | None = None
+    announced_wait: str | None = None
+
+    while True:
+        now_mono = monotonic_fn()
+        grace_elapsed = now_mono >= grace_deadline
+        confirm_elapsed = confirm_deadline is not None and now_mono >= confirm_deadline
+        jobs = fetch_jobs()
+        if jobs is None:
+            if can_retry_api:
+                if announced_wait == "wait:peer-confirming" and confirm_deadline is not None:
+                    remaining = confirm_deadline - now_mono
+                    step = settle_interval
+                elif announced_wait == "wait:peer-settling" and settle_deadline is not None:
+                    remaining = settle_deadline - now_mono
+                    step = settle_interval
+                elif announced_wait == "wait:peer-preferred" or (
+                    announced_wait is None and preferred == "peer"
+                ):
+                    remaining = grace_deadline - now_mono
+                    step = poll_interval
+                else:
+                    remaining = 0.0
+                    step = 0.0
+                if remaining > 0:
+                    sleep_fn(min(step, remaining) if step > 0 else remaining)
+                    continue
+            return "claim:api-error"
+
+        decision = decide_claim(
+            jobs,
+            self_job,
+            peer_job,
+            next_step,
+            preferred=preferred,
+            grace_seconds=grace_seconds,
+            grace_elapsed=grace_elapsed,
+            buzzer_margin=buzzer_margin,
+            confirm_elapsed=confirm_elapsed,
+        )
+
+        if decision == "wait:peer-preferred":
+            remaining = grace_deadline - monotonic_fn()
+            if remaining <= 0:
+                continue
+            if announced_wait != decision:
+                print(
+                    f"Waiting up to {grace_seconds:.0f}s for preferred twin {peer_job} to start",
+                    flush=True,
+                )
+                announced_wait = decision
+            step = poll_interval if poll_interval > 0 else remaining
+            sleep_fn(min(step, remaining))
+            continue
+
+        if decision == "wait:peer-confirming":
+            if confirm_deadline is None:
+                confirm_deadline = monotonic_fn() + max(0.0, confirm_seconds)
+            remaining = confirm_deadline - monotonic_fn()
+            if remaining <= 0:
+                continue
+            if announced_wait != decision:
+                print(
+                    f"Preferred twin {peer_job} started; waiting up to {confirm_seconds:.0f}s for checkout",
+                    flush=True,
+                )
+                announced_wait = decision
+            step = settle_interval if settle_interval > 0 else remaining
+            sleep_fn(min(step, remaining))
+            continue
+
+        if decision == "wait:peer-settling":
+            if settle_deadline is None:
+                settle_deadline = monotonic_fn() + max(0.0, settle_seconds)
+            remaining = settle_deadline - monotonic_fn()
+            if remaining <= 0:
+                return "claim:preferred" if preferred == "self" else "claim:won"
+            if announced_wait != decision:
+                print(
+                    f"Peer {peer_job} is near its grace deadline; waiting up to {settle_seconds:.0f}s to settle",
+                    flush=True,
+                )
+                announced_wait = decision
+            step = settle_interval if settle_interval > 0 else remaining
+            sleep_fn(min(step, remaining))
+            continue
+
+        return decision
+
+
 def cmd_claim(args: argparse.Namespace) -> int:
-    if args.delay > 0:
-        time.sleep(args.delay)
-    jobs = _fetch_jobs(args.jobs_file)
-    if jobs is None:
-        decision = "claim:api-error"
-    else:
-        decision = decide_claim(jobs, args.self_job, args.peer_job, args.next_step)
+    max_age_hours = None if os.environ.get("GITHUB_EVENT_NAME") == "push" else CLEAN_HOURS
+    preferred, detail = resolve_preferred_for_jobs(
+        args.self_job,
+        args.peer_job,
+        override=args.preferred_runner,
+        artifacts_file=args.artifacts_file,
+        offline=bool(args.jobs_file),
+        max_age_hours=max_age_hours,
+    )
+    if parse_shard_job(args.self_job) is not None:
+        print(f"Warm base preference: {detail}", flush=True)
+    can_retry_api = (not args.jobs_file) and bool(
+        os.environ.get("GITHUB_REPOSITORY")
+        and os.environ.get("GITHUB_RUN_ID")
+        and os.environ.get("GITHUB_RUN_ATTEMPT")
+    )
+    decision = run_claim_loop(
+        lambda: _fetch_jobs(args.jobs_file),
+        args.self_job,
+        args.peer_job,
+        next_step=args.next_step,
+        preferred=preferred,
+        delay=args.delay,
+        grace_seconds=args.grace_seconds,
+        poll_interval=args.poll_interval,
+        buzzer_margin=args.buzzer_margin,
+        confirm_seconds=args.confirm_seconds,
+        settle_seconds=args.settle_seconds,
+        settle_interval=args.settle_interval,
+        can_retry_api=can_retry_api,
+    )
     print(f"Race decision for {args.self_job} vs {args.peer_job}: {decision}")
     _write_output("claimed", "false" if decision.startswith("yield:") else "true")
     return 0
@@ -168,6 +580,14 @@ def main(argv: list[str] | None = None) -> int:
     claim.add_argument("--peer-job", required=True)
     claim.add_argument("--next-step", default=DEFAULT_NEXT_STEP)
     claim.add_argument("--delay", type=float, default=2.0)
+    claim.add_argument("--grace-seconds", type=float, default=DEFAULT_GRACE_SECONDS)
+    claim.add_argument("--poll-interval", type=float, default=DEFAULT_POLL_INTERVAL)
+    claim.add_argument("--buzzer-margin", type=float, default=DEFAULT_BUZZER_MARGIN)
+    claim.add_argument("--confirm-seconds", type=float, default=DEFAULT_CONFIRM_SECONDS)
+    claim.add_argument("--settle-seconds", type=float, default=DEFAULT_SETTLE_SECONDS)
+    claim.add_argument("--settle-interval", type=float, default=DEFAULT_SETTLE_INTERVAL)
+    claim.add_argument("--preferred-runner")
+    claim.add_argument("--artifacts-file")
     claim.add_argument("--jobs-file")
     claim.set_defaults(func=cmd_claim)
 
