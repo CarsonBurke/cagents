@@ -36,10 +36,16 @@ cfg = json.loads((state / "config.json").read_text(encoding="utf-8"))
 if args[0] == "api":
     endpoint = args[1]
     if "/compare/" in endpoint:
+        pair = endpoint.split("/compare/", 1)[1]
+        compares = cfg.get("compares", {})
+        entry = compares.get(pair, cfg.get("compare_status", "ahead"))
+        if isinstance(entry, dict) and entry.get("error"):
+            print(entry["error"], file=sys.stderr)
+            sys.exit(1)
         if "--jq" in args:
-            print(cfg.get("compare_status", "ahead"))
+            print(entry)
         else:
-            print(json.dumps({"status": cfg.get("compare_status", "ahead")}))
+            print(json.dumps({"status": entry}))
         sys.exit(0)
     if "/actions/workflows/release.yml/runs" in endpoint:
         print(json.dumps({"workflow_runs": cfg.get("runs", [])}))
@@ -52,7 +58,7 @@ sys.exit(1)
 
 
 class QualifyMainWorkflowTests(unittest.TestCase):
-    def _run_step(self, display_title: str, *, compare_status="ahead", runs=None):
+    def _run_step(self, display_title: str, *, compare_status="ahead", compares=None, runs=None):
         script = extract_run_block(WORKFLOW)
         with tempfile.TemporaryDirectory(prefix="qualify-main-") as tmp:
             tmp_path = Path(tmp)
@@ -60,7 +66,7 @@ class QualifyMainWorkflowTests(unittest.TestCase):
             gh.write_text(FAKE_GH, encoding="utf-8")
             gh.chmod(0o755)
             (tmp_path / "config.json").write_text(
-                json.dumps({"compare_status": compare_status, "runs": runs or []}),
+                json.dumps({"compare_status": compare_status, "compares": compares or {}, "runs": runs or []}),
                 encoding="utf-8",
             )
             env = {
@@ -131,9 +137,79 @@ class QualifyMainWorkflowTests(unittest.TestCase):
 
     def test_dispatches_even_if_older_run_for_other_commit_succeeded(self):
         runs = [{"id": 9, "display_title": f"Qualify {OTHER_COMMIT}", "status": "completed", "conclusion": "success"}]
-        res, calls = self._run_step(f"Rust at {COMMIT}", runs=runs)
+        res, calls = self._run_step(
+            f"Rust at {COMMIT}",
+            compares={f"{COMMIT}...main": "identical", f"{COMMIT}...{OTHER_COMMIT}": "behind"},
+            runs=runs,
+        )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue(any(c[:2] == ["workflow", "run"] for c in calls))
+
+    def test_leaves_alone_waiting_running_or_succeeded_qualification_of_newer_commit(self):
+        for newer_run in (
+            {"id": 20, "display_title": f"Qualify {OTHER_COMMIT}", "status": "queued", "conclusion": None},
+            {"id": 21, "display_title": f"Qualify {OTHER_COMMIT}", "status": "waiting", "conclusion": None},
+            {"id": 22, "display_title": f"Qualify {OTHER_COMMIT}", "status": "pending", "conclusion": None},
+            {"id": 23, "display_title": f"Qualify {OTHER_COMMIT}", "status": "in_progress", "conclusion": None},
+            {"id": 24, "display_title": f"Qualify {OTHER_COMMIT}", "status": "completed", "conclusion": "success"},
+        ):
+            with self.subTest(newer_run=newer_run):
+                res, calls = self._run_step(
+                    f"Rust at {COMMIT}",
+                    compares={f"{COMMIT}...main": "ahead", f"{COMMIT}...{OTHER_COMMIT}": "ahead"},
+                    runs=[newer_run],
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(any(c[:2] == ["workflow", "run"] for c in calls))
+                self.assertIn(OTHER_COMMIT, res.stdout)
+
+    def test_dispatches_when_waiting_run_is_for_older_commit_or_newer_run_failed(self):
+        older_waiting = [{"id": 30, "display_title": f"Qualify {OTHER_COMMIT}", "status": "queued", "conclusion": None}]
+        res, calls = self._run_step(
+            f"Rust at {COMMIT}",
+            compares={f"{COMMIT}...main": "identical", f"{COMMIT}...{OTHER_COMMIT}": "behind"},
+            runs=older_waiting,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(any(c[:2] == ["workflow", "run"] for c in calls))
+
+        newer_failed = [{"id": 31, "display_title": f"Qualify {OTHER_COMMIT}", "status": "completed", "conclusion": "failure"}]
+        res, calls = self._run_step(
+            f"Rust at {COMMIT}",
+            compares={f"{COMMIT}...main": "ahead", f"{COMMIT}...{OTHER_COMMIT}": "ahead"},
+            runs=newer_failed,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(any(c[:2] == ["workflow", "run"] for c in calls))
+
+    def test_handles_non_qualify_titles_404_and_transient_compare_errors(self):
+        # Non-SHA titles and 404 compare answers do not block dispatch.
+        runs = [
+            {"id": 40, "display_title": "Release", "status": "queued", "conclusion": None},
+            {"id": 41, "display_title": f"Qualify {OTHER_COMMIT}", "status": "queued", "conclusion": None},
+        ]
+        res, calls = self._run_step(
+            f"Rust at {COMMIT}",
+            compares={
+                f"{COMMIT}...main": "ahead",
+                f"{COMMIT}...{OTHER_COMMIT}": {"error": "gh: Not Found (HTTP 404)"},
+            },
+            runs=runs,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(any(c[:2] == ["workflow", "run"] for c in calls))
+
+        # Transient API errors fail closed instead of replacing a waiting run.
+        res, calls = self._run_step(
+            f"Rust at {COMMIT}",
+            compares={
+                f"{COMMIT}...main": "ahead",
+                f"{COMMIT}...{OTHER_COMMIT}": {"error": "gh: Bad Gateway (HTTP 502)"},
+            },
+            runs=[{"id": 42, "display_title": f"Qualify {OTHER_COMMIT}", "status": "queued", "conclusion": None}],
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(any(c[:2] == ["workflow", "run"] for c in calls))
 
 
 if __name__ == "__main__":

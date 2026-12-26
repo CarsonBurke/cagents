@@ -970,18 +970,16 @@ it. The security key stays listed in `release-keys.pub` as the
 recovery key. Local signing is required for maintenance-branch releases
 because the workflow only admits commits in main's history.
 
-1. The sentinel automatically dispatches
+1. `.github/workflows/qualify-main.yml` automatically dispatches
    `gh workflow run release.yml --ref main -f commit=SHA -f verify_macos=true`
-   for the newest `main` commit that passed every check and test lane on fw16,
-   even when `main` has moved past it, so GitHub Actions qualifies Linux and
-   Apple Silicon ahead of time and keeps the bundles for three days. It starts
-   at most one run every three hours. A qualification run that has started
-   finishes; one still queued is replaced by a newer dispatch. You can also
-   dispatch it by hand while fw16 tests a candidate; without `commit` it
-   qualifies the tip. The run refuses a commit that is not on `main`, that the
-   newest release tag contains, or whose `release.yml` differs from the one
-   running. The sentinel passes over these, and over commits from before `main`
-   took a version newer than the newest release's.
+   whenever `main`'s six-lane GitHub `Rust` workflow passes, so GitHub Actions
+   qualifies Linux and Apple Silicon ahead of time and keeps the bundles for
+   three days. A qualification run that has started finishes; one still queued
+   is replaced only by a newer commit (an older `Rust` run leaves any waiting,
+   active, or succeeded qualification of a newer commit alone). You can also
+   dispatch it by hand; without `commit` it qualifies the tip. The run refuses
+   a commit that is not on `main`, that the newest release tag contains, or
+   whose `release.yml` differs from the one running.
 
    `mise run release -- cut --actions` picks the newest `main` commit with both
    a passing six-lane GitHub `Rust` verdict and qualified Actions bundles
