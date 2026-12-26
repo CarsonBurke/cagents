@@ -3360,6 +3360,10 @@ impl HostState {
         if recheck_history {
             self.recheck_history_readers();
         }
+        #[cfg(target_os = "macos")]
+        if client_id != super::agent_execution::EXECUTION_CLIENT && !self.chats.is_empty() {
+            super::chat::capacity::provider_retirement::wake();
+        }
         let newest = self.clients.keys().next_back().copied();
         self.held_followups
             .release_client(client_id, newest.unwrap_or(client_id));

@@ -26,9 +26,41 @@ pub(in crate::host) fn wake() {
 }
 
 #[cfg(target_os = "macos")]
-fn has_immediate_replacement_helper(host: &SharedHost) -> bool {
+fn actionable_immediate_replacement(
+    id: TerminalId,
+    record: &Record,
+    retry_at: &BTreeMap<TerminalId, Instant>,
+) -> bool {
+    if !needs_immediate_helper_replacement(record) || retry_at.contains_key(&id) {
+        return false;
+    }
+    let handle = record.handle();
+    if handle.is_close_only()
+        || handle.confirmed_session_id().is_none()
+        || handle.failure().is_some()
+    {
+        return false;
+    }
+    if handle.is_completed() {
+        !has_ui_subscribers(record)
+    } else {
+        matches!(
+            record.session().launch.provider,
+            Provider::Claude | Provider::Antigravity
+        )
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn has_actionable_immediate_replacement(
+    host: &SharedHost,
+    retry_at: &BTreeMap<TerminalId, Instant>,
+) -> bool {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    state.chats.values().any(needs_immediate_helper_replacement)
+    state
+        .chats
+        .iter()
+        .any(|(&id, record)| actionable_immediate_replacement(id, record, retry_at))
 }
 
 pub(in crate::host) fn start(host: &SharedHost) -> std::io::Result<()> {
@@ -67,7 +99,7 @@ pub(in crate::host) fn start(host: &SharedHost) -> std::io::Result<()> {
                 return service::Next::Stop;
             }
             sweep.collect(&host, agent_execution::now());
-            let wait = if has_immediate_replacement_helper(&host) {
+            let wait = if has_actionable_immediate_replacement(&host, &sweep.retry_at) {
                 IMMEDIATE_REPLACEMENT_INTERVAL
             } else {
                 CHECK_INTERVAL

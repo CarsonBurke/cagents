@@ -229,22 +229,12 @@ pub struct Record {
 pub const RETAINED_WATCH_HANDSHAKE_CAPABILITY: &str = "retained-watch-handshake";
 
 fn version_at_least(version: &str, minimum: (u64, u64, u64)) -> bool {
-    let core = version.split_once('+').map_or(version, |(core, _)| core);
-    let base = core.split_once('-').map_or(core, |(base, _)| base);
-    let mut parts = base.split('.');
-    let (Some(major), Some(minor), Some(patch), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
+    let Ok(mut parsed) = semver::Version::parse(version) else {
         return false;
     };
-    let (Ok(major), Ok(minor), Ok(patch)) = (
-        major.parse::<u64>(),
-        minor.parse::<u64>(),
-        patch.parse::<u64>(),
-    ) else {
-        return false;
-    };
-    (major, minor, patch) >= minimum
+    // Build metadata (`+unstamped`, `+local.<sha>`) does not affect precedence.
+    parsed.build = semver::BuildMetadata::EMPTY;
+    parsed >= semver::Version::new(minimum.0, minimum.1, minimum.2)
 }
 
 #[cfg(feature = "host")]
@@ -3294,14 +3284,15 @@ mod tests {
             ..record.clone()
         };
 
-        // Pre-0.2.20 versions and missing build metadata need replacement on macOS,
-        // never on Linux.
+        // Pre-0.2.20 versions, 0.2.20 prereleases, and missing build metadata
+        // need replacement on macOS, never on Linux.
         for version in [
             None,
             Some("0.2.9"),
             Some("0.2.18"),
             Some("0.2.19"),
             Some("0.2.19+local.abc1234"),
+            Some("0.2.20-rc.1"),
         ] {
             let candidate = with_version(&record, version, &[]);
             assert!(

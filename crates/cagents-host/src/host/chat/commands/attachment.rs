@@ -112,7 +112,9 @@ pub(super) fn detach(
         }
         if !outcome.has_subscribers {
             host.claude_settings().unwatch(chat_id);
-            #[cfg(target_os = "macos")]
+        }
+        #[cfg(target_os = "macos")]
+        if client != crate::host::agent_execution::EXECUTION_CLIENT {
             super::super::capacity::provider_retirement::wake();
         }
         // A message waiting behind what this window held may go now.
@@ -141,6 +143,10 @@ pub(super) fn detach(
     // A message waiting behind what this window held may go now.
     if released {
         crate::host::agent_execution::mailbox::wake(host);
+    }
+    #[cfg(target_os = "macos")]
+    if client != crate::host::agent_execution::EXECUTION_CLIENT {
+        super::super::capacity::provider_retirement::wake();
     }
     Ok(ServerResponse::Detached)
 }

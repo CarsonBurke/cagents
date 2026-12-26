@@ -282,6 +282,7 @@ pub(super) fn is_outdated_actor(record: &Record) -> bool {
 /// without the Darwin readiness-socket handshake (#11296, 0.2.19 and older),
 /// which should be replaced once no turn is at work instead of waiting for
 /// prompt-cache expiry. Always `false` on non-macOS hosts.
+#[cfg(target_os = "macos")]
 pub(super) fn needs_immediate_helper_replacement(record: &Record) -> bool {
     record.handle().native_continuity().is_retained_actor()
         && record
