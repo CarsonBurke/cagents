@@ -829,6 +829,7 @@ fn create_inner(
             cwd: launch.recipe.working_directory.clone(),
             expected_home,
             stopped_by_updates: super::turns_stopped_by_updates(),
+            noted_deprecations: HashSet::new(),
             next_id: 0,
             pending: BTreeMap::new(),
             requests: BTreeMap::new(),
@@ -1822,6 +1823,9 @@ struct Codex {
     expected_home: PathBuf,
     /// The turns updates interrupted, in any conversation.
     stopped_by_updates: HashSet<String>,
+    /// The deprecation notices already logged, which Codex repeats at every
+    /// thread it starts or resumes.
+    noted_deprecations: HashSet<String>,
     next_id: u64,
     pending: BTreeMap<String, Pending>,
     requests: BTreeMap<String, PendingRequest>,
@@ -2154,6 +2158,18 @@ fn session_notice(text: String) -> Event {
         started_at: None,
         at: None,
     })
+}
+
+/// A notice about the person's Codex settings rather than this conversation.
+/// Its words name it, so one Codex repeats, at each thread it starts or
+/// resumes, takes the place of the first rather than adding another.
+fn settings_notice(text: String) -> Event {
+    let id = format!("codex-settings:{}", crate::digest::sha256_hex(&text));
+    let mut notice = session_notice(text);
+    if let Event::Item(item) = &mut notice {
+        item.id = id;
+    }
+    notice
 }
 
 /// Only the provider's explicit error notification/turn field grants this

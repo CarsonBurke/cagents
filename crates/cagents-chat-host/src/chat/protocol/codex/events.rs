@@ -2538,10 +2538,26 @@ impl Codex {
                         }
                     }
                 }
-                let notice = self
-                    .explain_reroute(&message)
-                    .unwrap_or_else(|| session_notice(message));
-                step.events.push(notice);
+                match method {
+                    // A setting Codex still honours under its old name. The
+                    // conversation goes on the same, and Codex says it again
+                    // at every thread it starts or resumes, so it is the
+                    // daemon's log that keeps it.
+                    "deprecationNotice" => {
+                        if self.noted_deprecations.insert(message.clone()) {
+                            tracing::warn!(notice = %message, "Codex settings use a deprecated option");
+                        }
+                    }
+                    // A setting Codex ignored or could not read, which can
+                    // change what the conversation does. Codex repeats it at
+                    // every thread start and resume; the conversation shows
+                    // it once.
+                    "configWarning" => step.events.push(settings_notice(message)),
+                    _ => step.events.push(
+                        self.explain_reroute(&message)
+                            .unwrap_or_else(|| session_notice(message)),
+                    ),
+                }
             }
             // The turn's cumulative diff restates the file changes its own
             // items show; only the files none of them edited are its own.
