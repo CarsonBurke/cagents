@@ -913,15 +913,19 @@ impl FrozenFamily {
                             // Stale SSTOP on an unsuspended post-exec Mach task:
                             // kick with CONT then STOP so XNU suspends the new task.
                             match signal(&target.pidfd, libc::SIGCONT) {
-                                Ok(()) => {}
-                                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
-                                Err(error) => return Err(error.to_string()),
-                            }
-                            match signal(&target.pidfd, libc::SIGSTOP) {
-                                Ok(()) => {
-                                    last_stop = Instant::now();
-                                    unsuspended_stop_since = None;
-                                }
+                                Ok(()) => match signal(&target.pidfd, libc::SIGSTOP) {
+                                    Ok(()) => {
+                                        last_stop = Instant::now();
+                                        unsuspended_stop_since = None;
+                                    }
+                                    Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+                                    Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+                                        target.resume = false;
+                                        target.unstoppable = true;
+                                        return Ok(Some(target));
+                                    }
+                                    Err(error) => return Err(error.to_string()),
+                                },
                                 Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
                                 Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
                                     target.resume = false;
