@@ -25,7 +25,7 @@ def extract_run_block(workflow_path: Path) -> str:
 
 
 FAKE_GH = r"""#!/usr/bin/python3
-import json, os, sys
+import base64, json, os, sys
 from pathlib import Path
 state = Path(os.environ["FAKE_GH_DIR"])
 args = sys.argv[1:]
@@ -35,10 +35,48 @@ cfg = json.loads((state / "config.json").read_text(encoding="utf-8"))
 if args[0] == "api":
     if "--method" in args and "POST" in args and args[-1].endswith("/rerun-failed-jobs"):
         sys.exit(0)
-    endpoint = args[-1]
+    headers = []
+    i = 1
+    while i < len(args):
+        if args[i] in ("-H", "--header") and i + 1 < len(args):
+            headers.append(args[i + 1].lower())
+            i += 2
+            continue
+        i += 1
+    endpoint = next(a for a in args[1:] if a.startswith("repos/"))
     if "/jobs?" in endpoint:
         print(json.dumps({"jobs": cfg.get("jobs", [])}))
         sys.exit(0)
+    if "/contents/Cargo.toml?ref=" in endpoint:
+        entry = cfg.get("cargo_toml", '[package]\nname = "cagents"\nversion = "0.2.21"\n')
+        if isinstance(entry, dict) and entry.get("error"):
+            print(entry["error"], file=sys.stderr)
+            sys.exit(1)
+        wants_raw = any(
+            h.replace(" ", "") in ("accept:application/vnd.github.raw", "accept:application/vnd.github.raw+json")
+            for h in headers
+        )
+        if wants_raw:
+            print(entry, end="")
+        else:
+            encoded = base64.b64encode(entry.encode("utf-8")).decode("ascii")
+            print(json.dumps({"encoding": "base64", "content": encoded}))
+        sys.exit(0)
+    if "/git/ref/tags/" in endpoint:
+        tag = endpoint.split("/git/ref/tags/", 1)[1]
+        tags = cfg.get("tags", {})
+        if tag in tags:
+            entry = tags[tag]
+            if isinstance(entry, dict) and entry.get("error"):
+                print(entry["error"], file=sys.stderr)
+                sys.exit(1)
+            if isinstance(entry, dict) and "raw" in entry:
+                print(entry["raw"], end="")
+                sys.exit(0)
+            print(json.dumps(entry))
+            sys.exit(0)
+        print("gh: Not Found (HTTP 404)", file=sys.stderr)
+        sys.exit(1)
     if "/actions/workflows/release.yml/runs" in endpoint:
         print(json.dumps({"workflow_runs": cfg.get("runs", [])}))
         sys.exit(0)
@@ -48,15 +86,29 @@ sys.exit(1)
 
 
 class RetryMacosQualifyWorkflowTests(unittest.TestCase):
-    def _run_step(self, jobs, *, runs=None, run_id=100, attempt=1, title=f"Qualify {COMMIT}"):
+    def _run_step(
+        self,
+        jobs,
+        *,
+        runs=None,
+        run_id=100,
+        attempt=1,
+        title=f"Qualify {COMMIT}",
+        head_sha=COMMIT,
+        cargo_toml=None,
+        tags=None,
+    ):
         script = extract_run_block(WORKFLOW)
         with tempfile.TemporaryDirectory(prefix="retry-macos-") as tmp:
             tmp_path = Path(tmp)
             gh = tmp_path / "gh"
             gh.write_text(FAKE_GH, encoding="utf-8")
             gh.chmod(0o755)
+            config = {"jobs": jobs, "runs": runs or [], "tags": tags or {}}
+            if cargo_toml is not None:
+                config["cargo_toml"] = cargo_toml
             (tmp_path / "config.json").write_text(
-                json.dumps({"jobs": jobs, "runs": runs or []}),
+                json.dumps(config),
                 encoding="utf-8",
             )
             env = {
@@ -67,6 +119,7 @@ class RetryMacosQualifyWorkflowTests(unittest.TestCase):
                 "RUN_ID": str(run_id),
                 "RUN_ATTEMPT": str(attempt),
                 "DISPLAY_TITLE": title,
+                "HEAD_SHA": head_sha,
                 "REPOSITORY": "CarsonBurke/cagents",
             }
             res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
@@ -87,6 +140,7 @@ class RetryMacosQualifyWorkflowTests(unittest.TestCase):
         self.assertIn("workflows:\n      - Release", text)
         self.assertIn("branches:\n      - main", text)
         self.assertIn("github.event.workflow_run.event == 'workflow_dispatch'", text)
+        self.assertIn("github.event.workflow_run.head_branch == 'main'", text)
         self.assertIn("github.event.workflow_run.head_repository.id == github.repository_id", text)
         self.assertIn("github.event.workflow_run.conclusion == 'failure'", text)
         self.assertIn("github.event.workflow_run.run_attempt < 3", text)
@@ -182,6 +236,77 @@ class RetryMacosQualifyWorkflowTests(unittest.TestCase):
         res, calls = self._run_step(jobs, title="Release v0.2.20")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(calls, [])
+
+    def test_does_not_retry_when_commit_version_is_already_tagged(self):
+        jobs = [
+            {"name": "Qualify the Linux bundle", "conclusion": "success", "steps": [{"name": "a"}]},
+            {"name": "Qualify the Apple Silicon bundle", "conclusion": "cancelled", "steps": []},
+        ]
+        # Qualify <COMMIT> must read Cargo.toml at COMMIT even when HEAD_SHA differs.
+        newer_head = "e" * 40
+        res, calls = self._run_step(
+            jobs,
+            head_sha=newer_head,
+            cargo_toml='[package]\nname = "cagents"\nversion = "0.2.20"\n',
+            tags={"v0.2.20": {"ref": "refs/tags/v0.2.20"}},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("already tagged (v0.2.20)", res.stdout)
+        self.assertTrue(any(f"Cargo.toml?ref={COMMIT}" in " ".join(c) for c in calls))
+        self.assertFalse(any(f"Cargo.toml?ref={newer_head}" in " ".join(c) for c in calls))
+        self.assertFalse(self._retried(calls))
+
+        # Manual "Release" dispatch uses HEAD_SHA and also skips when tagged.
+        manual_sha = "d" * 40
+        res, calls = self._run_step(
+            jobs,
+            title="Release",
+            head_sha=manual_sha,
+            cargo_toml='[package]\nname = "cagents"\nversion = "0.2.20"\n',
+            tags={"v0.2.20": {"ref": "refs/tags/v0.2.20"}},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(any(f"Cargo.toml?ref={manual_sha}" in " ".join(c) for c in calls))
+        self.assertFalse(self._retried(calls))
+
+        # Manual "Release" with missing/invalid HEAD_SHA is ignored cleanly.
+        res, calls = self._run_step(jobs, title="Release", head_sha="not-a-sha")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(calls, [])
+
+    def test_retries_on_prefix_only_tag_match_and_fails_closed_on_tag_or_manifest_error(self):
+        jobs = [
+            {"name": "Qualify the Linux bundle", "conclusion": "success", "steps": [{"name": "a"}]},
+            {"name": "Qualify the Apple Silicon bundle", "conclusion": "cancelled", "steps": []},
+        ]
+        res, calls = self._run_step(
+            jobs,
+            cargo_toml='[package]\nname = "cagents"\nversion = "0.2.2"\n',
+            tags={"v0.2.2": [{"ref": "refs/tags/v0.2.20"}]},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(self._retried(calls))
+
+        for bad_tag in (
+            {"error": "gh: Bad Gateway (HTTP 502)"},
+            {"raw": ""},
+            {"raw": "<html>502</html>"},
+            {},
+            None,
+        ):
+            with self.subTest(bad_tag=bad_tag):
+                res, calls = self._run_step(jobs, tags={"v0.2.21": bad_tag})
+                self.assertNotEqual(res.returncode, 0)
+                self.assertFalse(self._retried(calls))
+
+        for bad_manifest in (
+            {"error": "gh: Bad Gateway (HTTP 502)"},
+            '[package]\nname = "cagents"\nversion = "0.2.21-rc.1"\n',
+        ):
+            with self.subTest(bad_manifest=bad_manifest):
+                res, calls = self._run_step(jobs, cargo_toml=bad_manifest)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertFalse(self._retried(calls))
 
 
 if __name__ == "__main__":
