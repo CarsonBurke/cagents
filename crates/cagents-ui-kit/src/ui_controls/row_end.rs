@@ -852,7 +852,7 @@ mod tests {
             end_inset: 0.0,
             height: Length::Shrink,
             band: None,
-            reveal: Some((region, fill())),
+            reveal: Some((region, CoverFill::Row(fill()))),
         };
         let renderer = super::super::accessibility_probe::headless_renderer();
         let mut tree = Tree::new(&widget as &dyn Widget<(), Theme, Renderer>);
@@ -927,7 +927,7 @@ mod tests {
             end_inset: 0.0,
             height: Length::Shrink,
             band: None,
-            reveal: Some((region.clone(), fill())),
+            reveal: Some((region.clone(), CoverFill::Row(fill()))),
         };
         let renderer = super::super::accessibility_probe::headless_renderer();
         let mut tree = Tree::new(&widget as &dyn Widget<(), Theme, Renderer>);
