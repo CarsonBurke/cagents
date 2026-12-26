@@ -610,11 +610,10 @@ fn expected_file_len() -> io::Result<u64> {
 
 #[cfg(target_os = "macos")]
 fn verify_posix_shm(fd: &OwnedFd) -> io::Result<()> {
-    // `PROC_PIDFDPSHMINFO` (4) and `PROX_FDTYPE_PSHM` (4) from `<sys/proc_info.h>`.
+    // `PROC_PIDFDPSHMINFO` (5) and `PROX_FDTYPE_PSHM` (3) from `<sys/proc_info.h>`.
     // XNU rejects non-`DTYPE_PSXSHM` descriptors with `EBADF` (`written == 0`);
     // a sized POSIX shared memory object cannot be resized after `ftruncate`.
-    const PROC_PIDFDPSHMINFO: libc::c_int = 4;
-    const PROX_FDTYPE_PSHM: i32 = 4;
+    const PROC_PIDFDPSHMINFO: libc::c_int = 5;
 
     #[repr(C)]
     struct ProcFileInfo {
@@ -646,7 +645,9 @@ fn verify_posix_shm(fd: &OwnedFd) -> io::Result<()> {
             size,
         )
     };
-    if written < size_of::<ProcFileInfo>() as libc::c_int || info.pfi.fi_type != PROX_FDTYPE_PSHM {
+    if written < size_of::<ProcFileInfo>() as libc::c_int
+        || info.pfi.fi_type != libc::PROX_FDTYPE_PSHM
+    {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(())
